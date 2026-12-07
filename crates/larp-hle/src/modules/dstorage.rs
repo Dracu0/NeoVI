@@ -649,22 +649,29 @@ fn work(scheduler: &'static Scheduler) {
             continue;
         };
         drop(lanes);
-        let results = run_merged(scheduler, &mut jobs);
+        run_merged(scheduler, &mut jobs);
         lanes = scheduler.lock();
-        for (job, result) in jobs.iter().zip(results) {
-            lanes.finish(job, result);
-        }
-        if std::mem::take(&mut lanes.starved) {
-            scheduler.work.notify_all();
-        }
-        scheduler.finished.notify_all();
     }
+}
+
+/// A job ran: its status is written now, as when every read ran on its own. A merged run's
+/// statuses are not held back for the reads after it (with them held, the title saw its
+/// earlier reads complete later than before, and the GPU's copies of its memory went stale
+/// in 2 of 5 runs).
+fn finished(scheduler: &'static Scheduler, job: &Job, result: Result<(), HRESULT>) {
+    let mut lanes = scheduler.lock();
+    lanes.finish(job, result);
+    if std::mem::take(&mut lanes.starved) {
+        scheduler.work.notify_all();
+    }
+    drop(lanes);
+    scheduler.finished.notify_all();
 }
 
 /// Runs `jobs` (one, or reads that continue each other in one file, [`Lanes::start_merged`]):
 /// the span they read comes off the disk in one read, which their own reads are then served from
 /// ([`read_from`]). A span that does not read leaves each to read on its own.
-fn run_merged(scheduler: &'static Scheduler, jobs: &mut [Job]) -> Vec<Result<(), HRESULT>> {
+fn run_merged(scheduler: &'static Scheduler, jobs: &mut [Job]) {
     if jobs.len() > 1 {
         let (first, last) = (&jobs[0].request, &jobs[jobs.len() - 1].request);
         let start = first.offset;
@@ -676,10 +683,12 @@ fn run_merged(scheduler: &'static Scheduler, jobs: &mut [Job]) -> Vec<Result<(),
             SPAN.set(Some((first.source as usize, start, span)));
         }
     }
-    let results = jobs.iter_mut().map(|job| run_one(scheduler, job)).collect();
+    for job in jobs.iter_mut() {
+        let result = run_one(scheduler, job);
+        finished(scheduler, job, result);
+    }
     SPAN.set(None);
     say_merges();
-    results
 }
 
 /// Runs one job's request into its destination.
