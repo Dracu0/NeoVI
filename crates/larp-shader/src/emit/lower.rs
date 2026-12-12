@@ -9358,17 +9358,22 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
-            let mut raw = Vec::new();
-            for k in 0..count {
+            let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+            let mut raw = Vec::with_capacity(count as usize);
+            for first in (0..count).step_by(4) {
+                let n = (count - first).min(4);
                 let b = self.cur;
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(b, Bin::Add, addr, off);
+                let a = if first == 0 {
+                    addr
+                } else {
+                    let off = self.s.m.i32(4 * first);
+                    self.s.m.bin(b, Bin::Add, addr, off)
+                };
                 let a = match shift {
                     Some(shift) => self.shifted(a, shift),
                     None => a,
                 };
-                let mask = self.s.m.i8(1);
-                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+                let mask = self.s.m.i8(((1u32 << n) - 1) as u8);
                 let r = self.s.op(
                     b,
                     "rawBufferLoad.f32",
@@ -9377,9 +9382,11 @@ impl<'a> Lower<'a> {
                     139,
                     &[h, a, u, mask, al],
                 );
-                let x = self.s.m.extract(b, r, 0);
-                let x = self.as_int(x);
-                raw.push((x, zero));
+                for k in 0..n {
+                    let x = self.s.m.extract(b, r, k);
+                    let x = self.as_int(x);
+                    raw.push((x, zero));
+                }
             }
             let raw = self.end_guarded(at, &raw);
             let other = self.s.m.cmp(self.cur, pred::EQ, stride, zero);
@@ -9417,15 +9424,20 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
-            for k in 0..count {
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(c, Bin::Add, addr, off);
+            let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+            for first in (0..count).step_by(4) {
+                let n = (count - first).min(4);
+                let a = if first == 0 {
+                    addr
+                } else {
+                    let off = self.s.m.i32(4 * first);
+                    self.s.m.bin(c, Bin::Add, addr, off)
+                };
                 let a = match shift {
                     Some(shift) => self.shifted(a, shift),
                     None => a,
                 };
-                let mask = self.s.m.i8(1);
-                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+                let mask = self.s.m.i8(((1u32 << n) - 1) as u8);
                 let r = self.s.op(
                     c,
                     "rawBufferLoad.f32",
@@ -9434,9 +9446,11 @@ impl<'a> Lower<'a> {
                     139,
                     &[h, a, u, mask, al],
                 );
-                let x = self.s.m.extract(c, r, 0);
-                let x = self.as_int(x);
-                self.write(inst, Reg::S(code + k as u8), x, None);
+                for k in 0..n {
+                    let x = self.s.m.extract(c, r, k);
+                    let x = self.as_int(x);
+                    self.write(inst, Reg::S(code + (first + k) as u8), x, None);
+                }
             }
             return Ok(());
         }
@@ -16704,6 +16718,9 @@ mod color_output_tests {
 
 #[cfg(test)]
 mod translation_tests;
+
+#[cfg(test)]
+mod s_buffer_load_tests;
 
 #[cfg(test)]
 mod int_image_load_tests {
