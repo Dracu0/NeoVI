@@ -48,6 +48,7 @@ use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
 
+mod advisor;
 pub(crate) mod placeline;
 
 /// What may be done with a pool's memory when the use nears the target
@@ -175,6 +176,10 @@ fn refresh_look(l: &mut Look) {
         return;
     }
     l.figures = fresh_figures();
+    if let Some(f) = l.figures {
+        // A line for the player when the system's budget falls (`LARP_BUDGET_ADVISOR`).
+        advisor::looked(f.system, f.used);
+    }
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     l.placed = 0;
     (l.frame, l.at) = (frame, Some(Instant::now()));
