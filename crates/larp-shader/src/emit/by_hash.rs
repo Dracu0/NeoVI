@@ -563,43 +563,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         any = true;
     }
     // the lowering lists
-    let l = lowering_of(h);
-    if l != Lowering::default() {
-        let Lowering {
-            alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads, rounded_points, uint_buffer,
-        } = l;
-        f.u64(4);
-        for on in [alike, halves, batch, counted, chosen_samplers] {
-            f.bool(on);
-        }
-        match own_barriers {
-            None => f.u64(0),
-            Some(dwords) => {
-                f.u64(1);
-                f.u32(dwords);
-            }
-        }
-        f.bool(ordered_views);
-        f.bool(exchanged_adds);
-        if let Some((user_data, dword)) = uint_buffer {
-            f.u64(8);
-            f.u64(u64::from(user_data));
-            f.u32(dword);
-        }
-        // Only when on, so that the digest of every program the list does not name stays
-        // as it was.
-        if bounded_scalar_reads {
-            f.u64(9);
-        }
-        // (likewise only when on; its own marker, so a program on one list never
-        // digests as a program on the other. A marker inside tag 4, not a top-level
-        // tag: top-level tag 10 is `LDS_BYTES` in `feed_code`.)
-        if rounded_points {
-            f.u64(10);
-        }
-        any = true;
-    }
+    any |= feed_lowering(&mut f, lowering_of(h));
     if idle_lds_reads_of(h) {
         f.u64(5);
         any = true;
@@ -611,6 +575,48 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     // (tag 7)
     any |= super::sites::feed(h, &mut f);
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
+}
+
+/// Tag 4 of [`rules_for`]: the program's lowering details ([`lowering_of`]), fed in that
+/// encoding; false (nothing fed) for the default, which switches nothing on.
+fn feed_lowering(f: &mut Feed, l: Lowering) -> bool {
+    if l == Lowering::default() {
+        return false;
+    }
+    let Lowering {
+        alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
+        bounded_scalar_reads, rounded_points, uint_buffer,
+    } = l;
+    f.u64(4);
+    for on in [alike, halves, batch, counted, chosen_samplers] {
+        f.bool(on);
+    }
+    match own_barriers {
+        None => f.u64(0),
+        Some(dwords) => {
+            f.u64(1);
+            f.u32(dwords);
+        }
+    }
+    f.bool(ordered_views);
+    f.bool(exchanged_adds);
+    if let Some((user_data, dword)) = uint_buffer {
+        f.u64(8);
+        f.u64(u64::from(user_data));
+        f.u32(dword);
+    }
+    // Only when on, so that the digest of every program the list does not name stays
+    // as it was.
+    if bounded_scalar_reads {
+        f.u64(9);
+    }
+    // (likewise only when on; its own marker, so a program on one list never
+    // digests as a program on the other. A marker inside tag 4, not a top-level
+    // tag: top-level tag 10 is `LDS_BYTES` in `feed_code`.)
+    if rounded_points {
+        f.u64(10);
+    }
+    true
 }
 
 fn feed_code(f: &mut Feed, len: usize, fnv: u64) -> bool {
