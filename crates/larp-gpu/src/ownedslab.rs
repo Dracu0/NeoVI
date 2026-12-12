@@ -211,6 +211,12 @@ fn properties(shared: bool) -> D3D12_HEAP_PROPERTIES {
 }
 
 fn make(shared: bool) -> Option<ID3D12Heap> {
+    // No new heap in the card's memory while its use would pass the
+    // layer's target: the copy is committed on its own, without a heap's
+    // slack. (VODKA PR #975.)
+    if !shared && !crate::cardmem::may_grow(HEAP) {
+        return None;
+    }
     let host = crate::host::host()?;
     let counts = if shared { &SHARED_COUNTS } else { &COUNTS };
     let desc = D3D12_HEAP_DESC {

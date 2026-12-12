@@ -109,6 +109,34 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
     pooled.state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Keeps the free command-allocator pools bounded, so a one-off recording
+/// spike does not pin its high-water mark of allocator memory for good:
+/// past [`idle_caps`] per kind, the reset allocators no list holds are let
+/// go (outside the pool's lock). Once a second, from `host::sweep`.
+/// (VODKA PR #975.)
+pub(crate) fn trim_idle() {
+    let over_target = crate::cardmem::figures().is_some_and(|f| f.used >= f.target());
+    let caps = idle_caps(over_target);
+    let dropped: Vec<Arc<Pooled>> = {
+        let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut excess = Vec::new();
+        for (kind, cap) in caps.into_iter().enumerate() {
+            let list = &mut free[kind];
+            if list.len() > cap {
+                excess.extend(list.drain(cap..));
+            }
+        }
+        excess
+    };
+    drop(dropped);
+}
+
+/// The free allocators kept per kind (direct, copy, compute): fewer while
+/// the card's use is at or past its target.
+fn idle_caps(over_target: bool) -> [usize; 3] {
+    if over_target { [8, 4, 4] } else { [16, 8, 8] }
+}
+
 /// Allocators reset, with no list recorded from them, by kind.
 static FREE: Mutex<[Vec<Arc<Pooled>>; 3]> = Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
 
@@ -140,6 +168,14 @@ fn drain_preserving_capacity<T>(items: &mut Vec<T>, mut consume: impl FnMut(T)) 
 #[cfg(test)]
 mod tests {
     use super::drain_preserving_capacity;
+
+    #[test]
+    fn idle_caps_tighten_under_vram_pressure() {
+        let (normal, tight) = (super::idle_caps(false), super::idle_caps(true));
+        for i in 0..3 {
+            assert!(tight[i] > 0 && tight[i] < normal[i]);
+        }
+    }
 
     #[test]
     fn draining_allocators_keeps_the_per_kind_vector_allocation() {
