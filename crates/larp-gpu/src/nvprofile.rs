@@ -15,9 +15,11 @@
 //!   and used. With none, the program's file name is put into a profile of
 //!   our own ([`PROFILE`]), made if it is not there, so a renamed program
 //!   gets its own entry in the same profile.
-//! - The bit is added to the value the profile has, and the database is
-//!   saved only when the profile or the value changed: every start after
-//!   the first reads and writes nothing more.
+//! - The value is the heap's size in bytes ([`BIT`] is 1 GiB): one under it
+//!   is raised to it, and one at or over it (2 GiB set by hand, say) is
+//!   kept as it is ([`heap_value`]). The database is saved only when the
+//!   profile or the value changed: every start after the first reads and
+//!   writes nothing more.
 //! - The change is the user's driver configuration: it stays when the
 //!   program is gone, and is undone by deleting the profile (Profile
 //!   Inspector, or the driver's own settings program).
@@ -53,9 +55,17 @@ const FIND_APPLICATION_BY_NAME: u32 = 0xEEE5_66B2;
 const SET_SETTING: u32 = 0x577D_D202;
 const GET_SETTING: u32 = 0x73BF_8338;
 
-/// The setting and the bit of its value that is set.
+/// The setting (the shader heap's size in bytes, a DWORD) and the least
+/// value written: 1 GiB, the single bit `0x4000_0000`.
 const SETTING: u32 = 0x001A_BC0F;
 const BIT: u32 = 0x4000_0000;
+
+/// The value to have for the setting, of the value the profile has (0 for
+/// none): at least [`BIT`]. A size is not OR-ed with the bit: 2 GiB
+/// (`0x8000_0000`) set by hand would become 3 GiB, and 512 MiB 1.5 GiB.
+const fn heap_value(before: u32) -> u32 {
+    if before < BIT { BIT } else { before }
+}
 
 /// The profile a program with none is put into.
 const PROFILE: &str = "larp";
@@ -65,6 +75,8 @@ const SETTING_NOT_FOUND: i32 = -160;
 const PROFILE_NOT_FOUND: i32 = -163;
 const EXECUTABLE_NOT_FOUND: i32 = -166;
 const INVALID_USER_PRIVILEGE: i32 = -137;
+/// `NVAPI_ACCESS_DENIED`: also a write refused for want of rights.
+const ACCESS_DENIED: i32 = -175;
 
 /// `NvAPI_UnicodeString`.
 type Text = [u16; 2048];
@@ -252,7 +264,7 @@ fn ok(status: i32, call: &str) -> Result<(), Refused> {
     if status == 0 { Ok(()) } else { Err(Refused { why: format!("{call}: status {status}"), status }) }
 }
 
-/// Has the bit in the setting of this program's profile (the module's
+/// Has a heap of at least 1 GiB in the setting of this program's profile (the module's
 /// comment), through `api`.
 fn write(api: &Api) -> Result<Done, Refused> {
     let path = std::env::current_exe().map_err(|e| format!("the program's path: {e}"))?;
@@ -312,7 +324,7 @@ fn write(api: &Api) -> Result<Done, Refused> {
         SETTING_NOT_FOUND => 0,
         _ => return Err(Refused { why: format!("NvAPI_DRS_GetSetting: status {status}"), status }),
     };
-    let now = before | BIT;
+    let now = heap_value(before);
     if now != before {
         let mut setting = zeroed::<Setting>();
         setting.version = crate::reflex::version::<Setting>();
@@ -332,16 +344,16 @@ fn write(api: &Api) -> Result<Done, Refused> {
 pub enum Outcome {
     /// No NVAPI driver settings here (Wine, another card's driver): why.
     NotHere(String),
-    /// The bit was in the profile already: the setting's value.
+    /// The profile had a heap of 1 GiB or more already: the setting's value.
     Set(u32),
-    /// The bit was written.
+    /// The setting was written (raised to 1 GiB).
     Written(Done),
     /// A step failed: why, and whether it was refused for want of
     /// administrator rights.
     Refused { why: String, needs_administrator: bool },
 }
 
-/// Has the bit in this program's profile (the module's comment), saying
+/// Has a heap of at least 1 GiB in this program's profile (the module's comment), saying
 /// what was found or done.
 pub fn ensure() -> Outcome {
     if crate::host::on_wine() {
@@ -354,7 +366,9 @@ pub fn ensure() -> Outcome {
     match write(&api) {
         Ok(Done { added: false, before, now }) if before == now => Outcome::Set(now),
         Ok(done) => Outcome::Written(done),
-        Err(Refused { why, status }) => Outcome::Refused { why, needs_administrator: status == INVALID_USER_PRIVILEGE },
+        Err(Refused { why, status }) => {
+            Outcome::Refused { why, needs_administrator: matches!(status, INVALID_USER_PRIVILEGE | ACCESS_DENIED) }
+        }
     }
 }
 
@@ -426,5 +440,20 @@ pub fn command() -> i32 {
                 1
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BIT, heap_value};
+
+    #[test]
+    fn the_heap_is_raised_to_one_gib_and_a_bigger_one_is_kept() {
+        assert_eq!(heap_value(0), BIT, "no setting");
+        assert_eq!(heap_value(512 << 20), BIT, "512 MiB, the driver's default");
+        assert_eq!(heap_value(BIT), BIT, "1 GiB: nothing written");
+        assert_eq!(heap_value(2048 << 20), 2048 << 20, "2 GiB set by hand: not made 3 GiB");
+        assert_eq!(heap_value(1536 << 20), 1536 << 20);
+        assert_eq!(heap_value(u32::MAX), u32::MAX);
     }
 }
