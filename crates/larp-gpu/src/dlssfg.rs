@@ -170,6 +170,27 @@ const NO_UPSCALER: &str =
 
 const NO_CAMERA_HOOK: &str = "no hook for this build (the title's viewport records): no camera";
 
+/// Why `generator` has no answer of [`prepare`]'s: the layer does not answer
+/// the title's upscaler. Where that is because the generator's own runtime
+/// is not there (no `fsr\` or `dlss\` folder, as with an update package
+/// extracted alone), that is what is said: it is what the user can mend.
+/// (larpcity/larp#4191.)
+fn not_prepared(generator: Generator) -> String {
+    let upscaler = match generator {
+        Generator::Dlss => crate::dlss::DLSS,
+        Generator::Fsr => crate::dlss::FSR,
+    };
+    no_upscaler(crate::dlss::why_missing(upscaler))
+}
+
+/// [`not_prepared`]'s words, by why the generator's runtime is not there.
+fn no_upscaler(runtime: Option<&str>) -> String {
+    match runtime {
+        Some(why) => format!("its runtime is not there ({why}), so the layer does not answer the title's upscaler"),
+        None => NO_UPSCALER.to_owned(),
+    }
+}
+
 /// `generator` can generate in this run.
 fn can(generator: Generator) -> bool {
     GAVE_UP[generator.index()].get().is_none() && matches!(OFFERED[generator.index()].get(), Some(Ok(_)))
@@ -184,7 +205,7 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
     OFFERED[generator.index()]
         .get()
         .cloned()
-        .unwrap_or_else(|| Err(NO_UPSCALER.to_owned()))
+        .unwrap_or_else(|| Err(not_prepared(generator)))
         .map(|most| most_now(generator, most))
 }
 
@@ -2171,7 +2192,19 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Arc, AtomicBool, COPY_SLOTS, CopySlot, continuous_interval, copy_slot, dlss_status, recent_presents};
+    use super::{
+        Arc, AtomicBool, COPY_SLOTS, CopySlot, NO_UPSCALER, continuous_interval, copy_slot, dlss_status, no_upscaler,
+        recent_presents,
+    };
+
+    /// larpcity/larp#4191: with no `fsr\` folder the menu said only that the
+    /// layer does not answer the title's upscaler, not that the runtime is missing.
+    #[test]
+    fn a_generator_not_prepared_says_why_its_runtime_is_not_there() {
+        let said = no_upscaler(Some("no fsr/amd_fidelityfx_loader_dx12.dll"));
+        assert!(said.starts_with("its runtime is not there (no fsr/amd_fidelityfx_loader_dx12.dll)"), "{said}");
+        assert_eq!(no_upscaler(None), NO_UPSCALER);
+    }
 
     #[test]
     fn dlss_status_separates_configured_and_reported_frames() {
