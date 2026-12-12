@@ -29,12 +29,13 @@
 //! of its accesses come after the recording. The rectangle expansion
 //! (`crate::draw`) reads its vertices at the submission: a streamed
 //! buffer's only where a pipeline got no rectangle stage and its vertex
-//! buffer is a piece (the pieces' line counts those reads). It reads a
-//! piece's system copy with a copy that fails instead of faulting
-//! (`crate::safecopy` `copy_known`): a page decommitted by then leaves the
-//! rectangles zeroed and not drawn (counted in the pieces' line), and one
-//! handed out again holds the next owner's bytes, as on the console. A
-//! read-back's rows (`crate::host` `read_backs`) are written to the
+//! buffer is a piece (the pieces' line counts those reads). A deferred
+//! read holds the pieces lock from checking the recorded identity through
+//! copying the vertices. A released or reissued piece leaves the rectangles
+//! zeroed and counted, even if its old system copy is still readable.
+//! This deliberately suppresses stale geometry where the console could
+//! read the next owner's bytes after reuse.
+//! A read-back's rows (`crate::host` `read_backs`) are written to the
 //! address of the title's buffer object, which for a streamed buffer is
 //! its piece's and no memory at all (`crate::pieces`).
 //!
@@ -766,12 +767,12 @@ impl State {
             ));
             return None;
         }
+        // Lock order: pager then pieces. Finish any deferred vertex copy
+        // and invalidate its identity before decommitting or reusing the block.
+        crate::pieces::released(address, PAGE << b.order);
         self.blocks.remove(&page);
         self.give(page, b.order as usize, b.committed);
         self.counted = self.counted.saturating_sub(round64k(bytes));
-        // The buffers whose memory lies in it have their pieces released, and the
-        // ray-tracing structures named in it end.
-        crate::pieces::released(address, PAGE << b.order);
         crate::rt::released(address, PAGE << b.order);
         Some(b)
     }
@@ -878,11 +879,11 @@ impl State {
             ));
             return FreedSlots::default();
         }
+        // As in unblock, wait for the copy before publishing free slots.
+        // A page with live siblings is immediately reusable via set_small.
+        crate::pieces::released(address, n as usize * SLOT);
+        crate::rt::released(address, n as usize * SLOT);
         s.used &= !mask;
-        // The buffers whose memory lies in the slots have their pieces
-        // released, and the ray-tracing structures named in them end.
-        crate::pieces::released(address, (n as usize) << 12);
-        crate::rt::released(address, (n as usize) << 12);
         if s.used != 0 {
             self.set_small(page, s);
             return FreedSlots::single(s.gpu, longest_free(s.used).1);
@@ -1755,6 +1756,55 @@ mod tests {
                 assert_eq!(categories, original);
                 assert_eq!(t.budget(), native);
             });
+        }
+    }
+
+    #[test]
+    fn deferred_rect_read_loses_its_slot_on_partial_free_or_trim() {
+        use crate::pieces::test_support::{ADDRESS, PieceRange};
+        use crate::pieces::{Reader, readable_piece};
+
+        // Only existing slots may be handed out. A full budget rules out
+        // allocating another page even if the free-run index is broken.
+        static FULL: AtomicU64 = AtomicU64::new(PAGE as u64);
+        static COUNTERS: OnceLock<Title> = OnceLock::new();
+        extern "system" fn unlock(_: usize) {}
+        let t = Locked(COUNTERS.get_or_init(|| Title {
+            lock: 0,
+            lock_fn: 0,
+            unlock_fn: unlock as *const () as usize,
+            used: FULL.as_ptr() as usize,
+            budget: FULL.as_ptr() as usize,
+            starved: 0,
+            peak: 0,
+            categories: 0,
+        }));
+        let bytes = vec![0x11u8; 2 * PAGE];
+        let base = bytes.as_ptr() as usize;
+        let aligned = base.next_multiple_of(PAGE);
+        let range = PieceRange::new();
+        for trim_block in [false, true] {
+            let mut st = State::new(aligned, 1);
+            assert_eq!(st.buddy.take(0), Some(0));
+            st.counted = PAGE as u64;
+            let at = aligned + if trim_block { 15 * SLOT } else { SLOT };
+            range.place(&bytes[at - base..at - base + 48]);
+            let (from, piece) = readable_piece(ADDRESS, 48, Reader::Rects);
+            let piece = piece.expect("the slot has a piece");
+            assert_eq!(from as usize, at);
+            assert_eq!(piece.with_source(at, 48, || Some(())), Some(()));
+
+            if trim_block {
+                st.blocks.insert(0, Block { order: 0, kind: Kind::Cpu, committed: 1 });
+                trim(&mut st, &t, aligned, PAGE as u64, 15);
+            } else {
+                st.set_small(0, Small { gpu: false, used: 0b11 });
+                st.unslot(&t, at, 1, "test");
+            }
+            assert_eq!(st.small[&0].used & 1, 1, "the sibling slot stays live");
+            assert_eq!(st.slots(&t, 1, false), Some(at));
+            assert_eq!(piece.with_source(at, 48, || Some(())), None);
+            assert_eq!(st.counted, PAGE as u64);
         }
     }
 
