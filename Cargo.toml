@@ -52,6 +52,9 @@ opus-pure = "0.2.4"
 # from C++ source with the host compiler, no malloc override).
 mimalloc = { version = "0.1.52", default-features = false }
 
+# BCPack decoding, AVX2 with a scalar fallback (MIT OR Apache-2.0).
+fast-bcpack = "=0.2.0"
+
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
