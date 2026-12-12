@@ -36,6 +36,9 @@ fn scalar_bits(build: impl FnOnce(&mut super::Shader, usize) -> super::V) -> u32
             (12, 3) if ops[2] == super::Cast::Bitcast as u64 => read(0),
             (12, 28) if ops[2] == u64::from(super::pred::OLE) => u32::from(f(0) <= f(1)),
             (12, 28) if ops[2] == u64::from(super::pred::OGE) => u32::from(f(0) >= f(1)),
+            (12, 28) if ops[2] == u64::from(super::pred::EQ) => u32::from(read(0) == read(1)),
+            (12, 28) if ops[2] == u64::from(super::pred::NE) => u32::from(read(0) != read(1)),
+            (12, 2) if ops[2] == super::Bin::And as u64 => read(0) & read(1),
             (12, 29) => read(usize::from(read(2) == 0)),
             (12, 34) if read(4) == 27 => f(5).floor().to_bits(),
             (12, 10) => return,
@@ -71,6 +74,30 @@ fn ray_start_clamps_before_validation_and_preserves_nan_bits() {
         let start = f32::from_bits(bits);
         assert!(start.is_nan() || start > -1.0);
         assert_eq!(start <= 0.0, x <= 0.0);
+    }
+}
+
+/// A wave64 first-lane read on two 32-lane host waves (larpcity/larp#5912): the lower half's
+/// lane unless only the upper half has one in EXEC, and lane 0 (the lower half's value) when
+/// neither has: the case NVIDIA's driver 610.88 got wrong with the nested selects.
+#[test]
+fn first_of_halves_keeps_lane_zero_when_exec_is_empty() {
+    const LO: u32 = 0x1111_1111;
+    const HI: u32 = 0x2222_2222;
+    for (lo_has, hi_has, want, case) in [
+        (1, 1, LO, "both halves"),
+        (0, 1, HI, "only the upper half"),
+        (1, 0, LO, "only the lower half"),
+        (0, 0, LO, "neither half"),
+        (0x8000_0000, 0x8000_0000, LO, "high bits only, both halves"),
+        (0, 0x8000_0000, HI, "high bits only, upper half"),
+    ] {
+        let bits = scalar_bits(|s, c| {
+            let (lo_has, hi_has) = (s.m.i32(lo_has), s.m.i32(hi_has));
+            let (lo, hi) = (s.m.i32(LO), s.m.i32(HI));
+            super::first_of_halves(s, c, lo_has, hi_has, lo, hi)
+        });
+        assert_eq!(bits, want, "{case}");
     }
 }
 

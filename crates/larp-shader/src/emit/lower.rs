@@ -37,6 +37,20 @@ use super::meshexact::MeshExact;
 
 type Why = &'static str;
 
+/// The console's first lane of a wave64 `v_readfirstlane_b32` run as two 32-lane host waves:
+/// the lower half's (`lo`) unless only the upper half (`hi`) has a lane in EXEC (`lo_has`,
+/// `hi_has`: nonzero when it does); with neither half in EXEC the console reads lane 0, `lo`.
+/// One select on one condition, `hi_has && !lo_has ? hi : lo` (larpcity/larp#5912): on NVIDIA
+/// (RTX 5070 Ti, driver 610.88) the nested `in_lo ? lo : (in_hi ? hi : lo)` returned `hi` when
+/// both were false, although the DXIL was correct. Same truth table.
+fn first_of_halves(s: &mut Shader, c: usize, lo_has: V, hi_has: V, lo: V, hi: V) -> V {
+    let z = s.m.i32(0);
+    let lo_none = s.m.cmp(c, pred::EQ, lo_has, z);
+    let in_hi = s.m.cmp(c, pred::NE, hi_has, z);
+    let use_hi = s.m.bin(c, Bin::And, in_hi, lo_none);
+    s.m.select(c, use_hi, hi, lo)
+}
+
 /// Round to nearest, breaking ties toward positive infinity. Adding 0.5 in
 /// f32 first would round 0.5.next_down() up to 1 and shift odd integers
 /// between 2^23 and 2^24. Keep the original floor for NaN and infinities.
@@ -12181,12 +12195,7 @@ impl<'a> Lower<'a> {
                         let has = self.s.m.cast(c, Cast::ZExt, any, i32t);
                         let (lo_has, hi_has) = self.exchange_halves(c, has);
                         let (lo, hi) = self.exchange_halves(c, mine);
-                        let z = self.s.m.i32(0);
-                        let in_lo = self.s.m.cmp(c, pred::NE, lo_has, z);
-                        let in_hi = self.s.m.cmp(c, pred::NE, hi_has, z);
-                        // neither half has a lane in EXEC: the console reads lane 0
-                        let hi = self.s.m.select(c, in_hi, hi, lo);
-                        self.s.m.select(c, in_lo, lo, hi)
+                        first_of_halves(&mut self.s, c, lo_has, hi_has, lo, hi)
                     }
                 } else {
                     mine
