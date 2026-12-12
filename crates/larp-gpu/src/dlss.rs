@@ -205,6 +205,12 @@ pub fn missing(upscaler: u32, why: &str) {
     }
 }
 
+/// Why `upscaler` cannot answer in this run, where [`missing`] was told.
+/// (larpcity/larp#4191.)
+pub(crate) fn why_missing(upscaler: u32) -> Option<&'static str> {
+    MISSING.get(upscaler.checked_sub(1)? as usize)?.get().map(String::as_str)
+}
+
 /// Asks for a render size of `scale` of the output size (see
 /// [`render_size`]); from any thread, taken at the title's frame
 /// reset.
