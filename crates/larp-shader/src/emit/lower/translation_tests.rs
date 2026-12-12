@@ -101,6 +101,31 @@ fn first_of_halves_keeps_lane_zero_when_exec_is_empty() {
     }
 }
 
+/// larpcity/larp#5912 is a change of shape with the same truth table (above): one `and` of the
+/// two compares and one select, not two nested selects (the form NVIDIA's driver 610.88
+/// mis-compiled). Reverting to the nested form fails here.
+#[test]
+fn first_of_halves_is_one_select_on_one_condition() {
+    let mut shader = super::Shader::new(false);
+    let c = shader.entry;
+    let ins: Vec<_> = (0..4).map(|k| shader.m.i32(k)).collect();
+    let r = super::first_of_halves(&mut shader, c, ins[0], ins[1], ins[2], ins[3]);
+    let _ = r;
+    shader.m.terminate(c, super::Term::Ret);
+    let (mut cmps, mut ands, mut selects, mut other) = (Vec::new(), 0, 0, 0);
+    dxil_records(&shader.m.write(), |block, code, ops| match (block, code) {
+        (12, 28) => cmps.push(ops[2]),
+        (12, 2) if ops[2] == super::Bin::And as u64 => ands += 1,
+        (12, 29) => selects += 1,
+        (12, 1 | 10) => {}
+        (12, _) => other += 1,
+        _ => {}
+    });
+    cmps.sort_unstable();
+    assert_eq!(cmps, [u64::from(super::pred::EQ), u64::from(super::pred::NE)]);
+    assert_eq!((ands, selects, other), (1, 1, 0));
+}
+
 #[test]
 fn round_rpi_handles_both_sides_of_ties_and_large_odd_integers() {
     for x in [
@@ -228,27 +253,33 @@ fn array_lod_reads_only_spatial_vgprs() {
     }
 }
 
-/// An `image_sample_lz` (2D) through an immediate sampler is lowered with one division per
-/// spatial coordinate (the move toward the texel after an edge, larpcity/larp#4426) only in a
-/// program `by_hash::ROUNDED_POINT_SAMPLES` names and only when the sampler rounds its point
-/// samples, so on any host, without a GPU.
+/// An image sample through an immediate sampler is lowered with one division per spatial
+/// coordinate (the move toward the texel after an edge, larpcity/larp#4426) only in a program
+/// `by_hash::ROUNDED_POINT_SAMPLES` names and only when the sampler rounds its point samples,
+/// so on any host, without a GPU. `image_sample_l` with a point mip filter (what the listed
+/// program, CS_MinMaxGenerateMipMaps, runs) and `image_sample_lz` with a bias up both take the
+/// level the host reads from the sampler's bias and bounds (min/max of f32, then UMin with the
+/// view's last level); the DXIL is validated where dxil.dll is installed.
 #[test]
 fn only_rounding_point_samplers_move_both_coordinates() {
     use crate::emit::by_hash::{Lowering, enter_lowering};
 
-    let divisions = |listed: bool, word0: u32, word2: u32| {
+    const SAMPLE_L: u32 = 0x24;
+    const SAMPLE_LZ: u32 = 0x27;
+    let mut validator = Validator::default_path().map(|path| Validator::load(Some(&path)).unwrap());
+    let mut lower = |listed: bool, op: u32, words: [u32; 3]| {
         let lowering = Lowering { rounded_points: listed, ..Lowering::default() };
         let _lowering = enter_lowering(lowering);
         let mut body = Vec::new();
-        for (reg, word) in [(24, word0), (25, 0), (26, word2), (27, 0)] {
+        for (reg, word) in [(24, words[0]), (25, words[1]), (26, words[2]), (27, 0)] {
             body.extend([s_mov_b32(reg, 0xFF), word]);
         }
-        // image_sample_lz v5, v[1:2], s[16:23], s[24:27] dmask:0x1
-        body.extend([0x3C << 26 | 0x27 << 18 | 1 << 8 | 1 << 3, 6 << 21 | 4 << 16 | 5 << 8 | 1]);
+        // image_sample_l(z) v5, v[1:2] (v3: the level, for _l), s[16:23], s[24:27] dmask:0x1
+        body.extend([0x3C << 26 | op << 18 | 1 << 8 | 1 << 3, 6 << 21 | 4 << 16 | 5 << 8 | 1]);
         body.push(vop1(0x001, 0, 256 + 5));
         let native = image_program(&body);
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-        let dxil = emit_program(&native, &p);
+        let mut dxil = emit_program(&native, &p);
         let mut count = 0;
         dxil_records(&dxil, |block, code, operands| {
             // LLVM function block, BINOP record, fdiv of a spatial coordinate.
@@ -256,13 +287,37 @@ fn only_rounding_point_samplers_move_both_coordinates() {
                 count += 1;
             }
         });
-        count
+        if listed && let Some(v) = &mut validator {
+            v.validate(&mut dxil).expect("rounded point sample DXIL");
+        }
+        (count, dxil_names(&dxil))
+    };
+    let divisions = |l: &mut dyn FnMut(bool, u32, [u32; 3]) -> (i32, Vec<String>), listed, w0, w2| {
+        l(listed, SAMPLE_LZ, [w0, 0, w2]).0
     };
     let clamp = 2 | 2 << 3 | 2 << 6;
-    assert_eq!(divisions(true, clamp, 0), 2);
-    assert_eq!(divisions(false, clamp, 0), 0, "program not listed");
-    assert_eq!(divisions(true, clamp | 1 << 27, 0), 0, "truncating sampler");
-    assert_eq!(divisions(true, clamp, 1 << 20), 0, "linear magnification");
-    assert_eq!(divisions(true, clamp, 1 << 22), 0, "linear minification");
-    assert_eq!(divisions(true, clamp, 2 << 26), 0, "linear mip filter");
+    assert_eq!(divisions(&mut lower, true, clamp, 0), 2);
+    assert_eq!(divisions(&mut lower, false, clamp, 0), 0, "program not listed");
+    assert_eq!(divisions(&mut lower, true, clamp | 1 << 27, 0), 0, "truncating sampler");
+    assert_eq!(divisions(&mut lower, true, clamp, 1 << 20), 0, "linear magnification");
+    assert_eq!(divisions(&mut lower, true, clamp, 1 << 22), 0, "linear minification");
+    assert_eq!(divisions(&mut lower, true, clamp, 2 << 26), 0, "linear mip filter");
+
+    // Levels 0 to 2 (max_lod 2.0 = 512/256 in word 1 bits 12-23) and a point mip filter.
+    let (levels, point_mip) = (512 << 12, 1 << 26);
+    let chooses_level = |names: &[String]| {
+        ["dx.op.binary.f32", "dx.op.binary.i32"].iter().all(|n| names.iter().any(|m| m == n))
+    };
+    let (moved, names) = lower(true, SAMPLE_L, [clamp, levels, point_mip]);
+    assert_eq!(moved, 2, "image_sample_l with a point mip filter");
+    assert!(chooses_level(&names), "image_sample_l: the level from the bias and bounds");
+    let (moved, names) = lower(false, SAMPLE_L, [clamp, levels, point_mip]);
+    assert_eq!(moved, 0, "image_sample_l, program not listed");
+    assert!(!chooses_level(&names), "image_sample_l, program not listed");
+    // _lz biased up by one level (word 2 bits 0-13: 256/256).
+    let (moved, names) = lower(true, SAMPLE_LZ, [clamp, levels, point_mip | 256]);
+    assert_eq!(moved, 2, "image_sample_lz biased up");
+    // Its level is all constants but the view's last level: the f32 bounds fold, the UMin stays.
+    assert!(names.iter().any(|n| n == "dx.op.binary.i32"), "image_sample_lz biased up: UMin with the view's levels");
+    assert_eq!(lower(true, SAMPLE_L, [clamp, levels, 2 << 26]).0, 0, "image_sample_l, linear mip filter");
 }

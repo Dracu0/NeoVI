@@ -117,7 +117,7 @@ fn inspect_raw_f32_loads(dxil: &[u8]) -> Vec<RawLoadInfo> {
     let mut const_int: HashMap<u32, i64> = HashMap::new();
     let mut symtab: HashMap<u32, String> = HashMap::new();
     let mut defs: HashMap<u32, Def> = HashMap::new();
-    let mut raw_loads: Vec<(u32, u32)> = Vec::new(); // (addr_id, mask_id)
+    let mut raw_loads: Vec<(u32, u32, u32)> = Vec::new(); // (addr_id, mask_id, align_id)
     let mut inst_id = 0u32;
 
     while b.pos + 2 <= bc.len() * 8 {
@@ -199,7 +199,7 @@ fn inspect_raw_f32_loads(dxil: &[u8]) -> Vec<RawLoadInfo> {
                                 ops[4..].iter().map(|&r| inst_id - r as u32).collect();
                             let name = symtab.get(&callee).cloned().unwrap_or_default();
                             if name == "dx.op.rawBufferLoad.f32" {
-                                raw_loads.push((args[2], args[4]));
+                                raw_loads.push((args[2], args[4], args[5]));
                             }
                             if !func_void.get(&callee).copied().unwrap_or(false) {
                                 defs.insert(inst_id, Def::Call(name, args));
@@ -220,8 +220,11 @@ fn inspect_raw_f32_loads(dxil: &[u8]) -> Vec<RawLoadInfo> {
 
     raw_loads
         .into_iter()
-        .map(|(addr_id, mask_id)| {
+        .map(|(addr_id, mask_id, align_id)| {
             let mask = *const_int.get(&mask_id).expect("constant rawBufferLoad mask") as u8;
+            // GFX10 scalar loads need only 4-byte alignment, and `view_shift` adds 0, 4, 8 or
+            // 12 bytes: a wide load must still claim 4, never 16 (dxil.dll accepts either).
+            assert_eq!(const_int.get(&align_id), Some(&4), "rawBufferLoad alignment");
             let mut cur = addr_id;
             let mut has_umin_clamp = false;
             let mut has_view_shift_umax = false;
