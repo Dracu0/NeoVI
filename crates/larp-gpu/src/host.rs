@@ -785,6 +785,8 @@ fn sweep() {
     crate::drivercache::start();
     crate::shadow::let_go_idle();
     crate::heaps::trim_idle_card_spare();
+    trim_spare(now);
+    crate::allocators::trim_idle();
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
@@ -3331,6 +3333,12 @@ struct Spare<T> {
     first: Vec<T>,
     full: Vec<T>,
     bytes: u64,
+    /// The fewest chunks each stack (`first`, `full`) held since the last
+    /// idle trim ([`Spare::trim`]): those below it, at the bottom, were not
+    /// taken in all that time.
+    low: [usize; 2],
+    /// When the last idle trim was ([`now_ms`]).
+    trimmed: u64,
 }
 
 impl<T> Spare<T> {
@@ -3341,17 +3349,47 @@ impl<T> Spare<T> {
             first: Vec::with_capacity((SPARE_MOST / SCRATCH_FIRST) as usize),
             full: Vec::with_capacity((SPARE_MOST / SCRATCH_CHUNK) as usize),
             bytes: 0,
+            low: [0, 0],
+            trimmed: 0,
         }
     }
 
     fn take(&mut self, size: u64) -> Option<T> {
         let chunk = match size {
-            SCRATCH_FIRST => self.first.pop()?,
-            SCRATCH_CHUNK => self.full.pop()?,
+            SCRATCH_FIRST => {
+                let chunk = self.first.pop()?;
+                self.low[0] = self.low[0].min(self.first.len());
+                chunk
+            }
+            SCRATCH_CHUNK => {
+                let chunk = self.full.pop()?;
+                self.low[1] = self.low[1].min(self.full.len());
+                chunk
+            }
             _ => return None,
         };
         self.bytes -= size;
         Some(chunk)
+    }
+
+    /// Once `idle_ms` has passed since the last time it did: takes out the
+    /// chunks no list took since then (each stack's bottom, below its
+    /// [`Spare::low`]) and starts counting again. What is taken out is
+    /// returned, to be freed after unlocking the pool; nothing allocates
+    /// otherwise, and `take`/`give` stay as they were. (VODKA PR #975 keeps
+    /// a time per chunk instead; here the stacks keep their O(1) ends.)
+    fn trim(&mut self, now: u64, idle_ms: u64) -> Vec<(T, u64)> {
+        if now.saturating_sub(self.trimmed) < idle_ms {
+            return Vec::new();
+        }
+        self.trimmed = now;
+        let [first, full] = self.low;
+        let mut out = Vec::with_capacity(first + full);
+        out.extend(self.first.drain(..first).map(|c| (c, SCRATCH_FIRST)));
+        out.extend(self.full.drain(..full).map(|c| (c, SCRATCH_CHUNK)));
+        self.bytes -= first as u64 * SCRATCH_FIRST + full as u64 * SCRATCH_CHUNK;
+        self.low = [self.first.len(), self.full.len()];
+        out
     }
 
     /// Admit chunks in return order. Leave the rest in the caller's vector
@@ -3372,6 +3410,34 @@ impl<T> Spare<T> {
             }
         }
     }
+}
+
+/// How long a kept scratch chunk may go untaken before [`trim_spare`]
+/// frees it, and the same while the card's use is past the layer's target.
+const SPARE_IDLE_MS: u64 = 5_000;
+const SPARE_PRESSED_IDLE_MS: u64 = 2_000;
+
+/// From [`sweep`]: frees the kept scratch chunks no list took for
+/// [`SPARE_IDLE_MS`], so the scratch memory (GPU_UPLOAD on a card that
+/// has it) shrinks back after a burst of recording. (VODKA PR #975.)
+fn trim_spare(now: u64) {
+    let over_target = crate::cardmem::figures().is_some_and(|f| f.used >= f.target());
+    let idle_ms = if over_target { SPARE_PRESSED_IDLE_MS } else { SPARE_IDLE_MS };
+    trim_spare_in(&SPARE, &ALIVE, now, idle_ms);
+}
+
+fn trim_spare_in<T>(pool: &Mutex<Spare<T>>, alive: &[AtomicU64; 8], now: u64, idle_ms: u64) {
+    let freed = pool.lock().unwrap_or_else(|e| e.into_inner()).trim(now, idle_ms);
+    if freed.is_empty() {
+        return;
+    }
+    let (count, bytes) = (freed.len() as u64, freed.iter().map(|c| c.1).sum::<u64>());
+    alive[3].fetch_sub(count, Ordering::Relaxed);
+    alive[4].fetch_sub(bytes, Ordering::Relaxed);
+    alive[1].fetch_sub(count, Ordering::Relaxed);
+    alive[2].fetch_sub(bytes, Ordering::Relaxed);
+    // The resources go here, outside the pool's lock.
+    drop(freed);
 }
 
 /// Scratch chunks no list holds.
@@ -3443,6 +3509,42 @@ fn give_chunks_to<T>(chunks: &mut Vec<(T, u64)>, pool: &Mutex<Spare<T>>, alive: 
 #[cfg(test)]
 mod scratch_pool_tests {
     use super::*;
+
+    #[test]
+    fn idle_trim_frees_only_chunks_no_list_took_since_the_last_trim() {
+        let pool = Mutex::new(Spare::new());
+        let alive = [const { AtomicU64::new(0) }; 8];
+        let mut chunks = vec![(1, SCRATCH_CHUNK), (2, SCRATCH_CHUNK), (3, SCRATCH_FIRST)];
+        alive[1].store(3, Ordering::Relaxed);
+        alive[2].store(2 * SCRATCH_CHUNK + SCRATCH_FIRST, Ordering::Relaxed);
+        give_chunks_to(&mut chunks, &pool, &alive);
+        // Not yet idle_ms since the last trim: nothing goes.
+        trim_spare_in(&pool, &alive, 1_000, 5_000);
+        assert_eq!(pool.lock().unwrap().bytes, 2 * SCRATCH_CHUNK + SCRATCH_FIRST);
+        // The first trim starts the count: chunks given before it are not yet known idle.
+        trim_spare_in(&pool, &alive, 5_000, 5_000);
+        assert_eq!(pool.lock().unwrap().bytes, 2 * SCRATCH_CHUNK + SCRATCH_FIRST);
+        // A list takes and gives back one full chunk; the other and the small one sit.
+        {
+            let mut spare = pool.lock().unwrap();
+            assert_eq!(spare.take(SCRATCH_CHUNK), Some(2));
+            spare.give(&mut vec![(2, SCRATCH_CHUNK)]);
+        }
+        trim_spare_in(&pool, &alive, 9_000, 5_000);
+        assert_eq!(pool.lock().unwrap().bytes, 2 * SCRATCH_CHUNK + SCRATCH_FIRST);
+        trim_spare_in(&pool, &alive, 10_000, 5_000);
+        let mut spare = pool.lock().unwrap();
+        // Chunk 1 (below the full stack's low mark) and chunk 3 went; chunk 2, taken, stays.
+        assert_eq!(spare.bytes, SCRATCH_CHUNK);
+        assert_eq!(spare.take(SCRATCH_FIRST), None);
+        assert_eq!(spare.take(SCRATCH_CHUNK), Some(2));
+        assert_eq!(spare.take(SCRATCH_CHUNK), None);
+        for (i, expected) in [(1, 1), (2, SCRATCH_CHUNK), (3, 1), (4, SCRATCH_CHUNK)] {
+            assert_eq!(alive[i].load(Ordering::Relaxed), expected, "ALIVE[{i}]");
+        }
+        // The stacks keep their slots: giving back never grows them.
+        assert!(spare.full.capacity() >= (SPARE_MOST / SCRATCH_CHUNK) as usize);
+    }
 
     #[test]
     fn takes_the_last_returned_chunk_of_the_requested_size() {
@@ -15472,6 +15574,13 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
+            // Every submission has finished: the present lists give back what
+            // they recorded (back-buffer references among it) before the
+            // buffers are made again; `reset` opens them for the next present.
+            p.copy.release();
+            for (list, _) in &p.ahead {
+                list.release();
+            }
             // Advance the target-view epoch strictly before `ResizeBuffers`
             // releases the old back buffers (`self.presenter` is locked).
             invalidate_target_views();

@@ -2047,6 +2047,8 @@ pub(crate) fn window_use() -> [u64; 7] {
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
+    let (vram_over_target, vram_over_budget) =
+        crate::cardmem::figures().map_or((false, false), |f| (f.used > f.target(), f.used > f.budget));
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -2055,10 +2057,12 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
-        let idle_ms = crate::host::ram_idle_ms(available);
+        let ram_ms = crate::host::ram_idle_ms(available);
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
+                let on_card = s.card.is_some() || s.mapped;
+                let idle_ms = effective_idle_ms(ram_ms, on_card, vram_over_target, vram_over_budget);
                 // A window of memory the GPU owns holds its bytes alone:
                 // kept.
                 !s.owned
@@ -2089,6 +2093,24 @@ pub(crate) fn let_go_idle() {
         carded.retain(|weak| weak.strong_count() > 0);
     }
 }
+
+/// How long a window waits unasked before [`let_go_idle`] lets it go, of
+/// the PC's memory's wait `ram_ms`: a window in the card's memory waits at
+/// most [`CARD_PRESSED_IDLE_MS`] while the card's use is past the layer's
+/// target (or its budget), so the card's memory comes back soon even on a
+/// PC with plenty of RAM (where `ram_ms` is long). Never longer than
+/// `ram_ms`. (VODKA PR #975, which waits 1 s past the budget; here no window
+/// goes sooner than `host::ram_idle_ms`'s shortest wait already lets one.)
+fn effective_idle_ms(ram_ms: u64, on_card: bool, vram_over_target: bool, vram_over_budget: bool) -> u64 {
+    if on_card && (vram_over_target || vram_over_budget) {
+        return ram_ms.min(CARD_PRESSED_IDLE_MS);
+    }
+    ram_ms
+}
+
+/// [`effective_idle_ms`] for a window in the card's memory past the target:
+/// `host::ram_idle_ms`'s wait with little RAM free.
+const CARD_PRESSED_IDLE_MS: u64 = 2_000;
 
 /// For the memory line: host copies alive and their bytes, of them the
 /// windows of memory outside buffers and their bytes, and the snapshot
@@ -6890,5 +6912,19 @@ mod wide_chunk_tests {
             .expect("worker pool hung on follow-up batch after panic");
         handle2.join().expect("follow-up wrapper thread failed");
         assert_eq!(after.load(Ordering::Relaxed), 16);
+    }
+
+    #[test]
+    fn vram_pressure_tightens_idle_timeout_for_card_resident_windows() {
+        use super::effective_idle_ms;
+        assert_eq!(effective_idle_ms(10_000, false, false, false), 10_000);
+        assert_eq!(effective_idle_ms(10_000, false, true, true), 10_000);
+        assert_eq!(effective_idle_ms(10_000, true, false, false), 10_000);
+        assert_eq!(effective_idle_ms(10_000, true, true, false), 2_000);
+        assert_eq!(effective_idle_ms(10_000, true, true, true), 2_000);
+        assert_eq!(effective_idle_ms(10_000, true, false, true), 2_000);
+        // Never loosens a shorter wait, and never goes under host::ram_idle_ms's shortest.
+        assert_eq!(effective_idle_ms(1_500, true, true, true), 1_500);
+        assert_eq!(effective_idle_ms(crate::host::ram_idle_ms(Some(0)), true, true, true), 2_000);
     }
 }
