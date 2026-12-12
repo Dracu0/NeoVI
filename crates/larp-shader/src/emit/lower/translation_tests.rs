@@ -200,3 +200,42 @@ fn array_lod_reads_only_spatial_vgprs() {
         }
     }
 }
+
+/// An `image_sample_lz` (2D) through an immediate sampler is lowered with one division per
+/// spatial coordinate (the move toward the texel after an edge, larpcity/larp#4426) only in a
+/// program `by_hash::ROUNDED_POINT_SAMPLES` names and only when the sampler rounds its point
+/// samples, so on any host, without a GPU.
+#[test]
+fn only_rounding_point_samplers_move_both_coordinates() {
+    use crate::emit::by_hash::{Lowering, enter_lowering};
+
+    let divisions = |listed: bool, word0: u32, word2: u32| {
+        let lowering = Lowering { rounded_points: listed, ..Lowering::default() };
+        let _lowering = enter_lowering(lowering);
+        let mut body = Vec::new();
+        for (reg, word) in [(24, word0), (25, 0), (26, word2), (27, 0)] {
+            body.extend([s_mov_b32(reg, 0xFF), word]);
+        }
+        // image_sample_lz v5, v[1:2], s[16:23], s[24:27] dmask:0x1
+        body.extend([0x3C << 26 | 0x27 << 18 | 1 << 8 | 1 << 3, 6 << 21 | 4 << 16 | 5 << 8 | 1]);
+        body.push(vop1(0x001, 0, 256 + 5));
+        let native = image_program(&body);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let dxil = emit_program(&native, &p);
+        let mut count = 0;
+        dxil_records(&dxil, |block, code, operands| {
+            // LLVM function block, BINOP record, fdiv of a spatial coordinate.
+            if block == 12 && code == 2 && operands.get(2) == Some(&(super::Bin::SDiv as u64)) {
+                count += 1;
+            }
+        });
+        count
+    };
+    let clamp = 2 | 2 << 3 | 2 << 6;
+    assert_eq!(divisions(true, clamp, 0), 2);
+    assert_eq!(divisions(false, clamp, 0), 0, "program not listed");
+    assert_eq!(divisions(true, clamp | 1 << 27, 0), 0, "truncating sampler");
+    assert_eq!(divisions(true, clamp, 1 << 20), 0, "linear magnification");
+    assert_eq!(divisions(true, clamp, 1 << 22), 0, "linear minification");
+    assert_eq!(divisions(true, clamp, 2 << 26), 0, "linear mip filter");
+}
