@@ -2452,22 +2452,37 @@ pub(super) fn lane_uniform(
         }
         for (i, inst) in block.insts.iter().enumerate() {
             let name = inst.name();
-            let ops: &[Operand] = match &inst.fields {
+            // An accumulating instruction also reads its destination (LarpCity ddeceb8c, #2096):
+            // `v_fmac`/`v_mac` and `v_dot*` add to it, `v_swap` reads both. `v_div_fmas` reads VCC
+            // per lane.
+            let mut with_dst = [Operand::Const(0); 1];
+            let (ops, dst): (&[Operand], &[Operand]) = match &inst.fields {
                 Fields::Valu(v)
                     if v.dpp.is_none()
                         && v.sdwa.is_none()
                         && !name.starts_with("v_mbcnt")
                         && !name.starts_with("v_cmpx")
+                        && !name.starts_with("v_div_fmas")
                         && !name.contains("lane") =>
                 {
-                    &v.src
+                    let reads_dst = matches!(
+                        name,
+                        "v_fmac_f32" | "v_mac_f32" | "v_fmac_f16" | "v_mac_f16" | "v_swap_b32" | "v_swap_b16"
+                    ) || name.starts_with("v_dot");
+                    match v.dst {
+                        Some(d) if reads_dst => {
+                            with_dst[0] = d;
+                            (&v.src, &with_dst)
+                        }
+                        _ => (&v.src, &[]),
+                    }
                 }
                 _ => continue,
             };
             if st.guards[b][i].is_some() {
                 continue; // lanes outside EXEC keep another value
             }
-            let alike = ops.iter().all(|op| match *op {
+            let alike = ops.iter().chain(dst).all(|op| match *op {
                 Operand::Vector { reg, .. } => {
                     // every dword of the operand the instruction reads from that register on
                     let mut any = false;
@@ -2484,9 +2499,11 @@ pub(super) fn lane_uniform(
                     any && all_same
                 }
                 // a scalar is one value; a lane mask is not, unless a compare of such values made it
-                Operand::Scalar { code, .. } if code != NULL => {
-                    inst.read(Reg::S(code)).is_none_or(|x| !is_mask(x) || same.contains(&x))
-                }
+                // (every dword of a 64-bit scalar operand, LarpCity ddeceb8c)
+                Operand::Scalar { code, dwords } if code != NULL => (code..code.saturating_add(dwords))
+                    .all(|c| inst.read(Reg::S(c)).is_none_or(|x| !is_mask(x) || same.contains(&x))),
+                // VCCZ/EXECZ/SCC/LDS_DIRECT and interpolation attributes are not lane-uniform.
+                Operand::Const(251..=254) | Operand::Attr { .. } => false,
                 _ => true,
             });
             if alike {
@@ -11516,11 +11533,14 @@ impl<'a> Lower<'a> {
             }
         }
         if let Some((rows, banks)) = masks {
-            // Row (16 lanes) and bank (4 lanes of a row) write masks.
+            // Row (16 lanes, 0..3 across the 64-lane console wave) and bank (4 lanes of a row)
+            // write masks. `console_lane()`, so lanes 32..63 on wave32 test row_mask bits 2..3
+            // instead of 0..1 (LarpCity ddeceb8c, #2096).
+            let clane = self.console_lane();
             let (four, two, three) = (k(self, 4), k(self, 2), k(self, 3));
-            let ri = self.s.m.bin(c, Bin::LShr, lane, four);
+            let ri = self.s.m.bin(c, Bin::LShr, clane, four);
             let ri = self.s.m.bin(c, Bin::And, ri, three);
-            let bi = self.s.m.bin(c, Bin::LShr, lane, two);
+            let bi = self.s.m.bin(c, Bin::LShr, clane, two);
             let bi = self.s.m.bin(c, Bin::And, bi, three);
             let (rm, bm) = (k(self, u32::from(rows)), k(self, u32::from(banks)));
             let rb = self.s.m.bin(c, Bin::LShr, rm, ri);
@@ -17369,6 +17389,23 @@ mod int_image_load_tests {
         ]));
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    }
+    #[test]
+    fn lane_uniform_rejects_v_fmac_with_per_lane_accumulator() {
+        // v_fmac_f32 v0, 1.0, v1 (VOP2 0x2b): v0 is an implicit read (the per-lane thread id), so
+        // the result is not wave-uniform even though its explicit sources are (LarpCity #2096).
+        let mov_uniform = vop1(0x001, 1, 242);
+        let fmac = vop2(0x2b, 0, 1, 242);
+        let bytes: Vec<u8> = [mov_uniform, fmac, S_ENDPGM].into_iter().flat_map(u32::to_le_bytes).collect();
+        let program = crate::ir::build(&bytes, true, 8).expect("ir");
+        let st = crate::structure::structure(&program).expect("structure");
+        let all = vec![true; program.blocks.len()];
+        let order = crate::ir::reverse_postorder(&program.blocks);
+        let uniform = super::lane_uniform(&program, &st, &all, &order);
+        let mov_val = program.blocks[0].insts[0].writes[0].1;
+        let fmac_val = program.blocks[0].insts[1].writes[0].1;
+        assert!(uniform.contains(&mov_val), "v_mov_b32 of a constant is uniform");
+        assert!(!uniform.contains(&fmac_val), "v_fmac_f32 reading a per-lane accumulator is not");
     }
 }
 
