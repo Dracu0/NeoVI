@@ -167,6 +167,12 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_RESIDENCY_PRIORITY",
     "LARP_RESIDENCY_BY_CARD",
     "LARP_RESIDENCY_ALIAS_POOL",
+    "LARP_FED_MAPPED",
+    "LARP_BUFOBJ_MAPPED",
+    "LARP_PACK_COPIES",
+    "LARP_DYNAMIC_CHUNK",
+    "LARP_LATE_MOST",
+    "LARP_EVEN_PACING",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];

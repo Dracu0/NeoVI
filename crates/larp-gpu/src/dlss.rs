@@ -734,20 +734,72 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
+/// The model folder (`LARP_DLSS_PATH`), or `dlss\` beside the executable if present:
+/// NGX looks for its models there after the program's own folder.
+pub(crate) fn model_folder() -> Option<String> {
+    folder_of(std::env::var("LARP_DLSS_PATH").ok()).or_else(|| {
+        std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(|d| d.join("dlss")))
+            .filter(|d| d.is_dir())
+            .map(|d| d.display().to_string())
+    })
+}
+
+fn folder_of(value: Option<String>) -> Option<String> {
+    let trimmed = value?.trim().to_owned();
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(&trimmed)
+        .trim();
+    (!unquoted.is_empty()).then(|| unquoted.to_owned())
+}
+
+fn push_unique_dir(dirs: &mut Vec<String>, candidate: &str) {
+    let t = candidate.trim();
+    if t.is_empty() {
+        return;
+    }
+    let norm = |p: &str| {
+        p.trim()
+            .trim_end_matches(['\\', '/'])
+            .replace('/', "\\")
+            .to_ascii_lowercase()
+    };
+    let key = norm(t);
+    if !dirs.iter().any(|d| norm(d) == key) {
+        dirs.push(t.to_owned());
+    }
+}
+
 /// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else K.
+/// Read once, at NGX's start: a value it does not know is said once.
 fn preset() -> u32 {
-    match std::env::var("LARP_DLSS_PRESET") {
-        Ok(v) => {
-            let v = v.trim();
-            match v.parse::<u32>() {
-                Ok(n) => n,
-                Err(_) => match v.to_ascii_uppercase().as_bytes() {
-                    [c @ b'A'..=b'O'] => u32::from(c - b'A') + 1,
-                    _ => PRESET_K,
-                },
-            }
-        }
-        Err(_) => PRESET_K,
+    let value = std::env::var("LARP_DLSS_PRESET").ok();
+    parse_preset(value.as_deref()).unwrap_or_else(|v| {
+        tracing::warn!(
+            "LARP_DLSS_PRESET=\"{v}\" is no preset NGX has (A to O, or 0 to 15): preset K is asked"
+        );
+        PRESET_K
+    })
+}
+
+/// `LARP_DLSS_PRESET`'s value as NGX's preset number: `A`..`O` are 1..15,
+/// and a number is taken as it is if NGX has it (0, its default, to 15).
+/// Unset or blank is K; anything else is the trimmed value, refused.
+fn parse_preset(value: Option<&str>) -> Result<u32, &str> {
+    let v = value.unwrap_or("").trim();
+    if v.is_empty() {
+        return Ok(PRESET_K);
+    }
+    match v.parse::<u32>() {
+        Ok(n @ 0..=15) => Ok(n),
+        Ok(_) => Err(v),
+        Err(_) => match v.to_ascii_uppercase().as_bytes() {
+            [c @ b'A'..=b'O'] => Ok(u32::from(c - b'A') + 1),
+            _ => Err(v),
+        },
     }
 }
 
@@ -810,10 +862,10 @@ pub fn prepare() -> Result<String, String> {
         )
     };
     // The model's folder (plus any Reflex 2 latewarp folder), searched after the program's own.
-    let model = std::env::var("LARP_DLSS_PATH").ok().filter(|p| !p.trim().is_empty());
+    let model = model_folder();
     let mut search_dirs: Vec<String> = Vec::new();
     if let Some(ref p) = model {
-        search_dirs.push(p.clone());
+        push_unique_dir(&mut search_dirs, p);
     }
     for extra in [
         std::env::var("LARP_LATEWARP_PATH").ok(),
@@ -823,10 +875,7 @@ pub fn prepare() -> Result<String, String> {
     .into_iter()
     .flatten()
     {
-        let t = extra.trim();
-        if !t.is_empty() && !search_dirs.iter().any(|d| d.eq_ignore_ascii_case(t)) {
-            search_dirs.push(t.to_owned());
-        }
+        push_unique_dir(&mut search_dirs, &extra);
     }
     // Kept for the run: NGX may look in these folders after init returns.
     let paths: &'static [*const u16] = Box::leak(
@@ -887,7 +936,7 @@ pub fn prepare() -> Result<String, String> {
         return Err(format!(
             "DLSS is not available (SuperSampling.Available {available:?}, FeatureInitResult {init_result:?}; \
              model folder {})",
-            model.as_deref().unwrap_or("none: LARP_DLSS_PATH unset")
+            model.as_deref().unwrap_or("none: LARP_DLSS_PATH unset and no <exe>\\dlss")
         ));
     }
     let preset = preset();
@@ -2017,8 +2066,8 @@ pub(crate) fn report(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Console, DLSS, FSR, OWN, QUALITY, XESS, feature_request, scaled_size, native_allowed, perf_quality,
-        resolved_scale, sanitize_pre_exposure, why_missing,
+        Console, DLSS, FSR, OWN, PRESET_K, QUALITY, XESS, feature_request, folder_of, native_allowed, parse_preset,
+        perf_quality, push_unique_dir, resolved_scale, sanitize_pre_exposure, scaled_size, why_missing,
     };
 
     #[test]
@@ -2179,5 +2228,47 @@ mod tests {
                 assert_eq!(perf_quality(width as f32 / output as f32), expected, "{output} at {scale}");
             }
         }
+    }
+
+    #[test]
+    fn the_dlss_preset_is_a_letter_or_a_number_ngx_knows_else_refused() {
+        // Unset or blank preserves NeoVI's Preset K default without warning.
+        for value in [None, Some(""), Some("  "), Some("\t")] {
+            assert_eq!(parse_preset(value), Ok(PRESET_K), "{value:?}");
+            assert_eq!(parse_preset(value), Ok(11), "{value:?}");
+        }
+        assert_eq!(parse_preset(Some("L")), Ok(12));
+        assert_eq!(parse_preset(Some(" k ")), Ok(11));
+        assert_eq!(parse_preset(Some("M")), Ok(13));
+        assert_eq!(parse_preset(Some("13")), Ok(13));
+        assert_eq!(parse_preset(Some("0")), Ok(0));
+        assert_eq!(parse_preset(Some("15")), Ok(15));
+        // Refused with the trimmed value for the warning; caller falls back to Preset K.
+        assert_eq!(parse_preset(Some("Z")), Err("Z"));
+        assert_eq!(parse_preset(Some(" z ")), Err("z"));
+        assert_eq!(parse_preset(Some("KL")), Err("KL"));
+        assert_eq!(parse_preset(Some("16")), Err("16"));
+        assert_eq!(parse_preset(Some("99")), Err("99"));
+        assert_eq!(parse_preset(Some("-1")), Err("-1"));
+        assert_eq!(parse_preset(Some("1.5")), Err("1.5"));
+    }
+
+    #[test]
+    fn model_folder_trims_quotes_and_deduplicates_search_dirs() {
+        for value in [None, Some(""), Some("  "), Some("\t"), Some(r#""""#)] {
+            assert_eq!(folder_of(value.map(str::to_owned)), None, "{value:?}");
+        }
+        let named = Some(r"C:\Larp\bin\dlss".to_owned());
+        assert_eq!(folder_of(named.clone()), named);
+        for value in [r#""C:\Larp\bin\dlss""#, r"C:\Larp\bin\dlss ", r#" "C:\Larp\bin\dlss" "#] {
+            assert_eq!(folder_of(Some(value.to_owned())), named, "{value:?}");
+        }
+
+        let mut dirs = Vec::new();
+        push_unique_dir(&mut dirs, r"C:\Larp\bin\dlss");
+        push_unique_dir(&mut dirs, r"c:/larp/bin/dlss/");
+        push_unique_dir(&mut dirs, "   ");
+        push_unique_dir(&mut dirs, r"C:\Larp\bin\streamline");
+        assert_eq!(dirs, vec![r"C:\Larp\bin\dlss", r"C:\Larp\bin\streamline"]);
     }
 }

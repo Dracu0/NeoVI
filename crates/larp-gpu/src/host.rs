@@ -767,22 +767,18 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
     }
 }
 
-/// Once a second, before a submission starts: lets go of what nothing
-/// names any more (copies of windows of title memory).
-fn sweep() {
-    tick();
-    // Staged views, every few frames (`crate::descriptor::stage`).
-    crate::descriptor::stage::sweep();
+pub(super) fn sweep_due(now: u64) -> bool {
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
-    if now < last + 1000
-        || LAST
+    now >= last.saturating_add(1000)
+        && LAST
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-            .is_err()
-    {
-        return;
-    }
+            .is_ok()
+}
+
+/// Runs the 1-second idle cache/pool trims and direct D3D12 `Release()` drops
+/// (called by `sweepfree`'s background worker or the synchronous fallback).
+pub(super) fn sweep_idle(now: u64) {
     crate::pipeline::save_lists_soon();
     crate::drivercache::start();
     crate::memory::let_go_idle();
@@ -799,6 +795,16 @@ fn sweep() {
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
+}
+
+/// Once a second, before a submission starts (when `sweepfree` is off):
+/// lets go of what nothing names any more (copies of windows of title memory).
+fn sweep() {
+    tick();
+    let now = now_ms();
+    if sweep_due(now) {
+        sweep_idle(now);
+    }
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -1778,6 +1784,7 @@ fn hitch_threshold_us() -> u64 {
 /// threads (pipeline compiles, writers, watchers, the window) do not call
 /// it.
 pub(crate) fn frame_thread() {
+    disable_thread_power_throttling();
     if let Some(start) = ON_FRAME_THREAD.get() {
         start();
     }
@@ -4279,7 +4286,7 @@ struct CardRange {
     /// As declared (title addresses), for the statistics.
     declared: (usize, usize),
     span: crate::shadow::CardSpan,
-    /// Its first piece's dword in the compare's results.
+    /// Its first piece's dword in the compare's results; unused when `compared` is false.
     at: u32,
     /// Whether the card compares it; else every piece is fetched.
     compared: bool,
@@ -4305,6 +4312,54 @@ struct CardPlan {
     /// The `CardInflight::landed` its [`CARD_FETCH`] was told: which of its
     /// tickets got a slot ([`inflight_gets_slot`]).
     inflight_landed: u32,
+}
+
+/// One compare (and optional in-flight fetch) for consecutive 64 KiB pieces of one buffer.
+struct PieceRun {
+    owner: usize,
+    skew: u32,
+    first: u32,
+    pieces: u32,
+    at: u32,
+}
+
+fn plan_pieces(
+    runs: &mut Vec<PieceRun>,
+    floor: usize,
+    owner: usize,
+    skew: u32,
+    first: u32,
+    pieces: u32,
+    next: &mut u32,
+    capacity: u64,
+) -> Option<u32> {
+    let end = first + pieces;
+    if runs.len() > floor
+        && let Some(last) = runs.last_mut()
+        && last.skew == skew
+        && first <= last.first + last.pieces
+    {
+        let extra = end.saturating_sub(last.first + last.pieces);
+        if u64::from(*next) + u64::from(extra) > capacity {
+            return None;
+        }
+        last.pieces += extra;
+        *next += extra;
+        return Some(last.at + (first - last.first));
+    }
+    if u64::from(*next) + u64::from(pieces) > capacity {
+        return None;
+    }
+    let at = *next;
+    runs.push(PieceRun {
+        owner,
+        skew,
+        first,
+        pieces,
+        at,
+    });
+    *next += pieces;
+    Some(at)
 }
 
 /// What made a copy or fill step (`Step::Copy`, `Step::Fill`), for the
@@ -4675,7 +4730,7 @@ impl Drop for Deferred {
 ///    bottom-of-pipe write is known to satisfy, at an address a flight may
 ///    write ([`late_met`]);
 /// 5. the title blocks on a fence without an event;
-/// 6. the flights hold [`LATE_MOST`] host lists: it waits until there are
+/// 6. the flights hold [`Host::late_most`] host lists: it waits until there are
 ///    fewer, not until there are none.
 ///
 /// What the title is told (bottom-of-pipe writes, fence values) is told
@@ -4856,17 +4911,6 @@ fn inflight_tickets_landed(plans: &[&CardPlan]) {
     }
 }
 
-/// Of the line's things in order (a flight: its host queue and the value
-/// signalled on that queue's fence behind it; a write or a signal behind a
-/// flight: `None`): how many, from the front, can be landed when the card
-/// has reached `completed` on each queue's fence: everything ahead of the
-/// first flight it has not run. A later flight never lands before an
-/// earlier one, whichever queue each ran on, and what follows a flight (its
-/// bottom-of-pipe writes, signals) never before the flight.
-fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> usize {
-    line.iter().position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(line.len())
-}
-
 /// For one plan of copies in the card's memory, with [`late`]: `flags`
 /// holds, for every piece of every range of the plan, the copy, the
 /// piece's number in the copy and whether the compare flagged it there (or
@@ -4880,15 +4924,57 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(us
 }
 
 /// The most host lists in the air before the submitting thread waits for
-/// fewer (128 stopped the submitting thread twice a frame for 92-103 ms in
-/// all while the card stood idle 64-113 ms a frame, in three runs;
-/// 32 settled the flights three times a
-/// frame in one run and 64 still 1.3-1.7 times in another, with 12,919 tables
-/// asked and none refused; watch "tables asked, N refused"): their dynamic
-/// descriptor slots, upload
-/// memory and scratch chunks are held until then, and a frame's lists held
-/// all at once ran the slots out before.
-const LATE_MOST: usize = 256;
+/// fewer (`256` on `<= 8 GB` / `< 10 GiB`, `384` on `12 GB` / `10..16 GiB`,
+/// `512` on `>= 16 GiB`, overridable via `LARP_LATE_MOST`): their dynamic
+/// descriptor slots, upload memory and scratch chunks are held until then,
+/// and a frame's lists held all at once ran the slots out before.
+const LATE_MOST_SMALL: usize = 256;
+const LATE_MOST_MEDIUM: usize = 384;
+const LATE_MOST_LARGE: usize = 512;
+const LATE_MOST_MEDIUM_MIN: u64 = 10 << 30;
+const LATE_MOST_LARGE_MIN: u64 = 16 << 30;
+
+fn parse_late_most_override(value: Option<&str>) -> Option<usize> {
+    let raw = value?.trim();
+    let digits = raw.strip_prefix('+').unwrap_or(raw);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut parsed = 0usize;
+    for b in digits.bytes() {
+        parsed = parsed.saturating_mul(10).saturating_add(usize::from(b - b'0'));
+    }
+    (parsed > 0).then(|| parsed.min(65_536))
+}
+
+fn late_most_for_budget(budget_bytes: Option<u64>, override_val: Option<&str>) -> usize {
+    if let Some(limit) = parse_late_most_override(override_val) {
+        return limit;
+    }
+    match budget_bytes {
+        Some(b) if b >= LATE_MOST_LARGE_MIN => LATE_MOST_LARGE,
+        Some(b) if b >= LATE_MOST_MEDIUM_MIN => LATE_MOST_MEDIUM,
+        _ => LATE_MOST_SMALL,
+    }
+}
+
+fn late_most_override() -> Option<usize> {
+    static OVERRIDE: OnceLock<Option<usize>> = OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        let raw = std::env::var("LARP_LATE_MOST").ok();
+        let parsed = parse_late_most_override(raw.as_deref());
+        if let Some(raw_val) = raw.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            match parsed {
+                Some(limit) => tracing::info!(limit, "submissions: LARP_LATE_MOST override"),
+                None => tracing::warn!(
+                    value = raw_val,
+                    "submissions: ignoring invalid LARP_LATE_MOST (expected positive integer)"
+                ),
+            }
+        }
+        parsed
+    })
+}
 
 /// Per host copy, the ranges a submission's shaders may write, as declared
 /// (address, end).
@@ -5499,16 +5585,53 @@ struct Line {
 // into; touched under the lock.
 unsafe impl Send for Line {}
 
-static LINE: Mutex<Line> = Mutex::new(Line {
-    line: Vec::new(),
-    written: Vec::new(),
-    by_copy: Vec::new(),
-    lists: 0,
-    settling: false,
-    poke: false,
-    landed: Vec::new(),
-    in_hand: Vec::new(),
-});
+impl Line {
+    const fn new() -> Self {
+        Self {
+            line: Vec::new(),
+            written: Vec::new(),
+            by_copy: Vec::new(),
+            lists: 0,
+            settling: false,
+            poke: false,
+            landed: Vec::new(),
+            in_hand: Vec::new(),
+        }
+    }
+
+    /// Take everything before the first unfinished flight, including writes and
+    /// signals behind completed flights. Neither queue can pass the other.
+    /// If the front is blocked, return the fence to wait for without taking anything.
+    fn take_ready(&mut self, completed: [u64; 2], items: &mut Vec<Late>) -> Result<(), (usize, u64)> {
+        debug_assert!(!self.line.is_empty() && items.is_empty() && self.in_hand.is_empty());
+        let mut ready = self.line.len();
+        for (i, item) in self.line.iter().enumerate() {
+            if let Late::Run(flight) = item
+                && flight.fence > completed[flight.queue]
+            {
+                if i == 0 {
+                    return Err((flight.queue, flight.fence));
+                }
+                ready = i;
+                break;
+            }
+        }
+        self.settling = true;
+        if ready == self.line.len() {
+            // Give the producers the relay's empty buffer instead of copying every flight.
+            std::mem::swap(&mut self.line, items);
+        } else {
+            items.extend(self.line.drain(..ready));
+        }
+        self.in_hand.extend(items.iter().filter_map(|item| match item {
+            Late::Write(at, what, bytes, _) => Some((*at, *what, *bytes)),
+            _ => None,
+        }));
+        Ok(())
+    }
+}
+
+static LINE: Mutex<Line> = Mutex::new(Line::new());
 /// Told when a flight joins [`LINE`] or it is poked.
 static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
 
@@ -6779,7 +6902,7 @@ fn boost_mmcss_games() -> MmcssGuard {
 /// on the line's lock and [`LINE_LANDED`], and takes the whole list at
 /// once; it is the only thread that takes from it, so nothing is given
 /// back twice. No one waits for the list to drain: the count of lists in
-/// the air ([`LATE_MOST`]) leaves landed lists out. It never ends; the
+/// the air ([`Host::late_most`]) leaves landed lists out. It never ends; the
 /// process ends it.
 fn lander() {
     frame_thread();
@@ -6909,44 +7032,20 @@ fn relay_worker() {
         fail(format_args!("no event for the thread that lands submissions sent ahead"));
     };
     let mut fetch: Option<RelayFetch> = None;
+    let mut items = Vec::new();
     loop {
         let next = {
             let mut line = line();
-            loop {
-                if line.line.is_empty() {
-                    let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
-                    line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
-                    continue;
-                }
-                let fences: Vec<Option<(usize, u64)>> = line
-                    .line
-                    .iter()
-                    .map(|l| match l {
-                        Late::Run(flight) => Some((flight.queue, flight.fence)),
-                        _ => None,
-                    })
-                    .collect();
-                // SAFETY: plain queries.
-                let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
-                let n = landable(&fences, completed);
-                if n == 0 {
-                    // The first thing is a flight the card has not run.
-                    break Err(fences[0].unwrap_or((crate::queues::GRAPHICS, 0)));
-                }
-                line.settling = true;
-                let items: Vec<Late> = line.line.drain(..n).collect();
-                line.in_hand = items
-                    .iter()
-                    .filter_map(|l| match l {
-                        Late::Write(at, what, bytes, _) => Some((*at, *what, *bytes)),
-                        _ => None,
-                    })
-                    .collect();
-                break Ok(items);
+            while line.line.is_empty() {
+                let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
+                line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
             }
+            // SAFETY: plain queries.
+            let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
+            line.take_ready(completed, &mut items)
         };
         match next {
-            Ok(items) => host.relay_land(items, &mut fetch),
+            Ok(()) => host.relay_land(&mut items, &mut fetch),
             Err((queue, target)) => {
                 let waiting = std::time::Instant::now();
                 // SAFETY: the flight's queue's fence and this thread's event.
@@ -9406,28 +9505,40 @@ impl Host {
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
         let mut at = work.taken;
+        let mut compares = Vec::new();
         for (shadow, mut ranges) in declared {
+            let floor = compares.len();
             join_ranges(&mut ranges, []);
             let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
             for (from, to) in ranges {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
                 };
-                let compared = twin && u64::from(at + span.pieces) * 4 <= work.differs.2;
+                let result = twin
+                    .then(|| {
+                        plan_pieces(
+                            &mut compares,
+                            floor,
+                            plan.ranges.len(),
+                            span.skew,
+                            span.first,
+                            span.pieces,
+                            &mut at,
+                            work.differs.2 / 4,
+                        )
+                    })
+                    .flatten();
                 plan.ranges.push(CardRange {
                     shadow: shadow.clone(),
                     declared: (from, to),
                     span,
-                    at,
-                    compared,
+                    at: result.unwrap_or(0),
+                    compared: result.is_some(),
                 });
-                if compared {
-                    at += span.pieces;
-                }
             }
         }
         work.taken = at;
-        if plan.ranges.iter().any(|r| r.compared) {
+        if !compares.is_empty() {
             let check = new_tail_list_if_needed(tail.is_some(), || {
                 work.check.pop().or_else(|| self.own_pair()).unwrap_or_else(|| {
                     fail(format_args!("no host list for the compare of host copies in the card's memory"))
@@ -9463,16 +9574,17 @@ impl Host {
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                    for r in plan.ranges.iter().filter(|r| r.compared) {
+                    for run in &compares {
+                        let r = &plan.ranges[run.owner];
                         let Some((_, Some(before), size)) = r.shadow.card_sides() else {
                             continue;
                         };
                         let store = flown;
-                        let constants = [r.span.first, r.span.skew, size as u32, r.span.pieces, r.at * 4, if store { 2 } else { 1 }];
+                        let constants = [run.first, run.skew, size as u32, run.pieces, run.at * 4, if store { 2 } else { 1 }];
                         list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
                         list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                        list.Dispatch(r.span.pieces, 1, 1);
+                        list.Dispatch(run.pieces, 1, 1);
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                     }
                     // The fetch inside the flight (`inflight_fetch`): behind
@@ -9495,14 +9607,15 @@ impl Host {
                         list.SetComputeRootUnorderedAccessView(3, inflight.table.0.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(4, inflight.fetched.0.GetGPUVirtualAddress());
                         let mut every = true;
-                        for r in plan.ranges.iter().filter(|r| r.compared) {
+                        for run in &compares {
+                            let r = &plan.ranges[run.owner];
                             let Some((_, Some(_), size)) = r.shadow.card_sides() else {
                                 every = false;
                                 continue;
                             };
-                            let groups = r.span.pieces.clamp(1, 65535);
+                            let groups = run.pieces.clamp(1, 65535);
                             let constants =
-                                [r.span.first, r.span.skew, size as u32, r.span.pieces, r.at * 4, inflight.landed, inflight.fetched.2, groups];
+                                [run.first, run.skew, size as u32, run.pieces, run.at * 4, inflight.landed, inflight.fetched.2, groups];
                             list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
                             list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
                             list.Dispatch(groups, 1, 1);
@@ -10011,7 +10124,7 @@ impl Host {
     /// then, in the line's order, each flight's read-backs, its
     /// bottom-of-pipe writes and the fence signals behind it. Title memory
     /// is complete before the title is told anything.
-    fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
+    fn relay_land(&self, items: &mut Vec<Late>, fetch: &mut Option<RelayFetch>) {
         let _zone = larp_tracy::zone!("relay: land flights");
         let landing = std::time::Instant::now();
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayLand);
@@ -10074,7 +10187,7 @@ impl Host {
         // In the order given: what tells the title the card is done.
         let mut last = 0;
         let mut landed = Vec::new();
-        for item in items {
+        for item in items.drain(..) {
             match item {
                 Late::Run(mut flight) => {
                     last = flight.number;
@@ -10699,6 +10812,28 @@ impl Host {
         drop(self.execute_late_group(lists, order, queue, after, None));
     }
 
+    fn late_most(&self) -> usize {
+        if let Some(limit) = late_most_override() {
+            return limit;
+        }
+        let budget = crate::cardmem::figures()
+            .map(|f| f.budget)
+            .or_else(|| {
+                let dedicated = self.adapter_memory();
+                (dedicated > 0).then_some(dedicated)
+            });
+        let limit = late_most_for_budget(budget, None);
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| {
+            tracing::info!(
+                limit,
+                budget_mib = budget.map(|b| b >> 20),
+                "submissions: budget-aware LATE_MOST"
+            );
+        });
+        limit
+    }
+
     /// Split title submissions keep the submission lock across the groups
     /// so other queues cannot insert work between their sends. The splitter
     /// has already prepared the heap pass when it supplies the lock.
@@ -10728,6 +10863,7 @@ impl Host {
             crate::list::recycle(lists, &order);
             return None;
         };
+        let late_most = self.late_most();
         let most = {
             let mut line = line();
             let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
@@ -10767,14 +10903,14 @@ impl Host {
                 sent_at: sent.sent_at,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
-            *flying >= LATE_MOST
+            *flying >= late_most
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
         crate::submitzones::to(crate::submitzones::Place::Most);
         if most {
             // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
+            relay_wait(WHY_MOST, |line| line.lists < late_most);
         } else {
             LINE_MOVED.notify_one();
         }
@@ -10897,6 +11033,13 @@ impl Host {
         let _fed = crate::heapfeed::Submitting::to(queue);
         // The profiler's zones of the stages from here to the return.
         let _zones = crate::submitzones::submission();
+        let prepare_heap = !own && submitted.is_none();
+        if submitted.is_none() {
+            // Incremental staged-view sweep runs outside `self.submitted.lock()`.
+            crate::submitzones::to(crate::submitzones::Place::Sweep);
+            crate::descriptor::stage::sweep();
+            crate::submitzones::to(crate::submitzones::Place::Lock);
+        }
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -10905,7 +11048,6 @@ impl Host {
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Begin);
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
-        let prepare_heap = !own && submitted.is_none();
         let mut submitted = submitted.unwrap_or_else(|| self.submitted.lock().unwrap_or_else(|e| e.into_inner()));
         let locked = std::time::Instant::now();
         crate::cardmem::placeline::mover();
@@ -15739,6 +15881,7 @@ impl Host {
                 unread.extend(from);
             }
             crate::barriers::record_textures(list, &read);
+            let _ = crate::dlssfg::record_streamline_tag_on_list(self, copy, texture);
             // The picture: the first plane, then the others over it. With
             // planes drawn, a saved frame is read from the picture.
             let drawn = !over.is_empty();
@@ -18550,5 +18693,190 @@ mod removal_report_tests {
         assert!(text.contains("; command 3 (op 42 DispatchMesh): first"), "{text}");
         assert!(text.contains("; command 5 (op 42 DispatchMesh): second"), "{text}");
         assert!(!text.contains("command 7"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod relay_tests {
+    use super::*;
+    use crate::queue::Written;
+    use crate::queues::{COMPUTE, GRAPHICS};
+
+    fn run(queue: usize, fence: u64) -> Late {
+        Late::Run(Flight {
+            number: fence,
+            queue,
+            fence,
+            lists: Vec::new(),
+            order: Vec::new(),
+            card: None,
+            back: Vec::new(),
+            closed: Vec::new(),
+            backs: Vec::new(),
+            touch: None,
+            layers: Vec::new(),
+            sent_at: Default::default(),
+        })
+    }
+
+    #[test]
+    fn relay_stops_at_the_first_unfinished_flight_across_queues() {
+        let mut line = Line::new();
+        let mut batch = Vec::new();
+        line.line = vec![
+            run(GRAPHICS, 5),
+            Late::Write(16, Written::Value(1), 4, 5),
+            run(COMPUTE, 9),
+            Late::Write(32, Written::Value(2), 8, 9),
+            run(GRAPHICS, 6),
+        ];
+        line.take_ready([6, 8], &mut batch).unwrap();
+        assert!(matches!(&batch[..], [Late::Run(f), Late::Write(16, ..)] if f.fence == 5));
+        assert!(line.settling);
+        assert!(matches!(&line.in_hand[..], [(16, Written::Value(1), 4)]));
+
+        batch.clear();
+        line.in_hand.clear();
+        line.settling = false;
+        assert_eq!(line.take_ready([6, 8], &mut batch), Err((COMPUTE, 9)));
+        assert!(!line.settling && batch.is_empty() && line.in_hand.is_empty());
+        assert_eq!(line.line.len(), 3);
+
+        line.take_ready([6, 9], &mut batch).unwrap();
+        assert!(matches!(
+            &batch[..],
+            [Late::Run(a), Late::Write(32, ..), Late::Run(b)] if a.queue == COMPUTE && b.queue == GRAPHICS
+        ));
+        assert!(matches!(&line.in_hand[..], [(32, Written::Value(2), 8)]));
+        assert!(line.line.is_empty());
+    }
+
+    #[test]
+    fn relay_takes_trailing_writes_without_copying_the_whole_buffer() {
+        let mut line = Line::new();
+        line.line.push(Late::Write(64, Written::GpuTimestamp, 8, 0));
+        let mut batch = Vec::with_capacity(4);
+        let (queued, spare) = (line.line.as_ptr(), batch.as_ptr());
+        line.take_ready([0, 0], &mut batch).unwrap();
+        assert_eq!(batch.as_ptr(), queued);
+        assert_eq!(line.line.as_ptr(), spare);
+        assert!(line.line.is_empty());
+        assert!(matches!(&line.in_hand[..], [(64, Written::GpuTimestamp, 8)]));
+
+        // Reuse the swapped batch and `in_hand` allocation across a second landing.
+        let in_hand_ptr = line.in_hand.as_ptr();
+        let in_hand_cap = line.in_hand.capacity();
+        batch.clear();
+        line.in_hand.clear();
+        line.settling = false;
+        line.line.push(Late::Write(128, Written::Value(7), 4, 1));
+        let next_queued = line.line.as_ptr();
+        line.take_ready([1, 0], &mut batch).unwrap();
+        assert_eq!(batch.as_ptr(), next_queued);
+        assert_eq!(line.line.as_ptr(), queued);
+        assert_eq!(line.in_hand.as_ptr(), in_hand_ptr);
+        assert_eq!(line.in_hand.capacity(), in_hand_cap);
+    }
+}
+
+#[cfg(test)]
+mod piece_run_tests {
+    use super::{PieceRun, plan_pieces};
+
+    #[test]
+    fn disjoint_declarations_share_flags_only_for_the_same_buffers_pieces() {
+        let mut runs = Vec::new();
+        let mut next = 7;
+        assert_eq!(plan_pieces(&mut runs, 0, 0, 0, 1, 2, &mut next, 12), Some(7));
+        assert_eq!(plan_pieces(&mut runs, 0, 1, 0, 2, 2, &mut next, 12), Some(8));
+        assert_eq!(plan_pieces(&mut runs, 0, 2, 0, 6, 1, &mut next, 12), Some(10));
+        assert_eq!(plan_pieces(&mut runs, 2, 3, 0, 6, 1, &mut next, 12), Some(11));
+        assert_eq!(plan_pieces(&mut runs, 2, 4, 0, 6, 2, &mut next, 12), None);
+        assert_eq!(plan_pieces(&mut runs, 2, 5, 0, 6, 1, &mut next, 12), Some(11));
+        assert_eq!(next, 12);
+        assert_eq!(
+            runs.iter()
+                .map(|r| (r.owner, r.first, r.pieces))
+                .collect::<Vec<_>>(),
+            [(0, 1, 3), (2, 6, 1), (3, 6, 1)]
+        );
+    }
+
+    #[test]
+    fn different_skews_never_share_compare_flags() {
+        for first in [1, 2] {
+            let mut runs = Vec::new();
+            let mut next = 0;
+            assert_eq!(plan_pieces(&mut runs, 0, 0, 4, 1, 1, &mut next, 2), Some(0));
+            assert_eq!(plan_pieces(&mut runs, 0, 1, 12, first, 1, &mut next, 2), Some(1));
+            assert_eq!(
+                runs.iter().map(|r| (r.owner, r.skew)).collect::<Vec<_>>(),
+                [(0, 4), (1, 12)]
+            );
+        }
+    }
+
+    #[test]
+    fn adjacent_and_contained_pieces_coalesce_without_extra_slots() {
+        let mut runs: Vec<PieceRun> = Vec::new();
+        let mut next = 0;
+        assert_eq!(plan_pieces(&mut runs, 0, 0, 0, 10, 4, &mut next, 6), Some(0));
+        // Contained inside [10, 14): zero extra slots.
+        assert_eq!(plan_pieces(&mut runs, 0, 1, 0, 11, 2, &mut next, 6), Some(1));
+        // Adjacent at piece 14: extends [10, 14) to [10, 16) using 2 remaining slots.
+        assert_eq!(plan_pieces(&mut runs, 0, 2, 0, 14, 2, &mut next, 6), Some(4));
+        assert_eq!(next, 6);
+        // Contained at full capacity still resolves to the existing slot.
+        assert_eq!(plan_pieces(&mut runs, 0, 3, 0, 15, 1, &mut next, 6), Some(5));
+        // Extending past capacity fails cleanly without mutating the run.
+        assert_eq!(plan_pieces(&mut runs, 0, 4, 0, 15, 2, &mut next, 6), None);
+        assert_eq!(runs.len(), 1);
+        assert_eq!((runs[0].first, runs[0].pieces, runs[0].at), (10, 6, 0));
+    }
+}
+
+#[cfg(test)]
+mod late_most_tests {
+    use super::{
+        LATE_MOST_LARGE, LATE_MOST_LARGE_MIN, LATE_MOST_MEDIUM, LATE_MOST_MEDIUM_MIN,
+        LATE_MOST_SMALL, disable_thread_power_throttling, frame_thread, late_most_for_budget,
+    };
+
+    #[test]
+    fn late_most_scales_with_vram_budget_tiers() {
+        assert_eq!(late_most_for_budget(None, None), LATE_MOST_SMALL);
+        assert_eq!(late_most_for_budget(Some(0), None), LATE_MOST_SMALL);
+        assert_eq!(late_most_for_budget(Some(8 << 30), None), LATE_MOST_SMALL);
+        assert_eq!(late_most_for_budget(Some(LATE_MOST_MEDIUM_MIN - 1), None), 256);
+
+        assert_eq!(late_most_for_budget(Some(LATE_MOST_MEDIUM_MIN), None), LATE_MOST_MEDIUM);
+        assert_eq!(late_most_for_budget(Some(12 << 30), None), 384);
+        assert_eq!(late_most_for_budget(Some(LATE_MOST_LARGE_MIN - 1), None), 384);
+
+        assert_eq!(late_most_for_budget(Some(LATE_MOST_LARGE_MIN), None), LATE_MOST_LARGE);
+        assert_eq!(late_most_for_budget(Some(24 << 30), None), 512);
+    }
+
+    #[test]
+    fn late_most_override_applies_to_all_tiers_and_rejects_invalid_values() {
+        for budget in [None, Some(8 << 30), Some(12 << 30), Some(24 << 30)] {
+            assert_eq!(late_most_for_budget(budget, Some(" 128 ")), 128);
+            assert_eq!(late_most_for_budget(budget, Some("512")), 512);
+            assert_eq!(late_most_for_budget(budget, Some("+1024")), 1024);
+            assert_eq!(late_most_for_budget(budget, Some("999999999999999999999999")), 65_536);
+        }
+        for invalid in ["", "   ", "0", "-1", "abc", "512mb"] {
+            assert_eq!(late_most_for_budget(Some(12 << 30), Some(invalid)), 384);
+        }
+    }
+
+    #[test]
+    fn frame_thread_and_power_throttling_opt_out_are_safe_on_worker_threads() {
+        std::thread::spawn(|| {
+            disable_thread_power_throttling();
+            frame_thread();
+        })
+        .join()
+        .expect("worker thread completed cleanly");
     }
 }

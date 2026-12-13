@@ -57,7 +57,19 @@ impl Direct {
 /// `LARP_OBJECT_DIRECT`: since the last line, closes written in place
 /// (count, bytes), and queued instead because the marks did not allow it
 /// (count, bytes).
+#[cfg(feature = "diagnostics")]
 static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+#[cfg(feature = "diagnostics")]
+#[inline]
+fn count_pair(base: usize, bytes: u64) {
+    COUNTS[base].fetch_add(1, Relaxed);
+    COUNTS[base + 1].fetch_add(bytes, Relaxed);
+}
+
+#[cfg(not(feature = "diagnostics"))]
+#[inline(always)]
+fn count_pair(_base: usize, _bytes: u64) {}
 
 /// An upload of `shadow` was queued (under `OWNED_SENDS`): pending until a
 /// take.
@@ -91,14 +103,12 @@ pub(super) fn written(shadow: &Arc<Shadow>) -> bool {
     // now would land in card memory ahead of that submission's GPU reads.
     if crate::heapfeed::post_cut() {
         drop(sends);
-        COUNTS[2].fetch_add(1, Relaxed);
-        COUNTS[3].fetch_add(len as u64, Relaxed);
+        count_pair(2, len as u64);
         return false;
     }
     if !crate::heapfeed::direct_may_write(d.marks[0].load(Relaxed), d.marks[1].load(Relaxed), finished, cut) {
         drop(sends);
-        COUNTS[2].fetch_add(1, Relaxed);
-        COUNTS[3].fetch_add(len as u64, Relaxed);
+        count_pair(2, len as u64);
         return false;
     }
     d.marks[1].fetch_max(cut + 1, Relaxed);
@@ -135,8 +145,7 @@ pub(super) fn written(shadow: &Arc<Shadow>) -> bool {
     // the shared write epoch the cut waits for.)
     crate::heapfeed::direct_write_done(epoch, 1);
     drop(writing);
-    COUNTS[0].fetch_add(1, Relaxed);
-    COUNTS[1].fetch_add(len as u64, Relaxed);
+    count_pair(0, len as u64);
     true
 }
 
@@ -212,11 +221,11 @@ pub(crate) mod check {
 }
 
 /// `LARP_OBJECT_DIRECT`'s line with the frame line, when in use.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn line(frames: f64) {
     if !crate::bufobj::direct_wanted() {
         return;
     }
-    #[cfg(feature = "diagnostics")]
     check::line();
     let c: [u64; 4] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
     let all = c[0] + c[2];
@@ -229,4 +238,9 @@ pub(crate) fn line(frames: f64) {
         c[3] as f64 / 1e6 / frames,
         if all == 0 { 0.0 } else { 100.0 * c[0] as f64 / all as f64 },
     );
+}
+
+#[cfg(not(feature = "diagnostics"))]
+pub(crate) fn line(frames: f64) {
+    let _ = frames;
 }
