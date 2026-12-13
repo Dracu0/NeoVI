@@ -45,7 +45,11 @@ fn cargo_binary_finds_compiled_replacements_without_an_override() {
     );
 
     let repo = root.ancestors().nth(2).unwrap();
-    let compiled = repo.join("target/shader-replace");
+    let compiled = std::env::var_os("NEOVI_BUILD_TARGET")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| repo.join("target"))
+        .join("shader-replace");
     let bin = exe.parent().unwrap();
     let staged = bin.join("shader-replace");
     if !staged.join(".neovi-build").is_dir() {

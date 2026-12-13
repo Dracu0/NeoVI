@@ -10,10 +10,14 @@ executable that way). It also refuses a checkout with uncommitted changes and ve
 scripts/set-version.ps1 that VERSION, Cargo manifests/lockfiles, launcher manifests, and
 CHANGELOG.md agree.
 .PARAMETER TargetDir
-Cargo output directory. Defaults to CARGO_TARGET_DIR, then the checkout's target directory.
+Cargo output directory. Defaults to CARGO_TARGET_DIR, then the checkout-specific workspace cache.
 The launcher is built into <TargetDir>\launcher.
 .PARAMETER Dist
-Release output directory. Defaults to <repo>\dist.
+Explicit reusable output directory for automation. By default saves a new workspace build.
+.PARAMETER OutputDirectory
+Optional reference receiving the completed output directory.
+.PARAMETER Install
+Switch the local run directory to the completed package. Does not launch it.
 .PARAMETER SkipBuild
 Packages existing builds. Both must carry a build ID of the current commit, from the same run
 of this script.
@@ -44,6 +48,8 @@ Path to merged LLVM .profdata file for PGO-optimized neovi.exe builds (-C profil
 param(
     [string]$TargetDir = $env:CARGO_TARGET_DIR,
     [string]$Dist,
+    [ref]$OutputDirectory,
+    [switch]$Install,
     [switch]$SkipBuild,
     [switch]$SkipInstaller,
     [switch]$AllowDirty,
@@ -74,126 +80,7 @@ if ($PgoProfileDir -and -not $PgoInstrument) {
     throw '-PgoProfileDir can only be used with -PgoInstrument.'
 }
 
-# PowerShell 7 binds a $null argument to an empty string, so SetEnvironmentVariable
-# would leave a variable set to "" instead of removing it. Cargo rejects an empty
-# CARGO_PROFILE_RELEASE_CODEGEN_UNITS, so remove the variable explicitly.
-function Set-ProcessEnvironmentVariable([string]$Name, $Value) {
-    if ($null -eq $Value) {
-        Remove-Item -LiteralPath "Env:$Name" -ErrorAction SilentlyContinue
-    } else {
-        [Environment]::SetEnvironmentVariable($Name, [string]$Value, 'Process')
-    }
-}
-
-function Find-Dxc {
-    if ($env:DXC) {
-        $command = Get-Command -Name $env:DXC -CommandType Application -ErrorAction SilentlyContinue |
-            Select-Object -First 1
-        if (-not $command) { throw "DXC points to '$env:DXC', which could not be found." }
-        return $command.Source
-    }
-
-    $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
-    foreach ($root in @($kits, 'C:\VulkanSDK')) {
-        $relativeDxc = if ($root -eq $kits) { 'x64\dxc.exe' } else { 'Bin\dxc.exe' }
-        $versions = Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue |
-            Where-Object Name -Match '^\d+\.\d+(\.\d+){0,2}$' |
-            Sort-Object { [version]$_.Name } -Descending
-        foreach ($version in $versions) {
-            $candidate = Join-Path $version.FullName $relativeDxc
-            if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
-        }
-    }
-
-    $command = Get-Command -Name dxc.exe -CommandType Application -ErrorAction SilentlyContinue |
-        Select-Object -First 1
-    if ($command) { return $command.Source }
-    throw 'DXC could not be found. Install the Windows or Vulkan SDK, or set DXC to dxc.exe.'
-}
-
-function Find-Makensis {
-    if ($env:MAKENSIS) {
-        $command = Get-Command -Name $env:MAKENSIS -CommandType Application -ErrorAction SilentlyContinue |
-            Select-Object -First 1
-        if (-not $command) { throw "MAKENSIS points to '$env:MAKENSIS', which could not be found." }
-        return $command.Source
-    }
-    $command = Get-Command -Name makensis.exe -CommandType Application -ErrorAction SilentlyContinue |
-        Select-Object -First 1
-    if ($command) { return $command.Source }
-    foreach ($candidate in @(
-        (Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'),
-        (Join-Path $env:ProgramFiles 'NSIS\makensis.exe')
-    )) {
-        if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) { return $candidate }
-    }
-    throw 'NSIS makensis.exe could not be found. Install NSIS, set MAKENSIS, or pass -SkipInstaller.'
-}
-
-function Find-RustLld([string]$TargetTriple) {
-    $rustc = Get-Command -Name rustc -CommandType Application -ErrorAction SilentlyContinue |
-        Select-Object -First 1
-    if (-not $rustc) { return $null }
-
-    $preference = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try {
-        $sysrootOutput = & $rustc.Source --print sysroot 2>$null
-    } finally {
-        $ErrorActionPreference = $preference
-    }
-    if ($LASTEXITCODE -ne 0 -or -not $sysrootOutput) { return $null }
-
-    $sysroot = (@($sysrootOutput) -join "`n").Trim()
-    if (-not $sysroot) { return $null }
-    $candidate = Join-Path $sysroot "lib\rustlib\$TargetTriple\bin\rust-lld.exe"
-    if (Test-Path -LiteralPath $candidate -PathType Leaf) { return 'rust-lld' }
-    return $null
-}
-
-function Find-Sccache {
-    $command = Get-Command -Name sccache.exe -CommandType Application -ErrorAction SilentlyContinue |
-        Select-Object -First 1
-    if ($command) { return $command.Source }
-    return $null
-}
-
-function Invoke-PnpmInstallIfNeeded([string]$LauncherDir, [string]$Program, [string[]]$PrefixArgs, [switch]$Force) {
-    $lockFile = Join-Path $LauncherDir 'pnpm-lock.yaml'
-    if (-not (Test-Path -LiteralPath $lockFile -PathType Leaf)) {
-        throw "Missing pnpm lockfile at '$lockFile'."
-    }
-    $lockHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $lockFile).Hash.ToLowerInvariant()
-    $nodeModules = Join-Path $LauncherDir 'node_modules'
-    $modulesYaml = Join-Path $nodeModules '.modules.yaml'
-    $isWindowsHost = ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT)
-    $viteBin = if ($isWindowsHost) {
-        Join-Path $nodeModules '.bin\vite.cmd'
-    } else {
-        Join-Path $nodeModules '.bin\vite'
-    }
-    $stampFile = Join-Path $nodeModules '.neovi-pnpm-lock.sha256'
-
-    if (-not $Force -and
-        (Test-Path -LiteralPath $nodeModules -PathType Container) -and
-        (Test-Path -LiteralPath $modulesYaml -PathType Leaf) -and
-        (Test-Path -LiteralPath $viteBin -PathType Leaf) -and
-        (Test-Path -LiteralPath $stampFile -PathType Leaf)) {
-        $recordedHash = ([IO.File]::ReadAllText($stampFile, [Text.Encoding]::UTF8)).Trim().ToLowerInvariant()
-        if ($recordedHash -ceq $lockHash) {
-            Write-Host 'Skipping pnpm install (pnpm-lock.yaml unchanged).'
-            return
-        }
-    }
-
-    Invoke-Build $LauncherDir @{ COREPACK_ENABLE_AUTO_PIN = '0' } {
-        & $Program @PrefixArgs install --frozen-lockfile
-    }
-    if (Test-Path -LiteralPath $nodeModules -PathType Container) {
-        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-        [IO.File]::WriteAllText($stampFile, "$lockHash`n", $utf8NoBom)
-    }
-}
+. (Join-Path $PSScriptRoot 'lib\toolchain.ps1')
 
 # The build IDs (`NEOVI-BUILD-ID:<commit12>-<yyyyMMddHHmmss>;`) found in an executable's bytes.
 function Get-BuildIds([byte[]]$Bytes) {
@@ -211,41 +98,18 @@ function Assert-BuildId([string]$Name, [byte[]]$Bytes, [string]$Expected) {
     }
 }
 
-# Read only the launcher's [package] or [[package]] table, never a dependency's version.
-function Get-LauncherVersion([string]$Path) {
-    $packages = @((Get-Content -LiteralPath $Path -Raw) -csplit '(?m)^(?=\[)' |
-        Where-Object { $_ -cmatch '^(?:\[package\]|\[\[package\]\])\s' -and $_ -cmatch '(?m)^name\s*=\s*"larp-launcher"\s*$' })
-    if ($packages.Count -ne 1 -or $packages[0] -cnotmatch '(?m)^version\s*=\s*"([^"]+)"\s*$') {
-        throw "Expected one larp-launcher package with a version in '$Path'."
-    }
-    $Matches[1]
-}
-
-# Runs a native command in a folder with extra environment variables, restoring them after.
-function Invoke-Build([string]$Dir, [hashtable]$Env, [scriptblock]$Command) {
-    $previous = @{}
-    Push-Location -LiteralPath $Dir
-    try {
-        foreach ($name in $Env.Keys) {
-            $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
-            Set-ProcessEnvironmentVariable $name $Env[$name]
-        }
-        # Windows PowerShell turns redirected cargo and pnpm progress on
-        # stderr into error records. Judge the native command by its exit code.
-        $ErrorActionPreference = 'Continue'
-        & $Command
-        if ($LASTEXITCODE -ne 0) { throw "Build step in '$Dir' failed with exit code $LASTEXITCODE." }
-    } finally {
-        Pop-Location
-        foreach ($name in $previous.Keys) {
-            Set-ProcessEnvironmentVariable $name $previous[$name]
-        }
-    }
-}
-
 $repo = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..')).FullName
-if (-not $TargetDir) { $TargetDir = Join-Path $repo 'target' }
-$TargetDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($TargetDir)
+. (Join-Path $PSScriptRoot 'lib\workspace.ps1')
+$workspace = Get-NeoWorkspace $repo $TargetDir
+$TargetDir = $workspace.Target
+if ($Dist) {
+    $Dist = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Dist)
+    foreach ($protected in $workspace.Builds, $workspace.Releases, $workspace.Run) {
+        if ($Dist.TrimEnd('\') -eq $protected -or $Dist.StartsWith("$protected\", [StringComparison]::OrdinalIgnoreCase)) {
+            throw "Use a separate -Dist outside the managed directory '$protected'."
+        }
+    }
+}
 $launcherTargetDir = Join-Path $TargetDir 'launcher'
 $targetTriple = 'x86_64-pc-windows-msvc'
 $launcherDir = Join-Path $repo 'launcher'
@@ -253,14 +117,12 @@ $launcherDir = Join-Path $repo 'launcher'
 # The commit being released, and a clean checkout so the build matches it.
 $commit = (& git -C $repo rev-parse HEAD).Trim()
 if ($LASTEXITCODE -ne 0 -or $commit -notmatch '^[0-9a-f]{40}$') { throw 'Could not read the checkout commit.' }
-if (-not $AllowDirty) {
-    $status = & git -C $repo status --porcelain=v1 --untracked-files=all
-    if ($LASTEXITCODE -ne 0) { throw 'Could not check the checkout for uncommitted changes.' }
-    # Only the seven untracked local icon drafts are exempt. Tracked changes still count.
-    $dirty = $status | Where-Object { $_ -cnotmatch '^\?\? launcher/src-tauri/icons/icon-[1-7]\.png$' }
-    if ($dirty) {
-        throw "The checkout has uncommitted changes:`n$($dirty -join "`n")`nCommit them or pass -AllowDirty."
-    }
+$status = & git -C $repo status --porcelain=v1 --untracked-files=all
+if ($LASTEXITCODE -ne 0) { throw 'Could not check the checkout for uncommitted changes.' }
+# Only the seven untracked local icon drafts are exempt. Tracked changes still count.
+$dirty = @($status | Where-Object { $_ -cnotmatch '^\?\? launcher/src-tauri/icons/icon-[1-7]\.png$' })
+if ($dirty.Count -and -not $AllowDirty) {
+    throw "The checkout has uncommitted changes:`n$($dirty -join "`n")`nCommit them or pass -AllowDirty."
 }
 
 # One version everywhere: VERSION, Cargo workspace/lockfiles, launcher manifests, and CHANGELOG.md.
@@ -270,7 +132,7 @@ if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { throw 'Version alignment check fai
 $version = ([IO.File]::ReadAllText((Join-Path $repo 'VERSION'), [Text.Encoding]::UTF8)).Trim()
 
 # Resolve the installer tool before the long build: a missing NSIS should fail now,
-# not after the fat-LTO link and shader pass (the pnpm check below does the same).
+# not after the release link and shader pass (the pnpm check below does the same).
 $makensis = if (-not $SkipInstaller) { Find-Makensis } else { $null }
 
 $exe = Join-Path $TargetDir "$targetTriple\release\neovi.exe"
@@ -313,7 +175,7 @@ if ($SkipBuild) {
     & $dxc -help | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "DXC failed to start at '$dxc'." }
 
-    # pnpm builds the launcher's web UI: check for it (or corepack's) before the long fat-LTO
+    # pnpm builds the launcher's web UI: check for it (or corepack's) before the long release
     # build rather than failing after it (#128).
     $pnpm = @(if (Get-Command pnpm -ErrorAction SilentlyContinue) {
         'pnpm'
@@ -397,6 +259,7 @@ if ($SkipBuild) {
         RUSTFLAGS = $neoviRustFlags
         CARGO_ENCODED_RUSTFLAGS = $neoviEncodedRustFlags
         CARGO_TARGET_DIR = $TargetDir
+        NEOVI_BUILD_TARGET = $TargetDir
         CARGO_PROFILE_RELEASE_LTO = $Lto
         CARGO_PROFILE_RELEASE_CODEGEN_UNITS = [string]$effectiveCgu
         NEOVI_BUILD_ID = $buildId
@@ -418,9 +281,9 @@ if ($SkipBuild) {
 Assert-BuildId 'neovi.exe' ([IO.File]::ReadAllBytes($exe)) $buildId
 Assert-BuildId 'neovi-launcher.exe' ([IO.File]::ReadAllBytes($launcherExe)) $buildId
 
-# build.rs writes shader output below the checkout, independent of CARGO_TARGET_DIR.
+# Match the exact shader directory selected for this Cargo build.
 $shaderSource = Join-Path $repo 'shaders\replace'
-$shaderOutput = Join-Path $repo 'target\shader-replace'
+$shaderOutput = Join-Path $TargetDir 'shader-replace'
 # Exclude shaders listed in RETIRED (crates/larp-gpu/src/retired_shaders.rs) so clean installs
 # do not ship retired replacements or log "is retired" lines on boot (#227).
 $shaderReplaceRs = Get-Content -Raw -LiteralPath (Join-Path $repo 'crates\larp-gpu\src\retired_shaders.rs')
@@ -486,13 +349,12 @@ foreach ($source in $sources) {
 $package = 'neovi-win64'
 $zipName = "$package.zip"
 $setupName = 'NeoVI-Setup.exe'
-$dist = if ($Dist) {
-    $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Dist)
-} else {
-    Join-Path $repo 'dist'
-}
+$managed = -not $Dist
+if ($managed) { $dist = New-NeoBuildPath $workspace $version $commit ($dirty.Count -gt 0) }
 $release = Join-Path $dist $package
-$stage = Join-Path $dist ('.release-' + [guid]::NewGuid().ToString('N') + '.part')
+# A managed build appears in history only after all assets are complete.
+$stageParent = if ($managed) { Split-Path -Parent $dist } else { $dist }
+$stage = Join-Path $stageParent ('.release-' + [guid]::NewGuid().ToString('N') + '.part')
 $payload = Join-Path $stage $package
 $backup = Join-Path $stage 'previous'
 
@@ -607,7 +469,7 @@ try {
     $setup = $null
     $setupHash = $null
     if ($makensis) {
-        $nsi = Join-Path $PSScriptRoot 'neovi-setup.nsi'
+        $nsi = Join-Path $repo 'packaging\windows\neovi-setup.nsi'
         $icon = Join-Path $launcherDir 'src-tauri\icons\icon.ico'
         $setup = Join-Path $stage $setupName
         # Derive the uninstaller from the ZIP allowlist. User scripts and
@@ -710,6 +572,9 @@ try {
         buildId = $buildId
         commit = $commit
         builtAtUtc = $builtAtUtc
+        checkoutId = $workspace.CheckoutId
+        dirty = ($dirty.Count -gt 0)
+        repackaged = [bool]$SkipBuild
         upstreamBase = 'skuza-oss/vodka v0.7.0'
         shaderCount = $shaderFiles.Count
         binaries = [ordered]@{
@@ -721,35 +586,52 @@ try {
     $manifestPath = Join-Path $stage 'release-manifest.json'
     [IO.File]::WriteAllText($manifestPath, (($manifest | ConvertTo-Json -Depth 5) + "`n"), $utf8NoBom)
 
-    if (Test-Path -LiteralPath $release) { [IO.Directory]::Move($release, $backup) }
-    try {
-        # A locked old installer must stop a portable-only release before the new
-        # folder or zip appears. File.Delete is a no-op when no installer exists.
-        if ($SkipInstaller) { [IO.File]::Delete((Join-Path $dist $setupName)) }
-        [IO.Directory]::Move($payload, $release)
-    } catch {
-        if (Test-Path -LiteralPath $backup) { [IO.Directory]::Move($backup, $release) }
-        throw
+    if (-not $AllowDirty) {
+        $endCommit = & git -C $repo rev-parse HEAD
+        if ($LASTEXITCODE -ne 0 -or $endCommit -ne $commit) { throw 'HEAD changed while packaging.' }
+        $endStatus = & git -C $repo status --porcelain=v1 --untracked-files=all
+        if ($LASTEXITCODE -ne 0 -or (Compare-Object @($status | Where-Object { $_ }) @($endStatus | Where-Object { $_ }))) {
+            throw 'The source checkout changed while packaging.'
+        }
     }
-    Move-Item -LiteralPath $zip -Destination (Join-Path $dist $zipName) -Force
-    if ($setup) {
-        Move-Item -LiteralPath $setup -Destination (Join-Path $dist $setupName) -Force
+    if ($managed) {
+        if ($makensis) { [IO.File]::Delete($uninstallFiles) }
+        [IO.Directory]::Move($stage, $dist)
+    } else {
+        if (Test-Path -LiteralPath $release) { [IO.Directory]::Move($release, $backup) }
+        try {
+            # A locked old installer must stop a portable-only release before the new
+            # folder or zip appears. File.Delete is a no-op when no installer exists.
+            if ($SkipInstaller) { [IO.File]::Delete((Join-Path $dist $setupName)) }
+            [IO.Directory]::Move($payload, $release)
+        } catch {
+            if (Test-Path -LiteralPath $backup) { [IO.Directory]::Move($backup, $release) }
+            throw
+        }
+        Move-Item -LiteralPath $zip -Destination (Join-Path $dist $zipName) -Force
+        if ($setup) {
+            Move-Item -LiteralPath $setup -Destination (Join-Path $dist $setupName) -Force
+        }
+        Move-Item -LiteralPath $sums -Destination (Join-Path $dist 'SHA256SUMS.txt') -Force
+        Move-Item -LiteralPath $notesPath -Destination (Join-Path $dist 'RELEASE-NOTES.md') -Force
+        Move-Item -LiteralPath $buildInfoPath -Destination (Join-Path $dist 'BUILD-INFO.txt') -Force
+        Move-Item -LiteralPath $manifestPath -Destination (Join-Path $dist 'release-manifest.json') -Force
     }
-    Move-Item -LiteralPath $sums -Destination (Join-Path $dist 'SHA256SUMS.txt') -Force
-    Move-Item -LiteralPath $notesPath -Destination (Join-Path $dist 'RELEASE-NOTES.md') -Force
-    Move-Item -LiteralPath $buildInfoPath -Destination (Join-Path $dist 'BUILD-INFO.txt') -Force
-    Move-Item -LiteralPath $manifestPath -Destination (Join-Path $dist 'release-manifest.json') -Force
 } finally {
     $preserveBackup = (Test-Path -LiteralPath $backup) -and -not (Test-Path -LiteralPath $release)
     if ($preserveBackup) {
         Write-Warning "The previous release folder is still at '$backup'."
-    } elseif (Test-Path -LiteralPath $stage -PathType Container) {
-        $resolvedStage = (Resolve-Path -LiteralPath $stage).ProviderPath
-        if ($resolvedStage -eq $stage -and $resolvedStage.StartsWith("$dist\", [StringComparison]::OrdinalIgnoreCase)) {
-            Remove-Item -LiteralPath $resolvedStage -Recurse -Force
-        }
+    } else {
+        Remove-NeoStage $stageParent $stage
     }
 }
+if ($null -ne $OutputDirectory) { $OutputDirectory.Value = $dist }
 
 $installerNote = if ($makensis) { ", $(Join-Path $dist $setupName)" } else { '' }
 Write-Host "Wrote $(Join-Path $dist $zipName)$installerNote and SHA256SUMS.txt: v$version, build $buildId ($($shaderFiles.Count) shader files)."
+
+if ($Install) {
+    . (Join-Path $PSScriptRoot 'lib\packages.ps1')
+    . (Join-Path $PSScriptRoot 'lib\install.ps1')
+    Set-NeoInstall $workspace $dist
+}

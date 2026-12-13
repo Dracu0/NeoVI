@@ -6,6 +6,8 @@ Runs the local runtime and launcher checks without packaging or launching the ga
 .PARAMETER Scope
 Runtime runs the core library and CLI tests. Launcher builds the UI and tests
 the Tauri workspace. Full (the default) runs both.
+.PARAMETER TargetDir
+Override the checkout-specific Cargo cache directory.
 .PARAMETER ForcePnpmInstall
 Re-runs pnpm install --frozen-lockfile even when launcher/pnpm-lock.yaml and node_modules match the cached hash.
 .PARAMETER NoNextest
@@ -21,6 +23,7 @@ Disables sccache (clears RUSTC_WRAPPER and CARGO_BUILD_RUSTC_WRAPPER during chec
 param(
     [ValidateSet('Runtime', 'Launcher', 'Full')]
     [string]$Scope = 'Full',
+    [string]$TargetDir = $env:CARGO_TARGET_DIR,
     [switch]$ForcePnpmInstall,
     [switch]$NoNextest,
     [switch]$NoSccache
@@ -29,20 +32,7 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
-function Set-ProcessEnvironmentVariable([string]$Name, $Value) {
-    if ($null -eq $Value) {
-        Remove-Item -LiteralPath "Env:$Name" -ErrorAction SilentlyContinue
-    } else {
-        [Environment]::SetEnvironmentVariable($Name, [string]$Value, 'Process')
-    }
-}
-
-function Find-Sccache {
-    $command = Get-Command -Name sccache.exe -CommandType Application -ErrorAction SilentlyContinue |
-        Select-Object -First 1
-    if ($command) { return $command.Source }
-    return $null
-}
+. (Join-Path $PSScriptRoot 'lib\toolchain.ps1')
 
 function Invoke-Check([string]$Program, [string[]]$Arguments) {
     Write-Host "[$PWD] $Program $($Arguments -join ' ')"
@@ -57,42 +47,11 @@ function Invoke-Check([string]$Program, [string[]]$Arguments) {
     }
 }
 
-function Invoke-PnpmInstallIfNeeded([string]$LauncherDir, [string]$Program, [string[]]$PrefixArgs, [switch]$Force) {
-    $lockFile = Join-Path $LauncherDir 'pnpm-lock.yaml'
-    if (-not (Test-Path -LiteralPath $lockFile -PathType Leaf)) {
-        throw "Missing pnpm lockfile at '$lockFile'."
-    }
-    $lockHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $lockFile).Hash.ToLowerInvariant()
-    $nodeModules = Join-Path $LauncherDir 'node_modules'
-    $modulesYaml = Join-Path $nodeModules '.modules.yaml'
-    $isWindowsHost = ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT)
-    $viteBin = if ($isWindowsHost) {
-        Join-Path $nodeModules '.bin\vite.cmd'
-    } else {
-        Join-Path $nodeModules '.bin\vite'
-    }
-    $stampFile = Join-Path $nodeModules '.neovi-pnpm-lock.sha256'
-
-    if (-not $Force -and
-        (Test-Path -LiteralPath $nodeModules -PathType Container) -and
-        (Test-Path -LiteralPath $modulesYaml -PathType Leaf) -and
-        (Test-Path -LiteralPath $viteBin -PathType Leaf) -and
-        (Test-Path -LiteralPath $stampFile -PathType Leaf)) {
-        $recordedHash = ([IO.File]::ReadAllText($stampFile, [Text.Encoding]::UTF8)).Trim().ToLowerInvariant()
-        if ($recordedHash -ceq $lockHash) {
-            Write-Host 'Skipping pnpm install (pnpm-lock.yaml unchanged).'
-            return
-        }
-    }
-
-    Invoke-Check $Program ($PrefixArgs + @('install', '--frozen-lockfile'))
-    if (Test-Path -LiteralPath $nodeModules -PathType Container) {
-        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-        [IO.File]::WriteAllText($stampFile, "$lockHash`n", $utf8NoBom)
-    }
-}
-
 $repo = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..')).FullName
+. (Join-Path $PSScriptRoot 'lib\workspace.ps1')
+$workspace = Get-NeoWorkspace $repo $TargetDir
+$prevTarget = $env:CARGO_TARGET_DIR
+$prevBuildTarget = $env:NEOVI_BUILD_TARGET
 $cargoCmd = Get-Command cargo -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
 if (-not $cargoCmd) { throw 'Cargo could not be found on PATH.' }
 $cargo = $cargoCmd.Source
@@ -112,6 +71,8 @@ $prevCargoBuildWrapper = [Environment]::GetEnvironmentVariable('CARGO_BUILD_RUST
 
 Push-Location -LiteralPath $repo
 try {
+    $env:CARGO_TARGET_DIR = $workspace.Target
+    $env:NEOVI_BUILD_TARGET = $workspace.Target
     $cargoPrefix = @()
     if ($NoSccache) {
         Set-ProcessEnvironmentVariable 'RUSTC_WRAPPER' $null
@@ -172,6 +133,7 @@ try {
             Set-ProcessEnvironmentVariable 'COREPACK_ENABLE_AUTO_PIN' $autoPin
         }
 
+        $env:CARGO_TARGET_DIR = Join-Path $workspace.Target 'launcher'
         Set-Location -LiteralPath (Join-Path $repo 'launcher\src-tauri')
         if ($useNextest) {
             Invoke-Check $cargo ($cargoPrefix + @('nextest', 'run', '--locked', '--no-tests=pass'))
@@ -181,6 +143,8 @@ try {
     }
 } finally {
     Pop-Location
+    Set-ProcessEnvironmentVariable 'CARGO_TARGET_DIR' $prevTarget
+    Set-ProcessEnvironmentVariable 'NEOVI_BUILD_TARGET' $prevBuildTarget
     Set-ProcessEnvironmentVariable 'RUSTC_WRAPPER' $prevRustcWrapper
     Set-ProcessEnvironmentVariable 'CARGO_BUILD_RUSTC_WRAPPER' $prevCargoBuildWrapper
 }

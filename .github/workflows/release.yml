@@ -22,6 +22,8 @@ jobs:
       run:
         shell: powershell
     env:
+      # Keep CI output under the directory restored by rust-cache.
+      CARGO_TARGET_DIR: ${{ github.workspace }}\target
       # Align actions/setup-node's root `pnpm store path` lookup with launcher/pnpm-workspace.yaml.
       pnpm_config_store_dir: ${{ github.workspace }}\launcher\.pnpm-store
     steps:
@@ -70,7 +72,9 @@ jobs:
           .\scripts\check.ps1
 
       - name: Build release artifacts
-        run: .\scripts\build-release.ps1 -Dist release-dist
+        run: |
+          .\scripts\build-release.ps1 -Dist release-dist
+          .\scripts\workspace.ps1 verify -From release-dist
 
       - name: Publish GitHub Release
         env:
@@ -78,6 +82,7 @@ jobs:
         run: |
           $version = (Get-Content -Raw -LiteralPath VERSION).Trim()
           $tag = "v$version"
+          $repository = '${{ github.repository }}'
           $assets = @(
             'release-dist\NeoVI-Setup.exe',
             'release-dist\neovi-win64.zip',
@@ -87,14 +92,19 @@ jobs:
           )
           $draftFlag = if ('${{ inputs.draft }}' -eq 'true') { '--draft' } else { '' }
           $ErrorActionPreference = 'Continue'
-          gh release view $tag -R ${{ github.repository }} *> $null
+          gh release view $tag -R $repository *> $null
           $releaseExists = ($LASTEXITCODE -eq 0)
           $ErrorActionPreference = 'Stop'
+          # A local publication also pushes its tag. Preserve its tested bytes.
+          if ($releaseExists -and $env:GITHUB_EVENT_NAME -eq 'push') {
+            Write-Host "Release $tag is already published. Keeping its assets."
+            exit 0
+          }
           if ($releaseExists) {
-            gh release upload $tag @assets -R ${{ github.repository }} --clobber
+            gh release upload $tag @assets -R $repository --clobber
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } else {
-            $ghArgs = @('release', 'create', $tag, '-R', ${{ github.repository }}, '--title', "NeoVI $tag", '--notes-file', 'release-dist\RELEASE-NOTES.md')
+            $ghArgs = @('release', 'create', $tag, '-R', $repository, '--title', "NeoVI $tag", '--notes-file', 'release-dist\RELEASE-NOTES.md')
             if ($draftFlag) { $ghArgs += $draftFlag }
             $ghArgs += $assets
             gh @ghArgs

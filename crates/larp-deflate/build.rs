@@ -7,7 +7,8 @@ use std::path::PathBuf;
 
 fn main() {
     let root = std::env::var_os("LARP_DEFLATE_SRC").map(PathBuf::from).unwrap_or_else(|| {
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join("third-party").join("libdeflate-1.27")
+        PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("Cargo sets CARGO_MANIFEST_DIR"))
+            .join("../..").join("third-party").join("libdeflate-1.27")
     });
     println!("cargo:rerun-if-env-changed=LARP_DEFLATE_SRC");
     println!("cargo:rerun-if-changed={}", root.display());

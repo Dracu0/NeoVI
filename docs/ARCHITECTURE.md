@@ -40,11 +40,13 @@ neovi/
 ├── scripts/                    # Unified Windows versioning, verification, build, and release scripts
 │   ├── set-version.ps1         # Verify (-Check), set (-Version), or bump (-Bump) NeoVI version everywhere
 │   ├── check.ps1               # Full preflight verification (version check, Rust libs, launcher UI + Rust tests)
-│   ├── build-release.ps1       # Clean fat-LTO release build, neovi-win64.zip, SHA256SUMS, manifest, optional NSIS setup
+│   ├── build-release.ps1       # ThinLTO Windows build, package verification and optional local install
 │   ├── release.ps1             # End-to-end release orchestrator (verify -> build -> tag -> push -> GitHub Release)
 │   ├── get-runtimes.ps1        # Runtime DLL installer helper
-│   ├── neovi-setup.nsi         # NSIS Windows installer script
+│   ├── workspace.ps1           # Build history, checksums, local installs, rollback and archiving
+│   ├── lib/                    # Shared toolchain, path, package and install functions
 │   └── tests/                  # Automated tests for release packaging and GitHub issue-log automation
+├── packaging/windows/          # NSIS installer source (neovi-setup.nsi)
 ├── linux/                      # Proton / Wine setup, run, and build helpers + tests
 ├── third-party/                # Vendored C libraries (libdeflate-1.27, opus-1.5.2)
 ├── docs/                       # Repository architecture & developer guides
@@ -55,10 +57,8 @@ neovi/
 
 NeoVI selectively integrates verified fixes from upstream [LarpCity](https://github.com/larpcity/larp), [Clancy-Larp](https://github.com/ka1qux/clancy-larp), and [VODKA](https://github.com/skuza-oss/vodka). Preserving the internal crate layout (`apps/larp/`, `crates/larp-*`) allows cross-repo diffs and patches to apply cleanly without rewriting hundreds of import paths, while all shipped binaries (`neovi.exe`, `neovi-launcher.exe`), build stamps (`NEOVI-BUILD-ID`), launcher identity (`app.neovi.launcher`), GitHub updates (`Dracu0/NeoVI`), and release packages (`neovi-win64.zip`, `NeoVI-Setup.exe`) are branded consistently as **NeoVI**.
 
-## Unified Versioning & Release Workflow
+## Build outputs
 
-1. **Check version alignment:** `.\scripts\set-version.ps1 -Check`
-2. **Bump version across all manifests:** `.\scripts\set-version.ps1 -Bump patch` (or `minor`, `major`, or `-Version X.Y.Z`)
-3. **Run full verification suite:** `.\scripts\check.ps1` and `cargo test --workspace --locked`
-4. **Build & publish release:** `.\scripts\release.ps1 -Dist ..\dist -AllowMissingNsis -Publish`
-   - Tags `v<VERSION>`, pushes to `Dracu0/NeoVI`, and publishes `neovi-win64.zip`, `SHA256SUMS.txt`, `RELEASE-NOTES.md`, `release-manifest.json`, and `NeoVI-Setup.exe` (when NSIS is available or via `.github/workflows/release.yml`).
+The [Windows workspace guide](WORKSPACE.md) covers the iteration and release commands. The main clone and linked worktrees use one sibling workspace. A checkout-specific cache isolates Cargo outputs and compiled replacement shaders. Each successful package gets its own directory in `builds`. A saved release contains only verified artifacts and metadata. The launcher's stable install and local runtimes live in `run/current`.
+
+Direct Cargo builds still use their conventional target directory. Tauri embeds the web files generated in `launcher/dist`. Neither directory is a Windows distribution.

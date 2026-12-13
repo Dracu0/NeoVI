@@ -4,7 +4,10 @@ End-to-end NeoVI release orchestrator: verifies version alignment and tests,
 builds and verifies the release package, and optionally tags/publishes to GitHub.
 
 .PARAMETER Dist
-Output directory for release artifacts. Defaults to 'dist' in the repo root.
+Explicit reusable output directory. Default builds get a fresh workspace directory.
+.PARAMETER From
+Verify a previously saved package instead of rebuilding it. Use a directory, build folder
+name, archived version or latest. Publishing a saved package requires a clean original build.
 
 .PARAMETER TargetDir
 Cargo target directory passed through to scripts/build-release.ps1.
@@ -69,6 +72,7 @@ Delete/replace an existing GitHub Release with the same tag when -Publish is set
 [CmdletBinding()]
 param(
     [string]$Dist,
+    [string]$From,
     [string]$TargetDir = $env:CARGO_TARGET_DIR,
     [switch]$AllowDirty,
     [switch]$SkipTests,
@@ -97,8 +101,17 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
-if (-not $Dist) { $Dist = Join-Path $repoRoot 'dist' }
-$Dist = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Dist)
+. (Join-Path $PSScriptRoot 'lib\workspace.ps1')
+. (Join-Path $PSScriptRoot 'lib\packages.ps1')
+$workspace = Get-NeoWorkspace $repoRoot $TargetDir
+if ($From) {
+    $incompatible = @('Dist','SkipBuild','SkipInstaller','AllowMissingNsis','Lto','CodegenUnits',
+        'UseMsvcLinker','PgoInstrument','PgoProfileDir','PgoProfData') |
+        Where-Object { $PSBoundParameters.ContainsKey($_) }
+    if ($incompatible) { throw "Cannot use -From with build options: $($incompatible -join ', ')." }
+    $Dist = Resolve-NeoPackage $workspace $From
+}
+if ($Publish -and $SkipBuild) { throw 'Publish an existing verified build with -From instead of -SkipBuild.' }
 
 if ($PgoInstrument -and $PgoProfData) {
     throw 'Cannot pass both -PgoInstrument and -PgoProfData.'
@@ -133,7 +146,7 @@ if (-not $SkipTests) {
         Pop-Location
     }
 
-    $checkParams = @{}
+    $checkParams = @{ TargetDir = $workspace.Target }
     if ($ForcePnpmInstall) { $checkParams['ForcePnpmInstall'] = $true }
     if ($NoNextest) { $checkParams['NoNextest'] = $true }
     if ($NoSccache) { $checkParams['NoSccache'] = $true }
@@ -141,39 +154,46 @@ if (-not $SkipTests) {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
-$useSkipInstaller = [bool]$SkipInstaller
-if (-not $useSkipInstaller -and $AllowMissingNsis) {
-    $hasMakensis = [bool](
-        ($env:MAKENSIS -and (Test-Path -LiteralPath $env:MAKENSIS -PathType Leaf)) -or
-        (Get-Command makensis.exe -CommandType Application -ErrorAction SilentlyContinue) -or
-        (Test-Path -LiteralPath (Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe') -PathType Leaf) -or
-        (Test-Path -LiteralPath (Join-Path $env:ProgramFiles 'NSIS\makensis.exe') -PathType Leaf)
-    )
-    if (-not $hasMakensis) {
-        Write-Warning 'NSIS makensis.exe is not installed; continuing with portable release only (-SkipInstaller).'
-        $useSkipInstaller = $true
+if (-not $From) {
+    $useSkipInstaller = [bool]$SkipInstaller
+    if (-not $useSkipInstaller -and $AllowMissingNsis) {
+        $hasMakensis = [bool](
+            ($env:MAKENSIS -and (Test-Path -LiteralPath $env:MAKENSIS -PathType Leaf)) -or
+            (Get-Command makensis.exe -CommandType Application -ErrorAction SilentlyContinue) -or
+            (Test-Path -LiteralPath (Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe') -PathType Leaf) -or
+            (Test-Path -LiteralPath (Join-Path $env:ProgramFiles 'NSIS\makensis.exe') -PathType Leaf)
+        )
+        if (-not $hasMakensis) {
+            Write-Warning 'NSIS makensis.exe is not installed; continuing with portable release only (-SkipInstaller).'
+            $useSkipInstaller = $true
+        }
     }
-}
 
-Write-Host "=== NeoVI Release: Packaging $tag ==="
-$buildParams = @{
-    Dist = $Dist
-    Lto = $Lto
-    CodegenUnits = $CodegenUnits
-}
-if ($TargetDir) { $buildParams['TargetDir'] = $TargetDir }
-if ($AllowDirty) { $buildParams['AllowDirty'] = $true }
-if ($SkipBuild) { $buildParams['SkipBuild'] = $true }
-if ($useSkipInstaller) { $buildParams['SkipInstaller'] = $true }
-if ($ForcePnpmInstall) { $buildParams['ForcePnpmInstall'] = $true }
-if ($UseMsvcLinker) { $buildParams['UseMsvcLinker'] = $true }
-if ($NoSccache) { $buildParams['NoSccache'] = $true }
-if ($PgoInstrument) { $buildParams['PgoInstrument'] = $true }
-if ($PgoProfileDir) { $buildParams['PgoProfileDir'] = $PgoProfileDir }
-if ($PgoProfData) { $buildParams['PgoProfData'] = $PgoProfData }
+    Write-Host "=== NeoVI Release: Packaging $tag ==="
+    $completedDir = $null
+    $buildParams = @{
+        Dist = $Dist
+        OutputDirectory = [ref]$completedDir
+        Lto = $Lto
+        CodegenUnits = $CodegenUnits
+    }
+    $buildParams['TargetDir'] = $workspace.Target
+    if ($AllowDirty) { $buildParams['AllowDirty'] = $true }
+    if ($SkipBuild) { $buildParams['SkipBuild'] = $true }
+    if ($useSkipInstaller) { $buildParams['SkipInstaller'] = $true }
+    if ($ForcePnpmInstall) { $buildParams['ForcePnpmInstall'] = $true }
+    if ($UseMsvcLinker) { $buildParams['UseMsvcLinker'] = $true }
+    if ($NoSccache) { $buildParams['NoSccache'] = $true }
+    if ($PgoInstrument) { $buildParams['PgoInstrument'] = $true }
+    if ($PgoProfileDir) { $buildParams['PgoProfileDir'] = $PgoProfileDir }
+    if ($PgoProfData) { $buildParams['PgoProfData'] = $PgoProfData }
 
-& (Join-Path $PSScriptRoot 'build-release.ps1') @buildParams
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    & (Join-Path $PSScriptRoot 'build-release.ps1') @buildParams
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $Dist = $completedDir
+}
+$metadata = Read-NeoPackage $Dist
+if ($metadata.tag -cne $tag) { throw "Expected $tag, found $($metadata.tag) at '$Dist'." }
 
 $zipPath = Join-Path $Dist 'neovi-win64.zip'
 $sumsPath = Join-Path $Dist 'SHA256SUMS.txt'
@@ -181,13 +201,11 @@ $notesPath = Join-Path $Dist 'RELEASE-NOTES.md'
 $manifestPath = Join-Path $Dist 'release-manifest.json'
 $setupPath = Join-Path $Dist 'NeoVI-Setup.exe'
 
-foreach ($required in @($zipPath, $sumsPath, $notesPath, $manifestPath)) {
-    if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
-        throw "Expected release artifact missing: '$required'."
-    }
-}
-
 if ($Publish) {
+    if ($From -and (-not $metadata.PSObject.Properties['dirty'] -or $metadata.dirty -or
+        -not $metadata.PSObject.Properties['repackaged'] -or $metadata.repackaged)) {
+        throw 'Only an original clean build can be published with -From.'
+    }
     Write-Host "=== NeoVI Release: Publishing $tag to $Repo ==="
     if (-not (Get-Command gh -ErrorAction SilentlyContinue)) {
         throw 'GitHub CLI (gh) is required for -Publish.'
@@ -207,6 +225,9 @@ if ($Publish) {
     }
 
     $headCommit = (& git -C $repoRoot rev-parse HEAD).Trim()
+    if ($LASTEXITCODE -ne 0 -or $headCommit -cne $metadata.commit) {
+        throw "Package commit $($metadata.commit) differs from checkout HEAD $headCommit."
+    }
     $existingTag = & git -C $repoRoot tag --list $tag
     if ($existingTag) {
         $tagCommit = (& git -C $repoRoot rev-parse "$tag^{commit}").Trim()
@@ -224,7 +245,7 @@ if ($Publish) {
     if ($LASTEXITCODE -ne 0) { throw "Failed pushing tag '$tag'." }
 
     $assets = @($zipPath, $sumsPath, $notesPath, $manifestPath)
-    if (Test-Path -LiteralPath $setupPath -PathType Leaf) {
+    if ($metadata.artifacts.name -contains 'NeoVI-Setup.exe') {
         $assets += $setupPath
     }
 
@@ -253,6 +274,8 @@ if ($Publish) {
 
     & gh @ghArgs
     if ($LASTEXITCODE -ne 0) { throw "Failed creating GitHub release '$tag'." }
+    $saved = Save-NeoRelease $workspace $Dist
+    Write-Host "Archived release at '$saved'."
 }
 
 Write-Host "NeoVI release ready in '$Dist' (v$version)."

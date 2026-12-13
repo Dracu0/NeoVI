@@ -20,7 +20,7 @@ Action switches can be combined:
   exact copy-pasteable elevated PowerShell command.
 .PARAMETER TargetDir
 Cargo target directory to exclude from Windows Defender. Defaults to `$env:CARGO_TARGET_DIR`,
-then an existing sibling `..\target` directory (outer workspace target), otherwise `<repo>\target`.
+then the checkout-specific workspace cache.
 .PARAMETER InstallTools
 Download and install `sccache` and `cargo-nextest` into `%USERPROFILE%\.cargo\bin`.
 .PARAMETER ConfigureCargo
@@ -63,15 +63,9 @@ function Resolve-RepoRoot {
     return (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..')).FullName
 }
 
+. (Join-Path $PSScriptRoot 'lib\workspace.ps1')
 function Resolve-TargetDir([string]$RepoRoot, [string]$RequestedTargetDir) {
-    if ($RequestedTargetDir) {
-        return (Resolve-FullPath $RequestedTargetDir)
-    }
-    $outerTarget = Join-Path (Split-Path -Parent $RepoRoot) 'target'
-    if (Test-Path -LiteralPath $outerTarget -PathType Container) {
-        return (Resolve-FullPath $outerTarget)
-    }
-    return (Resolve-FullPath (Join-Path $RepoRoot 'target'))
+    return (Get-NeoWorkspace $RepoRoot $RequestedTargetDir).Target
 }
 
 function Get-RustcSysroot {

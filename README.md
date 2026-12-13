@@ -272,17 +272,19 @@ Keep `shader-replace` beside `neovi.exe` when moving a build. If you use a custo
 
 Keep Cargo build outputs separate for each checkout. Sharing a target directory between checkouts can reuse stale binaries. Cargo's registry cache can still be shared. Replacement shaders compile with up to four DXC workers. Use `cargo build -j 1` to compile them serially.
 
-### Versioning and Releasing
+### Local builds and releases
 
-NeoVI uses `VERSION` at the repository root as its single source of truth across Cargo workspace crates, `neovi-launcher`, `tauri.conf.json`, `package.json`, `Cargo.lock`, and `CHANGELOG.md`:
+Windows builds go to a sibling workspace. For a clone named `NeoVI`, each run creates `..\NeoVI-workspace\builds\vX.Y.Z\<iteration>\`. Leave the packaged files there and launch `..\NeoVI-workspace\run\current\neovi-launcher.exe` after installing.
 
 ```powershell
-.\scripts\set-version.ps1 -Check
-.\scripts\set-version.ps1 -Bump patch -ChangelogTitle "Short release summary"
-.\scripts\release.ps1
+.\scripts\build-release.ps1 -AllowDirty -SkipInstaller -Install
+.\scripts\workspace.ps1 list | Format-Table Kind,Version,Built,Id
+.\scripts\workspace.ps1 rollback
 ```
 
-`.\scripts\build-release.ps1` builds `neovi.exe` with `-C target-cpu=x86-64-v3` and bundles it with `neovi-launcher.exe` and the replacement shaders. It writes `neovi-win64/`, `neovi-win64.zip`, `NeoVI-Setup.exe` (unless `-SkipInstaller`), `SHA256SUMS.txt`, `RELEASE-NOTES.md`, `BUILD-INFO.txt`, and `release-manifest.json` under `dist\` (or `-Dist`). Use `-TargetDir` for a dedicated Cargo output directory, `-SkipBuild` to repackage an existing compatible release build, or `-AllowDirty` for a local test package. `.\scripts\release.ps1 -Publish` runs preflight checks, builds the package, tags `v<VERSION>`, pushes, and creates the GitHub Release on `Dracu0/NeoVI`.
+`VERSION` controls the runtime and launcher release versions. Internal library versions are independent. Use `.\scripts\set-version.ps1 -Bump patch -ChangelogTitle "Short summary"` to start a new version. After committing, run `.\scripts\release.ps1` to check and build it. Publish a tested candidate with `.\scripts\release.ps1 -From <iteration> -Publish`.
+
+See the [workspace guide](docs/WORKSPACE.md) for snapshot storage, runtime preservation, worktrees, cleanup and CI. The [architecture map](docs/ARCHITECTURE.md) lists the source directories.
 
 ## License and credits
 

@@ -4,6 +4,9 @@ $temp = [IO.Path]::GetTempPath()
 $fixture = Join-Path $temp ('neovi-package-[local]-' + [guid]::NewGuid().ToString('N'))
 $packager = Join-Path $fixture 'scripts\build-release.ps1'
 $target = Join-Path $fixture 'target'
+$fixtureDist = Join-Path $fixture 'dist'
+$previousWorkspace = $env:NEOVI_WORKSPACE
+$env:NEOVI_WORKSPACE = Join-Path $fixture 'out'
 
 function Set-FixtureFile([string]$Name, [string]$Content) {
     $path = Join-Path $fixture $Name
@@ -13,13 +16,13 @@ function Set-FixtureFile([string]$Name, [string]$Content) {
 
 # No commits needed. Leave status to Git so the test exercises its real porcelain output.
 function git {
-    if ($args[2] -eq 'rev-parse') { return 'a' * 40 }
+    if ($args[2] -eq 'rev-parse') { $global:LASTEXITCODE = 0; return 'a' * 40 }
     & git.exe @args
 }
 
 function Assert-PackageFailure([string]$Pattern) {
     try {
-        & $packager -TargetDir $target -SkipBuild -SkipInstaller
+        & $packager -TargetDir $target -Dist $fixtureDist -SkipBuild -SkipInstaller
     } catch {
         if ($_.Exception.Message -notmatch $Pattern) { throw }
         return
@@ -29,6 +32,10 @@ function Assert-PackageFailure([string]$Pattern) {
 
 try {
     [void][IO.Directory]::CreateDirectory((Split-Path -Parent $packager))
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\lib') -Destination (Join-Path $fixture 'scripts\lib') -Recurse
+    foreach ($script in 'release.ps1','workspace.ps1') {
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot "..\$script") -Destination (Join-Path $fixture "scripts\$script")
+    }
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\build-release.ps1') -Destination $packager
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\set-version.ps1') -Destination (Join-Path $fixture 'scripts\set-version.ps1')
     foreach ($file in @('LICENSE', 'README.md', 'scripts/get-runtimes.ps1', 'crates/larp-ultrawide/CREDITS.txt',
@@ -79,7 +86,7 @@ try {
     # Ignore only the baseline files and outputs. New inputs must remain visible.
     $baseline = Get-ChildItem -LiteralPath $fixture -Recurse -File |
         ForEach-Object { $_.FullName.Substring($fixture.Length).Replace('\', '/') }
-    Set-FixtureFile '.git/info/exclude' (($baseline + '/dist/') -join "`n")
+    Set-FixtureFile '.git/info/exclude' (($baseline + '/dist/' + '/out/') -join "`n")
     foreach ($i in 1..7) { Set-FixtureFile "launcher/src-tauri/icons/icon-$i.png" 'draft' }
     Set-FixtureFile 'dist/NeoVI-Setup.exe' 'old installer'
     Set-FixtureFile 'dist/neovi-win64.zip' 'old zip'
@@ -116,12 +123,12 @@ try {
     & {
         # Dot-source only the fixture copy, in an isolated scope, to exercise
         # the real environment helper without invoking cargo, pnpm or NSIS.
-        . $packager -TargetDir $target -SkipBuild -SkipInstaller
+        . $packager -TargetDir $target -Dist $fixtureDist -SkipBuild -SkipInstaller
         $key = 'NEOVI_FIXTURE_' + [guid]::NewGuid().ToString('N')
         try {
             Invoke-Build $fixture @{ $key = '1' } {
                 if ([Environment]::GetEnvironmentVariable($key) -ne '1') { throw 'Variable not set.' }
-                $LASTEXITCODE = 0
+                $global:LASTEXITCODE = 0
             }
             if ($null -ne [Environment]::GetEnvironmentVariable($key)) { throw 'Absent variable became empty.' }
             [Environment]::SetEnvironmentVariable($key, 'prior')
@@ -166,6 +173,72 @@ try {
         } finally { $reader.Dispose() }
     } finally { $archive.Dispose() }
 
+    # Managed iterations must be additive, even on the same commit and version.
+    $manager = Join-Path $fixture 'scripts\workspace.ps1'
+    $releaseScript = Join-Path $fixture 'scripts\release.ps1'
+    $layout = & $manager paths
+    if ($layout.Root -ne $env:NEOVI_WORKSPACE) { throw 'Workspace override was ignored.' }
+    $first = $null
+    & $packager -TargetDir $target -SkipBuild -SkipInstaller -Install -OutputDirectory ([ref]$first)
+    $snapshot = & $manager archive -From latest
+    if (Test-Path -LiteralPath (Join-Path $snapshot 'neovi-win64')) { throw 'Unpacked files entered release archive.' }
+    $before = (Get-FileHash -LiteralPath (Join-Path $first 'neovi-win64.zip')).Hash
+    Set-FixtureFile 'out/run/current/D3D12/local.dll' 'my runtime'
+    Set-FixtureFile 'out/run/current/shader-replace/custom.dxil' 'custom shader'
+    Set-FixtureFile 'README.md' 'second iteration'
+    & $releaseScript -TargetDir $target -SkipBuild -SkipTests -SkipInstaller
+    $history = @(& $manager list | Where-Object Kind -EQ 'Builds')
+    if ($history.Count -ne 2 -or $history[0].Path -eq $first -or
+        (Get-FileHash -LiteralPath (Join-Path $first 'neovi-win64.zip')).Hash -ne $before) {
+        throw 'Repackaging overwrote a build.'
+    }
+    $null = & $manager verify -From $history[0].Id
+    $null = & $manager verify -From v1.2.3
+    $null = & $manager install -From latest
+    $current = Join-Path $layout.Run 'current'
+    if ([IO.File]::ReadAllText((Join-Path $current 'README.md')) -ne 'second iteration' -or
+        [IO.File]::ReadAllText((Join-Path $current 'D3D12\local.dll')) -ne 'my runtime' -or
+        [IO.File]::ReadAllText((Join-Path $current 'shader-replace\custom.dxil')) -ne 'custom shader') {
+        throw 'Switching builds lost local files or installed stale content.'
+    }
+    $null = & $manager rollback
+    if ([IO.File]::ReadAllText((Join-Path $current 'README.md')) -ne 'fixture') { throw 'Rollback failed.' }
+    Set-FixtureFile 'out/run/current/README.md' 'local edit'
+    try {
+        & $manager install -From latest
+        throw 'Overwrote a modified local file.'
+    } catch { if ($_.Exception.Message -notmatch 'conflicts with the package') { throw } }
+    $latestZip = Join-Path $history[0].Path 'neovi-win64.zip'
+    [IO.File]::AppendAllText($latestZip,'damaged')
+    try {
+        & $manager install -From latest
+        throw 'Installed a damaged ZIP.'
+    } catch { if ($_.Exception.Message -notmatch 'Checksum mismatch') { throw } }
+    if ([IO.File]::ReadAllText((Join-Path $current 'README.md')) -ne 'local edit') { throw 'Changed local files on failure.' }
+    try {
+        & $packager -TargetDir $target -SkipBuild -SkipInstaller -Dist $first
+        throw 'Accepted -Dist inside build history.'
+    } catch { if ($_.Exception.Message -notmatch 'managed directory') { throw } }
+    # Force failure after staging began. No partial build should appear in history.
+    Remove-Item -LiteralPath (Join-Path $fixture 'README.md')
+    try {
+        & $packager -TargetDir $target -SkipBuild -SkipInstaller
+        throw 'Built a broken package.'
+    } catch { if ($_.Exception.Message -notmatch 'README.md') { throw } }
+    Set-FixtureFile 'README.md' 'fixture'
+    if (@(& $manager list).Count -ne 3 -or
+        (Get-ChildItem -LiteralPath $layout.Builds -Recurse -Force -Filter '*.part') -or
+        (Get-ChildItem -LiteralPath $layout.Run -Recurse -Force -Filter '*.part')) {
+        throw 'Partial package or install was left behind.'
+    }
+    $moved = & $manager tidy -Keep 1
+    if ((Test-Path -LiteralPath $first) -or -not (Test-Path -LiteralPath $moved) -or
+        @(& $manager list).Count -ne 2 -or -not (Test-Path -LiteralPath $snapshot)) {
+        throw 'Tidy failed to retain the latest iteration and saved release.'
+    }
+    $null = & $manager verify -From $moved
+    Write-Host 'Workspace iteration, verification, rollback and tidy checks passed.'
+
     $odPath = Join-Path $fixture "target/$odName"
     Remove-Item -LiteralPath $odPath
     Assert-PackageFailure 'Missing shader output .*nvidia-od'
@@ -181,7 +254,7 @@ try {
     Set-FixtureFile $extra 'user file'
     Assert-PackageFailure 'Move .*nvidia-od.*bbbbbbbbbbbbbbbb'
     Remove-Item -LiteralPath (Join-Path $fixture $extra)
-    & $packager -TargetDir $target -SkipBuild -SkipInstaller
+    & $packager -TargetDir $target -Dist $fixtureDist -SkipBuild -SkipInstaller
 
     Set-FixtureFile $lock ("[[package]]`n$package" -replace '1\.2\.3', '1.2.4')
     Assert-PackageFailure 'versions disagree: .*Cargo\.lock=1\.2\.4'
@@ -217,7 +290,7 @@ try {
     Set-FixtureFile 'target/shader-replace/bbbbbbbbbbbbbbbb.compute.dxil' ('1' * 32)
     Set-FixtureFile "target/shader-replace/$shadow.dxil" ('0' * 32)
     Set-FixtureFile "target/$odName" ('2' * 32)
-    & $packager -TargetDir $target -SkipBuild -SkipInstaller -AllowDirty
+    & $packager -TargetDir $target -Dist $fixtureDist -SkipBuild -SkipInstaller -AllowDirty
 
     # Confirm -Bump patch updates only release-facing manifests and local larp in Cargo.lock
     # while keeping [workspace.package] and all 13 internal crates pinned at 0.1.0.
@@ -260,6 +333,8 @@ try {
     }
     Write-Host 'Release packaging checks passed.'
 } finally {
+    if ($null -eq $previousWorkspace) { Remove-Item -LiteralPath Env:NEOVI_WORKSPACE -ErrorAction SilentlyContinue }
+    else { $env:NEOVI_WORKSPACE = $previousWorkspace }
     if ((Test-Path -LiteralPath $fixture) -and (Resolve-Path -LiteralPath $fixture).ProviderPath -eq $fixture -and
         $fixture.StartsWith($temp, [StringComparison]::OrdinalIgnoreCase)) {
         Remove-Item -LiteralPath $fixture -Recurse -Force

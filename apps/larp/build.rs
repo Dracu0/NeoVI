@@ -2,8 +2,8 @@
 //! SDK's runtime (`src/agility.rs`), and compiles the replacement shaders.
 //!
 //! The replacement shaders (`shaders/replace/`, its `README.md`) are loaded
-//! by the layer from `target/shader-replace/`, compiled. They are compiled
-//! here so that no build of the program leaves them out or behind their
+//! from the selected build target or the default `target/shader-replace/`.
+//! They are compiled here so no build leaves them out or behind their
 //! sources: each `<16 hex>.<stage>.hlsl` into `<16 hex>.<stage>.dxil` when
 //! that is missing or older than the source or than any include (`*.hlsli`,
 //! `*.h` under `shaders/`); and a `.views` or `.interface` file beside a
@@ -181,10 +181,16 @@ fn compile_pending(jobs: Vec<(&Path, PathBuf, &str, &str)>, failed: &mut Vec<Str
 }
 
 fn replacements() {
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
+    let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("Cargo sets CARGO_MANIFEST_DIR"));
+    let repo = manifest.ancestors().nth(2).unwrap();
     let shaders = repo.join("shaders");
     let sources = shaders.join("replace");
-    let out = repo.join("target").join("shader-replace");
+    println!("cargo:rerun-if-env-changed=NEOVI_BUILD_TARGET");
+    let target = std::env::var_os("NEOVI_BUILD_TARGET")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| repo.join("target"));
+    let out = target.join("shader-replace");
     println!("cargo:rerun-if-changed={}", shaders.display());
     println!("cargo:rerun-if-changed={}", out.display());
     println!("cargo:rerun-if-env-changed=DXC");
@@ -194,14 +200,13 @@ fn replacements() {
     let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     files.sort();
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
-    // Debug, release and cross-target builds share this output, even with
-    // separate Cargo target directories. Serialize the freshness check and
-    // publication so another build cannot rename the same DXC staging file.
+    // Debug, release and cross-target builds can share this output.
+    // Serialize freshness checks and publication across DXC staging jobs.
     let guard = std::fs::File::options().create(true).truncate(false).read(true).write(true)
-        .open(repo.join("target").join("shader-replace.lock"))
+        .open(target.join("shader-replace.lock"))
         .expect("open shader replacement build lock");
     guard.lock().expect("lock shader replacement outputs");
-    let mut include = modified(&Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs"));
+    let mut include = modified(&manifest.join("build.rs"));
     newest_include(&shaders, &mut include);
     let mut jobs = Vec::new();
     let mut failed: Vec<String> = Vec::new();
