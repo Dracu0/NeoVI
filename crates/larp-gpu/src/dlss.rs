@@ -2018,8 +2018,17 @@ pub(crate) fn report(frames: f64) {
 mod tests {
     use super::{
         Console, DLSS, FSR, OWN, QUALITY, XESS, feature_request, scaled_size, native_allowed, perf_quality,
-        resolved_scale, sanitize_pre_exposure,
+        resolved_scale, sanitize_pre_exposure, why_missing,
     };
+
+    #[test]
+    fn only_a_runtime_upscaler_can_be_missing() {
+        // The title's own upscaler has no runtime of its own, and numbers past
+        // the last upscaler name none: neither reads past the table.
+        assert_eq!(why_missing(OWN), None);
+        assert_eq!(why_missing(XESS + 1), None);
+        assert_eq!(why_missing(u32::MAX), None);
+    }
 
     #[test]
     fn aligned_dlss_sizes_and_ngx_modes_do_not_depend_on_capacity() {

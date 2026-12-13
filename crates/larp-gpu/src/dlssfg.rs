@@ -172,8 +172,8 @@ const NO_CAMERA_HOOK: &str = "no hook for this build (the title's viewport recor
 
 /// Why `generator` has no answer of [`prepare`]'s: the layer does not answer
 /// the title's upscaler. Where that is because the generator's own runtime
-/// is not there (no `fsr\` or `dlss\` folder, as with an update package
-/// extracted alone), that is what is said: it is what the user can mend.
+/// is not there (no `fsr\` or `dlss\` folder next to the program), that is
+/// what is said: it is what the user can mend.
 /// (larpcity/larp#4191.)
 fn not_prepared(generator: Generator) -> String {
     let upscaler = match generator {
