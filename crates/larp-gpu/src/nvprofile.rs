@@ -4,7 +4,7 @@
 //! NVIDIA's Windows driver keeps settings per application in profiles (its
 //! driver settings database, by the program's file name) and applies a
 //! process's profile to it. Setting [`SETTING`] is not in NVAPI's header;
-//! with bit [`BIT`] the driver's heap for shaders is larger, and without it
+//! at [`LEAST`] or more the driver's heap for shaders is larger, and below it
 //! the title under the layer is reported to crash on that driver. Until now
 //! each user set it by hand with NVIDIA Profile Inspector (a profile, the
 //! setting, the program added to it). Those steps are made here through
@@ -15,7 +15,7 @@
 //!   and used. With none, the program's file name is put into a profile of
 //!   our own ([`PROFILE`]), made if it is not there, so a renamed program
 //!   gets its own entry in the same profile.
-//! - The value is the heap's size in bytes ([`BIT`] is 1 GiB): one under it
+//! - The value is the heap's size in bytes ([`LEAST`] is 1 GiB): one under it
 //!   is raised to it, and one at or over it (2 GiB set by hand, say) is
 //!   kept as it is ([`heap_value`]). The database is saved only when the
 //!   profile or the value changed: every start after the first reads and
@@ -56,15 +56,15 @@ const SET_SETTING: u32 = 0x577D_D202;
 const GET_SETTING: u32 = 0x73BF_8338;
 
 /// The setting (the shader heap's size in bytes, a DWORD) and the least
-/// value written: 1 GiB, the single bit `0x4000_0000`.
+/// value written: 1 GiB (`0x4000_0000`).
 const SETTING: u32 = 0x001A_BC0F;
-const BIT: u32 = 0x4000_0000;
+const LEAST: u32 = 0x4000_0000;
 
 /// The value to have for the setting, of the value the profile has (0 for
-/// none): at least [`BIT`]. A size is not OR-ed with the bit: 2 GiB
+/// none): at least [`LEAST`]. A size is not OR-ed with 1 GiB's bit: 2 GiB
 /// (`0x8000_0000`) set by hand would become 3 GiB, and 512 MiB 1.5 GiB.
 const fn heap_value(before: u32) -> u32 {
-    if before < BIT { BIT } else { before }
+    if before < LEAST { LEAST } else { before }
 }
 
 /// The profile a program with none is put into.
@@ -392,7 +392,7 @@ pub(crate) fn apply() {
         ),
         Outcome::Refused { why, needs_administrator: true } => tracing::warn!(
             %setting,
-            bit = format_args!("{BIT:#010x}"),
+            least = format_args!("{LEAST:#010x}"),
             why,
             "NVIDIA driver profile: the shader heap setting is not set, and writing it needs administrator rights: \
              run `larp nvprofile` as administrator once (the package's configure.cmd does, with one prompt), or set \
@@ -400,7 +400,7 @@ pub(crate) fn apply() {
         ),
         Outcome::Refused { why, needs_administrator: false } => tracing::warn!(
             %setting,
-            bit = format_args!("{BIT:#010x}"),
+            least = format_args!("{LEAST:#010x}"),
             why,
             "NVIDIA driver profile: the shader heap setting could not be written; set it by hand in this program's \
              profile (NVIDIA Profile Inspector)"
@@ -445,13 +445,13 @@ pub fn command() -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{BIT, heap_value};
+    use super::{LEAST, heap_value};
 
     #[test]
     fn the_heap_is_raised_to_one_gib_and_a_bigger_one_is_kept() {
-        assert_eq!(heap_value(0), BIT, "no setting");
-        assert_eq!(heap_value(512 << 20), BIT, "512 MiB, the driver's default");
-        assert_eq!(heap_value(BIT), BIT, "1 GiB: nothing written");
+        assert_eq!(heap_value(0), LEAST, "no setting");
+        assert_eq!(heap_value(512 << 20), LEAST, "512 MiB, the driver's default");
+        assert_eq!(heap_value(LEAST), LEAST, "1 GiB: nothing written");
         assert_eq!(heap_value(2048 << 20), 2048 << 20, "2 GiB set by hand: not made 3 GiB");
         assert_eq!(heap_value(1536 << 20), 1536 << 20);
         assert_eq!(heap_value(u32::MAX), u32::MAX);
