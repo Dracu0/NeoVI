@@ -2,7 +2,7 @@
 // Runs in 20/33 Prologue windows (0.124 ms avg / 0.394 ms max).
 //
 // Interface (matches translation 1:1):
-// - b0, space0: UserData (16 dwords): ud[2].x = tab0, ud[2].z = flagBits, ud[3].y = hairInstIdx
+// - b0, space0: UserData (20 dwords): ud[2].x = tab0, ud[2].z = flagBits, ud[3].y = hairInstIdx, ud[4].x = USER_ZERO
 // - t252, space1: descriptor table slot lists
 // - t253, space1: per-slot raw buffer view byte shifts
 // - Inputs: SV_Position (xyz), nointerpolation uint TEXCOORD0, float TEXCOORD6, SV_Barycentrics
@@ -15,7 +15,7 @@
 
 cbuffer UserData : register(b0, space0)
 {
-    uint4 ud[4];
+    uint4 ud[5];
 };
 
 ByteAddressBuffer t_tables : register(t252, space1);
@@ -56,9 +56,11 @@ struct PSIn
 
 uint2 main(PSIn inp) : SV_Target0
 {
-    const uint tab0        = ud[2].x;
-    const uint flagBits    = ud[2].z;
-    const uint hairInstIdx = ud[3].y;
+    const uint  z           = ud[4].x;
+    const uint4 u2          = ud[2u + z];
+    const uint  tab0        = u2.x;
+    const uint  flagBits    = u2.z;
+    const uint  hairInstIdx = ud[3u + z].y;
 
     uint px = uint(inp.pos.x);
     uint py = uint(inp.pos.y);

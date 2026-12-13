@@ -158,6 +158,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_BLOB_FLUSH_S",
     "LARP_NEO_BLOB_FLUSH_S",
     "LARP_MIMALLOC_PURGE_DELAY",
+    "LARP_RT_COMPACT",
+    "LARP_RT_FAST_TRACE",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];

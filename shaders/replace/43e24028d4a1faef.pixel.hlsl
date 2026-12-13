@@ -2,7 +2,7 @@
 // Runs ~95 draws/frame across buildings, props, roads, vehicles, and world geometry (0.452 ms/frame).
 //
 // Interface (matches translation 1:1):
-// - b0, space0: UserData (16 dwords): ud[2].x = tabA, ud[2].y = tabB, ud[2].z = tabC, ud[3].z = matOff
+// - b0, space0: UserData (20 dwords): ud[2].x = tabA, ud[2].y = tabB, ud[2].z = tabC, ud[3].z = matOff, ud[4].x = USER_ZERO
 // - s0, space0: SamplerComparisonState (rain PCF shadow)
 // - s1, space0: SamplerState (rain height map)
 // - t252, space1: descriptor table slot lists
@@ -22,7 +22,7 @@
 
 cbuffer UserData : register(b0, space0)
 {
-    uint4 ud[4];
+    uint4 ud[5];
 };
 
 ByteAddressBuffer t_tables : register(t252, space1);
@@ -97,10 +97,12 @@ struct PSOutput
 
 PSOutput main(PSInput input)
 {
-    const uint tabA   = ud[2].x;
-    const uint tabB   = ud[2].y;
-    const uint tabC   = ud[2].z;
-    const uint matOff = ud[3].z;
+    const uint  z      = ud[4].x;
+    const uint4 u2     = ud[2u + z];
+    const uint  tabA   = u2.x;
+    const uint  tabB   = u2.y;
+    const uint  tabC   = u2.z;
+    const uint  matOff = ud[3u + z].z;
 
     // 1. Vectorized load of all 5 material texture slots (matOff + 0, +4, +12, +16, +20).
     uint matBase;

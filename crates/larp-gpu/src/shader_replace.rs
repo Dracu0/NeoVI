@@ -46,10 +46,14 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use larp_shader::emit::sites::{RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, USER_RTAS, is_rtas_slot};
 use larp_shader::emit::{
-    HostShader, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, StaticSampler, USER_DATA_SPACE,
-    USER_GROUP_BASE, UserData,
+    HostShader, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, StaticSampler,
+    USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_ZERO,
+    UserData,
 };
 use larp_shader::{Container, DxilProgram, FourCC, HwStage, NativeProgram, ResourceType, RootType, ShaderKind};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_FEATURE_D3D12_OPTIONS4, D3D12_FEATURE_DATA_D3D12_OPTIONS4, ID3D12Device,
+};
 
 /// The stages a replacement can be for, as the layer names them.
 const STAGES: [(&str, ShaderKind); 4] = [
@@ -162,6 +166,8 @@ struct File {
     /// validation) and was set.
     digest_set: bool,
     bindings: Vec<Binding>,
+    /// Its program uses native 16-bit types ([`uses_native_16bit`]).
+    native_16bit: bool,
     /// The structure views its `.views` file declares (none without one).
     views: Vec<View>,
     /// Its `.views` file has a `heap` line: it picks structures from the view heap.
@@ -271,7 +277,10 @@ fn files() -> &'static Replacements {
 /// and `.interface`), for the pipeline warm manifest (`pipeline::manifest`).
 pub(crate) fn identity() -> [u8; 32] {
     match FOLDER.get() {
-        Some(Ok(files)) => files.identity(crate::host::shadow_od()),
+        Some(Ok(files)) => {
+            let native_16bit = files.files.values().any(|f| f.native_16bit).then(native_16bit_ops).flatten();
+            files.identity_with(crate::host::shadow_od(), native_16bit)
+        }
         _ => *blake3::hash(b"no shader replacements").as_bytes(),
     }
 }
@@ -309,7 +318,12 @@ impl Replacements {
             .as_ref()
     }
 
+    #[cfg(test)]
     fn identity(&self, use_od: bool) -> [u8; 32] {
+        self.identity_with(use_od, None)
+    }
+
+    fn identity_with(&self, use_od: bool, native_16bit: Option<bool>) -> [u8; 32] {
         let mut hash = blake3::Hasher::new();
         let mut keys: Vec<_> = self.files.keys().copied().collect();
         keys.sort_unstable_by_key(|k| (k.0.0, k.1));
@@ -321,6 +335,10 @@ impl Replacements {
                 hash.update(&[u8::from(file.is_some())]);
             }
             let Some(file) = file else { continue };
+            if device_refusal(file.native_16bit, native_16bit).is_some() {
+                hash.update(b"no-native-16bit");
+                continue;
+            }
             hash.update(&key.0.0.to_le_bytes());
             hash.update(&(key.1.len() as u64).to_le_bytes());
             hash.update(key.1.as_bytes());
@@ -602,6 +620,7 @@ fn load(path: &Path) -> Result<(ReplacementKey, File), String> {
         return Err("it has a root signature of its own (RTS0); the host's is made from the translation".to_owned());
     }
     let bindings = bindings(&c)?;
+    let native_16bit = uses_native_16bit(&c);
     let digest = larp_shader::emit::container_digest(&bytes);
     let digest_set = bytes[4..20] != digest;
     if digest_set {
@@ -612,11 +631,81 @@ fn load(path: &Path) -> Result<(ReplacementKey, File), String> {
         bytes,
         digest_set,
         bindings,
+        native_16bit,
         views: Vec::new(),
         heap: false,
         interface: None,
     };
     Ok(((hash, stage), file))
+}
+
+/// `SFI0`'s feature bit for native 16-bit (low precision) types, which dxc
+/// sets for a program compiled with `-enable-16bit-types` that uses them
+/// (`float16_t`, `uint16_t`).
+const SFI0_NATIVE_LOW_PRECISION: u64 = 1 << 18;
+
+/// Whether the container's program uses native 16-bit types (its `SFI0`
+/// feature bits), which only a device with native 16-bit shader operations
+/// runs.
+fn uses_native_16bit(c: &Container) -> bool {
+    c.part(FourCC::SFI0)
+        .and_then(|p| p.data.get(..8))
+        .is_some_and(|b| u64::from_le_bytes(b.try_into().expect("8 bytes")) & SFI0_NATIVE_LOW_PRECISION != 0)
+}
+
+/// Whether `device` runs native 16-bit shader operations
+/// (`D3D12_OPTIONS4.Native16BitShaderOpsSupported`), `None` if the query
+/// fails.
+fn native_16bit_supported(device: &ID3D12Device) -> Option<bool> {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+    // SAFETY: a plain query into a struct of its size.
+    let asked = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS4,
+            (&raw mut options).cast(),
+            size_of_val(&options) as u32,
+        )
+    };
+    asked.is_ok().then_some(options.Native16BitShaderOpsSupported.as_bool())
+}
+
+/// [`native_16bit_supported`] of the host device, queried once when first needed.
+static NATIVE_16BIT: OnceLock<Option<bool>> = OnceLock::new();
+
+/// Whether the host device runs native 16-bit shader operations: `None`
+/// when no host device is available or when the query failed.
+fn native_16bit_ops() -> Option<bool> {
+    *NATIVE_16BIT.get_or_init(|| {
+        let supported = crate::host::host().and_then(|host| native_16bit_supported(&host.device));
+        if supported == Some(false) {
+            tracing::warn!("{}", native_16bit_missing(crate::host::on_wine()));
+        }
+        supported
+    })
+}
+
+/// The warning a run on a device without native 16-bit shader operations
+/// goes on with.
+fn native_16bit_missing(wine: bool) -> String {
+    const WINE_SHADER_CAPS: &str = " Under Wine/Proton these capabilities come from vkd3d-proton: check that \
+                                    vkd3d-proton and the Vulkan driver are current.";
+    format!(
+        "host device: no native 16-bit shader operations (D3D12_OPTIONS4.Native16BitShaderOpsSupported): \
+         the shader replacements that use 16-bit floats are not used, and their programs run as translated, \
+         which can be slower.{}",
+        if wine { WINE_SHADER_CAPS } else { "" }
+    )
+}
+
+/// Why a replacement cannot run on the host device, if it cannot: its
+/// program uses native 16-bit types (`uses`) and the device reports no
+/// native 16-bit shader operations (`device`).
+/// An unknown answer (no host device yet, as offline, or a failed query)
+/// refuses nothing: the pipeline's creation is then the test.
+fn device_refusal(uses: bool, device: Option<bool>) -> Option<&'static str> {
+    (uses && device == Some(false)).then_some(
+        "it uses native 16-bit types (float16_t) and the host device has no native 16-bit shader operations",
+    )
 }
 
 /// The resources a container binds by register (`PSV0`: the runtime
@@ -728,6 +817,95 @@ fn fnv1(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| h.wrapping_mul(0x0000_0100_0000_01b3) ^ u64::from(b))
 }
 
+/// The user-data dword index (`ud[4].x`, `b0 space0`) reserved for
+/// [`USER_ZERO`] in hand-written graphics-stage replacements (`#2811`).
+/// Console graphics stages have at most 16 user SGPRs (`0..15`), so index
+/// 16 follows every layout parameter.
+const GRAPHICS_USER_ZERO_INDEX: u32 = 16;
+
+fn binds_raw_srv(file: &File, register: u8) -> bool {
+    file.bindings.iter().any(|b| {
+        b.kind == 4
+            && b.space == ROOT_CBV_SPACE
+            && !b.structure
+            && (b.lower..=b.upper).contains(&u32::from(register))
+    })
+}
+
+fn binds_raw_uav(file: &File) -> bool {
+    file.bindings.iter().any(|b| b.kind == 7 && b.space == ROOT_CBV_SPACE)
+}
+
+fn binds_any_rtas(file: &File) -> bool {
+    file.bindings.iter().any(|b| {
+        b.kind == 4
+            && b.space == ROOT_CBV_SPACE
+            && b.structure
+            && (b.lower..=b.upper).any(|r| u8::try_from(r).is_ok_and(is_rtas_slot))
+    })
+}
+
+/// Whether a host-computed `RootType::Other(kind)` dword in the translation
+/// is unused by `file` and may be relocated if it occupies
+/// [`GRAPHICS_USER_ZERO_INDEX`].
+fn unused_host_word(file: &File, kind: u32) -> bool {
+    if kind == USER_MEMORY_BASE {
+        return !binds_raw_srv(file, SLOT_MEMORY);
+    }
+    if kind == USER_VIEW_BIAS {
+        return !binds_raw_uav(file);
+    }
+    if kind == USER_VIEW_ADDRESS || kind == USER_VIEW_ADDRESS + 1 {
+        return !binds_raw_srv(file, SLOT_MEMORY) && file.views.is_empty() && !binds_any_rtas(file);
+    }
+    if kind.wrapping_sub(USER_RTAS) < u32::from(RTAS_VIEWS) {
+        return file.views.is_empty() && !binds_any_rtas(file);
+    }
+    kind == USER_QUAD_MASK
+}
+
+/// Ensures a graphics-stage replacement has [`USER_ZERO`] bound at
+/// [`GRAPHICS_USER_ZERO_INDEX`] (`ud[4].x`), matching how translated graphics
+/// shaders bind `USER_ZERO` on NVIDIA (`lower.rs`), so `#2811` dynamic row
+/// indexing works on every GPU and backend.
+fn with_user_zero(host: &mut HostShader, file: &File) -> Result<(), String> {
+    if host.stage == HwStage::Cs {
+        return Ok(());
+    }
+    // Drop any translation-placed USER_ZERO (whose index varies by shader);
+    // the replacement reads GRAPHICS_USER_ZERO_INDEX exclusively.
+    host.user_data.retain(|u| u.root != RootType::Other(USER_ZERO));
+    if let Some(pos) = host.user_data.iter().position(|u| u.index == GRAPHICS_USER_ZERO_INDEX) {
+        let conflict = host.user_data[pos];
+        match conflict.root {
+            RootType::Other(kind) if unused_host_word(file, kind) => {
+                let next = host
+                    .user_data
+                    .iter()
+                    .map(|u| u.index + 1)
+                    .max()
+                    .unwrap_or(0)
+                    .max(GRAPHICS_USER_ZERO_INDEX + 1);
+                host.user_data[pos].index = next;
+            }
+            _ => {
+                return Err(format!(
+                    "user-data dword {} is already bound as {:?}, cannot place USER_ZERO",
+                    GRAPHICS_USER_ZERO_INDEX, conflict.root
+                ));
+            }
+        }
+    }
+    host.user_data.push(UserData {
+        index: GRAPHICS_USER_ZERO_INDEX,
+        slot: 0,
+        root: RootType::Other(USER_ZERO),
+        dword: 0,
+    });
+    host.user_data.sort_by_key(|u| u.index);
+    Ok(())
+}
+
 /// `host` with the structure views `views` declared as the translation of a
 /// substituted walk declares them (`emit::sites`): root SRV `SLOT_RTAS + k`,
 /// and a user-data dword of kind `USER_RTAS + k` naming the view's table and
@@ -770,7 +948,39 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let file = file(hash, stage)?;
-    let with = match with_views(host, &file.views) {
+    let device_16bit = file.native_16bit.then(native_16bit_ops).flatten();
+    apply_file(hash, stage, file, host, device_16bit)
+}
+
+fn apply_file<'a>(
+    hash: &str,
+    stage: &str,
+    file: &'a File,
+    host: &mut HostShader,
+    device_16bit: Option<bool>,
+) -> Option<&'a Path> {
+    if let Some(why) = device_refusal(file.native_16bit, device_16bit) {
+        REFUSED.fetch_add(1, Relaxed);
+        tracing::warn!(
+            hash,
+            stage,
+            file = %file.path.display(),
+            "shader replacement refused: {why}; the translation is used"
+        );
+        return None;
+    }
+    let mut with = host.clone();
+    if let Err(why) = with_user_zero(&mut with, file) {
+        REFUSED.fetch_add(1, Relaxed);
+        tracing::warn!(
+            hash,
+            stage,
+            file = %file.path.display(),
+            "shader replacement refused: {why}; the translation is used"
+        );
+        return None;
+    }
+    let with = match with_views(&with, &file.views) {
         Ok(with) => with,
         Err(why) => {
             REFUSED.fetch_add(1, Relaxed);
@@ -1106,6 +1316,7 @@ mod tests {
             bytes: vec![byte],
             digest_set: false,
             bindings: vec![],
+            native_16bit: false,
             views: vec![],
             heap: false,
             interface: None,
@@ -1160,6 +1371,41 @@ mod tests {
     }
 
     #[test]
+    fn all_eleven_restored_graphics_shaders_are_unretired_and_seven_stay_retired() {
+        let restored = [
+            "1d7b30217b395cd8.vertex",
+            "23f70fe3863757dc.vertex",
+            "25ebc92075b62822.vertex",
+            "72c739b61097456d.vertex",
+            "e732a8b4bea4c0dd.vertex",
+            "43e24028d4a1faef.pixel",
+            "43fc2af1f70920f1.pixel",
+            "456f02b52910aabc.pixel",
+            "2d0cace65bc05bb2.pixel",
+            "f841ad74ec6e7367.mesh",
+            "5bd95fdec765c0d6.mesh",
+        ];
+        for name in restored {
+            assert!(!super::RETIRED.contains(&name), "{name} should be un-retired");
+            assert!(!retired(&format!("{name}.dxil")), "{name}.dxil should be un-retired");
+        }
+        let kept_retired = [
+            "adc5c689b0552cc2.mesh",
+            "89a622617919c92a.mesh",
+            "a6a6702e5c2a8ba9.mesh",
+            "b7a81f5b96f4ca93.mesh",
+            "64ea0f3428db6a24.pixel",
+            "6539386abadf88c7.pixel",
+            "6697dff15287e544.compute",
+        ];
+        assert_eq!(super::RETIRED.len(), kept_retired.len());
+        for name in kept_retired {
+            assert!(super::RETIRED.contains(&name), "{name} must stay retired");
+            assert!(retired(&format!("{name}.dxil")), "{name}.dxil must stay retired");
+        }
+    }
+
+    #[test]
     fn replacement_hash_preserves_the_filename_format() {
         let (hash, stage, _) = key("0000caed66eea3b1.compute.dxil", ".dxil").unwrap();
         assert_eq!(hash, ReplacementHash(0x0000_caed_66ee_a3b1));
@@ -1168,5 +1414,258 @@ mod tests {
         for invalid in ["0000CAED66EEA3B1", "0000caed66eea3", "0000caed66eea3bZ"] {
             assert!(ReplacementHash::parse(invalid).is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod user_zero_tests {
+    use super::{Binding, File, GRAPHICS_USER_ZERO_INDEX, View, apply_file};
+    use larp_shader::emit::{HostShader, ROOT_CBV_SPACE, USER_DATA_SPACE, USER_MEMORY_BASE, USER_ZERO, UserData};
+    use larp_shader::emit::sites::{SLOT_RTAS, USER_RTAS};
+    use larp_shader::{HwStage, RootType};
+    use std::path::PathBuf;
+
+    fn base_host(stage: HwStage, user_data: Vec<UserData>) -> HostShader {
+        HostShader {
+            stage,
+            dxil: vec![1, 2, 3],
+            user_data,
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: vec![252, 253],
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        }
+    }
+
+    fn replacement_file(bindings: Vec<Binding>, views: Vec<View>) -> File {
+        File {
+            path: PathBuf::from("test.dxil"),
+            bytes: vec![9, 9, 9, 9],
+            digest_set: false,
+            bindings,
+            native_16bit: false,
+            views,
+            heap: false,
+            interface: None,
+        }
+    }
+
+    fn b0_binding() -> Binding {
+        Binding { kind: 2, space: USER_DATA_SPACE, lower: 0, upper: 0, structure: false }
+    }
+
+    #[test]
+    fn graphics_replacements_bind_user_zero_at_dword_16_and_compute_skips_it() {
+        let base_ud = vec![
+            UserData { index: 8, slot: 0, root: RootType::Table, dword: 0 },
+            UserData { index: 9, slot: 1, root: RootType::Table, dword: 0 },
+            UserData { index: 14, slot: 4, root: RootType::Constants, dword: 1 },
+        ];
+        let file = replacement_file(vec![b0_binding()], Vec::new());
+
+        // Non-NVIDIA / translated without USER_ZERO: graphics stages gain USER_ZERO at index 16 (20 dwords).
+        for (stage, name) in [(HwStage::Vs, "vertex"), (HwStage::Ps, "pixel"), (HwStage::Ms, "mesh")] {
+            let mut host = base_host(stage, base_ud.clone());
+            assert!(apply_file("0123456789abcdef", name, &file, &mut host, None).is_some());
+            assert_eq!(host.dxil, [9, 9, 9, 9]);
+            assert_eq!(host.user_data_dwords(), 20);
+            let zeros: Vec<_> = host
+                .user_data
+                .iter()
+                .filter(|u| u.root == RootType::Other(USER_ZERO))
+                .collect();
+            assert_eq!(
+                zeros,
+                vec![&UserData { index: GRAPHICS_USER_ZERO_INDEX, slot: 0, root: RootType::Other(USER_ZERO), dword: 0 }]
+            );
+        }
+
+        // NVIDIA translation already emitted USER_ZERO at another index (15): replaced cleanly at 16.
+        let mut with_old_zero = base_ud.clone();
+        with_old_zero.push(UserData { index: 15, slot: 0, root: RootType::Other(USER_ZERO), dword: 0 });
+        let mut host = base_host(HwStage::Ps, with_old_zero);
+        assert!(apply_file("0123456789abcdef", "pixel", &file, &mut host, None).is_some());
+        let zeros: Vec<_> = host
+            .user_data
+            .iter()
+            .filter(|u| u.root == RootType::Other(USER_ZERO))
+            .collect();
+        assert_eq!(zeros.len(), 1);
+        assert_eq!(zeros[0].index, GRAPHICS_USER_ZERO_INDEX);
+
+        // Compute shaders do not inject USER_ZERO.
+        let mut cs_host = base_host(HwStage::Cs, base_ud.clone());
+        assert!(apply_file("0123456789abcdef", "compute", &file, &mut cs_host, None).is_some());
+        assert!(!cs_host.user_data.iter().any(|u| u.root == RootType::Other(USER_ZERO)));
+        assert_eq!(cs_host.user_data_dwords(), 16);
+
+        // Unused translation USER_MEMORY_BASE at 16 is relocated so USER_ZERO still lands at 16.
+        let mut mem_ud = base_ud.clone();
+        mem_ud.push(UserData { index: 16, slot: 0, root: RootType::Other(USER_MEMORY_BASE), dword: 0 });
+        let mut mem_host = base_host(HwStage::Ps, mem_ud);
+        assert!(apply_file("0123456789abcdef", "pixel", &file, &mut mem_host, None).is_some());
+        assert!(mem_host
+            .user_data
+            .contains(&UserData { index: 16, slot: 0, root: RootType::Other(USER_ZERO), dword: 0 }));
+        assert!(mem_host
+            .user_data
+            .contains(&UserData { index: 17, slot: 0, root: RootType::Other(USER_MEMORY_BASE), dword: 0 }));
+
+        // If index 16 holds a live parameter the replacement actually reads, refuse cleanly.
+        let mut conflict_ud = base_ud.clone();
+        conflict_ud.push(UserData { index: 16, slot: 5, root: RootType::Constants, dword: 0 });
+        let mut conflict_host = base_host(HwStage::Ps, conflict_ud);
+        let before = conflict_host.clone();
+        assert!(apply_file("0123456789abcdef", "pixel", &file, &mut conflict_host, None).is_none());
+        assert_eq!(conflict_host, before);
+
+        // Declared .views USER_RTAS goes after USER_ZERO (at index 17).
+        let rtas_file = replacement_file(
+            vec![
+                b0_binding(),
+                Binding {
+                    kind: 4,
+                    space: ROOT_CBV_SPACE,
+                    lower: u32::from(SLOT_RTAS),
+                    upper: u32::from(SLOT_RTAS),
+                    structure: true,
+                },
+            ],
+            vec![View { k: 0, slot: 1, dword: 24, positions: false }],
+        );
+        let mut rtas_host = base_host(HwStage::Ps, base_ud);
+        assert!(apply_file("0123456789abcdef", "pixel", &rtas_file, &mut rtas_host, None).is_some());
+        assert!(rtas_host
+            .user_data
+            .contains(&UserData { index: 16, slot: 0, root: RootType::Other(USER_ZERO), dword: 0 }));
+        assert!(rtas_host
+            .user_data
+            .contains(&UserData { index: 17, slot: 1, root: RootType::Other(USER_RTAS), dword: 24 }));
+    }
+}
+
+#[cfg(test)]
+mod native_16bit_tests {
+    use super::{Container, File, ReplacementHash, Replacements, apply_file, device_refusal, native_16bit_missing, uses_native_16bit};
+    use larp_shader::HwStage;
+    use larp_shader::emit::HostShader;
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+
+    /// A container of one `SFI0` part holding `flags`.
+    fn with_features(flags: u64) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"DXBC");
+        bytes.extend_from_slice(&[0; 16]);
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&52u32.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&36u32.to_le_bytes());
+        bytes.extend_from_slice(b"SFI0");
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        bytes.extend_from_slice(&flags.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn the_native_low_precision_feature_bit_is_read_from_sfi0() {
+        // What dxc 1.10 writes for a cs_6_6 program using float16_t with
+        // -enable-16bit-types (0x40000), alone and with other feature bits beside it.
+        for flags in [0x4_0000, 0x4_0000 | 0x4000 | 0x2] {
+            let bytes = with_features(flags);
+            assert!(uses_native_16bit(&Container::parse(&bytes).unwrap()), "{flags:#x}");
+        }
+        for flags in [0, 0x4000 | 0x2, 0x10] {
+            let bytes = with_features(flags);
+            assert!(!uses_native_16bit(&Container::parse(&bytes).unwrap()), "{flags:#x}");
+        }
+        // No SFI0 part: nothing is required.
+        let mut none = with_features(0);
+        none.truncate(32);
+        none[24..28].copy_from_slice(&32u32.to_le_bytes());
+        none[28..32].copy_from_slice(&0u32.to_le_bytes());
+        assert!(!uses_native_16bit(&Container::parse(&none).unwrap()));
+    }
+
+    #[test]
+    fn only_a_device_known_to_lack_native_16bit_ops_refuses_a_16bit_replacement() {
+        assert!(device_refusal(true, Some(false)).is_some_and(|why| why.contains("16-bit")));
+        assert_eq!(device_refusal(true, Some(true)), None);
+        // Unknown (no host device yet, offline translate, failed query): not refused here.
+        assert_eq!(device_refusal(true, None), None);
+        for device in [Some(false), Some(true), None] {
+            assert_eq!(device_refusal(false, device), None);
+        }
+    }
+
+    #[test]
+    fn missing_native_16bit_warning_names_capability_and_wine_hint() {
+        let native = native_16bit_missing(false);
+        for part in ["Native16BitShaderOpsSupported", "shader replacements", "run as translated"] {
+            assert!(native.contains(part), "{part:?} in {native}");
+        }
+        assert!(!native.contains("vkd3d"), "{native}");
+        assert!(native_16bit_missing(true).contains("vkd3d-proton"));
+    }
+
+    #[test]
+    fn apply_file_and_identity_gate_native_16bit_replacements() {
+        let file = File {
+            path: PathBuf::from("1234567890abcdef.compute.dxil"),
+            bytes: vec![7, 7, 7, 7],
+            digest_set: false,
+            bindings: Vec::new(),
+            native_16bit: true,
+            views: Vec::new(),
+            heap: false,
+            interface: None,
+        };
+        let empty_host = || HostShader {
+            stage: HwStage::Cs,
+            dxil: vec![1, 2],
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        };
+
+        let mut refused_host = empty_host();
+        assert!(apply_file("1234567890abcdef", "compute", &file, &mut refused_host, Some(false)).is_none());
+        assert_eq!(refused_host.dxil, [1, 2]);
+
+        for device in [Some(true), None] {
+            let mut ok_host = empty_host();
+            assert!(apply_file("1234567890abcdef", "compute", &file, &mut ok_host, device).is_some());
+            assert_eq!(ok_host.dxil, [7, 7, 7, 7]);
+        }
+
+        let replacements = Replacements {
+            files: [((ReplacementHash(0x1234_5678_90ab_cdef), "compute"), file)].into(),
+            shadow_od: OnceLock::new(),
+        };
+        assert_ne!(
+            replacements.identity_with(false, Some(false)),
+            replacements.identity_with(false, Some(true))
+        );
+        assert_eq!(
+            replacements.identity_with(false, None),
+            replacements.identity_with(false, Some(true))
+        );
     }
 }

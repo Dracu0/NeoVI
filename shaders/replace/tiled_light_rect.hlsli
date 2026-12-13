@@ -17,18 +17,19 @@
 //   uniformly when mode == 0.
 //
 // Interface (matches translation 1:1):
-// - b0, space0: UserData (12 dwords):
+// - b0, space0: UserData (20 dwords):
 //     ud[2].x = slot 0 table (A)
 //     ud[2].y = slot 1 table (B)
 //     ud[2].z = slot 2 root constant 0 (materialClassId)
 //     ud[2].w = slot 2 root constant 1 (mode: 0 = always, 1 = t87 > 0, 2 = t87 == 0)
+//     ud[4].x = USER_ZERO (Other(266), 0; #2811 NVIDIA dynamic row index)
 // - t252, space1: descriptor table slot lists
 // - ISG1: SV_VertexID (no VB inputs)
 // - OSG1: SV_Position (reg 0, xyzw, noperspective)
 
 cbuffer UserData : register(b0, space0)
 {
-    uint4 ud[3];
+    uint4 ud[5];
 };
 
 ByteAddressBuffer t_tables : register(t252, space1);
@@ -66,10 +67,12 @@ static const float2 TILE_CORNERS[6] = {
 
 float4 main(uint vid : SV_VertexID) : SV_Position
 {
-    const uint tabA     = ud[2].x;
-    const uint tabB     = ud[2].y;
-    const uint matClass = ud[2].z;
-    const uint mode     = ud[2].w;
+    const uint  zero     = ud[4].x;
+    const uint4 u2       = ud[2u + zero];
+    const uint  tabA     = u2.x;
+    const uint  tabB     = u2.y;
+    const uint  matClass = u2.z;
+    const uint  mode     = u2.w;
 
     // Constant buffer b5 at table A + 0x1640 (dword 1424).
     uint cb5Base;

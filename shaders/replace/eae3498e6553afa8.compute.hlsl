@@ -5,7 +5,7 @@
 // - b0, space0: UserData (8 dwords): ud[1].x = tab0, ud[1].y = tab1, ud[1].z = USER_GROUP_BASE
 // - t252, space1: descriptor table slot lists
 // - t253, space1: per-slot raw buffer view byte shifts
-// - ResourceDescriptorHeap: CBV (tab1 + 96), raw SRV (tab1 + 0), RWBuffer<float4> (tab0 + 1920),
+// - ResourceDescriptorHeap: CBV (tab1 + 96), raw SRV (tab1 + 0), RWBuffer<uint> (tab0 + 1920),
 //   RWByteAddressBuffer (tab1 + 64)
 //
 // Optimizations vs translated DXIL (2,331 IR lines, WaveSize=64 emulated -> ~120 IR lines, native WaveSize=32):
@@ -123,9 +123,9 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
     if (valid)
     {
         uint classSlot = min(table_word(tab0, 1920u), NULL_VIEW_SLOT);
-        RWBuffer<float4> classBuf = ResourceDescriptorHeap[classSlot];
+        RWBuffer<uint> classBuf = ResourceDescriptorHeap[classSlot];
         uint bufIdx = min((totalTiles << 1u) + tileIdx, 134217727u);
-        uint val = asuint(classBuf[bufIdx].x);
+        uint val = classBuf[bufIdx];
 
         if ((val & 1u) != 0u)
         {
