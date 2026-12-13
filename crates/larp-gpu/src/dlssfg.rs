@@ -2086,12 +2086,14 @@ pub(crate) fn before_resize() {
         crate::streamline::resizing();
         SL_PRESENTS.store(0, Relaxed);
         *held(&SL_EARLIER) = None;
-        if let Some(p) = held(&SL_SIDE).as_mut() {
-            p.wait();
-            // What its finished presents still held (back buffers) goes now,
-            // not after the resize.
-            p.reap();
-        }
+    }
+    // The side presenter is drained even where DLSS-G was just turned off
+    // (`streamline_off` reaps without waiting): what its finished presents
+    // held (HUD-less copies, stretched pictures, input copies) goes now,
+    // not after the resize.
+    if let Some(p) = held(&SL_SIDE).as_mut() {
+        p.wait();
+        p.reap();
     }
     let mut presenting = held(&PRESENTING);
     let Some(p) = presenting.as_mut() else { return };

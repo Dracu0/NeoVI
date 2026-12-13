@@ -135,12 +135,20 @@ impl<H: Clone> Slabs<H> {
             };
             return Some((n.heap.clone(), at, placed));
         }
-        // The last heap is let go here: the copies in it hold it.
-        self.now = None;
+        // The last heap is let go here: the copies in it hold it. One that
+        // copies still hold is kept to place in until a next heap is made:
+        // smaller copies still fit its tail while none may be made
+        // (`make` refuses near the card's target).
+        let last = self.now.take().filter(|n| Arc::strong_count(&n.book) > 1);
         if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
+            self.now = last;
             return None;
         }
-        let heap = make()?;
+        let Some(heap) = make() else {
+            self.now = last;
+            return None;
+        };
+        drop(last);
         counts.kept.fetch_add(HEAP, Relaxed);
         let book = Arc::new(Book { counts });
         let (at, end) = fit(0, bytes)?;
@@ -309,6 +317,32 @@ mod tests {
         assert_eq!(c.kept.load(Relaxed), HEAP);
         slabs.now = None;
         assert_eq!(c.kept.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn a_heap_with_copies_keeps_serving_its_tail_while_no_next_one_is_made() {
+        let c = counts();
+        let mut slabs = Slabs::<u32> {
+            counts: c,
+            now: None,
+        };
+        // A heap filled but for its last 64 KiB, its copies alive.
+        let mut held = Vec::new();
+        for _ in 0..(HEAP / LARGEST - 1) {
+            held.push(slabs.place(LARGEST, || Some(1)).unwrap());
+        }
+        held.push(slabs.place(LARGEST - ALIGN, || unreachable!()).unwrap());
+        // A copy past the tail asks for a heap; none is made (the card is at
+        // its target): the copy is committed on its own...
+        assert!(slabs.place(ALIGN + 1, || None).is_none());
+        // ...and a copy that fits the tail is still placed in the last heap.
+        let tail = slabs.place(ALIGN, || unreachable!()).unwrap();
+        assert_eq!((tail.0, tail.1), (1, HEAP - ALIGN));
+        assert_eq!(c.kept.load(Relaxed), HEAP);
+        // A heap no copy holds is let go as before, made or not.
+        drop((held, tail));
+        assert!(slabs.place(ALIGN + 1, || None).is_none());
+        assert_eq!((c.live.load(Relaxed), c.kept.load(Relaxed)), (0, 0));
     }
 
     /// Places 200,000 copies of 64 KiB, the `n`th let go `life(n)` copies
