@@ -4447,14 +4447,26 @@ impl Module {
             return false;
         }
         let mut index_kinds = self.heap_index_kinds();
+        // Two values that index handles of different kinds stay two (see `heap_index_kinds`): a
+        // merge must not make one value index both kinds where neither did. Where one of the two
+        // indexes both kinds already, the merge makes no new such value (LarpCity 57fe799b).
         let kinds_apart = |kinds: &[u8], i: u32, first: V| {
             if kinds.is_empty() {
                 return false;
             }
             let V::Inst(f) = first else { return false };
             let (a, b) = (kinds[i as usize], kinds[f as usize]);
-            a != 0 && b != 0 && a != b
+            a != 0 && b != 0 && a | b != a && a | b != b
         };
+        // A value kept apart from the first of its key (by kind, above) is the first of its own
+        // kind for that key: later equal values of that kind merge into it rather than each
+        // staying apart (LarpCity c17045ac). One map for `known` (undone as the walk leaves a
+        // block, like `known`), one for `DOM_LOADS` (likewise), one for the block's reads and one
+        // for its joins (both cleared with theirs).
+        let mut alt_known: FxHashMap<(u32, u8), u32> = FxHashMap::default();
+        let mut alt_known_undo: Vec<(u32, u8)> = Vec::new();
+        let mut alt_read: FxHashMap<(u32, u8), u32> = FxHashMap::default();
+        let mut alt_joins: FxHashMap<(u32, u8), u32> = FxHashMap::default();
         let effects = self.effects();
         let tree = &*tree.get_or_insert_with(|| self.dominator_tree());
         let immutable_reads = passes & (FIXED | IDIOMS) != 0 && !self.stores_to_buffers();
@@ -4519,6 +4531,17 @@ impl Module {
                             }
                         }
                         if let (true, Some(v)) = (same, one) {
+                            // FOLD keeps the uniform/non-uniform distinction REUSE keeps
+                            // (LarpCity 5a58cdce, #6121).
+                            if kinds_apart(&index_kinds, p, v) {
+                                continue;
+                            }
+                            if !index_kinds.is_empty()
+                                && let V::Inst(i) = v
+                            {
+                                // The join may be the only source of this kind.
+                                index_kinds[i as usize] |= index_kinds[p as usize];
+                            }
                             set_repl(&mut repl, p, v);
                             again = true;
                             changed = true;
@@ -4546,15 +4569,18 @@ impl Module {
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
             Enter(usize),
-            Leave(usize, usize, usize, usize, usize),
+            Leave(usize, usize, usize, usize, usize, usize),
         }
         let mut steps = vec![Step::Enter(0)];
         while let Some(step) = steps.pop() {
             let b = match step {
                 Step::Enter(b) => b,
-                Step::Leave(known_mark, dom_mark, bits_mark, cmp_mark, or_mark) => {
+                Step::Leave(known_mark, dom_mark, bits_mark, cmp_mark, or_mark, alt_mark) => {
                     for (hash, idx) in known_undo.drain(known_mark..) {
                         known.remove(hash, idx);
+                    }
+                    for key in alt_known_undo.drain(alt_mark..) {
+                        alt_known.remove(&key);
                     }
                     for k in dom_loads_undo.drain(dom_mark..) {
                         known_dom_loads.remove(&k);
@@ -4576,6 +4602,7 @@ impl Module {
             let bits_mark = facts.bits_undo.len();
             let cmp_mark = facts.compares_undo.len();
             let or_mark = facts.or_pairs_undo.len();
+            let alt_mark = alt_known_undo.len();
             // Reached from one block alone, by one side of its branch: the
             // condition is that side's, here and in every block below.
             if passes & FACTS != 0
@@ -4596,9 +4623,11 @@ impl Module {
             };
             let mut region = regions.as_ref().map_or(0, |r| r[b]);
             read.clear();
+            alt_read.clear();
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
                 spare_keys.extend(joins.drain().map(|(k, _)| k));
+                alt_joins.clear();
                 for &p in &self.blocks[b].phis {
                     if !repl.is_empty() && repl[p as usize].is_some() {
                         continue;
@@ -4625,7 +4654,20 @@ impl Module {
                             set_repl(&mut repl, p, first);
                             changed = true;
                         }
-                        Some(_) => {}
+                        Some(&first) => {
+                            // Apart by kind: the first of this kind, if any.
+                            let V::Inst(f) = first else { unreachable!() };
+                            let slot = (f, index_kinds[p as usize]);
+                            match alt_joins.get(&slot) {
+                                Some(&r) => {
+                                    set_repl(&mut repl, p, V::Inst(r));
+                                    changed = true;
+                                }
+                                None => {
+                                    alt_joins.insert(slot, p);
+                                }
+                            }
+                        }
                         None => {
                             let next = spare_keys.pop().unwrap_or_default();
                             joins.insert(std::mem::replace(&mut key, next), V::Inst(p));
@@ -4717,7 +4759,18 @@ impl Module {
                                 changed = true;
                                 continue;
                             }
-                            Lookup::Hit(_) => {}
+                            Lookup::Hit(first) => {
+                                // Apart by kind: the first of this kind, if any.
+                                let V::Inst(f) = first else { unreachable!() };
+                                let slot = (f, index_kinds[i as usize]);
+                                if let Some(&r) = alt_known.get(&slot) {
+                                    set_repl(&mut repl, i, V::Inst(r));
+                                    changed = true;
+                                    continue;
+                                }
+                                alt_known.insert(slot, i);
+                                alt_known_undo.push(slot);
+                            }
                             Lookup::Inserted(hash) => known_undo.push((hash, i)),
                             Lookup::Unkeyable => {}
                         }
@@ -4725,13 +4778,25 @@ impl Module {
                         && class == Effect::Reads
                         && let Some(key) = self.raw_srv_key(i, region)
                     {
-                        if let Some(&first) = known_dom_loads.get(&key) {
-                            set_repl(&mut repl, i, first);
-                            changed = true;
-                            continue;
+                        // Apart by kind too, as `known` (OWN-5): a dominating load of one kind
+                        // does not stand in for one that indexes a handle of the other kind.
+                        match known_dom_loads.get(&key) {
+                            Some(&first) if !kinds_apart(&index_kinds, i, first) => {
+                                if !index_kinds.is_empty()
+                                    && let V::Inst(f) = first
+                                {
+                                    index_kinds[f as usize] |= index_kinds[i as usize];
+                                }
+                                set_repl(&mut repl, i, first);
+                                changed = true;
+                                continue;
+                            }
+                            Some(_) => {}
+                            None => {
+                                known_dom_loads.insert(key.clone(), V::Inst(i));
+                                dom_loads_undo.push(key);
+                            }
                         }
-                        known_dom_loads.insert(key.clone(), V::Inst(i));
-                        dom_loads_undo.push(key);
                     }
                     // Reads of memory, and wave operations (the same lanes run
                     // the whole block): the block's own earlier one.
@@ -4743,22 +4808,32 @@ impl Module {
                             consts: &self.consts,
                             fast_fp: self.fast_fp,
                         };
-                        if let Lookup::Hit(first) = read.get_or_insert(&ctx, i)
-                            && !kinds_apart(&index_kinds, i, first)
-                        {
-                            if !index_kinds.is_empty()
-                                && let V::Inst(f) = first
-                            {
-                                index_kinds[f as usize] |= index_kinds[i as usize];
+                        if let Lookup::Hit(first) = read.get_or_insert(&ctx, i) {
+                            if !kinds_apart(&index_kinds, i, first) {
+                                if !index_kinds.is_empty()
+                                    && let V::Inst(f) = first
+                                {
+                                    index_kinds[f as usize] |= index_kinds[i as usize];
+                                }
+                                set_repl(&mut repl, i, first);
+                                changed = true;
+                                continue;
                             }
-                            set_repl(&mut repl, i, first);
-                            changed = true;
-                            continue;
+                            // Apart by kind: the first of this kind, if any.
+                            let V::Inst(f) = first else { unreachable!() };
+                            let slot = (f, index_kinds[i as usize]);
+                            if let Some(&r) = alt_read.get(&slot) {
+                                set_repl(&mut repl, i, V::Inst(r));
+                                changed = true;
+                                continue;
+                            }
+                            alt_read.insert(slot, i);
                         }
                     }
                     if class == Effect::Writes {
                         region = self.blocks.len() + i as usize;
                         read.clear();
+                        alt_read.clear();
                     }
                     kept.push(i);
                 }
@@ -4771,7 +4846,7 @@ impl Module {
                 let c = if has_bits { known_bit(&facts.bits, c) } else { c };
                 self.blocks[b].term = Some(Term::CondBr(c, t, f));
             }
-            steps.push(Step::Leave(known_mark, dom_mark, bits_mark, cmp_mark, or_mark));
+            steps.push(Step::Leave(known_mark, dom_mark, bits_mark, cmp_mark, or_mark, alt_mark));
             for &c in tree.children[b].iter().rev() {
                 steps.push(Step::Enter(c));
             }
@@ -10541,6 +10616,110 @@ mod pr3145_tests {
     use super::*;
 
     /// `main` with one block and a function of each kind of effect.
+    /// A module of one block: `dx.op.threadIdInGroup`, `dx.op.createHandleFromHeap` and a sink
+    /// that keeps handles alive. Returns the module, its block and those three functions.
+    fn heap_module() -> (Module, usize, V, V, V) {
+        let mut m = Module::default();
+        let (i32t, void) = (m.int(32), m.void());
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let tid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(tid_ty);
+        let tid = m.function("dx.op.threadIdInGroup.i32", tid_ty, Some(Attr::ReadNone), false);
+        let bool_t = m.int(1);
+        let heap_ty = m.func_ty(i32t, vec![i32t, i32t, bool_t, bool_t]);
+        m.ptr(heap_ty);
+        let heap = m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
+        let sink_ty = m.func_ty(void, vec![i32t, i32t, i32t, i32t]);
+        m.ptr(sink_ty);
+        let sink = m.function("dx.op.sink", sink_ty, Some(Attr::NoUnwind), false);
+        let b = m.new_block();
+        (m, b, tid, heap, sink)
+    }
+
+    fn handle_index(m: &Module, h: V) -> V {
+        let V::Inst(i) = h else { panic!("a handle is an instruction") };
+        let Op::Call(_, args) = &m.insts[i as usize].op else { panic!("a handle is a call") };
+        args[1]
+    }
+
+    /// The index of each of three heap handles made from one value computed three times, the
+    /// handles' non-uniform marks `flags`, after [`REUSE`] (LarpCity c17045ac).
+    fn three_handle_indices(flags: [bool; 3]) -> [V; 3] {
+        let (mut m, b, tid, heap, sink) = heap_module();
+        let (k95, k0, k1, k218) = (m.i32(95), m.i32(0), m.i32(1), m.i32(218));
+        let no = m.bool(false);
+        let lane = m.call(b, tid, vec![k95, k0]);
+        let mut handles = Vec::new();
+        for flag in flags {
+            let index = m.bin(b, Bin::Add, lane, k1);
+            let flag = m.bool(flag);
+            handles.push(m.call(b, heap, vec![k218, index, no, flag]));
+        }
+        m.call(b, sink, vec![k0, handles[0], handles[1], handles[2]]);
+        m.terminate(b, Term::Ret);
+        m.optimise(REUSE);
+        [0, 1, 2].map(|k| handle_index(&m, handles[k]))
+    }
+
+    #[test]
+    fn indices_of_one_kind_still_merge_after_one_of_the_other_kind() {
+        // Uniform, then two non-uniform: the two non-uniform indices are one value, apart from
+        // the uniform one (not one value each).
+        let [u, n1, n2] = three_handle_indices([false, true, true]);
+        assert_ne!(u, n1);
+        assert_eq!(n1, n2);
+        // The other way round.
+        let [n, u1, u2] = three_handle_indices([true, false, false]);
+        assert_ne!(n, u1);
+        assert_eq!(u1, u2);
+        // All of one kind: one value.
+        let [a, b, c] = three_handle_indices([true, true, true]);
+        assert!(a == b && b == c);
+    }
+
+    /// Two joins of one value `x`, each indexing a heap handle with the non-uniform marks
+    /// `flags`, after [`FOLD`] (LarpCity 5a58cdce, #6121): the handles' indices and `x`.
+    fn folded_handle_indices(flags: [bool; 2]) -> (V, V, V) {
+        let (mut m, b, tid, heap, sink) = heap_module();
+        let (k95, k0, k1, k218) = (m.i32(95), m.i32(0), m.i32(1), m.i32(218));
+        let no = m.bool(false);
+        let x = m.call(b, tid, vec![k95, k0]);
+        let y = m.call(b, tid, vec![k95, k1]);
+        let cond = m.cmp(b, pred::IULT, x, y);
+        let (then, other, join) = (m.new_block(), m.new_block(), m.new_block());
+        m.terminate(b, Term::CondBr(cond, then, other));
+        m.terminate(then, Term::Br(join));
+        m.terminate(other, Term::Br(join));
+        let i32t = m.int(32);
+        let first = m.phi(join, i32t);
+        m.set_phi(first, vec![(x, then), (x, other)]);
+        let second = m.phi(join, i32t);
+        m.set_phi(second, vec![(x, then), (x, other)]);
+        let (f0, f1) = (m.bool(flags[0]), m.bool(flags[1]));
+        let h0 = m.call(join, heap, vec![k218, first, no, f0]);
+        let h1 = m.call(join, heap, vec![k218, second, no, f1]);
+        m.call(join, sink, vec![k0, h0, h1, k0]);
+        m.terminate(join, Term::Ret);
+        m.optimise(FOLD);
+        (handle_index(&m, h0), handle_index(&m, h1), x)
+    }
+
+    #[test]
+    fn fold_keeps_equal_heap_index_joins_apart_by_kind() {
+        for flags in [[false, true], [true, false]] {
+            let (a, b, x) = folded_handle_indices(flags);
+            assert_ne!(a, b, "flags {flags:?}");
+            assert_ne!(a == x, b == x, "exactly one mixed-kind join folds: {flags:?}");
+        }
+        for flags in [[false, false], [true, true]] {
+            let (a, b, x) = folded_handle_indices(flags);
+            assert_eq!(a, b, "flags {flags:?}");
+            assert_eq!(a, x, "same-kind joins fold to their common input: {flags:?}");
+        }
+    }
+
     struct Kit {
         m: Module,
         b: usize,

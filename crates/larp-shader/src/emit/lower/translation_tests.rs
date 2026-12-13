@@ -36,6 +36,8 @@ fn scalar_bits(build: impl FnOnce(&mut super::Shader, usize) -> super::V) -> u32
             (12, 3) if ops[2] == super::Cast::Bitcast as u64 => read(0),
             (12, 28) if ops[2] == u64::from(super::pred::OLE) => u32::from(f(0) <= f(1)),
             (12, 28) if ops[2] == u64::from(super::pred::OGE) => u32::from(f(0) >= f(1)),
+            (12, 28) if ops[2] == u64::from(super::pred::IUGE) => u32::from(read(0) >= read(1)),
+            (12, 28) if ops[2] == u64::from(super::pred::IULE) => u32::from(read(0) <= read(1)),
             (12, 28) if ops[2] == u64::from(super::pred::EQ) => u32::from(read(0) == read(1)),
             (12, 28) if ops[2] == u64::from(super::pred::NE) => u32::from(read(0) != read(1)),
             (12, 2) if ops[2] == super::Bin::And as u64 => read(0) & read(1),
@@ -61,6 +63,8 @@ fn ray_start_clamps_before_validation_and_preserves_nan_bits() {
         -3.0,
         -0.0,
         0.0,
+        f32::from_bits(1), // a denormal t min is kept, as ray_valid keeps it
+        f32::from_bits(0x8000_0001), // and a negative one is clamped
         0.25,
         f32::INFINITY,
         f32::from_bits(0xff80_0123),

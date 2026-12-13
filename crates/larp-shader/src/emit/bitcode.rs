@@ -548,6 +548,45 @@ impl Module {
         }
     }
 
+    /// Whether `v` is provably a float with its sign bit clear (positive, or +0), traced up
+    /// to `depth` hops: such a factor never makes a plain product -0 (`-3 * 0`), the one
+    /// way the host's multiply differs from the console's legacy multiply for finite
+    /// factors (larp `236f4d10`).
+    pub(crate) fn is_provably_sign_clear_f32(&self, v: V, depth: u32) -> bool {
+        match v {
+            V::Const(_) => self
+                .float_k(v)
+                .is_some_and(|k| k.is_sign_positive() && !k.is_nan()),
+            V::Inst(idx) => {
+                let inst = &self.insts[idx as usize];
+                let float = matches!(self.types[inst.ty.0 as usize], TypeDef::Float);
+                match &inst.op {
+                    Op::Cast(Cast::UiToFp, _) => true,
+                    Op::Cast(Cast::Bitcast, x) if depth > 0 => {
+                        self.is_provably_sign_clear_f32(*x, depth - 1)
+                    }
+                    // x * x is +0 or positive for every x that is not NaN.
+                    Op::Bin(Bin::Mul, a, b) if float && a == b => true,
+                    Op::Bin(Bin::Mul | Bin::Add, a, b) if float && depth > 0 => {
+                        self.is_provably_sign_clear_f32(*a, depth - 1)
+                            && self.is_provably_sign_clear_f32(*b, depth - 1)
+                    }
+                    Op::Select(_, t, f) if depth > 0 => {
+                        self.is_provably_sign_clear_f32(*t, depth - 1)
+                            && self.is_provably_sign_clear_f32(*f, depth - 1)
+                    }
+                    Op::Call(f, args) if depth > 0 => {
+                        // 6 = FAbs of dx.op.unary.f32.
+                        self.funcs[*f as usize].name == "dx.op.unary.f32"
+                            && args.first().and_then(|&op| self.int_value(op)) == Some(6)
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
     /// Instructions whose f32 binary ops must stay strictly IEEE-exact (no
     /// LLVM `fast` flags and no `FMad` contraction):
     /// - The full backward dataflow cone of every `storeOutput` /

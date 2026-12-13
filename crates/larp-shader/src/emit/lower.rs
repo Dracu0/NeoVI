@@ -66,6 +66,17 @@ fn round_rpi(s: &mut Shader, c: usize, a: V) -> V {
     s.m.select(c, up, next, down)
 }
 
+/// Whether the plain product of `a` and `b` is the legacy one (`0 * x` is +0 whatever the
+/// sign of either zero) for finite factors: it is when neither factor can be zero (a
+/// normal constant), and when neither can be negative, as a zero factor then gives +0. A
+/// factor of any other sign gives -0 for `-3 * 0`, where the console's product is +0
+/// (larp `236f4d10`).
+fn plain_product_is_legacy(m: &Module, a: V, b: V) -> bool {
+    let never_zero = |x: V| m.float_k(x).is_some_and(|k| k.is_normal());
+    (never_zero(a) && never_zero(b))
+        || (m.is_provably_sign_clear_f32(a, 3) && m.is_provably_sign_clear_f32(b, 3))
+}
+
 fn legacy_product(m: &mut Module, block: usize, a: V, b: V, fast: bool) -> V {
     let product = m.bin(block, Bin::Mul, a, b);
     if fast {
@@ -124,6 +135,32 @@ fn host_float_bits_gating_and_legacy_mul_shortcut() {
     assert_eq!(r_norm, V::Inst(4));
     assert_eq!(r_sub, V::Inst(9));
     assert_eq!(r_dyn, V::Inst(14));
+}
+
+#[cfg(test)]
+#[test]
+fn the_plain_product_stands_for_the_legacy_one_only_where_no_zero_can_turn_negative() {
+    let mut m = Module::default();
+    let b = m.new_block();
+    let f32t = m.float();
+    let ptr = m.global("x", f32t, 3);
+    let dynamic = m.load(b, ptr);
+    let other = m.load(b, ptr);
+    let two = m.f32(2.0f32.to_bits());
+    let minus_two = m.f32((-2.0f32).to_bits());
+    let zero = m.f32(0);
+    let square = m.bin(b, Bin::Mul, dynamic, dynamic);
+    let magnitude = m.bin(b, Bin::Mul, square, two);
+    // Two normal constants, whatever their signs: no zero.
+    assert!(plain_product_is_legacy(&m, two, minus_two));
+    // Nothing is known of the sign of a loaded value, so `-3 * 0` would be -0.
+    assert!(!plain_product_is_legacy(&m, dynamic, other));
+    assert!(!plain_product_is_legacy(&m, dynamic, two));
+    assert!(!plain_product_is_legacy(&m, dynamic, minus_two));
+    // Factors that cannot be negative never give -0.
+    assert!(plain_product_is_legacy(&m, square, zero));
+    assert!(plain_product_is_legacy(&m, square, magnitude));
+    assert!(!plain_product_is_legacy(&m, square, minus_two));
 }
 
 #[cfg(test)]
@@ -603,6 +640,7 @@ impl<'a> Shared<'a> {
                 implicit_derivatives(n)
                     || n.starts_with("ds_swizzle")
                     || n.contains("permute")
+                    || n.starts_with("v_permlane") // LarpCity 45ed524c (#6294)
                     || n.starts_with("v_mbcnt")
                     || matches!(n, "v_readlane_b32" | "v_writelane_b32")
                     || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
@@ -1661,6 +1699,8 @@ struct Lower<'a> {
     /// buffer's): no program reads them as numbers ([`Self::dead`]).
     stale: HashSet<Value>,
     mask_phis: FxHashMap<Value, V>,
+    /// Indices into the shader's inputs of the barycentrics elements a mode has taken.
+    bary_taken: Vec<usize>,
     pending_masks: Vec<(V, usize, usize)>,
     data_phis: Vec<(V, usize, usize)>,
     read_phis: HashSet<Value>,
@@ -2452,22 +2492,37 @@ pub(super) fn lane_uniform(
         }
         for (i, inst) in block.insts.iter().enumerate() {
             let name = inst.name();
-            let ops: &[Operand] = match &inst.fields {
+            // An accumulating instruction also reads its destination (LarpCity ddeceb8c, #2096):
+            // `v_fmac`/`v_mac` and `v_dot*` add to it, `v_swap` reads both. `v_div_fmas` reads VCC
+            // per lane.
+            let mut with_dst = [Operand::Const(0); 1];
+            let (ops, dst): (&[Operand], &[Operand]) = match &inst.fields {
                 Fields::Valu(v)
                     if v.dpp.is_none()
                         && v.sdwa.is_none()
                         && !name.starts_with("v_mbcnt")
                         && !name.starts_with("v_cmpx")
+                        && !name.starts_with("v_div_fmas")
                         && !name.contains("lane") =>
                 {
-                    &v.src
+                    let reads_dst = matches!(
+                        name,
+                        "v_fmac_f32" | "v_mac_f32" | "v_fmac_f16" | "v_mac_f16" | "v_swap_b32" | "v_swap_b16"
+                    ) || name.starts_with("v_dot");
+                    match v.dst {
+                        Some(d) if reads_dst => {
+                            with_dst[0] = d;
+                            (&v.src, &with_dst)
+                        }
+                        _ => (&v.src, &[]),
+                    }
                 }
                 _ => continue,
             };
             if st.guards[b][i].is_some() {
                 continue; // lanes outside EXEC keep another value
             }
-            let alike = ops.iter().all(|op| match *op {
+            let alike = ops.iter().chain(dst).all(|op| match *op {
                 Operand::Vector { reg, .. } => {
                     // every dword of the operand the instruction reads from that register on
                     let mut any = false;
@@ -2484,9 +2539,11 @@ pub(super) fn lane_uniform(
                     any && all_same
                 }
                 // a scalar is one value; a lane mask is not, unless a compare of such values made it
-                Operand::Scalar { code, .. } if code != NULL => {
-                    inst.read(Reg::S(code)).is_none_or(|x| !is_mask(x) || same.contains(&x))
-                }
+                // (every dword of a 64-bit scalar operand, LarpCity ddeceb8c)
+                Operand::Scalar { code, dwords } if code != NULL => (code..code.saturating_add(dwords))
+                    .all(|c| inst.read(Reg::S(c)).is_none_or(|x| !is_mask(x) || same.contains(&x))),
+                // VCCZ/EXECZ/SCC/LDS_DIRECT and interpolation attributes are not lane-uniform.
+                Operand::Const(251..=254) | Operand::Attr { .. } => false,
                 _ => true,
             });
             if alike {
@@ -4139,6 +4196,7 @@ impl<'a> Lower<'a> {
             phi_at: &shared.phi_at,
             readers: &shared.readers,
             mask_phis: FxHashMap::default(),
+            bary_taken: Vec::new(),
             pending_masks: Vec::new(),
             data_phis: Vec::new(),
             read_phis: HashSet::new(),
@@ -5234,13 +5292,29 @@ impl<'a> Lower<'a> {
         // One element per interpolation mode (the console's own, if its
         // signature declares one): DXIL allows two.
         let bary = |e: &SigElement| e.kind == 28;
-        let id = match self
+        // Two passes (VODKA #563, adapted): the element of this very mode first, and only
+        // then an element nothing reads that no other mode has taken. A single pass took
+        // the first unused element for any mode, so a shader reading two modes re-aimed
+        // one element twice and left a duplicate (a DXIL validation failure).
+        let exact = self
             .s
             .inputs
             .iter()
-            .position(|e| bary(e) && (e.interp == mode || e.usage == 0))
-        {
-            Some(id) => id,
+            .position(|e| bary(e) && e.interp == mode);
+        let unused = || {
+            self.s
+                .inputs
+                .iter()
+                .enumerate()
+                .position(|(i, e)| bary(e) && e.usage == 0 && !self.bary_taken.contains(&i))
+        };
+        let id = match exact.or_else(unused) {
+            Some(id) => {
+                if !self.bary_taken.contains(&id) {
+                    self.bary_taken.push(id);
+                }
+                id
+            }
             None => {
                 let index = self.s.inputs.iter().filter(|e| bary(e)).count() as u32;
                 if index >= 2 {
@@ -5260,6 +5334,7 @@ impl<'a> Lower<'a> {
                     usage: 0,
                     half: false,
                 });
+                self.bary_taken.push(self.s.inputs.len() - 1);
                 self.s.inputs.len() - 1
             }
         };
@@ -6636,7 +6711,8 @@ impl<'a> Lower<'a> {
         let fast = super::shader_opt() & super::FAST_MUL_LEGACY != 0
             && !self.has_class_check
             && !self.s.m.may_be_non_finite(a, 3)
-            && !self.s.m.may_be_non_finite(b, 3);
+            && !self.s.m.may_be_non_finite(b, 3)
+            && plain_product_is_legacy(&self.s.m, a, b);
         legacy_product(&mut self.s.m, c, a, b, fast)
     }
 
@@ -11516,11 +11592,14 @@ impl<'a> Lower<'a> {
             }
         }
         if let Some((rows, banks)) = masks {
-            // Row (16 lanes) and bank (4 lanes of a row) write masks.
+            // Row (16 lanes, 0..3 across the 64-lane console wave) and bank (4 lanes of a row)
+            // write masks. `console_lane()`, so lanes 32..63 on wave32 test row_mask bits 2..3
+            // instead of 0..1 (LarpCity ddeceb8c, #2096).
+            let clane = self.console_lane();
             let (four, two, three) = (k(self, 4), k(self, 2), k(self, 3));
-            let ri = self.s.m.bin(c, Bin::LShr, lane, four);
+            let ri = self.s.m.bin(c, Bin::LShr, clane, four);
             let ri = self.s.m.bin(c, Bin::And, ri, three);
-            let bi = self.s.m.bin(c, Bin::LShr, lane, two);
+            let bi = self.s.m.bin(c, Bin::LShr, clane, two);
             let bi = self.s.m.bin(c, Bin::And, bi, three);
             let (rm, bm) = (k(self, u32::from(rows)), k(self, u32::from(banks)));
             let rb = self.s.m.bin(c, Bin::LShr, rm, ri);
@@ -12686,10 +12765,22 @@ impl<'a> Lower<'a> {
         (lo, hi)
     }
 
-    /// Source `k` of a 16-bit operation in the low 16 bits (the rest 0):
-    /// op_sel (or an SDWA word select) picks the high half; inline float
+    /// Source `k` of a 16-bit float operation in the low 16 bits (the rest
+    /// 0): op_sel (or an SDWA word select) picks the high half; inline float
     /// constants are f16 values here.
     fn half_src(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        self.half_of(inst, k, false)
+    }
+
+    /// [`Self::half_src`] of a 16-bit integer operation: an inline float
+    /// constant is the f32's bits, as for packed integer operations
+    /// (LLVM's `getInlineEncodingV216`), so 1.0 reads 0x0000, or 0x3F80
+    /// with op_sel (LarpCity 1b239079, #4916).
+    fn half_int_src(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        self.half_of(inst, k, true)
+    }
+
+    fn half_of(&mut self, inst: &Inst, k: usize, int: bool) -> Result<V, Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
@@ -12705,6 +12796,7 @@ impl<'a> Lower<'a> {
         }
         let x = match self.src0 {
             Some(x) if k == 0 => x,
+            _ if int => self.operand(inst, &op)?,
             _ => self.f16_operand(inst, &op)?,
         };
         let c = self.cur;
@@ -12938,7 +13030,7 @@ impl<'a> Lower<'a> {
         if float1.contains(&name) {
             let r = match name {
                 "v_cvt_f16_u16" | "v_cvt_f16_i16" => {
-                    let mut x = self.half_src(inst, 0)?;
+                    let mut x = self.half_int_src(inst, 0)?;
                     let op = if name == "v_cvt_f16_i16" {
                         let k16 = self.s.m.i32(16);
                         let t = self.s.m.bin(c, Bin::Shl, x, k16);
@@ -13015,7 +13107,7 @@ impl<'a> Lower<'a> {
             return Err("modifiers on a 16-bit integer operation");
         }
         let r = {
-            let (mut a, mut b) = (self.half_src(inst, 0)?, self.half_src(inst, 1)?);
+            let (mut a, mut b) = (self.half_int_src(inst, 0)?, self.half_int_src(inst, 1)?);
             let k16 = self.s.m.i32(16);
             let sext = |l: &mut Self, x: V| {
                 let t = l.s.m.bin(c, Bin::Shl, x, k16);
@@ -13745,7 +13837,7 @@ impl<'a> Lower<'a> {
             }
             "u32" | "i32" | "u16" | "i16" => {
                 let (a, b) = if ty.ends_with("16") {
-                    let (mut a, mut b) = (self.half_src(inst, 0)?, self.half_src(inst, 1)?);
+                    let (mut a, mut b) = (self.half_int_src(inst, 0)?, self.half_int_src(inst, 1)?);
                     if ty == "i16" {
                         let k16 = self.s.m.i32(16);
                         for x in [&mut a, &mut b] {
@@ -14773,6 +14865,14 @@ impl<'a> Lower<'a> {
                     // length of 0 gives minus infinity, which the sampler
                     // clamps to level 0.
                     let lod = self.unary(23, texels);
+                    // SampleLevel takes no clamp, so the instruction's least level (`_cl`),
+                    // which the other samples hand to the host's sampler, is applied to the
+                    // level here (LarpCity 4249fbfa, #3832).
+                    let lod = if has_cl {
+                        self.binary(35, lod, clamp) // maximum
+                    } else {
+                        lod
+                    };
                     args.extend(&os);
                     args.push(lod);
                     Some(("sampleLevel.f32", 62))
@@ -17369,6 +17469,64 @@ mod int_image_load_tests {
         ]));
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    }
+    #[test]
+    fn lane_uniform_rejects_v_fmac_with_per_lane_accumulator() {
+        // v_fmac_f32 v0, 1.0, v1 (VOP2 0x2b): v0 is an implicit read (the per-lane thread id), so
+        // the result is not wave-uniform even though its explicit sources are (LarpCity #2096).
+        let mov_uniform = vop1(0x001, 1, 242);
+        let fmac = vop2(0x2b, 0, 1, 242);
+        let bytes: Vec<u8> = [mov_uniform, fmac, S_ENDPGM].into_iter().flat_map(u32::to_le_bytes).collect();
+        let program = crate::ir::build(&bytes, true, 8).expect("ir");
+        let st = crate::structure::structure(&program).expect("structure");
+        let all = vec![true; program.blocks.len()];
+        let order = crate::ir::reverse_postorder(&program.blocks);
+        let uniform = super::lane_uniform(&program, &st, &all, &order);
+        let mov_val = program.blocks[0].insts[0].writes[0].1;
+        let fmac_val = program.blocks[0].insts[1].writes[0].1;
+        assert!(uniform.contains(&mov_val), "v_mov_b32 of a constant is uniform");
+        assert!(!uniform.contains(&fmac_val), "v_fmac_f32 reading a per-lane accumulator is not");
+    }
+
+    /// The integer constants of the module (CONSTANTS_BLOCK `CST_CODE_INTEGER` records).
+    fn dxil_int_constants(dxil: &[u8]) -> Vec<u32> {
+        let mut ks = Vec::new();
+        dxil_records(dxil, |blk, code, ops| {
+            if blk == 11 && code == 4 && !ops.is_empty() {
+                let v = ops[0] >> 1;
+                ks.push(if ops[0] & 1 != 0 { v.wrapping_neg() } else { v } as u32);
+            }
+        });
+        ks
+    }
+
+    #[test]
+    fn a_16_bit_integer_operand_reads_an_inline_float_as_its_f32_bits() {
+        // An inline float constant of a 16-bit integer instruction is the f32's bits, as for
+        // packed integer instructions (LLVM's `getInlineEncodingV216`); only f16 instructions see
+        // the f16 value. `v_add_nc_u16 v0, 1.0, 0` adds 0x0000, the low half of 0x3F800000, and
+        // with op_sel[0] the high half, 0x3F80. It used to add the f16 1.0 (0x3C00) (#4916).
+        const V_ADD_NC_U16: u16 = 0x303;
+        const ONE: u16 = 242;
+        let low = dxil_int_constants(&emit_image_load_cs(&vop3(V_ADD_NC_U16, 0, ONE, 128, 0)));
+        assert!(!low.contains(&0x3C00), "low half of 1.0: {low:x?}");
+        let [lo, hi] = vop3(V_ADD_NC_U16, 0, ONE, 128, 0);
+        let high = dxil_int_constants(&emit_image_load_cs(&[lo | 1 << 11, hi]));
+        assert!(high.contains(&0x3F80), "high half of 1.0: {high:x?}");
+    }
+
+    #[test]
+    fn a_cvt_of_a_16_bit_integer_reads_an_inline_float_as_its_f32_bits() {
+        // `v_cvt_f16_u16` / `v_cvt_f16_i16` read their source through `half_int_src`: an inline
+        // 1.0 is the f32's bits (0x3F800000, whose low half is 0), not the f16 1.0 (0x3C00).
+        const V_CVT_F16_U16: u16 = 0x050;
+        const V_CVT_F16_I16: u16 = 0x051;
+        const ONE: u16 = 242;
+        for op in [V_CVT_F16_U16, V_CVT_F16_I16] {
+            let ks = dxil_int_constants(&emit_image_load_cs(&[vop1(op, 0, ONE)]));
+            assert!(ks.contains(&0x3F80_0000), "op {op:#x}: {ks:x?}");
+            assert!(!ks.contains(&0x3C00), "op {op:#x}: {ks:x?}");
+        }
     }
 }
 
