@@ -3,7 +3,7 @@
 use std::io::{self, Read};
 use std::path::Path;
 
-const V3_MARKER: &[u8] = b"VODKA-CPU:x86-64-v3;";
+const V3_MARKER: &[u8] = b"NEOVI-CPU:x86-64-v3;";
 
 #[cfg(target_arch = "x86_64")]
 fn unavailable() -> Vec<&'static str> {
@@ -89,7 +89,7 @@ mod tests {
             check(&["avx2", "bmi1"], || marked_v3(V3_MARKER)).as_deref(),
             Some("This build needs an x86-64-v3 CPU. Unavailable features: AVX2, BMI1.")
         );
-        assert!(check(&["bmi2"], || marked_v3(&b"VODKA-CPU:x86-64-v2;"[..])).is_none());
+        assert!(check(&["bmi2"], || marked_v3(&b"NEOVI-CPU:x86-64-v2;"[..])).is_none());
         assert!(check(&["avx2"], || Err(io::ErrorKind::PermissionDenied.into())).is_none());
         assert!(check(&[], || panic!("checked a supported CPU")).is_none());
     }

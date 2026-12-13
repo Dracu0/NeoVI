@@ -2622,10 +2622,10 @@ html[dir="rtl"] .link-btn[data-jump-settings="graphics"] > svg {
 .update-banner-track.indeterminate .update-banner-fill {
   position: absolute;
   width: 35%;
-  animation: vodka-update-slide 1.2s ease-in-out infinite;
+  animation: neovi-update-slide 1.2s ease-in-out infinite;
 }
 
-@keyframes vodka-update-slide {
+@keyframes neovi-update-slide {
   0% { inset-inline-start: -35%; }
   100% { inset-inline-start: 100%; }
 }

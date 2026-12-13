@@ -1824,8 +1824,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "larp-launcher"
-version = "0.7.0"
+name = "neovi-launcher"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "reqwest 0.12.28",

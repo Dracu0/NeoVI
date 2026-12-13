@@ -42,6 +42,8 @@ fn reply<T>(result: Result<T>) -> Reply<T> {
 #[serde(rename_all = "camelCase")]
 struct Bootstrap {
     app_version: String,
+    repo: &'static str,
+    build_id: &'static str,
     system_language: Option<String>,
     config: Config,
     config_path: PathBuf,
@@ -59,6 +61,8 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
     };
     Bootstrap {
         app_version: updater::CURRENT_VERSION.to_owned(),
+        repo: updater::REPO,
+        build_id: env!("NEOVI_BUILD_ID"),
         system_language: config::system_language(),
         config,
         config_path: state.base.join("launcher-config.json"),
@@ -284,7 +288,7 @@ async fn install_update(
                 .map_err(|_| anyhow::anyhow!("Another installation or update is already in progress"))?;
             ensure!(
                 !state.runner.busy(),
-                "Stop VODKA before installing an update"
+                "Stop NeoVI before installing an update"
             );
             freeze_for_update(&state.settings_io, || {
                 updater::install_and_restart(&app, &state.base, &larp_exe, version.as_deref())
@@ -297,14 +301,14 @@ async fn install_update(
 
 /// Community links the launcher may open. Only these fixed URLs are accepted.
 const COMMUNITY_LINKS: &[(&str, &str)] = &[
-    ("fluxer", "https://fluxer.gg/KWtkSeP9"),
-    ("kofi", "https://ko-fi.com/skuza"),
+    ("github", "https://github.com/Dracu0/NeoVI"),
+    ("issues", "https://github.com/Dracu0/NeoVI/issues"),
     ("larpcity-releases", "https://github.com/larpcity/larp/releases"),
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
 ];
 
-/// The folder `vodka.exe` runs from (its runtimes, the MFG ini), or the
-/// launcher's own folder when vodka.exe is not chosen yet.
+/// The folder `neovi.exe` runs from (its runtimes, the MFG ini), or the
+/// launcher's own folder when neovi.exe is not chosen yet.
 fn runtime_root(state: &Launcher, config: &Config) -> PathBuf {
     process::runtime_dir(&config.paths.larp_exe).unwrap_or_else(|_| state.base.clone())
 }
@@ -445,13 +449,13 @@ fn open_cache_rejects_missing_or_relative_paths_without_creating_them() {
 }
 
 /// The build's identity (`build.rs`), kept in the executable as
-/// `VODKA-BUILD-ID:<id>;` for scripts/build-release.ps1 to check.
+/// `NEOVI-BUILD-ID:<id>;` for scripts/build-release.ps1 to check.
 #[used]
-static BUILD_ID: &str = concat!("VODKA-BUILD-ID:", env!("VODKA_BUILD_ID"), ";");
+static BUILD_ID: &str = concat!("NEOVI-BUILD-ID:", env!("NEOVI_BUILD_ID"), ";");
 
 #[cfg(windows)]
 fn window_error_message(error: &str, runtime_available: bool) -> String {
-    let mut message = format!("VODKA could not open the launcher window.\n\n{error}");
+    let mut message = format!("NeoVI could not open the launcher window.\n\n{error}");
     if !runtime_available {
         message.push_str(
             "\n\nThe launcher uses Microsoft Edge WebView2 to display its interface. \
@@ -470,7 +474,7 @@ fn show_window_error(error: &tauri::Error) {
     let message = window_error_message(&error.to_string(), tauri::webview_version().is_ok());
     // The webview failed to open, so there is no parent window or web UI to show this error.
     unsafe {
-        let _ = MessageBoxW(None, &HSTRING::from(message), w!("VODKA Launcher"), MB_OK | MB_ICONERROR);
+        let _ = MessageBoxW(None, &HSTRING::from(message), w!("NeoVI Launcher"), MB_OK | MB_ICONERROR);
     }
 }
 
@@ -492,16 +496,18 @@ fn main() {
         .setup(|app| {
             updater::cleanup_old_launcher();
             let legacy = Path::new("F:/UserData/larp-launcher");
-            let portable = std::env::current_exe()
+            let exe_dir = std::env::current_exe()
                 .ok()
-                .and_then(|exe| exe.parent().map(Path::to_owned))
-                .filter(|dir| portable_directory(dir));
+                .and_then(|exe| exe.parent().map(Path::to_owned));
+            let portable = exe_dir.clone().filter(|dir| portable_directory(dir));
             let base = if let Some(dir) = portable {
                 dir
             } else if use_legacy_directory(legacy, cfg!(debug_assertions)) {
                 legacy.to_owned()
             } else {
-                app.path().app_config_dir()?
+                let dir = app.path().app_config_dir()?;
+                migrate_legacy_vodka_config(&dir, exe_dir.as_deref());
+                dir
             };
             let webview_data = base.join("webview");
             fs::create_dir_all(&webview_data)?;
@@ -564,7 +570,7 @@ fn main() {
             import_saves,
         ])
         .run(tauri::generate_context!())
-        .expect("LARP Launcher failed to start");
+        .expect("NeoVI Launcher failed to start");
 }
 
 // Preserve existing installations without selecting a developer-specific drive
@@ -586,7 +592,64 @@ fn release_only_reuses_an_existing_legacy_configuration() {
 }
 
 fn portable_directory(dir: &Path) -> bool {
-    dir.join("launcher-config.json").is_file() || dir.join("vodka-portable.txt").is_file()
+    dir.join("launcher-config.json").is_file()
+        || dir.join("neovi-portable.txt").is_file()
+        || dir.join("vodka-portable.txt").is_file()
+}
+
+/// One-time migration from an earlier VODKA installation (`app.skuza.vodka`):
+/// preserves game folder, settings, save/cache directories, theme and language
+/// without duplicating multi-gigabyte caches, and repoints a legacy core
+/// executable (`vodka.exe` / `larp.exe`) to `neovi.exe` next to it or beside
+/// the running launcher.
+fn migrate_legacy_vodka_config(base: &Path, exe_dir: Option<&Path>) {
+    let dest = base.join("launcher-config.json");
+    if dest.exists() {
+        return;
+    }
+    let Some(legacy_dir) = base.parent().map(|p| p.join("app.skuza.vodka")) else {
+        return;
+    };
+    let src = legacy_dir.join("launcher-config.json");
+    if !src.is_file() {
+        return;
+    }
+    if fs::create_dir_all(base).is_err() {
+        return;
+    }
+    let Ok(bytes) = fs::read(&src) else {
+        return;
+    };
+    let rewritten = serde_json::from_slice::<config::Config>(&bytes).ok().and_then(|mut cfg| {
+        let mut changed = config::migrate_core_exe(&mut cfg.paths, exe_dir);
+        if !changed
+            && let Some(dir) = exe_dir
+            && cfg
+                .paths
+                .larp_exe
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("vodka.exe") || n.eq_ignore_ascii_case("larp.exe"))
+        {
+            let beside_neovi = dir.join("neovi.exe");
+            if beside_neovi.is_file() {
+                cfg.paths.larp_exe = beside_neovi;
+                changed = true;
+            }
+        }
+        // Upgrade untouched legacy VODKA default theme presets to NeoVI's flagship palette.
+        if cfg.theme.colors.is_empty() && cfg.theme.preset != "neovi" {
+            cfg.theme.preset = "neovi".into();
+            changed = true;
+        }
+        if changed {
+            serde_json::to_vec_pretty(&cfg).ok()
+        } else {
+            None
+        }
+    });
+    let payload = rewritten.as_deref().unwrap_or(&bytes);
+    let _ = fs::write(dest, payload);
 }
 
 #[test]
@@ -594,13 +657,47 @@ fn portable_mode_accepts_a_marker_or_an_existing_configuration() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
     assert!(!portable_directory(dir));
-    let marker = dir.join("vodka-portable.txt");
+    let marker = dir.join("neovi-portable.txt");
     fs::write(&marker, b"").unwrap();
     assert!(portable_directory(dir));
     assert!(!dir.join("launcher-config.json").exists());
     fs::remove_file(&marker).unwrap();
     fs::create_dir(&marker).unwrap();
     assert!(!portable_directory(dir));
+    let legacy_marker = dir.join("vodka-portable.txt");
+    fs::write(&legacy_marker, b"").unwrap();
+    assert!(portable_directory(dir));
+    fs::remove_file(&legacy_marker).unwrap();
     fs::write(dir.join("launcher-config.json"), b"{}").unwrap();
     assert!(portable_directory(dir));
+}
+
+#[test]
+fn migrates_app_skuza_vodka_config_and_repoints_vodka_exe_to_neovi_exe() {
+    let temp = tempfile::tempdir().unwrap();
+    let appdata = temp.path().join("roaming");
+    let old_dir = appdata.join("app.skuza.vodka");
+    let new_dir = appdata.join("app.neovi.launcher");
+    let dist = temp.path().join("dist");
+    fs::create_dir_all(&old_dir).unwrap();
+    fs::create_dir_all(&dist).unwrap();
+    let neovi_exe = dist.join("neovi.exe");
+    fs::write(&neovi_exe, b"neovi").unwrap();
+
+    let mut cfg = config::Config::default();
+    cfg.paths.game_dir = temp.path().join("game");
+    cfg.paths.larp_exe = temp.path().join("old-vodka").join("vodka.exe");
+    cfg.theme.preset = "zinc".into();
+    fs::write(
+        old_dir.join("launcher-config.json"),
+        serde_json::to_vec_pretty(&cfg).unwrap(),
+    )
+    .unwrap();
+
+    migrate_legacy_vodka_config(&new_dir, Some(&dist));
+    let migrated: config::Config =
+        serde_json::from_slice(&fs::read(new_dir.join("launcher-config.json")).unwrap()).unwrap();
+    assert_eq!(migrated.paths.game_dir, cfg.paths.game_dir);
+    assert_eq!(migrated.paths.larp_exe, neovi_exe);
+    assert_eq!(migrated.theme.preset, "neovi");
 }

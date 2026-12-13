@@ -16,7 +16,7 @@ const script = new Script(ts.transpileModule(handlers.map(node => node.getText(s
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
 }).outputText, { filename: 'main.ts:updater' })
 const releases = [{ latestVersion: '0.6.2', assetSize: 123 }, { latestVersion: '0.5.5' }]
-const core = 'F:\\fixture\\vodka.exe'
+const core = 'F:\\fixture\\neovi.exe'
 
 function fixture() {
   const requests = [], notices = []
@@ -196,7 +196,7 @@ test('rollback drains nested writes and ignores late path validation and stale p
   const s = fixture(), picker = Promise.withResolvers(), pendingConfig = Promise.withResolvers()
   s.open = () => picker.promise
   const choosing = s.pickPath('larpExe')
-  const validating = s.changePath('larpExe', 'F:/other/vodka.exe')
+  const validating = s.changePath('larpExe', 'F:/other/neovi.exe')
   assert.equal(s.requests[0].command, 'check_path')
   const bindings = Promise.withResolvers()
   s.bindingsQueue = bindings.promise.then(() => { s.configQueue = pendingConfig.promise })
@@ -209,14 +209,14 @@ test('rollback drains nested writes and ignores late path validation and stale p
   await tick()
   assert.equal(s.requests[1].command, 'install_update')
   assert.equal(s.requests[1].args.larpExe, core)
-  await s.changePath('larpExe', 'F:/changed/vodka.exe')
+  await s.changePath('larpExe', 'F:/changed/neovi.exe')
   s.requests[0].resolve()
   await validating
   assert.equal(s.config.paths.larpExe, core)
   s.requests[1].reject('download failed')
   await install
   assert.ok(s.regions.every(region => !region.inert))
-  picker.resolve('F:/stale/vodka.exe')
+  picker.resolve('F:/stale/neovi.exe')
   await choosing
   assert.equal(s.requests.length, 2)
   assert.equal(s.config.paths.larpExe, core)

@@ -1,5 +1,5 @@
 /* ============================================================================
- * LARP Launcher — Monochrome Design Token System
+ * NeoVI Launcher — Architectural Theme Token System
  * ----------------------------------------------------------------------------
  * Edit any block below (or use the in-app Palette Studio) to re-skin the
  * entire desktop launcher. Every surface, border, ink, control, and status
@@ -23,6 +23,24 @@
  * ============================================================================ */
 
 :root,
+:root[data-theme="neovi"] {
+  color-scheme: dark;
+  --bg: #080b11;
+  --bg-elevated: #0e131d;
+  --surface: #151c2a;
+  --surface-hover: #1d2739;
+  --border: #202b3f;
+  --border-strong: #324360;
+  --fg: #eef4fc;
+  --fg-muted: #93a4be;
+  --fg-subtle: #60728d;
+  --accent: #22d3ee;
+  --accent-fg: #04131a;
+  --ok: #34d399;
+  --warn: #fbbf24;
+  --danger: #fb7185;
+}
+
 :root[data-theme="ember"] {
   color-scheme: dark;
   --bg: #0c0b0a;

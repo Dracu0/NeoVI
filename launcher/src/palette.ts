@@ -36,6 +36,29 @@ export const CORE_TOKEN_KEYS = ['bg', 'surface', 'fg', 'accent'] as const
 
 export const PALETTE_PRESETS: PalettePreset[] = [
   {
+    id: 'neovi',
+    backendPreset: 'neovi',
+    name: 'NeoVI',
+    tagline: 'Midnight slate & electric cyan',
+    scheme: 'dark',
+    tokens: {
+      bg: '#080b11',
+      'bg-elevated': '#0e131d',
+      surface: '#151c2a',
+      'surface-hover': '#1d2739',
+      border: '#202b3f',
+      'border-strong': '#324360',
+      fg: '#eef4fc',
+      'fg-muted': '#93a4be',
+      'fg-subtle': '#60728d',
+      accent: '#22d3ee',
+      'accent-fg': '#04131a',
+      ok: '#34d399',
+      warn: '#fbbf24',
+      danger: '#fb7185',
+    },
+  },
+  {
     id: 'ember',
     backendPreset: 'ember',
     name: 'Ember',
@@ -205,7 +228,7 @@ export function detectActivePreset(theme: Theme): PresetId {
   const found = PALETTE_PRESETS.find(
     preset => preset.id !== 'ink' && preset.backendPreset === theme.preset,
   )
-  return found ? found.id : 'ember'
+  return found ? found.id : 'neovi'
 }
 
 export function hasCustomTokenOverrides(theme: Theme): boolean {
@@ -271,5 +294,5 @@ export function formatCssTokensSnippet(theme: Theme): string {
   const active = getPreset(detectActivePreset(theme))
   const resolved = resolveEffectiveTokens(theme)
   const lines = THEME_TOKENS.map(({ key }) => `  --${key}: ${resolved[key]};`)
-  return `/* VODKA Launcher — ${active.name} Palette */\n:root {\n  color-scheme: ${active.scheme};\n${lines.join('\n')}\n}\n`
+  return `/* NeoVI Launcher — ${active.name} Palette */\n:root {\n  color-scheme: ${active.scheme};\n${lines.join('\n')}\n}\n`
 }
