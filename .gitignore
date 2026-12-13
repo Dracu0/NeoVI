@@ -1,9 +1,8 @@
 /target/
 /dist/
+/release-dist/
 /Run-Bench.ps1
 node_modules/
-/apps/launcher/src-tauri/target/
-/apps/launcher/dist/
 /launcher/src-tauri/target/
 /launcher/dist/
 
@@ -22,8 +21,11 @@ node_modules/
 # Local runtime downloads and game-derived data.
 /D3D12/
 /dlss/
+/dlss-int8/
 /fsr/
+/xess/
 /streamline/
+/mfg/
 /sdl3-license.txt
 /.cache/
 /cache/

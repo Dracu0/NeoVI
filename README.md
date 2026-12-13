@@ -8,7 +8,7 @@ NeoVI is an NVIDIA-focused downstream fork of [VODKA](https://github.com/skuza-o
 
 ## Project links
 
-- Source code & documentation: [Dracu0/NeoVI on GitHub](https://github.com/Dracu0/NeoVI)
+- Source code & documentation: [Dracu0/NeoVI on GitHub](https://github.com/Dracu0/NeoVI) · [Architecture & Folder Layout](docs/ARCHITECTURE.md)
 - Releases & changelog: [GitHub Releases](https://github.com/Dracu0/NeoVI/releases)
 - Bug reports: [GitHub Issues](https://github.com/Dracu0/NeoVI/issues)
 - Upstream foundation: [skuza-oss/vodka](https://github.com/skuza-oss/vodka) (and its upstream Fluxer community)

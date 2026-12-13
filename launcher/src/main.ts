@@ -2,7 +2,7 @@ import { runtimePlan, vendor } from './runtimePlan'
 import { updateFrameMetrics } from './frameMetrics'
 import { renderMods, type ModChange, type ModList } from './mods'
 import { ShaderStats } from './shaderStats'
-import './mods.css'
+import './styles/mods.css'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
@@ -89,9 +89,9 @@ import type {
 } from './types'
 import { backendText } from './backend-text'
 import { esc, navigationIndex, renderChoices, renderSwitch } from './ui'
-import './theme.css'
-import './style.css'
-import './shell.css'
+import './styles/theme.css'
+import './styles/style.css'
+import './styles/shell.css'
 
 const TABS: { id: Tab; label: string; icon: string }[] = [
   { id: 'Play', label: 'Play', icon: icons.play },
