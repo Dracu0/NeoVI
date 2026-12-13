@@ -29,6 +29,14 @@
     (0xabd7a22106898c66, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairAlphaPPPC
     (0xd7db57731ada919b, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaPPPC
 
+    // The sun's two tiled shadow programs (VODKA #1197): wave64 groups whose stripped form
+    // needs 144 workgroup barriers, as paired lanes one. Measured A/B/A upstream on an
+    // RTX 5080 (4K): the shadow card 0.80 -> 0.33 -> 0.79 ms a frame, no dark blocks.
+    // Needs the wave32 pair fixes of #5604 (`ee93df2d`); the guarded stripped form stays
+    // as the fallback if pairing is ever refused.
+    (0x922e1d0ee1e19a85, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaCB
+    (0xbe6ce5d849d51127, Rule::LanePairs), // CS_ShadowRenderTiledCascadesCB
+
     // CS_GenerateShadowMasks_HairOnly (8 x 8 threads: one 8 x 8-pixel tile per console wave).
     // The wave is the tile, and its 64 lanes are also 64 workers on a list:
     // - 0x7128-0x7364: six reductions over all 64 lanes (`s_or_saveexec_b64 s16, -1`, DPP
