@@ -1,8 +1,38 @@
 # Changelog
 
+## 0.3.5 — Wave S Shader Fixes, DirectStorage Hardening & fast-bcpack
+
+> **One-time rebuilds (this release replaces the unreleased 0.3.0 notes on caches):**
+> - **Shader cache: FULL rebuild.** The translator changed (Wave S below), so every kept shader translation is made again on the first start, or run **Prepare Shaders** after updating. Pipeline blobs follow their shaders and compile again once.
+> - **DirectStorage decoded-texture store: emptied once.** BCPack now decodes with `fast-bcpack`, and the crate's version is part of the store's identity.
+> - The unreleased 0.3.0 changes below ship in this release unchanged.
+
+### Wave S: shader correctness and one per-program speedup (`larp-shader`)
+- **Wave32 (NVIDIA):** implicit destination reads in `lane_uniform` and the DPP `row_mask` lane (#2096); ballot extracts in conditional regions and `WAVE_READ_AT` lane modulo 64 in lane pairing (#5604); `v_permlane` counted as a console-lane instruction (#6294). These are the stair-stepped tiled-shadow-edge fixes on 32-lane hosts.
+- **Sun shadows:** the two sun tiled-shadow programs run as `LanePairs` (144 workgroup barriers become 1). Measured upstream, A/B/A on an RTX 5080 at 4K: shadow card time 0.80 -> 0.33 -> 0.79 ms a frame. Not yet measured on an RTX 3080 here: **watch the tiled shadows for dark blocks, and report any** (the guarded stripped form is the fallback in code; `LARP_LEAVE_OUT` can drop the program).
+- **Cube samples with explicit gradients** now apply their least level (`_cl`) (#3832). **16-bit integer operands** read an inline float as its f32 bits (#4916). **Barycentrics:** one `SV_Barycentrics` element per interpolation mode, two-pass lookup (VODKA #563, adapted).
+- **Heap indexes:** CSE merges within an index kind only, through the optimiser's fold and dominating-load passes, so a uniform and a non-uniform heap handle never share one value.
+- **Idle LDS reads** in the static sphere emitter are guarded (#5329).
+- **Legacy multiply:** the host's plain multiply is used only where no zero can turn negative (two never-zero constants, or two factors that cannot be negative). Everything else keeps the zero compares, so `-3 * 0` is +0 as on the console rather than -0. This adds a few ALU instructions to some shaders: it is the correctness side of `FAST_MUL_LEGACY` (larp `236f4d10`, adapted).
+- **Ray queries:** a ray's t min is clamped by its bits, so a positive denormal t min is kept as `ray_valid` keeps it (larp #4550).
+- **Samplers:** the secondary LOD bias of an immediate sampler (word 2, bits 14-19) now joins the bias, within D3D12's range.
+- Not changed: the `FAST_FP` default (D38).
+
+### DirectStorage and decoding (`larp-hle`, `larp-formats`)
+- BCPack decodes with the pinned `fast-bcpack = 0.2.0` crate: about 4.5x faster in the game's intro, and BC1/BC4 streams the in-tree decoder refused now decode as GDK does (#3784, #1855).
+- Reads that continue each other in a file can be merged into one disk read (`LARP_DSTORAGE_MERGE=1`, opt-in, off by default). A merged run writes each read's status as soon as it has run.
+- A panicking request fails that request instead of losing its worker (#4371). The default worker count is capped by available RAM, on top of the small-CPU cap.
+- `LARP_DSTORAGE_MERGE` and `LARP_DSTORAGE_WORKERS` no longer invalidate the warm pipeline manifest.
+
+### Audio
+- The coprocessor's first-use log check is an atomic instead of a double lock on every command.
+
+### Not ported in this release
+- LarpCity's `RwLock` save rework (VODKA's background save queue already covers it), mouselook/gameinput scratch changes, mip-tail strip detiling (clashes with NeoVI's detiling), the APU/DSP rework and the planned bitcode-optimiser strictness work (OWN-1/OWN-3), the `clancy` wave-wide `s_barrier` guard (#5980) and `LATER_SWITCHES`: each is recorded in `docs/decision-log.md` (D46) for a later release.
+
 ## 0.3.0 — Real Offline Pipelines, Shorter Startup Hold & CPU/VRAM Performance Waves
 
-> **Caches:** the shader cache is kept (no translator or cache-format change). Pipeline blobs are kept too, except for pipelines that use a restored or changed `shader-replace` program (Wave P2), which compile once. The warm pipeline manifest is keyed by the pipeline sources, so the first start describes the listed pipelines once and saves a new one. To move the remaining compiles out of the game, run **Prepare Shaders** (Balanced or Full) after updating.
+> **Caches (as of 0.3.0, before 0.3.5 rebuilt the shader cache):** the shader cache is kept (no translator or cache-format change). Pipeline blobs are kept too, except for pipelines that use a restored or changed `shader-replace` program (Wave P2), which compile once. The warm pipeline manifest is keyed by the pipeline sources, so the first start describes the listed pipelines once and saves a new one. To move the remaining compiles out of the game, run **Prepare Shaders** (Balanced or Full) after updating.
 
 ### Prepare Shaders makes the game's own pipelines (`apps/larp`, `larp-gpu`, launcher)
 - Balanced and Full no longer compile stub pipelines (their own root signature and stub stages, whose blobs no run read). When the game's pipeline list from an earlier run is present (`created-pipelines.bin`), preparation makes the listed pipelines through the run's own path: the same translation, root signature, graphics state and blob name. Each one whose blob is already on disk is passed over. **Balanced** covers what the game holds its title for (compute, previously drawn, preload-kept). **Full** covers every listed pipeline and its quad-mask variants. Without a list, the older check runs as before (`LARP_PREPARE_PIPELINES=stub` forces it).
