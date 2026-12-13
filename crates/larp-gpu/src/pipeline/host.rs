@@ -404,6 +404,156 @@ impl GraphicsState {
     }
 }
 
+#[cfg(test)]
+/// A target's blend state with every field D3D12 reads only while blending
+/// or a logic op is on set to the API's defaults.
+fn quiet_target(t: &D3D12_RENDER_TARGET_BLEND_DESC) -> D3D12_RENDER_TARGET_BLEND_DESC {
+    let mut c = *t;
+    if !c.BlendEnable.as_bool() {
+        c.SrcBlend = D3D12_BLEND_ONE;
+        c.DestBlend = D3D12_BLEND_ZERO;
+        c.BlendOp = D3D12_BLEND_OP_ADD;
+        c.SrcBlendAlpha = D3D12_BLEND_ONE;
+        c.DestBlendAlpha = D3D12_BLEND_ZERO;
+        c.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+    }
+    if !c.LogicOpEnable.as_bool() {
+        c.LogicOp = D3D12_LOGIC_OP_NOOP;
+    }
+    c
+}
+
+#[cfg(test)]
+/// The blend state D3D12 acts on for `count` render targets, with what it
+/// never reads put to the API's defaults: the per-target states past the
+/// first without independent blending, those past the last target, and the
+/// factors and ops of targets that neither blend nor run a logic op.
+fn canonical_blend(blend: &D3D12_BLEND_DESC, count: usize) -> D3D12_BLEND_DESC {
+    let unused = D3D12_RENDER_TARGET_BLEND_DESC {
+        SrcBlend: D3D12_BLEND_ONE,
+        DestBlend: D3D12_BLEND_ZERO,
+        BlendOp: D3D12_BLEND_OP_ADD,
+        SrcBlendAlpha: D3D12_BLEND_ONE,
+        DestBlendAlpha: D3D12_BLEND_ZERO,
+        BlendOpAlpha: D3D12_BLEND_OP_ADD,
+        LogicOp: D3D12_LOGIC_OP_NOOP,
+        RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
+        ..Default::default()
+    };
+    let count = count.min(8);
+    let mut c = *blend;
+    // With one target or none, independent blending reads only the first.
+    if count <= 1 {
+        c.IndependentBlendEnable = false.into();
+    }
+    let read = if c.IndependentBlendEnable.as_bool() { count } else { count.min(1) };
+    for (i, t) in c.RenderTarget.iter_mut().enumerate() {
+        *t = if i < read { quiet_target(t) } else { unused };
+    }
+    c
+}
+
+#[cfg(test)]
+/// The depth-stencil state with what D3D12 never reads put to the API's
+/// defaults: depth writes and the function without the depth test (D3D12
+/// writes no depth when the test is off), and the stencil masks and ops
+/// without the stencil test.
+fn canonical_depth(d: &D3D12_DEPTH_STENCIL_DESC) -> D3D12_DEPTH_STENCIL_DESC {
+    let mut c = *d;
+    if !c.DepthEnable.as_bool() {
+        c.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        c.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+    }
+    if !c.StencilEnable.as_bool() {
+        let keep = D3D12_DEPTH_STENCILOP_DESC {
+            StencilFailOp: D3D12_STENCIL_OP_KEEP,
+            StencilDepthFailOp: D3D12_STENCIL_OP_KEEP,
+            StencilPassOp: D3D12_STENCIL_OP_KEEP,
+            StencilFunc: D3D12_COMPARISON_FUNC_ALWAYS,
+        };
+        c.StencilReadMask = 0xff;
+        c.StencilWriteMask = 0xff;
+        c.FrontFace = keep;
+        c.BackFace = keep;
+    }
+    c
+}
+
+#[cfg(test)]
+/// The render target formats with those past the count put to unknown.
+fn canonical_targets(t: &D3D12_RT_FORMAT_ARRAY) -> D3D12_RT_FORMAT_ARRAY {
+    let mut c = *t;
+    for f in c.RTFormats.iter_mut().skip(c.NumRenderTargets.min(8) as usize) {
+        *f = DXGI_FORMAT_UNKNOWN;
+    }
+    c
+}
+
+#[cfg(test)]
+/// The sample mask's bits for the samples there are: D3D12 reads no others.
+fn canonical_sample_mask(mask: u32, samples: u32, forced: u32) -> u32 {
+    let n = samples.max(forced);
+    if n >= 32 { mask } else { mask & ((1u32 << n) - 1) }
+}
+
+#[cfg(test)]
+impl GraphicsState {
+    /// The state's parts as text, as the title gave them or with what D3D12
+    /// never reads put to its defaults (`canonical`), for the catalog
+    /// analysis in `make`'s tests.
+    pub(crate) fn analysis_parts(&self, canonical: bool) -> Vec<(&'static str, String)> {
+        let count = self.targets.NumRenderTargets as usize;
+        let blend = host_blend(&self.blend, &self.targets);
+        let (blend, depth, targets, mask) = if canonical {
+            (
+                canonical_blend(&blend, count),
+                canonical_depth(&self.depth),
+                canonical_targets(&self.targets),
+                canonical_sample_mask(self.sample_mask, self.samples.Count, self.rasterizer.ForcedSampleCount),
+            )
+        } else {
+            (blend, self.depth, self.targets, self.sample_mask)
+        };
+        let r = &self.rasterizer;
+        let d = &depth;
+        let inputs: Vec<String> = self
+            .inputs
+            .iter()
+            .zip(&self.names)
+            .map(|(e, name)| {
+                format!(
+                    "{name:?} {} {} {} {} {} {}",
+                    e.SemanticIndex, e.Format.0, e.InputSlot, e.AlignedByteOffset, e.InputSlotClass.0, e.InstanceDataStepRate
+                )
+            })
+            .collect();
+        vec![
+            ("blend", format!("{blend:?}")),
+            ("sample_mask", mask.to_string()),
+            ("cull", format!("{}", r.CullMode.0)),
+            ("fill_winding", format!("{} {}", r.FillMode.0, r.FrontCounterClockwise.0)),
+            ("depth_bias", format!("{} {} {}", r.DepthBias, r.DepthBiasClamp, r.SlopeScaledDepthBias)),
+            ("depth_clip", format!("{}", r.DepthClipEnable.0)),
+            ("raster_other", format!("{} {} {} {}", r.MultisampleEnable.0, r.AntialiasedLineEnable.0, r.ForcedSampleCount, r.ConservativeRaster.0)),
+            ("depth_test", format!("{} {} {} {}", d.DepthEnable.0, d.DepthWriteMask.0, d.DepthFunc.0, self.depth_bounds)),
+            ("stencil", format!("{} {} {} {:?} {:?}", d.StencilEnable.0, d.StencilReadMask, d.StencilWriteMask, d.FrontFace, d.BackFace)),
+            ("inputs", format!("{inputs:?}")),
+            ("strip_cut", self.strip_cut.0.to_string()),
+            ("topology", self.topology.0.to_string()),
+            ("targets", format!("{targets:?}")),
+            ("depth_format", self.depth_format.0.to_string()),
+            ("samples", format!("{:?}", self.samples)),
+        ]
+    }
+
+    /// Whether the pipeline has no depth buffer while its state turns the
+    /// depth or stencil test on (D3D12 then tests nothing).
+    pub(crate) fn tests_without_depth_buffer(&self) -> bool {
+        self.depth_format == DXGI_FORMAT_UNKNOWN
+            && (self.depth.DepthEnable.as_bool() || self.depth.StencilEnable.as_bool())
+    }
+}
+
 /// One input element: vertex buffer slot, byte offset, format.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Input {
