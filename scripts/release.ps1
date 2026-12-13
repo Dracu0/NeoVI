@@ -24,6 +24,24 @@ Skip building NeoVI-Setup.exe with NSIS.
 .PARAMETER AllowMissingNsis
 Skip NeoVI-Setup.exe with a warning when NSIS makensis.exe is not installed.
 
+.PARAMETER ForcePnpmInstall
+Re-run pnpm install --frozen-lockfile even when launcher/pnpm-lock.yaml and node_modules match the cached hash.
+
+.PARAMETER Lto
+LTO mode for neovi.exe ('thin' or 'fat') passed through to scripts/build-release.ps1. Defaults to 'thin'.
+
+.PARAMETER CodegenUnits
+Codegen units for neovi.exe passed through to scripts/build-release.ps1 (0 defaults to 16 for 'thin' and 1 for 'fat').
+
+.PARAMETER UseMsvcLinker
+Use the default MSVC link.exe instead of rust-lld in scripts/build-release.ps1.
+
+.PARAMETER NoSccache
+Disable sccache during preflight checks and release builds.
+
+.PARAMETER NoNextest
+Use classic cargo test instead of cargo-nextest in scripts/check.ps1.
+
 .PARAMETER Publish
 Create/update the GitHub Release on Dracu0/NeoVI for tag v<VERSION>.
 
@@ -48,6 +66,14 @@ param(
     [switch]$SkipBuild,
     [switch]$SkipInstaller,
     [switch]$AllowMissingNsis,
+    [switch]$ForcePnpmInstall,
+    [ValidateSet('fat', 'thin')]
+    [string]$Lto = 'thin',
+    [ValidateRange(0, [int]::MaxValue)]
+    [int]$CodegenUnits = 0,
+    [switch]$UseMsvcLinker,
+    [switch]$NoSccache,
+    [switch]$NoNextest,
     [switch]$Publish,
     [string]$Repo = 'Dracu0/NeoVI',
     [switch]$Draft,
@@ -82,7 +108,11 @@ if (-not $SkipTests) {
         Pop-Location
     }
 
-    & (Join-Path $PSScriptRoot 'check.ps1')
+    $checkParams = @{}
+    if ($ForcePnpmInstall) { $checkParams['ForcePnpmInstall'] = $true }
+    if ($NoNextest) { $checkParams['NoNextest'] = $true }
+    if ($NoSccache) { $checkParams['NoSccache'] = $true }
+    & (Join-Path $PSScriptRoot 'check.ps1') @checkParams
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
@@ -103,11 +133,16 @@ if (-not $useSkipInstaller -and $AllowMissingNsis) {
 Write-Host "=== NeoVI Release: Packaging $tag ==="
 $buildParams = @{
     Dist = $Dist
+    Lto = $Lto
+    CodegenUnits = $CodegenUnits
 }
 if ($TargetDir) { $buildParams['TargetDir'] = $TargetDir }
 if ($AllowDirty) { $buildParams['AllowDirty'] = $true }
 if ($SkipBuild) { $buildParams['SkipBuild'] = $true }
 if ($useSkipInstaller) { $buildParams['SkipInstaller'] = $true }
+if ($ForcePnpmInstall) { $buildParams['ForcePnpmInstall'] = $true }
+if ($UseMsvcLinker) { $buildParams['UseMsvcLinker'] = $true }
+if ($NoSccache) { $buildParams['NoSccache'] = $true }
 
 & (Join-Path $PSScriptRoot 'build-release.ps1') @buildParams
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

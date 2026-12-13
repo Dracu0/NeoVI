@@ -36,13 +36,20 @@ try {
         Set-FixtureFile $file 'fixture'
     }
     Set-FixtureFile 'VERSION' "1.2.3`n"
-    $workspaceCrates = @(
-        'larp', 'larp-core', 'larp-deflate', 'larp-formats', 'larp-game',
+    $internalCrates = @(
+        'larp-core', 'larp-deflate', 'larp-formats', 'larp-game',
         'larp-gpu', 'larp-hle', 'larp-loader', 'larp-opus', 'larp-pe',
         'larp-pipeline', 'larp-shader', 'larp-tracy', 'larp-ultrawide'
     )
-    Set-FixtureFile 'Cargo.toml' "[workspace.package]`nversion = `"1.2.3`"`n"
-    Set-FixtureFile 'Cargo.lock' ("version = 4`n" + (($workspaceCrates | ForEach-Object { "[[package]]`nname = `"$_`"`nversion = `"1.2.3`"`n" }) -join "`n"))
+    $rootCargo = "[workspace.package]`nversion = `"0.1.0`"`n"
+    $larpCargo = "[package]`nname = `"larp`"`nversion = `"1.2.3`"`n`n[[bin]]`nname = `"neovi`"`n"
+    $larpLock = "[[package]]`nname = `"larp`"`nversion = `"1.2.3`"`n"
+    $sourcedLarpLock = "[[package]]`nname = `"larp`"`nversion = `"9.9.9`"`nsource = `"registry+https://example.invalid`"`n"
+    $internalLocks = ($internalCrates | ForEach-Object { "[[package]]`nname = `"$_`"`nversion = `"0.1.0`"`n" }) -join "`n"
+    $rootLock = "version = 4`n`n$larpLock`n$sourcedLarpLock`n$internalLocks"
+    Set-FixtureFile 'Cargo.toml' $rootCargo
+    Set-FixtureFile 'apps/larp/Cargo.toml' $larpCargo
+    Set-FixtureFile 'Cargo.lock' $rootLock
     $package = 'name = "neovi-launcher"' + "`n" + 'version = "1.2.3"'
     $lock = 'launcher/src-tauri/Cargo.lock'
     Set-FixtureFile 'launcher/src-tauri/Cargo.toml' "[package]`n$package"
@@ -94,6 +101,11 @@ try {
         if ($null -eq $oldNsis) { Remove-Item -LiteralPath Env:MAKENSIS -ErrorAction SilentlyContinue }
         else { $env:MAKENSIS = $oldNsis }
     }
+
+    $setVersion = Join-Path $fixture 'scripts\set-version.ps1'
+    $global:LASTEXITCODE = 0
+    & $setVersion -Check -RepoRoot $fixture
+    if ($LASTEXITCODE -ne 0) { throw 'set-version.ps1 -Check failed with internal crates at 0.1.0.' }
 
     $handle = [IO.File]::Open($setup, 'Open', 'Read', 'None')
     try { Assert-PackageFailure 'NeoVI-Setup\.exe' } finally { $handle.Dispose() }
@@ -176,6 +188,16 @@ try {
     Set-FixtureFile $lock ("[[package]]`n$package" -replace 'neovi-launcher', 'other')
     Assert-PackageFailure 'Expected one neovi-launcher package'
     Set-FixtureFile $lock "[[package]]`n$package"
+    Set-FixtureFile 'apps/larp/Cargo.toml' ($larpCargo -replace '1\.2\.3', '1.2.4')
+    Assert-PackageFailure 'versions disagree: .*apps/larp/Cargo\.toml=1\.2\.4'
+    Set-FixtureFile 'apps/larp/Cargo.toml' ($larpCargo -replace 'version = "1\.2\.3"', 'version.workspace = true')
+    Assert-PackageFailure "Package 'larp' has no explicit version"
+    Set-FixtureFile 'apps/larp/Cargo.toml' $larpCargo
+    Set-FixtureFile 'Cargo.lock' ("version = 4`n`n$($larpLock -replace '1\.2\.3', '1.2.4')`n$sourcedLarpLock`n$internalLocks")
+    Assert-PackageFailure 'versions disagree: .*Cargo\.lock \(larp\)=1\.2\.4'
+    Set-FixtureFile 'Cargo.lock' ("version = 4`n`n$sourcedLarpLock`n$internalLocks")
+    Assert-PackageFailure 'Expected one larp package'
+    Set-FixtureFile 'Cargo.lock' $rootLock
     Set-FixtureFile 'VERSION' "1.2.4`n"
     Assert-PackageFailure 'versions disagree'
     Set-FixtureFile 'VERSION' "1.2.3`n"
@@ -196,6 +218,46 @@ try {
     Set-FixtureFile "target/shader-replace/$shadow.dxil" ('0' * 32)
     Set-FixtureFile "target/$odName" ('2' * 32)
     & $packager -TargetDir $target -SkipBuild -SkipInstaller -AllowDirty
+
+    # Confirm -Bump patch updates only release-facing manifests and local larp in Cargo.lock
+    # while keeping [workspace.package] and all 13 internal crates pinned at 0.1.0.
+    $global:LASTEXITCODE = 0
+    & $setVersion -Bump patch -RepoRoot $fixture
+    if ($LASTEXITCODE -ne 0) { throw 'set-version.ps1 -Bump patch failed.' }
+    $global:LASTEXITCODE = 0
+    & $setVersion -Check -RepoRoot $fixture
+    if ($LASTEXITCODE -ne 0) { throw 'set-version.ps1 -Check failed after -Bump patch.' }
+    if (([IO.File]::ReadAllText((Join-Path $fixture 'VERSION'), [Text.Encoding]::UTF8)).Trim() -cne '1.2.4') {
+        throw 'VERSION did not bump to 1.2.4.'
+    }
+    $bumpedRootCargo = [IO.File]::ReadAllText((Join-Path $fixture 'Cargo.toml'), [Text.Encoding]::UTF8)
+    if ($bumpedRootCargo -cne $rootCargo) {
+        throw "Cargo.toml [workspace.package] changed during -Bump patch: $bumpedRootCargo"
+    }
+    $bumpedLarpCargo = [IO.File]::ReadAllText((Join-Path $fixture 'apps\larp\Cargo.toml'), [Text.Encoding]::UTF8)
+    if ($bumpedLarpCargo -cne ($larpCargo -replace '1\.2\.3', '1.2.4')) {
+        throw "apps/larp/Cargo.toml did not bump cleanly to 1.2.4: $bumpedLarpCargo"
+    }
+    $bumpedLock = [IO.File]::ReadAllText((Join-Path $fixture 'Cargo.lock'), [Text.Encoding]::UTF8)
+    $expectedLock = "version = 4`n`n$($larpLock -replace '1\.2\.3', '1.2.4')`n$sourcedLarpLock`n$internalLocks"
+    if ($bumpedLock -cne $expectedLock) {
+        throw "Cargo.lock did not keep internal crates at 0.1.0 or bump local larp to 1.2.4.`n$bumpedLock"
+    }
+    $bumpedPkgJson = ([IO.File]::ReadAllText((Join-Path $fixture 'launcher\package.json'), [Text.Encoding]::UTF8) | ConvertFrom-Json).version
+    $bumpedTauriConf = ([IO.File]::ReadAllText((Join-Path $fixture 'launcher\src-tauri\tauri.conf.json'), [Text.Encoding]::UTF8) | ConvertFrom-Json).version
+    if ($bumpedPkgJson -cne '1.2.4' -or $bumpedTauriConf -cne '1.2.4') {
+        throw "Launcher JSON manifests did not bump to 1.2.4 ($bumpedPkgJson, $bumpedTauriConf)."
+    }
+    $bumpedTauriCargo = [IO.File]::ReadAllText((Join-Path $fixture 'launcher\src-tauri\Cargo.toml'), [Text.Encoding]::UTF8)
+    $bumpedTauriLock = [IO.File]::ReadAllText((Join-Path $fixture 'launcher\src-tauri\Cargo.lock'), [Text.Encoding]::UTF8)
+    if ($bumpedTauriCargo -notmatch '(?m)^version\s*=\s*"1\.2\.4"\s*$' -or
+        $bumpedTauriLock -notmatch '(?m)^version\s*=\s*"1\.2\.4"\s*$') {
+        throw 'Launcher Cargo manifests did not bump to 1.2.4.'
+    }
+    $bumpedChangelog = [IO.File]::ReadAllText((Join-Path $fixture 'CHANGELOG.md'), [Text.Encoding]::UTF8)
+    if ($bumpedChangelog -notmatch '(?m)^## 1\.2\.4\b') {
+        throw "CHANGELOG.md did not insert 1.2.4 heading: $bumpedChangelog"
+    }
     Write-Host 'Release packaging checks passed.'
 } finally {
     if ((Test-Path -LiteralPath $fixture) -and (Resolve-Path -LiteralPath $fixture).ProviderPath -eq $fixture -and

@@ -21,6 +21,16 @@ of this script.
 Builds only the portable package and removes any previous installer from Dist.
 .PARAMETER AllowDirty
 Packages a checkout with uncommitted changes, including untracked files (test builds only).
+.PARAMETER ForcePnpmInstall
+Re-runs pnpm install --frozen-lockfile even when launcher/pnpm-lock.yaml and node_modules match the cached hash.
+.PARAMETER Lto
+LTO mode for neovi.exe ('thin' or 'fat'). Defaults to 'thin'.
+.PARAMETER CodegenUnits
+Codegen units for neovi.exe (0 defaults to 16 for 'thin' and 1 for 'fat').
+.PARAMETER UseMsvcLinker
+Uses the default MSVC link.exe instead of rust-lld.
+.PARAMETER NoSccache
+Disables sccache (clears RUSTC_WRAPPER/CARGO_BUILD_RUSTC_WRAPPER and overrides Cargo config during builds).
 .EXAMPLE
 .\scripts\build-release.ps1 -TargetDir F:\DevCaches\neovi-fat
 #>
@@ -31,10 +41,18 @@ param(
     [switch]$SkipBuild,
     [switch]$SkipInstaller,
     [switch]$AllowDirty,
+    [switch]$ForcePnpmInstall,
+    [ValidateSet('fat', 'thin')]
+    [string]$Lto = 'thin',
+    [ValidateRange(0, [int]::MaxValue)]
+    [int]$CodegenUnits = 0,
+    [switch]$UseMsvcLinker,
+    [switch]$NoSccache,
     [switch]$Help
 )
 
 $ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
 if ($Help) {
     Get-Help $PSCommandPath -Detailed
     return
@@ -94,6 +112,71 @@ function Find-Makensis {
         if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) { return $candidate }
     }
     throw 'NSIS makensis.exe could not be found. Install NSIS, set MAKENSIS, or pass -SkipInstaller.'
+}
+
+function Find-RustLld([string]$TargetTriple) {
+    $rustc = Get-Command -Name rustc -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    if (-not $rustc) { return $null }
+
+    $preference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $sysrootOutput = & $rustc.Source --print sysroot 2>$null
+    } finally {
+        $ErrorActionPreference = $preference
+    }
+    if ($LASTEXITCODE -ne 0 -or -not $sysrootOutput) { return $null }
+
+    $sysroot = (@($sysrootOutput) -join "`n").Trim()
+    if (-not $sysroot) { return $null }
+    $candidate = Join-Path $sysroot "lib\rustlib\$TargetTriple\bin\rust-lld.exe"
+    if (Test-Path -LiteralPath $candidate -PathType Leaf) { return 'rust-lld' }
+    return $null
+}
+
+function Find-Sccache {
+    $command = Get-Command -Name sccache.exe -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    if ($command) { return $command.Source }
+    return $null
+}
+
+function Invoke-PnpmInstallIfNeeded([string]$LauncherDir, [string]$Program, [string[]]$PrefixArgs, [switch]$Force) {
+    $lockFile = Join-Path $LauncherDir 'pnpm-lock.yaml'
+    if (-not (Test-Path -LiteralPath $lockFile -PathType Leaf)) {
+        throw "Missing pnpm lockfile at '$lockFile'."
+    }
+    $lockHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $lockFile).Hash.ToLowerInvariant()
+    $nodeModules = Join-Path $LauncherDir 'node_modules'
+    $modulesYaml = Join-Path $nodeModules '.modules.yaml'
+    $isWindowsHost = ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT)
+    $viteBin = if ($isWindowsHost) {
+        Join-Path $nodeModules '.bin\vite.cmd'
+    } else {
+        Join-Path $nodeModules '.bin\vite'
+    }
+    $stampFile = Join-Path $nodeModules '.neovi-pnpm-lock.sha256'
+
+    if (-not $Force -and
+        (Test-Path -LiteralPath $nodeModules -PathType Container) -and
+        (Test-Path -LiteralPath $modulesYaml -PathType Leaf) -and
+        (Test-Path -LiteralPath $viteBin -PathType Leaf) -and
+        (Test-Path -LiteralPath $stampFile -PathType Leaf)) {
+        $recordedHash = ([IO.File]::ReadAllText($stampFile, [Text.Encoding]::UTF8)).Trim().ToLowerInvariant()
+        if ($recordedHash -ceq $lockHash) {
+            Write-Host 'Skipping pnpm install (pnpm-lock.yaml unchanged).'
+            return
+        }
+    }
+
+    Invoke-Build $LauncherDir @{ COREPACK_ENABLE_AUTO_PIN = '0' } {
+        & $Program @PrefixArgs install --frozen-lockfile
+    }
+    if (Test-Path -LiteralPath $nodeModules -PathType Container) {
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        [IO.File]::WriteAllText($stampFile, "$lockHash`n", $utf8NoBom)
+    }
 }
 
 # The build IDs (`NEOVI-BUILD-ID:<commit12>-<yyyyMMddHHmmss>;`) found in an executable's bytes.
@@ -216,27 +299,68 @@ if ($SkipBuild) {
     if ($LASTEXITCODE -ne 0) { throw "pnpm failed to start ('$($pnpm -join ' ') --version')." }
 
     # Fail on dependency or UI errors before spending minutes linking the runtime.
-    Invoke-Build $launcherDir @{ COREPACK_ENABLE_AUTO_PIN = '0' } { & $pnpm[0] @pnpmArgs install --frozen-lockfile }
+    Invoke-PnpmInstallIfNeeded $launcherDir $pnpm[0] $pnpmArgs -Force:$ForcePnpmInstall
     Invoke-Build $launcherDir @{ COREPACK_ENABLE_AUTO_PIN = '0' } { & $pnpm[0] @pnpmArgs run build }
 
-    # neovi.exe: fat LTO and one codegen unit, as the published builds are.
-    Invoke-Build $repo @{
+    $effectiveCgu = if ($CodegenUnits -gt 0) {
+        $CodegenUnits
+    } elseif ($Lto -eq 'thin') {
+        16
+    } else {
+        1
+    }
+
+    $cargoCommonEnv = @{}
+    $cargoExtraArgs = @()
+    if ($UseMsvcLinker) {
+        $cargoCommonEnv['CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER'] = 'link.exe'
+        Write-Host 'Using MSVC linker: link.exe'
+    } else {
+        $rustLld = Find-RustLld $targetTriple
+        if ($rustLld) {
+            $cargoCommonEnv['CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER'] = $rustLld
+            Write-Host "Using LLVM linker: $rustLld"
+        }
+    }
+
+    if ($NoSccache) {
+        $cargoCommonEnv['RUSTC_WRAPPER'] = $null
+        $cargoCommonEnv['CARGO_BUILD_RUSTC_WRAPPER'] = $null
+        # TOML single-quoted empty string survives Windows PowerShell 5.1 argument quoting.
+        $cargoExtraArgs += @('--config', "build.rustc-wrapper=''")
+    } elseif ($env:RUSTC_WRAPPER) {
+        $cargoCommonEnv['RUSTC_WRAPPER'] = $env:RUSTC_WRAPPER
+    } elseif (-not $env:CARGO_BUILD_RUSTC_WRAPPER) {
+        $sccache = Find-Sccache
+        if ($sccache) {
+            $cargoCommonEnv['RUSTC_WRAPPER'] = $sccache
+            Write-Host "Using sccache wrapper: $sccache"
+        }
+    }
+
+    # neovi.exe: configurable LTO and codegen units (defaults to thin LTO, 16 CGUs).
+    Write-Host "Building neovi.exe (lto=$Lto, codegen-units=$effectiveCgu)..."
+    $neoviEnv = @{
         DXC = $dxc
         RUSTFLAGS = '-C target-cpu=x86-64-v3'
         CARGO_ENCODED_RUSTFLAGS = $null
         CARGO_TARGET_DIR = $TargetDir
-        CARGO_PROFILE_RELEASE_LTO = 'fat'
-        CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
+        CARGO_PROFILE_RELEASE_LTO = $Lto
+        CARGO_PROFILE_RELEASE_CODEGEN_UNITS = [string]$effectiveCgu
         NEOVI_BUILD_ID = $buildId
-    } { cargo build --release --locked -p larp --target $targetTriple }
+    }
+    foreach ($key in $cargoCommonEnv.Keys) { $neoviEnv[$key] = $cargoCommonEnv[$key] }
+    Invoke-Build $repo $neoviEnv { cargo @cargoExtraArgs build --release --locked -p larp --target $targetTriple }
 
     # Embed the web UI built above.
-    Invoke-Build (Join-Path $launcherDir 'src-tauri') @{
+    $launcherEnv = @{
         RUSTFLAGS = $null
         CARGO_ENCODED_RUSTFLAGS = $null
         CARGO_TARGET_DIR = $launcherTargetDir
         NEOVI_BUILD_ID = $buildId
-    } { cargo build --release --locked }
+    }
+    foreach ($key in $cargoCommonEnv.Keys) { $launcherEnv[$key] = $cargoCommonEnv[$key] }
+    Invoke-Build (Join-Path $launcherDir 'src-tauri') $launcherEnv { cargo @cargoExtraArgs build --release --locked }
 }
 
 Assert-BuildId 'neovi.exe' ([IO.File]::ReadAllBytes($exe)) $buildId

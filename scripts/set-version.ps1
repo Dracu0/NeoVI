@@ -61,15 +61,19 @@ function Write-Utf8([string]$Path, [string]$Text) {
 }
 
 function Get-LockfilePackageVersions([string]$LockText, [string[]]$Names, [switch]$LocalOnly) {
-    $blocks = $LockText -split '(?m)(?=^(?:\[package\]|\[\[package\]\])\s*$)'
+    $blocks = $LockText -split '(?m)(?=^\[)'
     $found = @{}
     foreach ($block in $blocks) {
+        if ($block -notmatch '\A(?:\[package\]|\[\[package\]\])[ \t]*\r?\n') { continue }
         if ($block -notmatch '(?m)^name\s*=\s*"([^"]+)"\s*$') { continue }
         $name = $Matches[1]
         if ($Names -notcontains $name) { continue }
         if ($LocalOnly -and $block -match '(?m)^source\s*=') { continue }
         if ($block -notmatch '(?m)^version\s*=\s*"([^"]+)"\s*$') {
-            throw "Package '$name' has no version in lockfile."
+            throw "Package '$name' has no explicit version."
+        }
+        if ($found.ContainsKey($name)) {
+            throw "Expected one $name package in lockfile."
         }
         $found[$name] = $Matches[1]
     }
@@ -77,9 +81,11 @@ function Get-LockfilePackageVersions([string]$LockText, [string[]]$Names, [switc
 }
 
 function Update-LockfilePackageVersions([string]$LockText, [string[]]$Names, [string]$NewVersion, [switch]$LocalOnly) {
-    $blocks = $LockText -split '(?m)(?=^(?:\[package\]|\[\[package\]\])\s*$)'
+    $blocks = $LockText -split '(?m)(?=^\[)'
     $updated = foreach ($block in $blocks) {
-        if ($block -match '(?m)^name\s*=\s*"([^"]+)"\s*$' -and ($Names -contains $Matches[1])) {
+        if ($block -match '\A(?:\[package\]|\[\[package\]\])[ \t]*\r?\n' -and
+            $block -match '(?m)^name\s*=\s*"([^"]+)"\s*$' -and
+            ($Names -contains $Matches[1])) {
             if (-not $LocalOnly -or $block -notmatch '(?m)^source\s*=') {
                 $block = [regex]::Replace(
                     $block,
@@ -94,18 +100,9 @@ function Update-LockfilePackageVersions([string]$LockText, [string[]]$Names, [st
     return ($updated -join '')
 }
 
-function Get-WorkspaceCargoVersion([string]$Path) {
+function Get-NamedCargoVersion([string]$Path, [string]$PackageName, [switch]$LocalOnly) {
     $text = Read-Utf8 $Path
-    $m = [regex]::Match($text, '(?ms)^\[workspace\.package\]\s*(.*?)(?=^\[|\z)')
-    if (-not $m.Success) { throw "Missing [workspace.package] section in '$Path'." }
-    $v = [regex]::Match($m.Groups[1].Value, '(?m)^version\s*=\s*"([^"]+)"\s*$')
-    if (-not $v.Success) { throw "Missing workspace version in '$Path'." }
-    return $v.Groups[1].Value
-}
-
-function Get-NamedCargoVersion([string]$Path, [string]$PackageName) {
-    $text = Read-Utf8 $Path
-    $versions = Get-LockfilePackageVersions -LockText $text -Names @($PackageName)
+    $versions = Get-LockfilePackageVersions -LockText $text -Names @($PackageName) -LocalOnly:$LocalOnly
     if (-not $versions.ContainsKey($PackageName)) {
         throw "Expected one $PackageName package with a version in '$Path'."
     }
@@ -121,7 +118,7 @@ function Get-ChangelogTopVersion([string]$Path) {
 
 function Get-AllVersions([string]$Root) {
     $versionFile = Join-Path $Root 'VERSION'
-    $rootCargo = Join-Path $Root 'Cargo.toml'
+    $larpCargo = Join-Path $Root 'apps\larp\Cargo.toml'
     $rootLock = Join-Path $Root 'Cargo.lock'
     $launcherPkg = Join-Path $Root 'launcher\package.json'
     $tauriCargo = Join-Path $Root 'launcher\src-tauri\Cargo.toml'
@@ -129,35 +126,20 @@ function Get-AllVersions([string]$Root) {
     $tauriConf = Join-Path $Root 'launcher\src-tauri\tauri.conf.json'
     $changelog = Join-Path $Root 'CHANGELOG.md'
 
-    $workspaceCrates = @(
-        'larp', 'larp-core', 'larp-deflate', 'larp-formats', 'larp-game',
-        'larp-gpu', 'larp-hle', 'larp-loader', 'larp-opus', 'larp-pe',
-        'larp-pipeline', 'larp-shader', 'larp-tracy', 'larp-ultrawide'
-    )
-    $rootLockMap = Get-LockfilePackageVersions -LockText (Read-Utf8 $rootLock) -Names $workspaceCrates -LocalOnly
-    $rootLockVersions = @($rootLockMap.Values | Select-Object -Unique)
-    $rootLockSummary = if ($rootLockMap.Count -ne $workspaceCrates.Count) {
-        "missing-crates($($rootLockMap.Count)/$($workspaceCrates.Count))"
-    } elseif ($rootLockVersions.Count -ne 1) {
-        "mixed($($rootLockVersions -join ','))"
-    } else {
-        $rootLockVersions[0]
-    }
-
     $pkgJson = Read-Utf8 $launcherPkg | ConvertFrom-Json
     $tauriJson = Read-Utf8 $tauriConf | ConvertFrom-Json
     $pkgVer = if ($pkgJson.PSObject.Properties['version']) { [string]$pkgJson.version } else { '' }
     $tauriVer = if ($tauriJson.PSObject.Properties['version']) { [string]$tauriJson.version } else { '' }
 
     return [ordered]@{
-        'VERSION'                         = (Read-Utf8 $versionFile).Trim()
-        'Cargo.toml [workspace.package]'  = Get-WorkspaceCargoVersion $rootCargo
-        'Cargo.lock (workspace crates)'   = $rootLockSummary
-        'launcher/package.json'           = $pkgVer
-        'launcher/src-tauri/Cargo.toml'   = Get-NamedCargoVersion $tauriCargo 'neovi-launcher'
-        'launcher/src-tauri/Cargo.lock'   = Get-NamedCargoVersion $tauriLock 'neovi-launcher'
+        'VERSION'                            = (Read-Utf8 $versionFile).Trim()
+        'apps/larp/Cargo.toml'               = Get-NamedCargoVersion $larpCargo 'larp'
+        'Cargo.lock (larp)'                  = Get-NamedCargoVersion $rootLock 'larp' -LocalOnly
+        'launcher/package.json'              = $pkgVer
+        'launcher/src-tauri/Cargo.toml'      = Get-NamedCargoVersion $tauriCargo 'neovi-launcher'
+        'launcher/src-tauri/Cargo.lock'      = Get-NamedCargoVersion $tauriLock 'neovi-launcher' -LocalOnly
         'launcher/src-tauri/tauri.conf.json' = $tauriVer
-        'CHANGELOG.md'                    = Get-ChangelogTopVersion $changelog
+        'CHANGELOG.md'                       = Get-ChangelogTopVersion $changelog
     }
 }
 
@@ -183,41 +165,33 @@ if ($PSCmdlet.ParameterSetName -eq 'Bump') {
 }
 
 if ($Version) {
+    $larpCargoPath = Join-Path $repo 'apps\larp\Cargo.toml'
+    $rootLockPath = Join-Path $repo 'Cargo.lock'
+    $pkgPath = Join-Path $repo 'launcher\package.json'
+    $tauriCargoPath = Join-Path $repo 'launcher\src-tauri\Cargo.toml'
+    $tauriLockPath = Join-Path $repo 'launcher\src-tauri\Cargo.lock'
+    $tauriConfPath = Join-Path $repo 'launcher\src-tauri\tauri.conf.json'
+    $changelogPath = Join-Path $repo 'CHANGELOG.md'
+
+    [void](Get-NamedCargoVersion $larpCargoPath 'larp')
+    [void](Get-NamedCargoVersion $rootLockPath 'larp' -LocalOnly)
+    [void](Get-NamedCargoVersion $tauriCargoPath 'neovi-launcher')
+    [void](Get-NamedCargoVersion $tauriLockPath 'neovi-launcher' -LocalOnly)
+
     Write-Utf8 $versionFile "$Version`n"
 
-    $rootCargoPath = Join-Path $repo 'Cargo.toml'
-    $rootCargoText = Read-Utf8 $rootCargoPath
-    $rootCargoNext = [regex]::Replace(
-        $rootCargoText,
-        '(?ms)(^\[workspace\.package\][^\[]*?^version\s*=\s*")[^"]+(")',
-        ('${1}' + $Version + '${2}'),
-        1
-    )
-    Write-Utf8 $rootCargoPath $rootCargoNext
+    Write-Utf8 $larpCargoPath (Update-LockfilePackageVersions -LockText (Read-Utf8 $larpCargoPath) -Names @('larp') -NewVersion $Version)
+    Write-Utf8 $rootLockPath (Update-LockfilePackageVersions -LockText (Read-Utf8 $rootLockPath) -Names @('larp') -NewVersion $Version -LocalOnly)
 
-    $workspaceCrates = @(
-        'larp', 'larp-core', 'larp-deflate', 'larp-formats', 'larp-game',
-        'larp-gpu', 'larp-hle', 'larp-loader', 'larp-opus', 'larp-pe',
-        'larp-pipeline', 'larp-shader', 'larp-tracy', 'larp-ultrawide'
-    )
-    $rootLockPath = Join-Path $repo 'Cargo.lock'
-    Write-Utf8 $rootLockPath (Update-LockfilePackageVersions -LockText (Read-Utf8 $rootLockPath) -Names $workspaceCrates -NewVersion $Version -LocalOnly)
-
-    $pkgPath = Join-Path $repo 'launcher\package.json'
-    $pkgNext = [regex]::Replace((Read-Utf8 $pkgPath), '(?m)^(\s*"version"\s*:\s*")[^"]+(")', ('${1}' + $Version + '${2}'), 1)
+    $pkgNext = [regex]::Replace((Read-Utf8 $pkgPath), '(?m)((?:^|\{|,)\s*"version"\s*:\s*")[^"]+(")', ('${1}' + $Version + '${2}'), 1)
     Write-Utf8 $pkgPath $pkgNext
 
-    $tauriCargoPath = Join-Path $repo 'launcher\src-tauri\Cargo.toml'
     Write-Utf8 $tauriCargoPath (Update-LockfilePackageVersions -LockText (Read-Utf8 $tauriCargoPath) -Names @('neovi-launcher') -NewVersion $Version)
-
-    $tauriLockPath = Join-Path $repo 'launcher\src-tauri\Cargo.lock'
     Write-Utf8 $tauriLockPath (Update-LockfilePackageVersions -LockText (Read-Utf8 $tauriLockPath) -Names @('neovi-launcher') -NewVersion $Version -LocalOnly)
 
-    $tauriConfPath = Join-Path $repo 'launcher\src-tauri\tauri.conf.json'
-    $tauriConfNext = [regex]::Replace((Read-Utf8 $tauriConfPath), '(?m)^(\s*"version"\s*:\s*")[^"]+(")', ('${1}' + $Version + '${2}'), 1)
+    $tauriConfNext = [regex]::Replace((Read-Utf8 $tauriConfPath), '(?m)((?:^|\{|,)\s*"version"\s*:\s*")[^"]+(")', ('${1}' + $Version + '${2}'), 1)
     Write-Utf8 $tauriConfPath $tauriConfNext
 
-    $changelogPath = Join-Path $repo 'CHANGELOG.md'
     $changelogText = Read-Utf8 $changelogPath
     if ((Get-ChangelogTopVersion $changelogPath) -cne $Version) {
         $headingTitle = if ($ChangelogTitle) { $ChangelogTitle } else { "Release $Version" }

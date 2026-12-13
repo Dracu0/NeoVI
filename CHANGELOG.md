@@ -25,6 +25,11 @@
 - Added Windows read-only memory-mapped pipeline catalog loading (`LARP_CATALOG_MMAP=0` fallback), cached `GraphicsState` + `Described` BLAKE3 subtree keys, demand-driven worker priority boosting for foreground draws, and raised the high-RAM (`>= 48 GiB`, non-AMD) pipeline worker cap to 24 (keeping `<= 32 GiB` and AMD caps unchanged).
 - Accelerated pipeline blob indexing and storage with an O(1) `IdentityHasher`, 16-way parallel bucket scans, lock-free bucket directory caching, scaled blob writers, lock-free `ID3D12Device2` lookup, and source-based warm pipeline manifest identity (excluding test files).
 
+### Build, Packaging & Developer Tooling
+- Switched default Windows release LTO to parallel ThinLTO (`lto = "thin"`, `codegen-units = 16`) with Rust's bundled `rust-lld` linker (`.cargo/config.toml` and `launcher/src-tauri/.cargo/config.toml`), cutting release relink time **3.77×** (`165.7 s → 43.9 s`) and clean-target rebuilds with warm `sccache` to `56.0 s` (`99.6%` cache hit rate) while running `3.1%` faster (`66.6 s → 64.5 s` warm-FS wall) with `25,753/25,753` bit-exact GTA 6 shaders; `-Lto fat` and `-UseMsvcLinker` remain available in `scripts/build-release.ps1` and `scripts/release.ps1`.
+- Pinned internal `crates/*` workspace version at `0.1.0` while keeping release-facing manifests (`VERSION`, `apps/larp`, `launcher`, `CHANGELOG.md`) on the NeoVI release version via `scripts/set-version.ps1`, so future version bumps avoid invalidating compiled dependency and C/C++ wrapper caches (`larp-opus`, `larp-deflate`, `d3d12ma`).
+- Auto-wired `sccache` and `cargo-nextest` in `scripts/check.ps1` and `scripts/build-release.ps1` (with `-NoSccache` / `-NoNextest` opt-outs), skipped redundant `pnpm install` when `launcher/pnpm-lock.yaml` is unchanged (`launcher/node_modules/.neovi-pnpm-lock.sha256`), added `scripts/setup-build-env.ps1` (tool setup + Windows Defender exclusion helper), and added Rust/pnpm/`nextest` caching to `.github/workflows/release.yml`.
+
 ## 0.1.0 - Initial NeoVI Release
 
 ### Project Identity, Versioning, and Release System

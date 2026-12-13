@@ -3,3 +3,9 @@
 # layer asks for none, and on Windows their set-up loads every module's
 # symbols through DbgHelp and changes `_NT_SYMBOL_PATH`.
 TRACY_CLIENT_SYS_CXXFLAGS = "-DTRACY_NO_CALLSTACK"
+
+[target.x86_64-pc-windows-msvc]
+# Stock `rustc` bundles `rust-lld.exe` under `<sysroot>\lib\rustlib\<host>\bin`
+# and resolves it without an absolute path or extra install, passing `-flavor link`
+# cleanly (unlike `gcc-ld\lld-link.exe`, and without unstable `-C linker-features=+lld`).
+linker = "rust-lld"
