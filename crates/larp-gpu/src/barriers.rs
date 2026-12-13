@@ -128,6 +128,8 @@ const LAYOUT_RESOLVE_SOURCE: u32 = 9;
 const LAYOUT_RESOLVE_DEST: u32 = 10;
 const LAYOUT_SHADING_RATE_SOURCE: u32 = 11;
 const LAYOUT_DIRECT_GENERIC_READ: u32 = 19;
+const LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS: u32 = 20;
+const LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS: u32 = 26;
 const LAYOUT_DISPLAYED: u32 = 31;
 
 /// The sync bits the title's sync mapping gives (`gctx_state_code_to_barrier_sync`
@@ -240,6 +242,17 @@ fn written_layout(layout: u32) -> bool {
     matches!(layout, 2 | 3 | 4 | 8 | 10 | 20 | 23)
 }
 
+/// Whether `layout` is any unordered-access enhanced-barrier layout (generic,
+/// direct-queue, or compute-queue).
+fn is_uav_layout(layout: u32) -> bool {
+    matches!(
+        layout,
+        LAYOUT_UNORDERED_ACCESS
+            | LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS
+            | LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS
+    )
+}
+
 /// One side of a title texture entry on the host: the layout, access and
 /// sync of the title's `(layout, access, sync)` (the module's notes say why
 /// each). `depth_unordered`: the texture is a depth texture the title also
@@ -250,7 +263,7 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
     let with_copy = |sync: u32| if sync & SYNC_ALL != 0 || sync == SYNC_NONE { sync } else { sync | SYNC_COPY };
     let (layout, access, sync) = match layout {
         LAYOUT_DISPLAYED => (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL),
-        LAYOUT_UNORDERED_ACCESS if depth_unordered => {
+        layout if depth_unordered && is_uav_layout(layout) => {
             if access == ACCESS_NO_ACCESS {
                 (LAYOUT_COMMON, access, sync)
             } else {
@@ -820,14 +833,16 @@ fn layout_touches_twin(layout: u32) -> bool {
 fn twin_barrier_actions(from: u32, to: u32, flags: u32) -> (bool, Option<bool>) {
     let emit_global = layout_touches_twin(from) || layout_touches_twin(to);
     let discarded = (flags & BARRIER_FLAG_DISCARD) != 0;
-    let copy = if to == LAYOUT_UNORDERED_ACCESS
+    let copy = if is_uav_layout(to)
         && !discarded
-        && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED)
+        && !is_uav_layout(from)
+        && from != LAYOUT_UNDEFINED
     {
         Some(true)
-    } else if from == LAYOUT_UNORDERED_ACCESS
+    } else if is_uav_layout(from)
         && !discarded
-        && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED)
+        && !is_uav_layout(to)
+        && to != LAYOUT_UNDEFINED
     {
         Some(false)
     } else {
@@ -997,8 +1012,10 @@ fn dedup_globals_with(kept: &mut Vec<Global>, merge_enabled: bool) {
         return;
     }
     if kept.contains(&FULL) {
+        let splits: Vec<Global> = kept.iter().copied().filter(|&g| has_split(g)).collect();
         kept.clear();
         kept.push(FULL);
+        kept.extend(splits);
         return;
     }
     let mut write = 0;
@@ -2178,9 +2195,52 @@ mod tests {
         );
         assert_eq!(twin_barrier_actions(LAYOUT_UNORDERED_ACCESS, LAYOUT_UNDEFINED, 0), (true, None));
 
-        // UAV -> UAV keeps global barrier without redundant copy; queue-specific UAV emits global.
+        // UAV -> UAV keeps global barrier without redundant copy, including across queue-specific UAV layouts.
         assert_eq!(twin_barrier_actions(LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS, 0), (true, None));
-        assert_eq!(twin_barrier_actions(20, LAYOUT_SHADER_RESOURCE, 0), (true, None));
+        assert_eq!(
+            twin_barrier_actions(LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS, LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS, 0),
+            (true, None)
+        );
+        assert_eq!(
+            twin_barrier_actions(LAYOUT_UNORDERED_ACCESS, LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS, 0),
+            (true, None)
+        );
+
+        // Queue-specific UAV layouts (20 = direct, 26 = compute) enter/leave the colour twin identically to generic UAV.
+        for uav in [LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS, LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS] {
+            assert_eq!(twin_barrier_actions(LAYOUT_DEPTH_STENCIL_WRITE, uav, 0), (true, Some(true)));
+            assert_eq!(twin_barrier_actions(LAYOUT_DEPTH_STENCIL_WRITE, uav, BARRIER_FLAG_DISCARD), (true, None));
+            assert_eq!(twin_barrier_actions(LAYOUT_UNDEFINED, uav, 0), (true, None));
+            assert_eq!(twin_barrier_actions(uav, LAYOUT_SHADER_RESOURCE, 0), (true, Some(false)));
+            assert_eq!(twin_barrier_actions(uav, LAYOUT_SHADER_RESOURCE, BARRIER_FLAG_DISCARD), (true, None));
+            assert_eq!(twin_barrier_actions(uav, LAYOUT_UNDEFINED, 0), (true, None));
+        }
+
+        // Queue-specific COMMON (18, 24) still emits global barrier without twin copy.
+        assert_eq!(twin_barrier_actions(18, LAYOUT_SHADER_RESOURCE, 0), (true, None));
+        assert_eq!(twin_barrier_actions(24, LAYOUT_SHADER_RESOURCE, 0), (true, None));
+    }
+
+    #[test]
+    fn side_maps_queue_specific_uav_layouts_on_depth_unordered_textures() {
+        for uav in [
+            LAYOUT_UNORDERED_ACCESS,
+            LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS,
+            LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS,
+        ] {
+            assert_eq!(
+                side(uav, ACCESS_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING, true),
+                (LAYOUT_COMMON, ACCESS_COMMON, SYNC_COMPUTE_SHADING | SYNC_COPY)
+            );
+            assert_eq!(
+                side(uav, ACCESS_NO_ACCESS, SYNC_NONE, true),
+                (LAYOUT_COMMON, ACCESS_NO_ACCESS, SYNC_NONE)
+            );
+            assert_eq!(
+                side(uav, ACCESS_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING, false),
+                (uav, ACCESS_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING)
+            );
+        }
     }
 
     #[test]
@@ -2345,10 +2405,11 @@ mod tests {
         let mut off = vec![g1, g2, g1];
         dedup_globals_with(&mut off, false);
         assert_eq!(off, vec![g1, g2]);
-        // Off: FULL still collapses, as before the merge pass existed.
-        let mut off_full = vec![g1, FULL, g2];
+        // Off: FULL still collapses non-split entries while preserving split-barrier halves.
+        let split_a = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_SPLIT], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] };
+        let mut off_full = vec![g1, FULL, g2, split_a];
         dedup_globals_with(&mut off_full, false);
-        assert_eq!(off_full, vec![FULL]);
+        assert_eq!(off_full, vec![FULL, split_a]);
     }
 
     #[test]
