@@ -52,22 +52,13 @@ pub(crate) struct HostHeap {
     /// released the resource may still be read, and a freed host resource
     /// read there is a GPU page fault (the console reads stale memory).
     kept: Vec<Mutex<Option<ID3D12Resource>>>,
-    /// Where the search for free dynamic slots starts, and which are taken
-    /// (by lists not yet reset), packed as a bitset (1 = taken, 0 = free).
-    next: Mutex<DynamicSlots>,
+    /// Dynamic-slot ring pool (shared via `Weak` with per-thread bump chunks
+    /// so thread exit / heap destruction never leaks or aliases stale slots).
+    slots: std::sync::Arc<SlotPool>,
     /// Dynamic slots (`index >= dynamic_base`) that currently hold a resource
     /// in `kept`, packed as atomic bitset words so `release()` skips locking
     /// `kept` for single slots held by lists (`make_held`).
     kept_dynamic: Box<[std::sync::atomic::AtomicU64]>,
-    /// How many dynamic slots are free (changed under `next`'s lock): with
-    /// fewer than a taker needs, the search is not made.
-    free: std::sync::atomic::AtomicU32,
-    /// The shortest run that found no free slots since slots were last
-    /// given back (changed under `next`'s lock; `u32::MAX`: none). Until
-    /// something is given back the free runs only shrink, so a run of that
-    /// length or longer is refused without the search, which walks the
-    /// whole ring under the lock every taker needs.
-    too_long: std::sync::atomic::AtomicU32,
     /// View heaps: the bytes per element of the buffer view at each title
     /// slot, for shaders that pick a buffer by an index they compute
     /// (`larp_shader::emit::SLOT_STRIDES`): an upload buffer of
@@ -305,6 +296,46 @@ pub(crate) fn probe_view_limit() {
 /// have run, or it is reset or released.
 const SINGLES: u32 = 1 << 17;
 
+/// Default per-thread TLS bump chunk size for dynamic descriptor slots
+/// (`LARP_DYNAMIC_CHUNK` overrides; `0` / `off` disables TLS chunking).
+const DEFAULT_DYNAMIC_CHUNK: u32 = 32;
+
+/// Number of recent heap chunk slots cached per recording thread in TLS.
+const TLS_CHUNK_SLOTS: usize = 2;
+
+fn parse_dynamic_chunk(raw: Option<&str>) -> u32 {
+    let max = SINGLES / 64;
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DEFAULT_DYNAMIC_CHUNK.min(max);
+    };
+    if matches!(raw, "0")
+        || raw.eq_ignore_ascii_case("off")
+        || raw.eq_ignore_ascii_case("false")
+        || raw.eq_ignore_ascii_case("no")
+    {
+        return 0;
+    }
+    raw.parse::<u32>().ok().unwrap_or(DEFAULT_DYNAMIC_CHUNK).min(max)
+}
+
+/// `LARP_DYNAMIC_CHUNK=<slots>` (default 32; `0`/`off` disables): each recording
+/// thread reserves a run of dynamic slots at a time and bump-allocates from TLS
+/// without taking the heap's slot lock, returning any unused remainder when it
+/// refills, evicts, or exits.
+fn dynamic_chunk() -> u32 {
+    static CHUNK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *CHUNK.get_or_init(|| parse_dynamic_chunk(std::env::var("LARP_DYNAMIC_CHUNK").ok().as_deref()))
+}
+
+#[inline]
+fn bump_chunk(next: &mut u32, end: u32, n: u32) -> Option<u32> {
+    (n > 0 && end.saturating_sub(*next) >= n).then(|| {
+        let first = *next;
+        *next = first + n;
+        first
+    })
+}
+
 /// The slots of the view heap made first that hold the staged views
 /// (`super::stage`), past the single slots.
 const STAGED: u32 = 1 << 18;
@@ -517,12 +548,10 @@ impl HostHeap {
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
             // the report's, `crate::loopreport`.)
-            next: Mutex::new(DynamicSlots::new(dynamic, fixed)),
+            slots: SlotPool::new(dynamic, fixed),
             kept_dynamic: (0..(dynamic as usize).div_ceil(64))
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
-            free: std::sync::atomic::AtomicU32::new(dynamic.saturating_sub(fixed)),
-            too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
             shifts,
             buffers: Mutex::default(),
@@ -1167,6 +1196,247 @@ impl DynamicSlots {
     }
 }
 
+struct SlotPool {
+    id: u64,
+    generation: std::sync::atomic::AtomicU64,
+    dynamic: u32,
+    next: Mutex<DynamicSlots>,
+    free: std::sync::atomic::AtomicU32,
+    too_long: std::sync::atomic::AtomicU32,
+}
+
+#[derive(Default)]
+struct TlsChunk {
+    pool: std::sync::Weak<SlotPool>,
+    heap_id: u64,
+    generation: u64,
+    next: u32,
+    end: u32,
+}
+
+impl TlsChunk {
+    fn return_unused(&mut self) {
+        let (at, end, heap_id, generation) = (self.next, self.end, self.heap_id, self.generation);
+        let pool = std::mem::take(&mut self.pool);
+        *self = Self::default();
+        if end > at
+            && heap_id != 0
+            && let Some(pool) = pool.upgrade()
+            && pool.id == heap_id
+            && pool.generation.load(std::sync::atomic::Ordering::Acquire) == generation
+        {
+            let mut guard = pool.next.lock().unwrap_or_else(|e| e.into_inner());
+            if pool.generation.load(std::sync::atomic::Ordering::Acquire) == generation {
+                pool.release_unused_locked(&mut guard, at, end - at);
+            }
+        }
+    }
+}
+
+struct TlsChunks {
+    entries: [TlsChunk; TLS_CHUNK_SLOTS],
+    next_evict: usize,
+}
+
+impl Default for TlsChunks {
+    fn default() -> Self {
+        Self {
+            entries: std::array::from_fn(|_| TlsChunk::default()),
+            next_evict: 0,
+        }
+    }
+}
+
+impl Drop for TlsChunks {
+    fn drop(&mut self) {
+        for entry in &mut self.entries {
+            entry.return_unused();
+        }
+    }
+}
+
+thread_local! {
+    static TLS_CHUNKS: std::cell::RefCell<TlsChunks> = std::cell::RefCell::new(TlsChunks::default());
+}
+
+impl SlotPool {
+    fn new(dynamic: u32, fixed: u32) -> std::sync::Arc<Self> {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        std::sync::Arc::new(Self {
+            id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            generation: std::sync::atomic::AtomicU64::new(1),
+            dynamic,
+            next: Mutex::new(DynamicSlots::new(dynamic, fixed)),
+            free: std::sync::atomic::AtomicU32::new(dynamic.saturating_sub(fixed)),
+            too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
+        })
+    }
+
+    fn bump_generation(&self) {
+        self.generation.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    fn alloc_slots_locked(&self, slots: &mut DynamicSlots, n: u32) -> Option<u32> {
+        let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
+            && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
+        let found = if enough { slots.take(n as usize) } else { None };
+        let Some(first) = found else {
+            if enough {
+                self.too_long.fetch_min(n, std::sync::atomic::Ordering::Relaxed);
+            }
+            return None;
+        };
+        self.free.fetch_sub(n, std::sync::atomic::Ordering::Relaxed);
+        Some(first as u32)
+    }
+
+    fn release_unused_locked(&self, slots: &mut DynamicSlots, at: u32, n: u32) {
+        let start = at as usize;
+        let end = at.saturating_add(n).min(self.dynamic) as usize;
+        if start >= end {
+            return;
+        }
+        let given = slots.clear_range_count(start, end);
+        if given > 0 {
+            self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
+            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn alloc(self: &std::sync::Arc<Self>, n: u32, chunk: u32) -> Option<u32> {
+        use std::sync::atomic::Ordering::Acquire;
+        if n == 0 || n > self.dynamic {
+            return None;
+        }
+        let chunk = chunk.min(self.dynamic);
+        let generation = self.generation.load(Acquire);
+        if chunk > 0 && n < chunk {
+            enum Step {
+                Hit(u32),
+                Refill {
+                    slot_idx: usize,
+                    same_pool: Option<TlsChunk>,
+                    evicted: Option<TlsChunk>,
+                },
+            }
+            let step = TLS_CHUNKS.try_with(|cell| {
+                let mut tls = cell.borrow_mut();
+                if let Some(idx) = tls.entries.iter().position(|e| e.heap_id == self.id) {
+                    let entry = &mut tls.entries[idx];
+                    let end = entry.end;
+                    if entry.generation == generation
+                        && let Some(first) = bump_chunk(&mut entry.next, end, n)
+                    {
+                        return Step::Hit(first);
+                    }
+                    let same_pool = std::mem::take(&mut tls.entries[idx]);
+                    return Step::Refill { slot_idx: idx, same_pool: Some(same_pool), evicted: None };
+                }
+                let idx = if let Some(empty) = tls.entries.iter().position(|e| e.heap_id == 0) {
+                    empty
+                } else {
+                    let pick = tls.next_evict;
+                    tls.next_evict = (pick + 1) % TLS_CHUNK_SLOTS;
+                    pick
+                };
+                let evicted = (tls.entries[idx].heap_id != 0).then(|| std::mem::take(&mut tls.entries[idx]));
+                Step::Refill { slot_idx: idx, same_pool: None, evicted }
+            });
+            match step {
+                Ok(Step::Hit(first)) => return Some(first),
+                Ok(Step::Refill { slot_idx, same_pool, evicted }) => {
+                    if let Some(mut evicted) = evicted {
+                        evicted.return_unused();
+                    }
+                    let (first, cache_chunk) = {
+                        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(prev) = same_pool
+                            && prev.generation == generation
+                            && prev.end > prev.next
+                            && self.generation.load(Acquire) == generation
+                        {
+                            self.release_unused_locked(&mut guard, prev.next, prev.end - prev.next);
+                        }
+                        if let Some(first) = self.alloc_slots_locked(&mut guard, chunk) {
+                            if self.generation.load(Acquire) == generation {
+                                (Some(first), Some((first + n, first + chunk)))
+                            } else {
+                                self.release_unused_locked(&mut guard, first + n, chunk - n);
+                                (Some(first), None)
+                            }
+                        } else {
+                            (self.alloc_slots_locked(&mut guard, n), None)
+                        }
+                    };
+                    if let Some((next, end)) = cache_chunk {
+                        let mut displaced = None;
+                        let stored = TLS_CHUNKS.try_with(|cell| {
+                            let mut tls = cell.borrow_mut();
+                            let slot = &mut tls.entries[slot_idx];
+                            if slot.heap_id != 0 {
+                                displaced = Some(std::mem::take(slot));
+                            }
+                            *slot = TlsChunk {
+                                pool: std::sync::Arc::downgrade(self),
+                                heap_id: self.id,
+                                generation,
+                                next,
+                                end,
+                            };
+                        });
+                        if let Some(mut old) = displaced {
+                            old.return_unused();
+                        }
+                        if stored.is_err() {
+                            let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+                            if self.generation.load(Acquire) == generation {
+                                self.release_unused_locked(&mut guard, next, end - next);
+                            }
+                        }
+                    }
+                    return first;
+                }
+                Err(_) => {}
+            }
+        }
+        // Unchunked path (`n >= chunk`, `chunk == 0`, or TLS tearing down): try direct first;
+        // if that fails, reclaim any matching TLS remainder on this thread and retry once.
+        {
+            let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(first) = self.alloc_slots_locked(&mut guard, n) {
+                return Some(first);
+            }
+        }
+        let reclaimed = TLS_CHUNKS
+            .try_with(|cell| {
+                let mut tls = cell.borrow_mut();
+                tls.entries
+                    .iter_mut()
+                    .find(|e| e.heap_id == self.id)
+                    .map(std::mem::take)
+            })
+            .ok()
+            .flatten();
+        if let Some(prev) = reclaimed {
+            let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            if prev.generation == generation
+                && prev.end > prev.next
+                && self.generation.load(Acquire) == generation
+            {
+                self.release_unused_locked(&mut guard, prev.next, prev.end - prev.next);
+            }
+            return self.alloc_slots_locked(&mut guard, n);
+        }
+        None
+    }
+}
+
+impl Drop for HostHeap {
+    fn drop(&mut self) {
+        self.slots.bump_generation();
+    }
+}
+
 impl HostHeap {
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
@@ -1179,14 +1449,7 @@ impl HostHeap {
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
-            && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
-        let found = if enough { guard.take(n as usize) } else { None };
-        let Some(first) = found else {
-            if enough {
-                self.too_long.fetch_min(n, std::sync::atomic::Ordering::Relaxed);
-            }
+        let Some(first) = self.slots.alloc(n, dynamic_chunk()) else {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(n, "dynamic descriptor slots: no free run, what asked for it is not made"));
             #[cfg(feature = "diagnostics")]
@@ -1198,11 +1461,11 @@ impl HostHeap {
             return None;
         };
         #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
-        self.free.fetch_sub(n, std::sync::atomic::Ordering::Relaxed);
-        #[cfg(feature = "diagnostics")]
-        drawstat::free_left(self.free.load(std::sync::atomic::Ordering::Relaxed));
-        Some(self.dynamic_base + first as u32)
+        {
+            crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
+            drawstat::free_left(self.slots.free.load(std::sync::atomic::Ordering::Relaxed));
+        }
+        Some(self.dynamic_base + first)
     }
 
     /// Where the `size` bytes at title address `address` (a table's
@@ -1554,14 +1817,14 @@ impl HostHeap {
         if start >= end {
             return;
         }
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.slots.next.lock().unwrap_or_else(|e| e.into_inner());
         // Keep extraction and recycling under the same allocator lock so
         // the next owner can install its resource as soon as it takes the slot.
         let old = guard.take_kept(start, end, self.dynamic_base as usize, &self.kept_dynamic, &self.kept);
         let given = guard.clear_range_count(start, end);
         if given > 0 {
-            self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
-            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+            self.slots.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
+            self.slots.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
         }
         drop(guard);
         for resource in old {
@@ -4400,5 +4663,79 @@ mod tests {
         assert_eq!(s.take(10), Some(60));
         assert_eq!(s.next, 70);
         assert_eq!(s.take(1), None);
+    }
+
+    #[test]
+    fn dynamic_chunk_bump_invalidation_and_wrap() {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        // Parse behavior for LARP_DYNAMIC_CHUNK.
+        assert_eq!(super::parse_dynamic_chunk(None), super::DEFAULT_DYNAMIC_CHUNK);
+        assert_eq!(super::parse_dynamic_chunk(Some("0")), 0);
+        assert_eq!(super::parse_dynamic_chunk(Some("off")), 0);
+        assert_eq!(super::parse_dynamic_chunk(Some("16")), 16);
+        assert_eq!(super::parse_dynamic_chunk(Some("999999")), super::SINGLES / 64);
+
+        // Bump helper boundaries.
+        let mut next = 100;
+        assert_eq!(super::bump_chunk(&mut next, 110, 4), Some(100));
+        assert_eq!(super::bump_chunk(&mut next, 110, 4), Some(104));
+        assert_eq!(super::bump_chunk(&mut next, 110, 4), None);
+        assert_eq!(next, 108);
+        assert_eq!(super::bump_chunk(&mut next, 110, 2), Some(108));
+        assert_eq!(super::bump_chunk(&mut next, 110, 0), None);
+
+        // Generation bump invalidates the thread's cached TLS chunk so it never hands out stale slots.
+        let pool = SlotPool::new(64, 2);
+        assert_eq!(pool.alloc(3, 16), Some(2));
+        assert_eq!(pool.alloc(4, 16), Some(5));
+        // Slots 2..18 were reserved for this TLS chunk (9..18 remain cached in TLS).
+        assert_eq!(pool.free.load(Relaxed), 64 - 2 - 16);
+        pool.bump_generation();
+        // After generation bump, allocation must skip stale slots 9..18 and reserve from DynamicSlots (18..).
+        let after_bump = pool.alloc(3, 16).unwrap();
+        assert_eq!(after_bump, 18);
+
+        // Wrap-around with TLS chunk refill returning unused remainder and reallocating after wrap.
+        let wrap_pool = SlotPool::new(40, 0);
+        assert_eq!(wrap_pool.alloc(4, 16), Some(0)); // reserves [0, 16), returns 0..4, keeps [4, 16)
+        assert_eq!(wrap_pool.alloc(14, 16), Some(16)); // doesn't fit [4, 16); returns [4, 16) and reserves [16, 32)
+        // Free [0, 4) and [16, 30); remaining TLS chunk is [30, 32).
+        {
+            let mut guard = wrap_pool.next.lock().unwrap();
+            wrap_pool.release_unused_locked(&mut guard, 0, 4);
+            wrap_pool.release_unused_locked(&mut guard, 16, 14);
+        }
+        // Asking for 8 won't fit [30, 32), nor [32, 40) (only 8 slots at end!), returns [30, 32) and wraps to [0, 16)!
+        let wrapped = wrap_pool.alloc(8, 16).unwrap();
+        assert_eq!(wrapped, 0);
+
+        // Distinct heaps / pools do not alias and eviction returns unused remainder.
+        std::thread::spawn(|| {
+            let pool_a = SlotPool::new(64, 0);
+            let pool_b = SlotPool::new(64, 0);
+            let pool_c = SlotPool::new(64, 0);
+            assert_eq!(pool_a.alloc(2, 16), Some(0));
+            assert_eq!(pool_b.alloc(2, 16), Some(0));
+            // Both pool_a and pool_b stay cached concurrently in TLS_CHUNK_SLOTS = 2.
+            assert_eq!(pool_a.alloc(2, 16), Some(2));
+            assert_eq!(pool_b.alloc(2, 16), Some(2));
+            // Allocating from a third pool evicts the oldest entry (pool_a) and returns its 12 unused slots.
+            assert_eq!(pool_c.alloc(2, 16), Some(0));
+            assert_eq!(pool_a.free.load(Relaxed), 64 - 4);
+            assert_eq!(pool_b.free.load(Relaxed), 64 - 16);
+        })
+        .join()
+        .unwrap();
+
+        // Thread exit returns unused slots from TLS chunk to live pool.
+        let thread_pool = SlotPool::new(64, 0);
+        let tp = thread_pool.clone();
+        std::thread::spawn(move || {
+            assert_eq!(tp.alloc(3, 16), Some(0));
+        })
+        .join()
+        .unwrap();
+        assert_eq!(thread_pool.free.load(Relaxed), 64 - 3);
     }
 }

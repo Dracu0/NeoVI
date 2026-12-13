@@ -235,6 +235,37 @@ pub(crate) fn presenting_frame() -> u64 {
     PRESENTING.load(Relaxed)
 }
 
+fn apply_streamline_mode(wanted: u8, set_mode: impl FnOnce(u32) -> bool) -> bool {
+    let on = wanted != Mode::Off as u8;
+    let given = set_mode(u32::from(wanted));
+    if !given {
+        tracing::warn!("Reflex: Streamline refused the mode; no sleep and no markers");
+        return false;
+    }
+    if on {
+        tracing::info!(
+            mode = ?[Mode::Off, Mode::On, Mode::Boost][usize::from(wanted.min(2))],
+            "Reflex: through Streamline; the update thread sleeps before each game tick as it says"
+        );
+        true
+    } else {
+        tracing::info!("Reflex: low latency mode off");
+        false
+    }
+}
+
+fn give_streamline_into(
+    active: &AtomicBool,
+    given_mode: &AtomicU8,
+    wanted: u8,
+    set_mode: impl FnOnce(u32) -> bool,
+) -> bool {
+    let is_active = apply_streamline_mode(wanted, set_mode);
+    active.store(is_active, Relaxed);
+    given_mode.store(wanted, Relaxed);
+    is_active
+}
+
 /// Gives the mode asked for to the driver: one thread at a time.
 #[cold]
 fn give(wanted: u8) {
@@ -245,19 +276,7 @@ fn give(wanted: u8) {
     }
     let on = wanted != Mode::Off as u8;
     if crate::streamline::active() {
-        // Through Streamline, whose markers DLSS-G needs whatever the mode:
-        // they are given with the mode off too.
-        let given = crate::streamline::reflex_mode(u32::from(wanted));
-        if given {
-            tracing::info!(
-                mode = ?[Mode::Off, Mode::On, Mode::Boost][usize::from(wanted.min(2))],
-                "Reflex: through Streamline; the update thread sleeps before each game tick as it says"
-            );
-        } else {
-            tracing::warn!("Reflex: Streamline refused the mode; no sleep and no markers");
-        }
-        ACTIVE.store(given, Relaxed);
-        GIVEN.store(wanted, Relaxed);
+        give_streamline_into(&ACTIVE, &GIVEN, wanted, crate::streamline::reflex_mode);
         return;
     }
     // Off with NVAPI never loaded: nothing to tell the driver.
@@ -559,4 +578,42 @@ pub(crate) fn line() {
         NOT_RUN.swap(0, Relaxed),
         REFUSED.swap(0, Relaxed),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AtomicBool, AtomicU8, Mode, NONE, Relaxed, give_streamline_into};
+
+    #[test]
+    fn streamline_mode_off_leaves_active_false() {
+        let active = AtomicBool::new(false);
+        let given = AtomicU8::new(NONE);
+        let mut seen_mode = None;
+
+        // Even when Streamline accepts Mode::Off (returns true), ACTIVE must remain false.
+        let on = give_streamline_into(&active, &given, Mode::Off as u8, |mode| {
+            seen_mode = Some(mode);
+            true
+        });
+        assert!(!on);
+        assert_eq!(seen_mode, Some(0));
+        assert!(!active.load(Relaxed));
+        assert_eq!(given.load(Relaxed), Mode::Off as u8);
+
+        // Turning On / Boost activates Reflex; turning Off clears ACTIVE back to false.
+        assert!(give_streamline_into(&active, &given, Mode::On as u8, |_| true));
+        assert!(active.load(Relaxed));
+        assert!(!give_streamline_into(&active, &given, Mode::Off as u8, |_| true));
+        assert!(!active.load(Relaxed));
+        assert!(give_streamline_into(&active, &given, Mode::Boost as u8, |_| true));
+        assert!(active.load(Relaxed));
+        assert!(!give_streamline_into(&active, &given, Mode::Off as u8, |_| true));
+        assert!(!active.load(Relaxed));
+
+        // Refused On / Boost must also leave ACTIVE == false.
+        assert!(!give_streamline_into(&active, &given, Mode::On as u8, |_| false));
+        assert!(!active.load(Relaxed));
+        assert!(!give_streamline_into(&active, &given, Mode::Boost as u8, |_| false));
+        assert!(!active.load(Relaxed));
+    }
 }

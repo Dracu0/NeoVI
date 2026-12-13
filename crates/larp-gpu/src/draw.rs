@@ -447,10 +447,11 @@ pub(crate) struct State {
     /// The root arguments the host list has under those root signatures.
     sent: Sent,
     host_heaps: [usize; 2],
-    /// The host list ([`HostList::id`]) and the view heap's table (its GPU
-    /// address) that [`State::heap_buffers`] and [`State::view_shifts`] last
-    /// asked the list about: a bind of the same takes no lock of the list's.
-    heap_tables: [(u64, u64); 2],
+    /// Cached `(list.id(), self.heaps[0], heap_gen, gpu)` for one view-heap table
+    /// (`[0]` = element strides, `[1]` = raw view shifts): consecutive draws on
+    /// the same list, bound view heap, and heap generation skip the descriptor-heap
+    /// walk and `HostList` keep checks.
+    heap_tables: [HeapTableCache; 2],
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -506,8 +507,8 @@ pub(crate) struct State {
     /// 1-entry MRU for `list_views`: `(heap_key, chunk, view_slot)`.
     last_list_view: (usize, usize, u32),
     /// Cached `stage::region_in(&host.heap)` result for `self.heaps[0]`:
-    /// `(title_heap_ptr, staged_here)`.
-    last_staged_heap: (usize, bool),
+    /// `(title_heap_ptr, heap_gen, staged_here)`.
+    last_staged_heap: (usize, u64, bool),
     /// 1-entry MRU host command signature for `execute_indirect`, avoiding
     /// 3x thread-local `RefCell` scans per indirect draw.
     last_sig: (u32, u32, Option<CachedSig>),
@@ -2412,6 +2413,24 @@ struct Span<T = crate::shadow::Shadow> {
 static HEAP_PICKS: std::sync::Mutex<Option<std::collections::HashMap<usize, Picks>>> =
     std::sync::Mutex::new(None);
 
+/// Cached `(list.id(), self.heaps[0], heap_gen, gpu)` for one view-heap table.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct HeapTableCache {
+    list_id: u64,
+    heap: usize,
+    heap_gen: u64,
+    gpu: u64,
+}
+
+/// Bumped whenever a descriptor heap's `HostHeap` is destroyed ([`forget_heap_at`])
+/// so per-`State` caches keyed by `self.heaps[0]` never alias a recycled address.
+static HEAP_GEN: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn heap_gen() -> u64 {
+    HEAP_GEN.load(Ordering::Acquire)
+}
+
 /// Drops the per-heap buffer-view cache when a title descriptor heap's
 /// `HostHeap` is destroyed (`crate::descriptor::Heap::drop`).
 pub(crate) fn forget_heap(host: &crate::descriptor::host::HostHeap) {
@@ -2420,6 +2439,7 @@ pub(crate) fn forget_heap(host: &crate::descriptor::host::HostHeap) {
 
 /// [`forget_heap`] by the address `heap_buffers` keys `Picks` by.
 fn forget_heap_at(host_ptr: usize) {
+    HEAP_GEN.fetch_add(1, Ordering::Release);
     // Take the entry out under the lock and drop it after: a large view
     // heap's `Picks` holds tens of thousands of entries and `Arc<Shadow>`s.
     let gone = HEAP_PICKS
@@ -3269,7 +3289,7 @@ impl State {
         *host_pipeline = 0;
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
-        *heap_tables = [(0, 0); 2];
+        *heap_tables = [HeapTableCache::default(); 2];
         dynamic.reuse();
         held.reuse();
         live.end();
@@ -3294,7 +3314,7 @@ impl State {
         *own_cache_list = 0;
         own_table_cache.reuse();
         *last_list_view = (0, 0, 0);
-        *last_staged_heap = (0, false);
+        *last_staged_heap = (0, 0, false);
         *last_sig = (0, 0, None);
         *tables_gone = false;
         upload_blocks.reuse();
@@ -3524,12 +3544,17 @@ impl State {
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
+        let prev_view = self.heaps[0];
         self.heaps = [0; 2];
         for &h in heaps {
             if !h.is_null() {
                 let samplers = crate::descriptor::heap(h).samplers();
                 self.heaps[usize::from(samplers)] = h as usize;
             }
+        }
+        if self.heaps[0] != prev_view {
+            self.heap_tables = [HeapTableCache::default(); 2];
+            self.last_staged_heap = (0, 0, false);
         }
     }
 
@@ -4395,11 +4420,12 @@ impl State {
                     let heap = crate::descriptor::heap(h as This);
                     heap.host().map(|host| {
                         let heap_key = std::ptr::from_ref(heap) as usize;
-                        let staged_here = if self.last_staged_heap.0 == heap_key {
-                            self.last_staged_heap.1
+                        let generation = heap_gen();
+                        let staged_here = if self.last_staged_heap.0 == heap_key && self.last_staged_heap.1 == generation {
+                            self.last_staged_heap.2
                         } else {
                             let here = crate::descriptor::stage::region_in(&host.heap);
-                            self.last_staged_heap = (heap_key, here);
+                            self.last_staged_heap = (heap_key, generation, here);
                             here
                         };
                         let live = self.live.begin();
@@ -4710,7 +4736,7 @@ impl State {
     fn root_uav(&mut self, list: &HostList, address: Option<u64>, param: u32, compute: bool, writes: bool) -> bool {
         const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
         let memo = &mut self.memo;
-        let mut find = |a: u64| {
+        let find = |a: u64| {
             let s = memo.find_ref(a, 1, Asker::RootSrv)?.clone();
             let flags = s.host_shape().1;
             if flags.0 & UNORDERED == 0 {
@@ -4737,23 +4763,23 @@ impl State {
             return false;
         };
         let key = (std::ptr::from_ref(heap) as usize, address.unwrap_or(0), 0);
-        let (index, shadow) = match self.root_uav_slots.get(&key) {
-            Some((index, shadow)) => (*index, address.zip(shadow.clone())),
-            None => {
-                let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
+        let entry = match self.root_uav_slots.entry(key) {
+            HashEntry::Occupied(entry) => entry.into_mut(),
+            HashEntry::Vacant(entry) => {
+                let shadow = address.and_then(find);
                 let Some(index) = host.dynamic(1) else {
                     return false;
                 };
                 #[cfg(feature = "diagnostics")]
                 crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::SLOTS_ROOT_UAVS, 1);
                 self.dynamic.push((key.0, index, 1));
-                if let Some((a, s)) = &shadow {
-                    let offset = s.offset(*a);
+                if let (Some(a), Some(s)) = (address, &shadow) {
+                    let offset = s.offset(a);
                     // Raw views start on 16 bytes: from the 16 bytes
                     // below, and the shader adds the rest to its offsets
                     // (`larp_shader::emit::USER_VIEW_BIAS`).
                     let bias = offset & 15;
-                    let len = s.left(*a);
+                    let len = s.left(a);
                     host.raw_uav_at(index, &s.buffer, offset - bias, len + bias);
                 }
                 if shadow.is_none() {
@@ -4765,13 +4791,12 @@ impl State {
                         crate::nullviews::made_null(if crate::shadow::find(a, 1).is_some() { w::NOT_WRITABLE } else { w::NO_COPY });
                     }
                 }
-                self.root_uav_slots
-                    .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
-                (index, shadow)
+                entry.insert((index, shadow))
             }
         };
-        if let Some((a, s)) = &shadow {
-            ready(*a, s);
+        let index = entry.0;
+        if let (Some(a), Some(s)) = (address, &entry.1) {
+            ready(a, s);
         }
         let handle = host.gpu_handle(index);
         // SAFETY: an open list; the slot is in the bound view heap.
@@ -4838,11 +4863,34 @@ impl State {
         }
     }
 
+    #[inline]
+    fn cached_heap_table(&self, kind: usize, list_id: u64, generation: u64) -> Option<u64> {
+        let cached = self.heap_tables[kind];
+        (self.heaps[0] != 0
+            && cached.heap == self.heaps[0]
+            && cached.list_id == list_id
+            && cached.heap_gen == generation)
+            .then_some(cached.gpu)
+    }
+
+    #[inline]
+    fn store_heap_table(&mut self, kind: usize, list_id: u64, heap: usize, generation: u64, gpu: u64) {
+        self.heap_tables[kind] = HeapTableCache { list_id, heap, heap_gen: generation, gpu };
+    }
+
     /// For a shader that reads buffers through descriptors from tables or
     /// the view heap: the GPU address of the bound view heap's table of raw
     /// view shifts by host slot (`larp_shader::emit::SLOT_SHIFTS`), held
     /// by `list`.
     fn view_shifts(&mut self, list: &HostList) -> Option<u64> {
+        let list_id = list.id();
+        let generation = heap_gen();
+        if let Some(gpu) = self.cached_heap_table(1, list_id, generation) {
+            return Some(gpu);
+        }
+        if self.heaps == [0; 2] {
+            return None;
+        }
         let heap = self
             .heaps
             .iter()
@@ -4851,11 +4899,10 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.shifts_gpu()?;
-        let asked = (list.id(), gpu);
-        if self.heap_tables[1] == asked {
-            return Some(gpu);
+        let heap_ptr = std::ptr::from_ref(heap) as usize;
+        if heap_ptr == self.heaps[0] {
+            self.store_heap_table(1, list_id, heap_ptr, generation, gpu);
         }
-        self.heap_tables[1] = asked;
         // The list may outlive the title's heap object, which owns the table.
         if let Some(buffer) = host.shifts_buffer()
             && list.first_use(buffer.as_raw() as usize)
@@ -4893,6 +4940,14 @@ impl State {
     /// submission are subject to the same once-a-frame rule as before.
     fn heap_buffers(&mut self, list: &HostList) -> Option<u64> {
         let _zone = larp_tracy::zone_fine!("draw: heap buffer views pass");
+        let list_id = list.id();
+        let generation = heap_gen();
+        if let Some(gpu) = self.cached_heap_table(0, list_id, generation) {
+            return Some(gpu);
+        }
+        if self.heaps == [0; 2] {
+            return None;
+        }
         let heap = self
             .heaps
             .iter()
@@ -4901,11 +4956,10 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.strides_gpu()?;
-        let asked = (list.id(), gpu);
-        if self.heap_tables[0] == asked {
-            return Some(gpu);
+        let heap_ptr = std::ptr::from_ref(heap) as usize;
+        if heap_ptr == self.heaps[0] {
+            self.store_heap_table(0, list_id, heap_ptr, generation, gpu);
         }
-        self.heap_tables[0] = asked;
         // The buffer-view pass is attached at the first use on this list,
         // but every bound table must live until execution, including a
         // second heap bound after the first use.
@@ -5020,9 +5074,13 @@ impl State {
         }
         // Whether the device was there before the pass: a view that removes
         // it is named below.
+        #[cfg(feature = "diagnostics")]
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        #[cfg(feature = "diagnostics")]
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
         for (n, &index) in slots.iter().enumerate() {
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = n;
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
             // look, which may make a copy itself.
@@ -5034,6 +5092,7 @@ impl State {
             let now = match (&view, handle) {
                 (Some(view), Some(handle)) => {
                     // Every 64 views while the device lives (a cheap query).
+                    #[cfg(feature = "diagnostics")]
                     if alive
                         && n % 64 == 63
                         && let Some(why) = crate::descriptor::host::device_removed()
@@ -9839,6 +9898,69 @@ mod tests {
         assert!(!s.dirty_targets);
         assert!(!s.topology_set);
         assert_eq!(s.topology, 0);
+    }
+
+    #[test]
+    fn heap_table_cache_invalidates_on_heap_list_and_generation_changes() {
+        let heap_a = crate::descriptor::test_view_heap();
+        let heap_b = crate::descriptor::test_view_heap();
+        let ptr_a = std::ptr::from_ref(heap_a.get()).cast();
+        let ptr_b = std::ptr::from_ref(heap_b.get()).cast();
+        let addr_a = ptr_a as usize;
+        let addr_b = ptr_b as usize;
+
+        let mut s = State::default();
+        // Zero heap never matches default-initialized cache slots.
+        assert_eq!(s.cached_heap_table(0, 0, 0), None);
+        assert_eq!(s.cached_heap_table(1, 0, 0), None);
+
+        s.set_heaps(&[ptr_a]);
+        s.store_heap_table(0, 10, addr_a, 1, 0x1000);
+        s.store_heap_table(1, 10, addr_a, 1, 0x2000);
+        assert_eq!(s.cached_heap_table(0, 10, 1), Some(0x1000));
+        assert_eq!(s.cached_heap_table(1, 10, 1), Some(0x2000));
+
+        // Redundant bind of the same view heap keeps both table entries warm.
+        s.set_heaps(&[ptr_a]);
+        assert_eq!(s.cached_heap_table(0, 10, 1), Some(0x1000));
+        assert_eq!(s.cached_heap_table(1, 10, 1), Some(0x2000));
+
+        // Different list id misses both caches.
+        assert_eq!(s.cached_heap_table(0, 11, 1), None);
+        assert_eq!(s.cached_heap_table(1, 11, 1), None);
+
+        // Heap generation bump invalidates even if heaps[0] and list_id match.
+        assert_eq!(s.cached_heap_table(0, 10, 2), None);
+        assert_eq!(s.cached_heap_table(1, 10, 2), None);
+
+        // Direct heaps[0] mutation without set_heaps misses safely.
+        s.heaps[0] = addr_b;
+        assert_eq!(s.cached_heap_table(0, 10, 1), None);
+        s.heaps[0] = addr_a;
+        assert_eq!(s.cached_heap_table(0, 10, 1), Some(0x1000));
+
+        // Binding a different view heap clears the cached slots.
+        s.set_heaps(&[ptr_b]);
+        assert_eq!(s.cached_heap_table(0, 10, 1), None);
+        assert_eq!(s.cached_heap_table(1, 10, 1), None);
+
+        s.store_heap_table(0, 12, addr_b, 3, 0x3000);
+        assert_eq!(s.cached_heap_table(0, 12, 3), Some(0x3000));
+        // Unrelated strides slot stays distinct from shifts slot.
+        assert_eq!(s.cached_heap_table(1, 12, 3), None);
+
+        // Clearing heaps or State::clear invalidates.
+        s.set_heaps(&[]);
+        assert_eq!(s.cached_heap_table(0, 12, 3), None);
+        s.set_heaps(&[ptr_a]);
+        s.store_heap_table(1, 13, addr_a, 4, 0x4000);
+        s.clear();
+        assert_eq!(s.cached_heap_table(1, 13, 4), None);
+
+        // forget_heap_at advances global HEAP_GEN.
+        let gen_before = heap_gen();
+        forget_heap_at(usize::MAX - 3);
+        assert!(heap_gen() > gen_before);
     }
 }
 

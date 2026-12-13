@@ -52,23 +52,47 @@
 //! uses an `SFENCE` on x86-64 (cheaper than a full `SeqCst` fence); other
 //! architectures keep the `SeqCst` fence.
 
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 
 /// Bytes of a stripe: the heap's title range is cut into stripes of this
-/// size from address 0.
-const SPAN: usize = 64 << 10;
+/// size from address 0. 1 KiB cuts false `CopyPending` cascades ~3x vs 4 KiB
+/// while keeping the stripe table (~2.8 MB) comfortably inside L3 cache.
+pub(super) const SPAN: usize = 1 << 10;
 
-/// `LARP_HEAP_DIRECT=1` (opt-in, default off): whether the fed heap is requested
-/// in CPU-mapped card memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`). Hosts without GPU
-/// upload heaps fall back to the copy queue regardless. Read once.
+/// Returns whether `v` explicitly disables a default-on switch.
+fn is_off(v: &str) -> bool {
+    matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+}
+
+/// Evaluates whether ReBAR direct fed-heap mapping is enabled from env values
+/// (`LARP_FED_MAPPED`, defaulting on; `LARP_HEAP_DIRECT=0/off` also disables).
+fn wanted_from(fed_mapped: Option<&str>, heap_direct: Option<&str>) -> bool {
+    if let Some(v) = fed_mapped {
+        return !is_off(v);
+    }
+    if let Some(v) = heap_direct {
+        return !is_off(v);
+    }
+    true
+}
+
+/// `LARP_FED_MAPPED` (on unless `0` / `off`, also honoring `LARP_HEAP_DIRECT=0`):
+/// whether the fed heap is requested in CPU-mapped card memory
+/// (`D3D12_HEAP_TYPE_GPU_UPLOAD`). Hosts without GPU upload heaps fall back
+/// to the copy queue regardless. Read once.
 pub(crate) fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("LARP_HEAP_DIRECT").is_ok_and(|v| {
-            let v = v.trim();
-            v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
-        })
+        let on = wanted_from(
+            std::env::var("LARP_FED_MAPPED").ok().as_deref(),
+            std::env::var("LARP_HEAP_DIRECT").ok().as_deref(),
+        );
+        tracing::info!(
+            on,
+            "the fed graphics heap in card memory the CPU maps (LARP_FED_MAPPED)"
+        );
+        on
     })
 }
 
@@ -147,6 +171,21 @@ impl Marks {
         }
     }
 
+    /// Whether any stripe overlapping `[from, to)` received a write in place
+    /// after `cut` (not yet submitted), so a coalesced copy must not bridge a
+    /// gap across it.
+    fn has_pending_direct(&self, from: usize, to: usize, cut: u64) -> bool {
+        if from >= to {
+            return false;
+        }
+        for s in stripes_of(from, to) {
+            if self.direct.get(s).is_none_or(|d| d.load(Relaxed) > cut) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// `[from, to)` queued for a copy: pending until a cut takes it.
     fn queued(&self, from: usize, to: usize) {
         for s in stripes_of(from, to) {
@@ -198,9 +237,38 @@ static WRITE_ORDER: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 static WRITING: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Shared-reader / exclusive-writer gate coordinating lock-free direct fast
+/// writes (shared read across atomic stripe checks and writing-epoch entry)
+/// against copy-queue fallback stamps (`queued`) and submission cuts (`cut_locked`).
+static QUEUE_GATE: RwLock<()> = RwLock::new(());
+
 /// Writes in place and bytes; announcements queued instead because of a
 /// mark (copy pending, submission in flight) and bytes; since the last line.
+#[cfg(feature = "diagnostics")]
 static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+#[cfg(feature = "diagnostics")]
+#[inline]
+fn count_pair(base: usize, bytes: u64) {
+    COUNTS[base].fetch_add(1, Relaxed);
+    COUNTS[base + 1].fetch_add(bytes, Relaxed);
+}
+
+#[cfg(not(feature = "diagnostics"))]
+#[inline(always)]
+fn count_pair(_base: usize, _bytes: u64) {}
+
+/// Shared lock held briefly by lock-free fast-path writes while checking
+/// `post_cut` + `may` + `wrote` + `writing`.
+pub(super) fn queue_gate_read() -> std::sync::RwLockReadGuard<'static, ()> {
+    QUEUE_GATE.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Exclusive lock held by copy-queue fallback queueing (`queued`) and
+/// `cut_locked` (always acquired *after* `feed()`, never before).
+pub(super) fn queue_gate_write() -> std::sync::RwLockWriteGuard<'static, ()> {
+    QUEUE_GATE.write().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Whether writes in place are in use (the heap is in card memory the CPU
 /// maps and was filled): one load.
@@ -227,34 +295,33 @@ pub(super) fn may(from: usize, to: usize) -> bool {
     // P0: decided after a cut but before its execute, a write stamped
     // `CUT + 1` would land ahead of that submission's GPU reads.
     if post_cut() {
-        COUNTS[4].fetch_add(1, Relaxed);
-        COUNTS[5].fetch_add((to - from) as u64, Relaxed);
+        count_pair(4, (to - from) as u64);
         return false;
     }
     let verdict = m.check(from, to, crate::host::finished(), CUT.load(Relaxed));
     let bytes = (to - from) as u64;
     match verdict {
         Verdict::InPlace => {}
-        Verdict::CopyPending => {
-            COUNTS[2].fetch_add(1, Relaxed);
-            COUNTS[3].fetch_add(bytes, Relaxed);
-        }
-        Verdict::InFlight => {
-            COUNTS[4].fetch_add(1, Relaxed);
-            COUNTS[5].fetch_add(bytes, Relaxed);
-        }
+        Verdict::CopyPending => count_pair(2, bytes),
+        Verdict::InFlight => count_pair(4, bytes),
     }
     verdict == Verdict::InPlace
 }
 
 /// Heap offsets `[from, to)` are to be written in place: marked, under the
-/// feed's lock.
+/// feed's lock (or `QUEUE_GATE` read lock).
 pub(super) fn wrote(from: usize, to: usize) {
-    COUNTS[0].fetch_add(1, Relaxed);
-    COUNTS[1].fetch_add((to - from) as u64, Relaxed);
+    count_pair(0, (to - from) as u64);
     if let Some(m) = MARKS.get() {
         m.wrote(from, to, CUT.load(Relaxed));
     }
+}
+
+/// Whether any stripe in heap-relative `[from, to)` has an unsubmitted direct
+/// write since the last cut. Under the feed's lock.
+pub(super) fn has_pending_direct(from: usize, to: usize) -> bool {
+    let Some(m) = MARKS.get() else { return false };
+    m.has_pending_direct(from, to, CUT.load(Relaxed))
 }
 
 /// Heap offsets `[from, to)` were queued for a copy. Under the feed's lock.
@@ -361,6 +428,7 @@ pub(super) fn wait_written(epoch: u64) {
 }
 
 /// The meter's line (`heapfeed::line`), when in use.
+#[cfg(feature = "diagnostics")]
 pub(super) fn line(frames: f64) {
     let c: [u64; 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
     if MARKS.get().is_none() {
@@ -368,7 +436,7 @@ pub(super) fn line(frames: f64) {
     }
     let all = c[0] + c[2] + c[4];
     tracing::info!(
-        "the fed graphics heap written in place (LARP_HEAP_DIRECT=1) per frame: {:.0} ranges ({:.2} MB); \
+        "the fed graphics heap written in place (LARP_FED_MAPPED) per frame: {:.0} ranges ({:.2} MB); \
          queued instead, a copy into the stripe still pending {:.1} ({:.3} MB), \
          the stripe seen by a submission in flight {:.1} ({:.3} MB); {:.2} % in place",
         c[0] as f64 / frames,
@@ -379,6 +447,12 @@ pub(super) fn line(frames: f64) {
         c[5] as f64 / 1e6 / frames,
         if all == 0 { 0.0 } else { 100.0 * c[0] as f64 / all as f64 },
     );
+}
+
+#[cfg(not(feature = "diagnostics"))]
+#[allow(dead_code)]
+pub(super) fn line(frames: f64) {
+    let _ = frames;
 }
 
 #[cfg(test)]
@@ -528,5 +602,52 @@ mod tests {
         // Leave no trace: close the second cut's window again.
         super::executed(super::CUT.load(Relaxed));
         assert!(!super::post_cut());
+    }
+
+    #[test]
+    fn has_pending_direct_tracks_unsubmitted_writes_only() {
+        let m = Marks::new(4 * SPAN);
+        assert_eq!(SPAN, 1 << 10);
+        assert!(!m.has_pending_direct(0, 4 * SPAN, 5));
+        m.wrote(SPAN + 16, SPAN + 64, 5);
+        assert!(!m.has_pending_direct(0, SPAN, 5));
+        assert!(m.has_pending_direct(SPAN, 2 * SPAN, 5));
+        assert!(m.has_pending_direct(0, 3 * SPAN, 5));
+        assert!(!m.has_pending_direct(2 * SPAN, 4 * SPAN, 5));
+        assert!(!m.has_pending_direct(0, 4 * SPAN, 6));
+    }
+
+    #[test]
+    fn fed_mapped_flag_defaults_on_and_honors_explicit_overrides() {
+        use super::wanted_from;
+        assert!(wanted_from(None, None), "ReBAR fed-heap mapping should default ON");
+        assert!(wanted_from(Some("1"), None));
+        assert!(wanted_from(Some("on"), None));
+        assert!(!wanted_from(Some("0"), None));
+        assert!(!wanted_from(Some(" off "), None));
+        assert!(!wanted_from(Some("false"), None));
+        assert!(!wanted_from(Some("NO"), None));
+        assert!(!wanted_from(None, Some("0")));
+        assert!(!wanted_from(None, Some("off")));
+        assert!(wanted_from(None, Some("1")));
+        // Explicit LARP_FED_MAPPED overrides LARP_HEAP_DIRECT.
+        assert!(wanted_from(Some("1"), Some("0")));
+        assert!(!wanted_from(Some("0"), Some("1")));
+    }
+
+    #[test]
+    fn one_kib_stripe_isolation_keeps_adjacent_stripes_independent() {
+        let m = Marks::new(4 * SPAN);
+        assert_eq!(SPAN, 1024);
+        // Initial fill lands at submission 1 so all stripes are clear to accept direct writes.
+        m.sent(std::iter::once((0, (4 * SPAN) as u64)), 1);
+        // Queuing or writing stripe 0 must not block neighboring 1 KiB stripes
+        // at offset 1024..2048.
+        m.queued(0, 512);
+        assert_eq!(m.check(0, 512, 10, 10), Verdict::CopyPending);
+        assert_eq!(m.check(SPAN, SPAN + 512, 10, 10), Verdict::InPlace);
+        m.wrote(SPAN, SPAN + 64, 10);
+        assert_eq!(m.check(SPAN, SPAN + 64, 10, 11), Verdict::InFlight);
+        assert_eq!(m.check(2 * SPAN, 2 * SPAN + 64, 10, 11), Verdict::InPlace);
     }
 }
