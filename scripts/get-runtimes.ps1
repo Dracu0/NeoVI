@@ -2,7 +2,7 @@
 .SYNOPSIS
 Downloads and verifies the Windows x64 runtimes from their publishers.
 .PARAMETER Destination
-Directory containing vodka.exe. Defaults to the parent of the scripts directory.
+Directory containing neovi.exe. Defaults to the parent of the scripts directory.
 .PARAMETER Components
 Runtimes to install. Defaults to D3D12, DLSS, Streamline, MFG, FSR, and SDL3.
 Use DLSSRR and DLSSINT8 to install the optional DLSS runtimes.

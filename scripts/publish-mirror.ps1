@@ -1,10 +1,10 @@
 <#
 .SYNOPSIS
-Copies a GitHub release of VODKA to the git.gtahub.st mirror (Forgejo), which the launcher's updater uses when GitHub is down.
+Copies a GitHub release of NeoVI to an optional Forgejo mirror repository.
 
 .DESCRIPTION
-Pushes main and all tags to https://git.gtahub.st/skuza/vodka, creates the release for -Tag with the
-GitHub release's title and notes (unless it exists), and uploads vodka-win64.zip and SHA256SUMS.txt
+Pushes main and all tags to https://git.gtahub.st/<Owner>/<Repo>, creates the release for -Tag with the
+GitHub release's title and notes (unless it exists), and uploads neovi-win64.zip and SHA256SUMS.txt
 from -Dist. The SHA-256 of the zip is checked against SHA256SUMS.txt before anything is uploaded.
 
 The token is read from the file named by -TokenFile or from $env:GTAHUB_TOKEN. It needs the scopes
@@ -12,15 +12,16 @@ The token is read from the file named by -TokenFile or from $env:GTAHUB_TOKEN. I
 It is sent as an HTTP header and never stored in the git remote.
 
 .EXAMPLE
-pwsh scripts\publish-mirror.ps1 -Tag v0.4.10 -Dist dist -TokenFile F:\secrets\gtahub.txt
+pwsh scripts\publish-mirror.ps1 -Tag v0.1.0 -Dist dist -Owner Dracu0 -TokenFile F:\secrets\gtahub.txt
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Tag,
+    [Parameter(Mandatory)][string]$Owner,
+    [string]$Repo = 'NeoVI',
+    [string]$GitHubRepo = 'Dracu0/NeoVI',
     [string]$Dist = (Join-Path (Split-Path -Parent $PSScriptRoot) 'dist'),
-    [string]$TokenFile = '',
-    [string]$Owner = 'skuza',
-    [string]$Repo = 'vodka'
+    [string]$TokenFile = ''
 )
 $ErrorActionPreference = 'Stop'
 $token = if ($TokenFile) { (Get-Content -LiteralPath $TokenFile -Raw).Trim() } else { $env:GTAHUB_TOKEN }
@@ -29,8 +30,8 @@ $headers = @{ Authorization = "token $token" }
 $api = "https://git.gtahub.st/api/v1/repos/$Owner/$Repo"
 $root = Split-Path -Parent $PSScriptRoot
 
-$zip = Join-Path $Dist 'vodka-win64.zip'
-$setup = Join-Path $Dist 'VODKA-Setup.exe'
+$zip = Join-Path $Dist 'neovi-win64.zip'
+$setup = Join-Path $Dist 'NeoVI-Setup.exe'
 $sums = Join-Path $Dist 'SHA256SUMS.txt'
 foreach ($f in $zip, $sums) { if (-not (Test-Path -LiteralPath $f)) { throw "Missing $f" } }
 $sumsText = Get-Content -LiteralPath $sums -Raw
@@ -39,12 +40,12 @@ if ($sumsText -notmatch [regex]::Escape($hash)) { throw "SHA256SUMS.txt does not
 $assets = @($zip, $sums)
 if (Test-Path -LiteralPath $setup) {
     $setupHash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLower()
-    if ($sumsText -notmatch [regex]::Escape($setupHash)) { throw "SHA256SUMS.txt does not list $setupHash for VODKA-Setup.exe" }
+    if ($sumsText -notmatch [regex]::Escape($setupHash)) { throw "SHA256SUMS.txt does not list $setupHash for NeoVI-Setup.exe" }
     $assets = @($zip, $setup, $sums)
 }
 
 # Validate the source release before making any change on the mirror.
-$ghJson = gh release view $Tag -R skuza-oss/vodka --json tagName,name,body
+$ghJson = gh release view $Tag -R $GitHubRepo --json tagName,name,body
 if ($LASTEXITCODE -ne 0 -or -not $ghJson) {
     throw "Could not read the GitHub release $Tag (gh exit $LASTEXITCODE)."
 }

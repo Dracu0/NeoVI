@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.1.0 - Initial NeoVI Release
+
+### Project Identity, Versioning, and Release System
+- Renamed the downstream project, runtime (`neovi.exe`), launcher (`neovi-launcher.exe`), installer (`NeoVI-Setup.exe`), portable archive (`neovi-win64.zip`), build IDs (`NEOVI-BUILD-ID`), and repository references from VODKA to **NeoVI** (`Dracu0/NeoVI`).
+- Added automatic first-launch migration from previous `app.skuza.vodka` launcher configurations (`launcher-config.json`) and legacy `vodka.exe` / `larp.exe` runtime selections without duplicating multi-gigabyte shader caches or saves.
+- Replaced manual multi-file version syncing with a single-source `VERSION` manifest and `scripts\set-version.ps1` (`-Check`, `-Version`, `-Bump`), aligned workspace crate versions with the launcher (`neovi.exe --version` now matches the release version), and added `scripts\release.ps1`, `.github\workflows\release.yml`, `RELEASE-NOTES.md`, `BUILD-INFO.txt`, and `release-manifest.json`.
+- Updated the launcher updater (`Dracu0/NeoVI`) and removed the upstream mirror fallback.
+
+### Graphics, Shader, Stability, VRAM & Frame Generation Integrations (on upstream `skuza-oss/vodka` `v0.7.0`)
+- Keep thick 3D depth slabs' full mip chain (VODKA #991 / LarpCity #4123).
+- Allocate alias pool capacity to fit the maximum pages its count holds (LarpCity #4585).
+- Bound atmospheric fog tile worklists to the visible grid (LarpCity #2998).
+- Parse `LARP_CARD_TIMES` as a boolean switch word so `"0 "` and `"off"` stay off (LarpCity #5283).
+- Allocate the RT counts buffer in `DEFAULT` VRAM outside diagnostics builds (LarpCity #2335).
+- Batch shader precision and performance fixes: sun-shadow min/max mips alignment on NVIDIA (LarpCity #4426), `readfirstlane` on empty EXEC masks (LarpCity #5912), and vectorized wide `s_buffer_load_dwordx{2,4,8,16}` loads (VODKA #1088).
+- VRAM management: idle trims for scratch buffers and command allocators, side frame-generation presenter drain on resize, tighter idle policy under VRAM pressure, and free-space copy-heap reuse (safe subset of VODKA #975).
+- Fix NVIDIA driver shader-heap profile configuration to enforce at least 1 GiB without OR-ing into user sizes, plus elevated retry handling.
+- Report missing FSR/DLSS frame-generation runtimes specifically in status messages (LarpCity #4191).
+- Log Windows VRAM budget drops >= 256 MB and over-budget crossings (`LARP_BUDGET_ADVISOR=0` disables; LarpCity Neo 0003).
+- Fix f16 rectangle corner rounding ties-to-even with NaN preservation (LarpCity #5323) and disable unused blend slots on dual-source PSOs (VODKA #1043).
+- Smooth FSR frame generation pacing from generated frame timestamps (`LARP_FG_PACE_MADE=0` disables; LarpCity).
+- Fall back gracefully when Streamline cannot read the NVIDIA NGX model cache instead of crashing at startup (VODKA #979).
+- Keep CPU readback submissions whole under send-ahead (VODKA #1048) and order distant-window emissive culling before dependent GPU work (LarpCity #5243).
+- Handle queue-specific UAV barrier layouts on depth twins, preserve split barriers when `LARP_BARRIER_MERGE=0`, retain depth twins and owned textures in `host_barrier` (LarpCity #4011), and scan all overlapping prior textures in `texevents` (LarpCity #4557).
+- Fix `ResourceDesc1` 64-byte D3D12 ABI and `allocation_info2` stride (LarpCity #1825), synchronize deferred rectangle copies with piece release (LarpCity #6285, #2251), zero-bind unset root views/heap tables with bounded VB/IB views (LarpCity #6324), and run the bindless buffer-view heap pass at submit to prevent T-pose flicker (VODKA #453).
+
+---
+
+_Below is the upstream changelog history from `skuza-oss/vodka` prior to the NeoVI fork._
+
 ## 0.7.0 - Camera controls, background saves and experimental Radeon support
 
 ### Camera and launcher

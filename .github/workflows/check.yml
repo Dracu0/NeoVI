@@ -26,6 +26,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Check version alignment
+        run: .\scripts\set-version.ps1 -Check
       - name: Check packaging with temporary release files
         run: .\scripts\tests\build-release.ps1
       - uses: actions/setup-node@v4
@@ -34,6 +36,6 @@ jobs:
       - name: Check issue attachment handling offline
         run: node --test scripts/tests/issue-logs.test.mjs
       - name: Install pnpm
-        run: npm install --global pnpm@11.21.0
+        run: npm install --global pnpm@12.29.0
       - name: Check runtime and launcher
         run: .\scripts\check.ps1

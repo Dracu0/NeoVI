@@ -35,7 +35,7 @@ test('incomplete uploads, screenshots and release links still need logs', async 
   for (const text of [
     'launcher.log', '[Uploading launcher.log…]()', files + 'screen.png', files,
     'https://github.com/a/b/releases/download/v1/build.zip', 'https://github.com/a/b/archive/main.zip',
-    'https://git.gtahub.st/a/b/releases/download/v1/vodka-win64.zip',
+    'https://git.gtahub.st/a/b/releases/download/v1/neovi-win64.zip',
     'https://raw.githubusercontent.com/a/b/main/example.txt',
   ]) assert.deepEqual(await actions(text), ['label', 'comment'], text)
 })

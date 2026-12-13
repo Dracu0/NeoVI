@@ -8,7 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [[bin]]
-name = "vodka"
+name = "neovi"
 path = "src/main.rs"
 
 [dependencies]

@@ -977,7 +977,7 @@ mod tests {
     #[test]
     fn offline_workers_use_the_requested_stack_without_a_device() {
         // Use a child so other tests never see a changed environment.
-        const CHILD: &str = "VODKA_TEST_OFFLINE_STACK";
+        const CHILD: &str = "NEOVI_TEST_OFFLINE_STACK";
         if std::env::var_os(CHILD).is_none() {
             let test = std::thread::current();
             let output = std::process::Command::new(std::env::current_exe().unwrap())

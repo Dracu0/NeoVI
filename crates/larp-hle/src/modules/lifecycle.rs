@@ -350,7 +350,7 @@ mod close_tests {
     use std::process::{Command, Stdio};
     use std::time::Instant;
 
-    const CHILD: &str = "VODKA_TEST_WINDOW_LOST";
+    const CHILD: &str = "NEOVI_TEST_WINDOW_LOST";
 
     #[test]
     fn lost_window_suspends_once_and_has_a_deadline() {

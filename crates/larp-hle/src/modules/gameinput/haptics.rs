@@ -373,7 +373,7 @@ pub(super) fn on_playstation_connected() {
 }
 
 /// Updates the USB actuator gain live in dB (clamped to `-24..=24` dB).
-#[allow(dead_code)] // live F10 setting in LarpCity; VODKA sets it at start
+#[allow(dead_code)] // live F10 setting in LarpCity; NeoVI sets it at start
 pub(super) fn set_gain_db(db: f32) {
     if let Some(linear) = linear_gain(db) {
         GAIN.store(linear.to_bits(), Ordering::Relaxed);
@@ -382,7 +382,7 @@ pub(super) fn set_gain_db(db: f32) {
 
 /// Whether the PadHaptics mixer hook is installed (so live toggling is available).
 #[cfg(windows)]
-#[allow(dead_code)] // live F10 setting in LarpCity; VODKA sets it at start
+#[allow(dead_code)] // live F10 setting in LarpCity; NeoVI sets it at start
 pub(super) fn is_hooked() -> bool {
     HOOKED.load(Ordering::Acquire)
 }
@@ -391,7 +391,7 @@ pub(super) fn is_hooked() -> bool {
 /// menu. Returns `true` if applied immediately, or `false` if the mixer hook
 /// was disabled at startup (requires restart).
 #[cfg(windows)]
-#[allow(dead_code)] // live F10 setting in LarpCity; VODKA sets it at start
+#[allow(dead_code)] // live F10 setting in LarpCity; NeoVI sets it at start
 pub(super) fn set_live_mode(mode: &str) -> bool {
     if !HOOKED.load(Ordering::Acquire) || STOPPING.load(Ordering::Acquire) {
         return false;

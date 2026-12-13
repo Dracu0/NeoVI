@@ -57,17 +57,17 @@ jobs:
             if (labels.includes('needs-logs')) return;
             if (context.eventName === 'issue_comment' && context.payload.comment.user.login !== author) return;
             await github.rest.issues.addLabels({ owner, repo, issue_number: issue.number, labels: ['needs-logs'] });
-            if (comments.some(c => c.user.login === 'github-actions[bot]' && c.body?.includes('<!-- vodka-needs-logs -->'))) return;
+            if (comments.some(c => c.user.login === 'github-actions[bot]' && (c.body?.includes('<!-- neovi-needs-logs -->') || c.body?.includes('<!-- vodka-needs-logs -->')))) return;
             await github.rest.issues.createComment({
               owner, repo, issue_number: issue.number,
               body: [
-                '<!-- vodka-needs-logs -->',
+                '<!-- neovi-needs-logs -->',
                 `Thanks for the report @${author}! Please attach the logs below in your post or a reply. Wait for the upload to finish before submitting. A ZIP works too.`,
                 '',
                 '- Windows: `launcher.log` from **Console → Open Logs Folder**',
-                '- Linux: attach terminal output. Append `> vodka.log 2>&1` to your launch command to save it.',
-                '- For crashes, attach `7952987A/crashes.log` from your data folder. See Game & Paths on Windows. On Linux the default is `~/.local/share/vodka/data`.',
+                '- Linux: attach terminal output. Append `> neovi.log 2>&1` to your launch command to save it.',
+                '- For crashes, attach `7952987A/crashes.log` from your data folder. See Game & Paths on Windows. On Linux the default is `~/.local/share/neovi/data`.',
                 '',
-                'Include your VODKA version, graphics card, driver and operating system. On Linux, include Wine or Proton and vkd3d-proton versions.',
+                'Include your NeoVI version, graphics card, driver and operating system. On Linux, include Wine or Proton and vkd3d-proton versions.',
               ].join('\n'),
             });

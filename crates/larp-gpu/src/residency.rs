@@ -33,7 +33,7 @@ struct Paging {
     pending: Vec<Pending>,
 }
 
-// VODKA owns one device for the lifetime of the process.
+// NeoVI owns one device for the lifetime of the process.
 static DEVICE: OnceLock<Option<ID3D12Device3>> = OnceLock::new();
 static PAGING: Mutex<Paging> = Mutex::new(Paging {
     free: Vec::new(),

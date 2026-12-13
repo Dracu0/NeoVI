@@ -1,7 +1,7 @@
-# Run with Windows PowerShell. Exercises the real packager without Cargo, DXC or NSIS.
+﻿# Run with Windows PowerShell. Exercises the real packager without Cargo, DXC or NSIS.
 $ErrorActionPreference = 'Stop'
 $temp = [IO.Path]::GetTempPath()
-$fixture = Join-Path $temp ('vodka-package-[local]-' + [guid]::NewGuid().ToString('N'))
+$fixture = Join-Path $temp ('neovi-package-[local]-' + [guid]::NewGuid().ToString('N'))
 $packager = Join-Path $fixture 'scripts\build-release.ps1'
 $target = Join-Path $fixture 'target'
 
@@ -30,17 +30,26 @@ function Assert-PackageFailure([string]$Pattern) {
 try {
     [void][IO.Directory]::CreateDirectory((Split-Path -Parent $packager))
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\build-release.ps1') -Destination $packager
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\set-version.ps1') -Destination (Join-Path $fixture 'scripts\set-version.ps1')
     foreach ($file in @('LICENSE', 'README.md', 'scripts/get-runtimes.ps1', 'crates/larp-ultrawide/CREDITS.txt',
         'crates/larp-gpu/d3d12ma/LICENSE.txt', 'crates/larp-gpu/d3d12ma/NOTICES.txt')) {
         Set-FixtureFile $file 'fixture'
     }
-    $package = 'name = "larp-launcher"' + "`n" + 'version = "1.2.3"'
+    Set-FixtureFile 'VERSION' "1.2.3`n"
+    $workspaceCrates = @(
+        'larp', 'larp-core', 'larp-deflate', 'larp-formats', 'larp-game',
+        'larp-gpu', 'larp-hle', 'larp-loader', 'larp-opus', 'larp-pe',
+        'larp-pipeline', 'larp-shader', 'larp-tracy', 'larp-ultrawide'
+    )
+    Set-FixtureFile 'Cargo.toml' "[workspace.package]`nversion = `"1.2.3`"`n"
+    Set-FixtureFile 'Cargo.lock' ("version = 4`n" + (($workspaceCrates | ForEach-Object { "[[package]]`nname = `"$_`"`nversion = `"1.2.3`"`n" }) -join "`n"))
+    $package = 'name = "neovi-launcher"' + "`n" + 'version = "1.2.3"'
     $lock = 'launcher/src-tauri/Cargo.lock'
     Set-FixtureFile 'launcher/src-tauri/Cargo.toml' "[package]`n$package"
     Set-FixtureFile $lock "version = 4`n[[package]]`n$package"
     Set-FixtureFile 'launcher/package.json' '{"version":"1.2.3"}'
     Set-FixtureFile 'launcher/src-tauri/tauri.conf.json' '{"version":"1.2.3"}'
-    Set-FixtureFile 'CHANGELOG.md' "## Unreleased`n## 1.2.3 - Example"
+    Set-FixtureFile 'CHANGELOG.md' "## 1.2.3 — Example`n`n- Fixture release note.`n"
     $linux = @('linux/setup.sh', 'linux/run.sh', 'linux/common.sh', 'linux/README.md')
     foreach ($file in $linux) { Set-FixtureFile $file 'fixture' }
     Set-FixtureFile 'linux/build.sh' 'source only'
@@ -55,9 +64,9 @@ try {
     }
     Set-FixtureFile "target/$odName" ('2' * 32)
     Set-FixtureFile 'target/shader-replace/nvidia-od/bbbbbbbbbbbbbbbb.compute.dxil' 'unrelated'
-    $id = 'VODKA-BUILD-ID:aaaaaaaaaaaa-20260101000000;'
-    Set-FixtureFile 'target/x86_64-pc-windows-msvc/release/vodka.exe' $id
-    Set-FixtureFile 'target/launcher/release/larp-launcher.exe' $id
+    $id = 'NEOVI-BUILD-ID:aaaaaaaaaaaa-20260101000000;'
+    Set-FixtureFile 'target/x86_64-pc-windows-msvc/release/neovi.exe' $id
+    Set-FixtureFile 'target/launcher/release/neovi-launcher.exe' $id
     & git.exe init --quiet $fixture
     if ($LASTEXITCODE) { throw 'Fixture git init failed.' }
     # Ignore only the baseline files and outputs. New inputs must remain visible.
@@ -65,11 +74,11 @@ try {
         ForEach-Object { $_.FullName.Substring($fixture.Length).Replace('\', '/') }
     Set-FixtureFile '.git/info/exclude' (($baseline + '/dist/') -join "`n")
     foreach ($i in 1..7) { Set-FixtureFile "launcher/src-tauri/icons/icon-$i.png" 'draft' }
-    Set-FixtureFile 'dist/VODKA-Setup.exe' 'old installer'
-    Set-FixtureFile 'dist/vodka-win64.zip' 'old zip'
-    Set-FixtureFile 'dist/vodka-win64/README.md' 'old folder'
-    $setup = Join-Path $fixture 'dist\VODKA-Setup.exe'
-    $zip = Join-Path $fixture 'dist\vodka-win64.zip'
+    Set-FixtureFile 'dist/NeoVI-Setup.exe' 'old installer'
+    Set-FixtureFile 'dist/neovi-win64.zip' 'old zip'
+    Set-FixtureFile 'dist/neovi-win64/README.md' 'old folder'
+    $setup = Join-Path $fixture 'dist\NeoVI-Setup.exe'
+    $zip = Join-Path $fixture 'dist\neovi-win64.zip'
     # A missing installer tool must be diagnosed before checking an absent
     # binary, even in a checkout whose name contains wildcard characters.
     $oldNsis = $env:MAKENSIS
@@ -87,16 +96,16 @@ try {
     }
 
     $handle = [IO.File]::Open($setup, 'Open', 'Read', 'None')
-    try { Assert-PackageFailure 'VODKA-Setup\.exe' } finally { $handle.Dispose() }
+    try { Assert-PackageFailure 'NeoVI-Setup\.exe' } finally { $handle.Dispose() }
     if ([IO.File]::ReadAllText($zip) -ne 'old zip') { throw 'Published zip with locked installer.' }
-    if ([IO.File]::ReadAllText((Join-Path $fixture 'dist\vodka-win64\README.md')) -ne 'old folder') {
+    if ([IO.File]::ReadAllText((Join-Path $fixture 'dist\neovi-win64\README.md')) -ne 'old folder') {
         throw 'Did not restore the previous folder with locked installer.'
     }
     & {
         # Dot-source only the fixture copy, in an isolated scope, to exercise
         # the real environment helper without invoking cargo, pnpm or NSIS.
         . $packager -TargetDir $target -SkipBuild -SkipInstaller
-        $key = 'VODKA_FIXTURE_' + [guid]::NewGuid().ToString('N')
+        $key = 'NEOVI_FIXTURE_' + [guid]::NewGuid().ToString('N')
         try {
             Invoke-Build $fixture @{ $key = '1' } {
                 if ([Environment]::GetEnvironmentVariable($key) -ne '1') { throw 'Variable not set.' }
@@ -120,7 +129,16 @@ try {
     }
     if (Test-Path -LiteralPath $setup) { throw 'Stale installer survived.' }
     $sums = [IO.File]::ReadAllText((Join-Path $fixture 'dist\SHA256SUMS.txt')).Trim()
-    if ($sums -ne "$((Get-FileHash -LiteralPath $zip).Hash)  vodka-win64.zip") { throw 'Incorrect sums.' }
+    if ($sums -ne "$((Get-FileHash -LiteralPath $zip).Hash)  neovi-win64.zip") { throw 'Incorrect sums.' }
+    foreach ($meta in @('RELEASE-NOTES.md', 'BUILD-INFO.txt', 'release-manifest.json')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $fixture "dist\$meta") -PathType Leaf)) {
+            throw "Missing release metadata '$meta'."
+        }
+    }
+    $manifest = [IO.File]::ReadAllText((Join-Path $fixture 'dist\release-manifest.json')) | ConvertFrom-Json
+    if ($manifest.project -ne 'NeoVI' -or $manifest.version -ne '1.2.3' -or $manifest.repo -ne 'Dracu0/NeoVI') {
+        throw "Unexpected release-manifest.json contents."
+    }
     $archive = [IO.Compression.ZipFile]::OpenRead($zip)
     try {
         $scripts = @($archive.Entries.FullName -like 'linux/*')
@@ -147,19 +165,22 @@ try {
     [IO.File]::SetLastWriteTimeUtc($odPath, [DateTime]::UtcNow.AddDays(-1))
     Assert-PackageFailure 'nvidia-od.*incomplete or stale'
     Set-FixtureFile "target/$odName" ('2' * 32)
-    $extra = 'dist/vodka-win64/shader-replace/nvidia-od/bbbbbbbbbbbbbbbb.compute.dxil'
+    $extra = 'dist/neovi-win64/shader-replace/nvidia-od/bbbbbbbbbbbbbbbb.compute.dxil'
     Set-FixtureFile $extra 'user file'
     Assert-PackageFailure 'Move .*nvidia-od.*bbbbbbbbbbbbbbbb'
     Remove-Item -LiteralPath (Join-Path $fixture $extra)
     & $packager -TargetDir $target -SkipBuild -SkipInstaller
 
     Set-FixtureFile $lock ("[[package]]`n$package" -replace '1\.2\.3', '1.2.4')
-    Assert-PackageFailure 'Versions disagree: .*Cargo\.lock=1\.2\.4'
-    Set-FixtureFile $lock ("[[package]]`n$package" -replace 'larp-launcher', 'other')
-    Assert-PackageFailure 'Expected one larp-launcher package'
+    Assert-PackageFailure 'versions disagree: .*Cargo\.lock=1\.2\.4'
+    Set-FixtureFile $lock ("[[package]]`n$package" -replace 'neovi-launcher', 'other')
+    Assert-PackageFailure 'Expected one neovi-launcher package'
     Set-FixtureFile $lock "[[package]]`n$package"
+    Set-FixtureFile 'VERSION' "1.2.4`n"
+    Assert-PackageFailure 'versions disagree'
+    Set-FixtureFile 'VERSION' "1.2.3`n"
     Set-FixtureFile 'launcher/package.json' '{}'
-    Assert-PackageFailure 'Versions disagree'
+    Assert-PackageFailure 'versions disagree'
     Set-FixtureFile 'launcher/package.json' '{"version":"1.2.3"}'
     foreach ($bad in 'missing', "$list];", ($list + '"aaaaaaaaaaaaaaaa.pixel", UNKNOWN];')) {
         Set-FixtureFile $rust $bad

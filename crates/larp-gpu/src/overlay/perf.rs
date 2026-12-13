@@ -631,7 +631,7 @@ mod sampler {
         if bytes >= 1 << 30 { format!("{:.1} GB", gb(bytes)) } else { format!("{} MB", bytes >> 20) }
     }
 
-    /// A pool's colour, harmonized with the VODKA launcher theme palette.
+    /// A pool's colour, harmonized with the NeoVI launcher theme palette.
     fn colour(pool: Pool) -> [u8; 3] {
         match pool {
             Pool::Streamed => [0xf9, 0x73, 0x16],   // Ember orange

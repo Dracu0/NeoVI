@@ -34,6 +34,9 @@ function Invoke-Check([string]$Program, [string[]]$Arguments) {
 
 $repo = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..')).FullName
 $cargo = (Get-Command cargo -CommandType Application | Select-Object -First 1).Source
+$global:LASTEXITCODE = 0
+& (Join-Path $PSScriptRoot 'set-version.ps1') -Check -RepoRoot $repo
+if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { throw 'Version alignment check failed.' }
 Push-Location -LiteralPath $repo
 try {
     if ($Scope -ne 'Launcher') {

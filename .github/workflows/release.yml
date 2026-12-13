@@ -1,0 +1,88 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+    inputs:
+      draft:
+        description: Publish as draft release
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  windows-release:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check version matches tag when triggered on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          $tagVersion = "${{ github.ref_name }}".TrimStart('v')
+          $fileVersion = (Get-Content -Raw -LiteralPath VERSION).Trim()
+          if ($tagVersion -cne $fileVersion) {
+            throw "Git tag v$tagVersion does not match VERSION ($fileVersion)."
+          }
+
+      - name: Check version alignment
+        run: .\scripts\set-version.ps1 -Check
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install pnpm
+        run: npm install --global pnpm@12.29.0
+
+      - name: Install NSIS
+        run: choco install nsis -y
+
+      - name: Run packaging and repository checks
+        run: |
+          .\scripts\tests\build-release.ps1
+          node --test scripts/tests/issue-logs.test.mjs
+          .\scripts\check.ps1
+
+      - name: Build release artifacts
+        run: .\scripts\build-release.ps1 -Dist release-dist
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = (Get-Content -Raw -LiteralPath VERSION).Trim()
+          $tag = "v$version"
+          $assets = @(
+            'release-dist\NeoVI-Setup.exe',
+            'release-dist\neovi-win64.zip',
+            'release-dist\SHA256SUMS.txt',
+            'release-dist\RELEASE-NOTES.md',
+            'release-dist\release-manifest.json'
+          )
+          $draftFlag = if ('${{ inputs.draft }}' -eq 'true') { '--draft' } else { '' }
+          $ErrorActionPreference = 'Continue'
+          gh release view $tag -R ${{ github.repository }} *> $null
+          $releaseExists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = 'Stop'
+          if ($releaseExists) {
+            gh release upload $tag @assets -R ${{ github.repository }} --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            $ghArgs = @('release', 'create', $tag, '-R', ${{ github.repository }}, '--title', "NeoVI $tag", '--notes-file', 'release-dist\RELEASE-NOTES.md')
+            if ($draftFlag) { $ghArgs += $draftFlag }
+            $ghArgs += $assets
+            gh @ghArgs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }

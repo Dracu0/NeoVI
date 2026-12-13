@@ -154,7 +154,7 @@ pub struct Options {
     pub borderless: Borderless,
     /// Loading screen art zoomed to fill the screen (the game's own way) instead of fitted with bars.
     pub loading_fill: bool,
-    /// VODKA sizes the back-buffer block, render-target heaps and page pool at stock-byte-checked sites.
+    /// NeoVI sizes the back-buffer block, render-target heaps and page pool at stock-byte-checked sites.
     /// Leave those sites alone for its Resolution option and for ini settings its pools cover.
     pub hosted: bool,
 }
@@ -211,7 +211,7 @@ pub fn options() -> Options {
 
 /// The primary monitor's size in pixels, if it is inside the range res_x/res_y accept.
 ///
-/// VODKA: asked per-monitor DPI aware. vodka.exe is not DPI aware at startup, so Windows answered with the size
+/// NeoVI: asked per-monitor DPI aware. neovi.exe is not DPI aware at startup, so Windows answered with the size
 /// divided by the display scale (5120x2160 at 150% came back as 3413x1440) and the game was patched to that, then
 /// stretched to the monitor: HUD and text drawn at two thirds of the monitor's resolution.
 fn screen_size() -> Option<(u32, u32)> {

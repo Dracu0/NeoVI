@@ -232,7 +232,7 @@ impl Look {
 }
 
 /// Theme palette for all in-game overlays (F9 performance HUD, F10 settings
-/// menu, and pipeline compilation banner). Mirrors the VODKA launcher's CSS
+/// menu, and pipeline compilation banner). Mirrors the NeoVI launcher's CSS
 /// design tokens (`launcher/src/theme.css`), defaulting to **Ember** (dark
 /// volcanic charcoal & orange) and overridable via `LARP_OVERLAY_THEME`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

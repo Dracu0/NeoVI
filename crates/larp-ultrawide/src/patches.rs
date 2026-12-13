@@ -202,10 +202,10 @@ fn pool_px(o: &Options) -> Option<u64> {
     (render > 3840 * 2160 || ui > 6450 * 2700).then_some(render.max(ui))
 }
 
-/// VODKA: whether its own capacities (`apps/larp` hooks: a 3840 MB write-combined heap committed on demand, a 2 GB
+/// NeoVI: whether its own capacities (`apps/larp` hooks: a 3840 MB write-combined heap committed on demand, a 2 GB
 /// page pool, the back-buffer block sized from the output) cover what this run would grow, so the Ultrawide toggle can
 /// run `hosted` like a 16:10 Resolution. The render-target heap grows with `pool_px` from the stock 2199 MB (fits
-/// 3840 MB up to ~14.4 M pixels); a native render (`disable_upscaling`) sizes the page pool past VODKA's, so it stays
+/// 3840 MB up to ~14.4 M pixels); a native render (`disable_upscaling`) sizes the page pool past NeoVI's, so it stays
 /// with these patches.
 pub fn host_covers(o: &Options) -> bool {
     o.disable_upscaling == DisableUpscaling::Off && pool_px(o).is_none_or(|px| px <= 14_400_000)
@@ -238,7 +238,7 @@ fn resolution((rx, ry): (u32, u32), (uw, uh): (u32, u32), pool_px: Option<u64>, 
     // 4K output at 2/3; past that grow it with the pixel count (7680x4320: a 59 MB target failed in it, int3 at
     // +0x2219650; 3440x1440 rendered natively failed there too).
     let heap = |row: usize| 0x6186250 + row + 8 + 2 * 8;
-    // VODKA (`hosted`): its own capacities patch these heap rows, the page pool's count and the back buffers' block from
+    // NeoVI (`hosted`): its own capacities patch these heap rows, the page pool's count and the back buffers' block from
     // the output it was given, at sites it checks against the stock bytes; patching them here first would make those
     // checks fail and leave the smaller sizes. Only the resolution, aspect and UI patches below are made then.
     if !hosted {
@@ -279,7 +279,7 @@ fn resolution((rx, ry): (u32, u32), (uw, uh): (u32, u32), pool_px: Option<u64>, 
     p.push((0x1de411f, hex("490f44c7490f44f6"), hex("4c89f8904c89f690")));
     // Series S (eax) also keeps its UI plane's two buffers there (UI size; 5120x2160 at 2560x1080 failed in 82 MB).
     // Targets are padded (a 3440x1440 one takes 3456x1536): 8 bytes/px ran out at 3440x1440, so 12.
-    // VODKA (`hosted`) sizes this block itself (apps/larp hooks' backbuffer_budget).
+    // NeoVI (`hosted`) sizes this block itself (apps/larp hooks' backbuffer_budget).
     if !hosted {
         let mut pool_s = (((rx as u64 * ry as u64 + uw as u64 * uh as u64) * 12 + 0x200000 + 0xffff) & !0xffff).max(0x5200000) as u32;
         // Stock Series X has 64 MiB for its output pair. Padding on both axes
@@ -1027,7 +1027,7 @@ fn peek(addr: usize, n: usize) -> Option<Vec<u8>> {
     (ok != 0 && got == n).then_some(v)
 }
 
-/// VODKA: whether the patcher's writes may still land, for a host that has to size memory from the outcome
+/// NeoVI: whether the patcher's writes may still land, for a host that has to size memory from the outcome
 /// ([`settle`]). The patcher claims it before its first write; a host that settles first closes it.
 pub(crate) struct Gate(std::sync::atomic::AtomicU8);
 
@@ -1087,7 +1087,7 @@ pub(crate) static GATE: Gate = Gate::new();
 
 pub fn memory_patcher(o: Options) {
     let start = std::time::Instant::now();
-    // VODKA: built into vodka.exe, whose own image is large enough to look like a candidate; skip it.
+    // NeoVI: built into neovi.exe, whose own image is large enough to look like a candidate; skip it.
     let own = unsafe { crate::sys::GetModuleHandleW(std::ptr::null()) } as usize;
     let (mut hud_mem, mut hud_tried): (Option<(usize, usize)>, bool) = (None, false); // (image base, stub page)
     let (mut pages_mem, mut pages_tried): (Option<(usize, usize)>, bool) = (None, false); // (image base, page array)
@@ -1122,7 +1122,7 @@ pub fn memory_patcher(o: Options) {
                     if hud_mem.is_none() { eprintln!("uw: no memory near the game for the HUD scale"); }
                 }
                 let hud_at = hud_mem.filter(|h| h.0 == base).map(|h| h.1 - base);
-                // VODKA (`hosted`) grows the page pool itself.
+                // NeoVI (`hosted`) grows the page pool itself.
                 if !pages_tried && !o.hosted && pool_px(&o).is_some() && read(0x1d488b1, 5) == Some(hex("be602c0000")) {
                     pages_tried = true;
                     pages_mem = alloc_near(base, &read, PAGES_MEM).map(|m| (base, m));
@@ -1143,7 +1143,7 @@ pub fn memory_patcher(o: Options) {
                     if o.disable_upscaling == DisableUpscaling::Full && list.iter().any(|(at, _, _)| *at == 0x007e_9421 || *at == 0x028e_f69a) {
                         eprintln!("uw: disable_upscaling = full: disabled active FSR_4K/upscaler patch in memory");
                     }
-                    // VODKA: nothing between begin and finish but the writes (a host settling waits for finish).
+                    // NeoVI: nothing between begin and finish but the writes (a host settling waits for finish).
                     if !GATE.begin() {
                         eprintln!("uw: the host went on without the patches; none made");
                         return;
@@ -1236,7 +1236,7 @@ mod tests {
     }
 
     #[test]
-    fn vodka_hosts_the_toggle_where_its_capacities_cover_it() {
+    fn neovi_hosts_the_toggle_where_its_capacities_cover_it() {
         use crate::options::{DisableUpscaling, Options};
         let o = |res, disable| Options {
             res: Some(res),
@@ -1246,7 +1246,7 @@ mod tests {
         assert!(super::host_covers(&o((3440, 1440), false)), "21:9 1440p: stock pools");
         assert!(super::host_covers(&o((5120, 1440), false)), "32:9 1440p");
         assert!(super::host_covers(&o((5120, 2160), false)), "21:9 2160p: render-target heap ~2.9 GB, under 3840 MB");
-        assert!(!super::host_covers(&o((7680, 2160), false)), "32:9 2160p: past VODKA's heap");
+        assert!(!super::host_covers(&o((7680, 2160), false)), "32:9 2160p: past NeoVI's heap");
         assert!(!super::host_covers(&o((3440, 1440), true)), "native render: the page pool stays with the mod");
         assert!(!super::host_covers(&Options { disable_upscaling: DisableUpscaling::Game, ..o((3440, 1440), false) }));
         assert!(super::host_covers(&Options::default()), "no resolution: nothing to grow");
@@ -1440,7 +1440,7 @@ mod pool_tests {
     }
 
     #[test]
-    fn hosted_leaves_the_capacities_to_vodka() {
+    fn hosted_leaves_the_capacities_to_neovi() {
         // Stock bytes at every capacity site, so an unhosted run would patch them all.
         let read = |at: usize, n: usize| {
             Some(match at {
