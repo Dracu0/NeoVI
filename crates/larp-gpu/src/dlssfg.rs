@@ -1004,6 +1004,14 @@ struct Presenting {
     /// The time between the title's last two presents.
     step: Duration,
     failures: u32,
+    /// The first generated picture of the title's last frame, until the card
+    /// has made it: our fence's value behind it, and the title's present.
+    /// The pictures that wait are shown at their steps from when it is made
+    /// ([`pacer`]), not from the present: it is shown the moment it is made,
+    /// a generation's time after the present, and the title's own picture,
+    /// ready long before its time, would otherwise follow it by that much
+    /// less than a step (short and long steps in turn).
+    anchor: Option<(u64, Instant)>,
 }
 
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
@@ -1036,6 +1044,7 @@ impl Presenting {
             anew: true,
             step: Duration::from_micros(33_333),
             failures: 0,
+            anchor: None,
         })
     }
 
@@ -1178,6 +1187,7 @@ impl Presenting {
     /// The title's next frame is here: of what still waits, the generated
     /// pictures are let go and the title's own picture is shown now.
     fn catch_up(&mut self, host: &Host) {
+        self.anchor = None;
         let waiting = std::mem::take(&mut self.waiting);
         for (_, shown) in waiting {
             match shown {
@@ -1621,6 +1631,8 @@ pub(crate) fn present(
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
     p.show(host, Shown::Generated(0));
+    // The steps start when the card has made that picture (`pacer`).
+    p.anchor = pace_from_made().then_some((p.sent, now));
     let step = p.interval / (each + 1);
     for k in 1..each {
         p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
@@ -2118,10 +2130,31 @@ pub(crate) fn before_resize() {
     let Some(p) = presenting.as_mut() else { return };
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
     p.waiting.clear();
+    p.anchor = None;
     p.anew = true;
     p.earlier = None;
     p.wait();
     p.reap();
+}
+
+/// Whether the steps between shown pictures start when the card has made
+/// the first generated one (`LARP_FG_PACE_MADE`, on unless `0`) or at the
+/// title's present, as before. (larpcity/larp `ba5dd55c`.)
+fn pace_from_made() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_FG_PACE_MADE").map_or(true, |v| v.trim() != "0"))
+}
+
+/// The most [`pacer`] waits for the first generated picture, and moves the
+/// pictures that wait by. [`present`] queues the title's own picture
+/// (`Shown::Kept`) at `interval * each / (each + 1)` after its present;
+/// capping the move at one slot (`interval / (each + 1)`) less a small
+/// margin keeps that picture ahead of the title's next present at every
+/// count. (larpcity/larp `01a17c45`.)
+fn anchor_wait_cap(interval: Duration, each: u32) -> Duration {
+    let slot = interval / (each.max(1) + 1);
+    let margin = Duration::from_millis(1).min(slot / 4);
+    slot.saturating_sub(margin)
 }
 
 /// The thread that shows the pictures that wait, each at its time.
@@ -2130,6 +2163,33 @@ fn pacer() {
     let Some(host) = crate::host::host() else { return };
     let mut presenting = held(&PRESENTING);
     loop {
+        // The first generated picture not yet made: once the card has made
+        // it, the pictures that wait move by the time that took, so that
+        // each follows the one before by a whole step. Looked at every half
+        // millisecond; waited for and moved by at most [`anchor_wait_cap`],
+        // so the title's own picture stays ahead of its next present.
+        if let Some(p) = presenting.as_mut()
+            && let Some((value, since)) = p.anchor
+        {
+            // SAFETY: our fence.
+            let made = unsafe { p.fence.GetCompletedValue() } >= value;
+            let took = since.elapsed();
+            let each = (p.waiting.len() as u32).max(generated_each()).max(1);
+            let most = anchor_wait_cap(p.interval, each);
+            if made || took >= most {
+                p.anchor = None;
+                let shift = took.min(most);
+                for (at, _) in p.waiting.iter_mut() {
+                    *at += shift;
+                }
+            } else {
+                presenting = WAITING
+                    .wait_timeout(presenting, Duration::from_micros(500))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+                continue;
+            }
+        }
         let due = presenting.as_ref().and_then(|p| p.waiting.front().map(|(at, _)| *at));
         presenting = match due {
             None => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
@@ -2208,6 +2268,30 @@ mod tests {
         let said = no_upscaler(Some("no fsr/amd_fidelityfx_loader_dx12.dll"));
         assert!(said.starts_with("its runtime is not there (no fsr/amd_fidelityfx_loader_dx12.dll)"), "{said}");
         assert_eq!(no_upscaler(None), NO_UPSCALER);
+    }
+
+    #[test]
+    fn the_anchor_wait_keeps_the_titles_picture_before_its_next_present() {
+        use super::{Duration, anchor_wait_cap};
+        // 60, 30 and 15 frames a second, and the longest step the pacer
+        // measures; one, two and three generated pictures a frame.
+        for interval in [16_667u64, 33_333, 66_667, 100_000].map(Duration::from_micros) {
+            for each in 1..=3u32 {
+                let step = interval / (each + 1);
+                let cap = anchor_wait_cap(interval, each);
+                assert!(cap > Duration::ZERO, "each {each}, interval {interval:?}");
+                // The title's own picture, queued at `step * each`, moved by
+                // at most the cap, is still shown before its next present.
+                assert!(step * each + cap < interval, "each {each}, interval {interval:?}: {cap:?}");
+            }
+        }
+        // 2x at 15 and 30 frames a second: one slot less a millisecond.
+        assert_eq!(anchor_wait_cap(Duration::from_millis(66), 1), Duration::from_millis(32));
+        assert_eq!(anchor_wait_cap(Duration::from_millis(34), 1), Duration::from_millis(16));
+        // 4x: under a quarter of the interval.
+        assert_eq!(anchor_wait_cap(Duration::from_millis(64), 3), Duration::from_millis(15));
+        // No count is taken as one.
+        assert_eq!(anchor_wait_cap(Duration::from_millis(34), 0), anchor_wait_cap(Duration::from_millis(34), 1));
     }
 
     #[test]
