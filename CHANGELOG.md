@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.2.0 - Shader & Pipeline Compilation Speedup
+
+> **One-Time Shader Cache Rebuild:** `v0.2.0` upgrades the on-disk shader cache format to `VSH2` and updates `larp-shader`, so existing `VSH1` shader translations rebuild once on first launch or during `prepare-shaders`. All translator and cache changes are batched into this single release, and the new source-based warm pipeline manifest keying keeps future unrelated rebuilds from invalidating cached pipeline manifests.
+
+### Measured Performance (Ryzen 9 5950X 16C/32T, 64 GB RAM, RTX 3080 12 GB, Full GTA 6 Corpus — 25,753 Translated Shaders)
+- **Cold `prepare-shaders --prepare-mode fast`:** `133.5 s → 69.7 s` wall (`1.91×` faster; `134.5 s → 70.3 s` process end-to-end, `76.2 s` on cold OS page cache), with `shader_worker_ms` cut from `3,661.5 s → 2,204.1 s` (`1.66×` faster CPU translation), scan time cut from `20.9 s → 10.1 s` (`2.08×`), and `98.8%` sustained 32-thread utilization.
+- **Warm `prepare-shaders --prepare-mode fast` (25,753 cached):** `10.16 s → 3.18 s` wall (`3.20×` faster; `10.77 s → 3.78 s` process end-to-end), with scan time cut from `9.56 s → 3.18 s` (`3.01×`).
+- **Bit-Exactness:** Verified 100% bit-for-bit identical across all `25,753` GTA 6 `HostShader` entries (`16,005` unique DXIL payloads + all binding metadata) against the `v0.1.0` oracle.
+
+### Shader Translation & DXIL Emission (`larp-deflate`, `larp-shader`)
+- Switched XBCH zlib decompression and SGD5 raw deflate decompression to thread-local `libdeflate` with safe `zlib-rs` fallbacks for oversized streams.
+- Replaced per-bit DXIL bitcode emission with a direct byte-writing `Writer`, upgraded the BDD structurer to an open-addressed unique table with growable memo and `FxWords` hashing, and moved hot non-iterated lookup maps to `FxHashMap`.
+- Hoisted all retry-invariant CFG, dominator, section, LDS, uniform, and `alike` analyses into `Shared::of` (eliminating up to 82× redundant recomputations per large compute shader) and replaced `alike::find` with zero-allocation `alike::find_with`.
+- Accelerated `bitcode::opt` with a shared dominator tree across passes, cheap structural pre-checks in `rewrite_interval_scan_loops`, an `O(B²) → O(1)` phi reachability precomputation in `wave_uniform_set`, lazy allocations, and precomputed function-kind tables.
+- Added single-pass `translate_native` / `container_hash` / `CodeKey` APIs (removing redundant BLAKE3 hashes and re-parses) and cached `ID3D12RootSignature` and `ID3D12Device2` in `emit::host`.
+
+### Shader Disk Cache (`VSH2`) & Offline `prepare-shaders` (`larp-pipeline`, `larp-game`, `larp-gpu`, `apps/larp`)
+- Upgraded the disk shader cache to `VSH2`, storing `HostShader` alongside `NativeMeta` so warm hits skip both XBCH decompression and GFX10 ISA decoding.
+- Replaced synchronous shader cache writes with 4 bucket-sharded background writer threads, lock-free `[AtomicBool; 256]` bucket directory tracking, `Flight` miss coalescing, and lossless durable backpressure + `flush_all()` for `prepare-shaders`.
+- Added parallel multi-file priority-ordered container discovery (4 MiB chunks + reusable `memmem::Finder`s), largest-first LPT work scheduling with `blake3::Hash` forwarding, and shared `RwLock` vertex stubs.
+
+### Runtime Pipeline Compilation & Caching (`larp-gpu`)
+- Added Windows read-only memory-mapped pipeline catalog loading (`LARP_CATALOG_MMAP=0` fallback), cached `GraphicsState` + `Described` BLAKE3 subtree keys, demand-driven worker priority boosting for foreground draws, and raised the high-RAM (`>= 48 GiB`, non-AMD) pipeline worker cap to 24 (keeping `<= 32 GiB` and AMD caps unchanged).
+- Accelerated pipeline blob indexing and storage with an O(1) `IdentityHasher`, 16-way parallel bucket scans, lock-free bucket directory caching, scaled blob writers, lock-free `ID3D12Device2` lookup, and source-based warm pipeline manifest identity (excluding test files).
+
 ## 0.1.0 - Initial NeoVI Release
 
 ### Project Identity, Versioning, and Release System
