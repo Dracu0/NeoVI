@@ -1574,13 +1574,113 @@ fn with_cached<D>(
 #[repr(C, align(8))]
 struct Sub<T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, T);
 
+#[derive(Clone)]
+struct CachedDevice2(ID3D12Device2);
+// SAFETY: D3D12 devices are free-threaded COM objects (`ID3D12Device2::CreatePipelineState`
+// is thread-safe by D3D12 specification).
+unsafe impl Send for CachedDevice2 {}
+// SAFETY: as above.
+unsafe impl Sync for CachedDevice2 {}
+
+impl std::ops::Deref for CachedDevice2 {
+    type Target = ID3D12Device2;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+enum CachedRef<'a, T> {
+    Borrowed(&'a T),
+    Owned(T),
+}
+
+impl<T> std::ops::Deref for CachedRef<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(value) => value,
+            Self::Owned(value) => value,
+        }
+    }
+}
+
+/// Per-device cache with a lock-free `OnceLock` fast path for the primary
+/// runtime device and an `RwLock<HashMap>` fallback for additional devices
+/// (e.g. offline/WARP test devices).
+///
+/// Keying by the raw `ID3D12Device` pointer is sound because each cached
+/// `ID3D12Device2` holds a live COM reference on the same device object for
+/// the lifetime of the process, so its address can never be freed and reused.
+struct Device2Cache<T> {
+    primary: OnceLock<(usize, T)>,
+    extra: RwLock<Option<HashMap<usize, T>>>,
+}
+
+impl<T: Clone> Device2Cache<T> {
+    const fn new() -> Self {
+        Self {
+            primary: OnceLock::new(),
+            extra: RwLock::new(None),
+        }
+    }
+
+    fn get_or_try_init<E>(
+        &self,
+        raw: usize,
+        make: impl FnOnce() -> Result<T, E>,
+    ) -> Result<CachedRef<'_, T>, E> {
+        if let Some((saved, cached)) = self.primary.get()
+            && *saved == raw
+        {
+            return Ok(CachedRef::Borrowed(cached));
+        }
+        if let Some(cached) = self
+            .extra
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|map| map.get(&raw))
+        {
+            return Ok(CachedRef::Owned(cached.clone()));
+        }
+        let made = make()?;
+        match self.primary.set((raw, made)) {
+            Ok(()) => {
+                let (_, cached) = self.primary.get().expect("primary device2 just set");
+                Ok(CachedRef::Borrowed(cached))
+            }
+            Err((_, made)) => {
+                if let Some((saved, cached)) = self.primary.get()
+                    && *saved == raw
+                {
+                    return Ok(CachedRef::Borrowed(cached));
+                }
+                let mut extra = self.extra.write().unwrap_or_else(|e| e.into_inner());
+                let entry = extra
+                    .get_or_insert_with(HashMap::new)
+                    .entry(raw)
+                    .or_insert(made);
+                Ok(CachedRef::Owned(entry.clone()))
+            }
+        }
+    }
+}
+
+static DEVICE2_CACHE: Device2Cache<CachedDevice2> = Device2Cache::new();
+
+fn device2(device: &ID3D12Device) -> windows::core::Result<CachedRef<'static, CachedDevice2>> {
+    let raw = device.as_raw() as usize;
+    DEVICE2_CACHE.get_or_try_init(raw, || device.cast::<ID3D12Device2>().map(CachedDevice2))
+}
+
 fn stream_pipeline<S>(
     device: &ID3D12Device,
     stream: &mut S,
     name: &str,
     kind: &str,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    use windows::core::Interface;
     /// The stream with a cached pipeline after its subobjects
     /// (`pipeline::blobs`).
     #[repr(C)]
@@ -1592,13 +1692,14 @@ fn stream_pipeline<S>(
         SizeInBytes: size_of::<S>(),
         pPipelineStateSubobjectStream: std::ptr::from_mut(stream).cast(),
     };
-    let device = device.cast::<ID3D12Device2>()?;
+    let device_ref = device2(device)?;
+    let device: &ID3D12Device2 = &device_ref;
     super::blobs::pipeline(
         name,
         kind,
         |attempt| match attempt.cached {
             // SAFETY: the stream holds whole subobjects pointing at live data.
-            None => unsafe { attempt.create(PipelineDesc::Stream(&device, &desc)) },
+            None => unsafe { attempt.create(PipelineDesc::Stream(device, &desc)) },
             Some(_) => {
                 let mut with = Cached {
                     // SAFETY: subobjects of plain data and borrowed
@@ -1611,7 +1712,7 @@ fn stream_pipeline<S>(
                     pPipelineStateSubobjectStream: std::ptr::from_mut(&mut with).cast(),
                 };
                 // SAFETY: as above; the cached blob outlives the call.
-                unsafe { attempt.create(PipelineDesc::Stream(&device, &desc)) }
+                unsafe { attempt.create(PipelineDesc::Stream(device, &desc)) }
             }
         },
     )
@@ -2390,5 +2491,56 @@ mod tests {
         let after_null_layout = state.describe().to_owned();
         assert_ne!(after_null_layout, after_unknown);
         assert_eq!(after_null_layout, state.describe_legacy());
+    }
+
+    #[test]
+    fn device2_cache_reuses_primary_and_secondary_devices_without_caching_errors() {
+        let cache = Device2Cache::<u32>::new();
+        let mut calls = 0u32;
+
+        // Errors are never cached.
+        let err: Result<_, &str> = cache.get_or_try_init(0x1000, || {
+            calls += 1;
+            Err("no device2")
+        });
+        assert!(err.is_err());
+        assert_eq!(calls, 1);
+
+        // Primary device initializes once and subsequent lookups borrow without re-querying.
+        let first = cache
+            .get_or_try_init::<&str>(0x1000, || {
+                calls += 1;
+                Ok(42)
+            })
+            .unwrap();
+        assert_eq!(*first, 42);
+        assert!(matches!(first, CachedRef::Borrowed(_)));
+        let second = cache
+            .get_or_try_init::<&str>(0x1000, || {
+                calls += 1;
+                Ok(99)
+            })
+            .unwrap();
+        assert_eq!(*second, 42);
+        assert!(std::ptr::eq(&*first, &*second));
+        assert_eq!(calls, 2);
+
+        // Secondary device uses the fallback map and is also queried only once.
+        let other_a = cache
+            .get_or_try_init::<&str>(0x2000, || {
+                calls += 1;
+                Ok(77)
+            })
+            .unwrap();
+        assert_eq!(*other_a, 77);
+        assert!(matches!(other_a, CachedRef::Owned(_)));
+        let other_b = cache
+            .get_or_try_init::<&str>(0x2000, || {
+                calls += 1;
+                Ok(88)
+            })
+            .unwrap();
+        assert_eq!(*other_b, 77);
+        assert_eq!(calls, 3);
     }
 }

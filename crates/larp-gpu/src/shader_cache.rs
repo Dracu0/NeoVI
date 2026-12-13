@@ -2,27 +2,29 @@
 //! cache folder, keyed by the container's content, by the translator
 //! that translated it (the BLAKE3 of its sources and settings, [`build`]),
 //! and by the rules by hash that apply to the container's program
-//! (`larp_shader::emit::rules_for`), so a changed translator never serves
-//! an old translation, one that did not change keeps its translations
-//! through a rebuild, and a rule by hash edited, added or removed translates
-//! again only the programs it applies to. The screen effects the screen effect
-//! options leave out of a program are part of its key too, and only of the
-//! keys of the programs they change ([`postfx_key`]). Entries go through
-//! `larp-pipeline`'s content-addressed cache, which writes them
-//! atomically; an entry that does not read back is translated again.
+//! (`larp_shader::emit::static_rules_for` + `code_rules_digest`), so a changed
+//! translator never serves an old translation, one that did not change keeps
+//! its translations through a rebuild, and a rule by hash edited, added or
+//! removed translates again only the programs it applies to. The screen effects
+//! the screen effect options leave out of a program are part of its key too,
+//! and only of the keys of the programs they change ([`postfx_key`]). Entries
+//! go through `larp-pipeline`'s content-addressed cache, which persists them
+//! atomically on background writer threads; an entry that does not decode or
+//! whose code-keyed rules changed is translated again.
 //!
-//! The entry is our own encoding of [`HostShader`]: a field added to it
-//! must be added to `encode` and `decode` too (entries of older builds
-//! are ignored anyway).
+//! The entry is our own encoding (`VSH2`) of [`HostShader`] and [`NativeMeta`]:
+//! a field added to either must be added to `encode_entry` and `decode_entry`
+//! too (entries of older builds are ignored anyway).
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use larp_pipeline::{Cache, Converter};
-use larp_shader::emit::{HostShader, StaticSampler, Strips, UserData};
+use larp_pipeline::{Cache, CacheKey, Converter};
+use larp_shader::emit::{self, CodeKey, HostShader, StaticSampler, Strips, UserData};
+use larp_shader::native::StageIo;
 use larp_shader::resource::RootIndexedView;
-use larp_shader::{HwStage, RootType};
+use larp_shader::{Container, FourCC, HwStage, NativeProgram, ResourceType, RootType, UsedResource};
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
@@ -34,7 +36,33 @@ pub fn use_shader_cache(dir: PathBuf) {
         Ok(cache) => {
             let _ = CACHE.set(cache);
         }
-        Err(e) => tracing::warn!(error = %e, "shader cache: cannot be opened, every shader is translated afresh"),
+        Err(e) => tracing::warn!(
+            error = %e,
+            "shader cache: cannot be opened, every shader is translated afresh"
+        ),
+    }
+}
+
+/// Switches background cache persistence between bounded runtime mode (`false`)
+/// and lossless backpressured offline preparation mode (`true`).
+pub fn set_durable(durable: bool) {
+    if let Some(cache) = CACHE.get() {
+        cache.set_durable(durable);
+    }
+}
+
+/// Best-effort bounded flush of pending async shader cache writes at runtime exit.
+pub(crate) fn end() {
+    if let Some(cache) = CACHE.get() {
+        cache.flush();
+    }
+}
+
+/// Waits until all pending background shader cache writes are persisted on disk.
+/// Used by offline `prepare-shaders`.
+pub fn flush_all() {
+    if let Some(cache) = CACHE.get() {
+        cache.flush_all();
     }
 }
 
@@ -72,7 +100,12 @@ pub fn pipeline_host() -> Result<larp_shader::emit::host::Host, String> {
 /// Translates `container` through the disk shader cache using the exact same
 /// cache key as `larp run`.
 pub fn warm_container(container: &[u8]) -> Result<HostShader, String> {
-    host_shader(container)
+    host_shader(container, None).map(|(shader, _)| shader)
+}
+
+/// [`warm_container`] reusing an already-computed full BLAKE3 hash of `container`.
+pub fn warm_container_hashed(container: &[u8], full_hash: &[u8; 32]) -> Result<HostShader, String> {
+    host_shader(container, Some(full_hash)).map(|(shader, _)| shader)
 }
 
 /// Shaders found in the disk cache and newly translated during this process.
@@ -80,16 +113,10 @@ pub fn stats() -> (u64, u64) {
     counts()
 }
 
-/// What identifies this translator: the BLAKE3 of its sources
-/// (`larp_shader::sources`: the rules by hash are not among them, each
-/// program's key takes its own, [`cached`]), of this file (the entries' encoding), of
-/// the package version, and of the translation settings it runs with (the loop limit, the view heap's null slot and the
-/// end of the title's slots there, the clean-up passes, and every
-/// `LARP_` switch a translation reads, `larp_shader::SWITCHES`).
 /// Feeds a Rust source file into `hash` with comments (`//...`, `/*...*/`) and
 /// inconsequential whitespace stripped so comment-only edits never invalidate
 /// the translated shader cache.
-fn hash_source_normalized(hash: &mut blake3::Hasher, source: &str) {
+pub(crate) fn hash_source_normalized(hash: &mut blake3::Hasher, source: &str) {
     let bytes = source.as_bytes();
     let mut norm = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -193,6 +220,10 @@ pub(crate) fn hash_amd_settings(hash: &mut blake3::Hasher) {
     }
 }
 
+/// What identifies this translator: the BLAKE3 of its sources
+/// (`larp_shader::sources`: the rules by hash are not among them, each
+/// program's key takes its own, [`cached_with`]), of this file (the entries' encoding),
+/// and of the translation settings it runs with.
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {
@@ -208,26 +239,14 @@ fn build() -> &'static [u8; 32] {
             hash_source_normalized(&mut hash, source);
         }
         hash.update(&limit.to_le_bytes());
-        // So are the view heap's null slot (it differs by host GPU) and the
-        // null slot that ends the title's slots there (it follows from the
-        // host's own regions, `descriptor/host.rs`): a translation cached
-        // with another clamp must not be served.
         crate::descriptor::host::probe_view_limit();
         hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
         hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
-        // And whether the host runs waves of 32 (wave64 programs are made
-        // for them then) plus its reported max wave size for wave-bound folds:
-        // known once the host is made, as it is now.
         hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
         hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
         hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
         hash_amd_settings(&mut hash);
-        // And whether the host is NVIDIA's, whose graphics stages read user
-        // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
         hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
-        // So are the switches a translation reads: without them here a
-        // run with a translator switch set is served the translations an
-        // earlier run of the same executable cached with the switch unset.
         for name in larp_shader::SWITCHES {
             hash.update(name.as_bytes());
             hash.update(b"=");
@@ -236,54 +255,219 @@ fn build() -> &'static [u8; 32] {
             }
             hash.update(&[0]);
         }
-        // And which clean-up passes ran over the translated code.
         hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
         *hash.finalize().as_bytes()
     })
 }
 
-/// The translation of a console shader container, from the cache when
-/// there is one.
-pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
-    translation(container, "shader.dxil", translate)
+/// Compact native-program metadata stored in `VSH2` alongside [`HostShader`] so
+/// warm shader-cache hits perform zero decompression and zero GFX10 ISA decode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NativeMeta {
+    pub(crate) used: Vec<UsedResource>,
+    pub(crate) stores: bool,
+    pub(crate) stores_by_address: bool,
+    pub(crate) stores_images: bool,
+    pub(crate) threads: Option<[u32; 3]>,
+    pub(crate) depth_first: bool,
+    pub(crate) builder_spilled: bool,
+    pub(crate) diag: Option<(u32, [u32; 3])>,
+}
+
+struct CachedEntry {
+    shader: HostShader,
+    meta: NativeMeta,
+    code_key: Option<CodeKey>,
+    code_rules: [u8; 32],
+}
+
+type ColdTranslated = (HostShader, NativeMeta, Option<CodeKey>, [u8; 32]);
+
+/// Single-pass inspection of a console program's GFX10 ISA for buffer, raw-address,
+/// and image stores/atomics.
+pub(crate) fn inspect_stores(program: &NativeProgram) -> (bool, bool, bool) {
+    use larp_shader::gfx10::{Encoding, decode};
+    let Ok(code) = decode(&program.code) else {
+        return (true, true, true);
+    };
+    let (mut stores, mut by_addr, mut images) = (false, false, false);
+    for i in &code {
+        let name = i.name();
+        match i.encoding {
+            Encoding::Mubuf | Encoding::Mtbuf => {
+                if name.is_none_or(|n| {
+                    (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+                }) {
+                    stores = true;
+                }
+            }
+            Encoding::Smem | Encoding::Flat | Encoding::Global => {
+                if name.is_none_or(|n| {
+                    (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+                }) {
+                    stores = true;
+                    by_addr = true;
+                }
+            }
+            Encoding::Sop1 => {
+                if name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")) {
+                    stores = true;
+                    by_addr = true;
+                }
+            }
+            Encoding::Mimg => {
+                if name.is_none_or(|n| n.contains("store") || n.contains("atomic")) {
+                    images = true;
+                }
+            }
+            _ => {}
+        }
+        if stores && by_addr && images {
+            break;
+        }
+    }
+    (stores, by_addr, images)
+}
+
+pub(crate) fn depth_first_of(programs: &[NativeProgram]) -> bool {
+    programs.iter().any(|p| {
+        matches!(
+            (p.stage, &p.io),
+            (HwStage::Ps, StageIo::Ps { db_shader_control, .. })
+                if db_shader_control & 1 << 12 != 0 && db_shader_control & (0b111 | 1 << 8) == 0
+        )
+    })
+}
+
+pub(crate) fn native_meta(programs: &[NativeProgram], diag: Option<(u32, [u32; 3])>) -> NativeMeta {
+    let (mut stores, mut stores_by_address, mut stores_images) = if programs.is_empty() {
+        (true, true, true)
+    } else {
+        (false, false, false)
+    };
+    for p in programs {
+        if stores && stores_by_address && stores_images {
+            break;
+        }
+        let (s, sa, si) = inspect_stores(p);
+        stores |= s;
+        stores_by_address |= sa;
+        stores_images |= si;
+    }
+    let threads = programs.iter().find_map(|p| match p.io {
+        StageIo::Cs(cs) => Some(cs.threads),
+        _ => None,
+    });
+    let depth_first = depth_first_of(programs);
+    let builder_spilled = programs.iter().any(larp_shader::spill::is_spilled);
+    let used = programs
+        .iter()
+        .find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs))
+        .map(|p| p.used.clone())
+        .unwrap_or_default();
+    NativeMeta {
+        used,
+        stores,
+        stores_by_address,
+        stores_images,
+        threads,
+        depth_first,
+        builder_spilled,
+        diag,
+    }
+}
+
+/// The translation and native metadata of a console shader container, from the
+/// cache when there is one.
+pub(crate) fn host_shader(
+    container: &[u8],
+    full_hash: Option<&[u8; 32]>,
+) -> Result<(HostShader, NativeMeta), String> {
+    translation(container, full_hash, "shader.dxil", false)
 }
 
 /// The quad mask variant of a pixel program's translation
 /// (`larp_shader::emit::translate_quad_masked`), from the cache when there
 /// is one: an entry of its own, beside the program's translation.
-pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
-    translation(container, "shader-quad-mask.dxil", translate)
+pub(crate) fn host_shader_quad_masked(
+    container: &[u8],
+    full_hash: Option<&[u8; 32]>,
+) -> Result<(HostShader, NativeMeta), String> {
+    translation(container, full_hash, "shader-quad-mask.dxil", true)
+}
+
+fn translate_cold(
+    c: &Container<'_>,
+    hash64: u64,
+    quad_masked: bool,
+    with_diag: bool,
+) -> Result<ColdTranslated, String> {
+    let dxil = c
+        .part(FourCC::DXIL)
+        .ok_or_else(|| larp_shader::ShaderError::Malformed("no DXIL part").to_string())?;
+    let programs = larp_shader::native_programs(dxil.data).map_err(|e| e.to_string())?;
+    let native = programs
+        .iter()
+        .find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms))
+        .ok_or_else(|| {
+            larp_shader::ShaderError::Unsupported {
+                offset: 0,
+                what: "a container without a vertex, pixel, compute or mesh program",
+            }
+            .to_string()
+        })?;
+    let code_key = u32::try_from(native.code.len())
+        .ok()
+        .map(|len| (len, emit::code_key(&native.code)));
+    let code_rules = emit::code_rules_digest(code_key);
+    let (shader, diag) =
+        emit::translate_native(c, hash64, native, quad_masked, with_diag).map_err(|e| e.to_string())?;
+    let meta = native_meta(&programs, diag);
+    Ok((shader, meta, code_key, code_rules))
 }
 
 fn translation(
     container: &[u8],
+    full_hash: Option<&[u8; 32]>,
     id: &'static str,
-    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
-) -> Result<HostShader, String> {
-    // The screen effects left out of this program ([`postfx_strips`]): set around the
-    // translation itself, so every way to it (a cache miss, the retry of an entry that does
-    // not read back, no cache) on whatever thread asks for it (a pipeline worker, the prewarm
-    // of earlier runs' pipelines, a title thread) translates with them; and part of the key
-    // of this program's entry alone ([`postfx_key`]).
+    quad_masked: bool,
+) -> Result<(HostShader, NativeMeta), String> {
     let strips = postfx_strips(container);
-    let translate = |c: &[u8]| larp_shader::emit::with_postfx_strips(strips, || translate(c));
+    let c = Container::parse(container).map_err(|e| e.to_string())?;
+    let hash64 = match full_hash {
+        Some(h) if c.raw.len() == container.len() => {
+            u64::from_be_bytes(h[..8].try_into().expect("8 bytes"))
+        }
+        _ => emit::container_hash(&c),
+    };
+    let with_diag = cfg!(feature = "diagnostics") && !quad_masked;
+    let run_cold = || {
+        if strips.any() {
+            emit::with_postfx_strips(strips, || translate_cold(&c, hash64, quad_masked, with_diag))
+        } else {
+            translate_cold(&c, hash64, quad_masked, with_diag)
+        }
+    };
     let out = match CACHE.get() {
-        Some(cache) => cached(
+        Some(cache) => cached_with(
             cache,
             id,
             build(),
-            larp_shader::emit::host_uses_wave32(),
-            larp_shader::emit::differs_by_diagnostics(container),
-            &postfx_key(larp_shader::emit::rules_for(container), strips),
+            emit::host_uses_wave32(),
+            emit::differs_by_diagnostics_hash(hash64),
+            &c,
+            hash64,
+            strips,
             container,
-            translate,
+            run_cold,
         ),
-        None => translate(container),
+        None => {
+            let (shader, meta, _, _) = run_cold()?;
+            Ok((shader, meta))
+        }
     };
     if strips.any() {
-        stripped(container, id, strips, &out);
+        stripped(container, full_hash, id, strips, &out);
     }
     out
 }
@@ -299,9 +483,7 @@ static KEEP_HEAT_HAZE: AtomicBool = AtomicBool::new(true);
 static ASKED: OnceLock<Strips> = OnceLock::new();
 
 /// Keeps the title's depth of field (`kept`) or leaves it out of the programs that work out a
-/// circle of confusion (the `F10` `depth_of_field` row, `LARP_DEPTH_OF_FIELD`). Given by
-/// `larp_hle::settings` when it loads, before the title runs: read once, at the first
-/// translation, so a later ask changes nothing until the next start.
+/// circle of confusion (the `F10` `depth_of_field` row, `LARP_DEPTH_OF_FIELD`).
 pub fn ask_depth_of_field(kept: bool) {
     ask(&KEEP_DEPTH_OF_FIELD, kept, "depth_of_field", |s| s.dof);
 }
@@ -350,10 +532,7 @@ fn strips_of(depth_of_field: bool, vignette: bool, dark_edges: bool, heat_haze: 
 }
 
 /// The screen effects left out, read once at the first translation (the settings ask before
-/// the title runs, [`ask_depth_of_field`]) and said then when any is. Ported from Darner's
-/// `darner-gpu` `shader_cache` (GPL-3.0-or-later, release v2026.12.04.01). The translator reads
-/// none of them, so they are not in `larp_shader::SWITCHES`: only the programs they change get
-/// keys of their own ([`postfx_key`]).
+/// the title runs, [`ask_depth_of_field`]) and said then when any is.
 pub(crate) fn postfx_asked() -> Strips {
     *ASKED.get_or_init(|| {
         let asked = strips_of(
@@ -378,8 +557,8 @@ pub(crate) fn postfx_asked() -> Strips {
 }
 
 /// Which of the screen effects asked to be left out ([`postfx_asked`]) change the program of
-/// `container` (`larp_shader::emit::postfx_strips_for`: only a program of exactly the shape
-/// looked for); none when none is asked, without a look at the container.
+/// `container` (`larp_shader::emit::postfx_strips_for`); none when none is asked, without
+/// inspecting the container.
 pub(crate) fn postfx_strips(container: &[u8]) -> Strips {
     let asked = postfx_asked();
     if !asked.any() {
@@ -388,10 +567,8 @@ pub(crate) fn postfx_strips(container: &[u8]) -> Strips {
     larp_shader::emit::postfx_strips_for(container, asked)
 }
 
-/// The key part of a program's rules by hash (`larp_shader::emit::rules_for`), with the screen
-/// effects left out of it: `rules` unchanged when none is, so every other program keeps its
-/// entry, whatever the options; else a digest of its own for each set of them, so a
-/// translation is never served to a run that leaves out other effects.
+/// The key part of a program's static rules by hash, with the screen effects left out of it:
+/// `rules` unchanged when none is, else a digest of its own for each strip set.
 fn postfx_key(rules: [u8; 32], strips: Strips) -> [u8; 32] {
     if !strips.any() {
         return rules;
@@ -408,11 +585,18 @@ fn postfx_key(rules: [u8; 32], strips: Strips) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
-/// Says that a program was given out with screen effects left out: a warning when it does not
-/// translate without them.
-fn stripped(container: &[u8], id: &'static str, strips: Strips, out: &Result<HostShader, String>) {
-    let hash = blake3::hash(container).to_hex();
-    let hash = &hash[..16];
+fn stripped(
+    container: &[u8],
+    full_hash: Option<&[u8; 32]>,
+    id: &'static str,
+    strips: Strips,
+    out: &Result<(HostShader, NativeMeta), String>,
+) {
+    let hex = match full_hash {
+        Some(h) => blake3::Hash::from_bytes(*h).to_hex(),
+        None => blake3::hash(container).to_hex(),
+    };
+    let hash = &hex[..16];
     match out {
         Err(e) => tracing::warn!(
             hash,
@@ -425,85 +609,76 @@ fn stripped(container: &[u8], id: &'static str, strips: Strips, out: &Result<Hos
     }
 }
 
-/// The cache entry's converter: the build, host wave mode, diagnostics mark,
-/// rules and container in ([`KEYED`] bytes before the container), the encoded
-/// translation out. `ran` tells a miss from a hit.
-struct Translate<F> {
-    /// The converter's name: the translation or its quad mask variant.
+struct KeyConverter {
     id: &'static str,
-    translate: F,
-    ran: AtomicBool,
 }
 
-impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
+impl Converter for KeyConverter {
     fn id(&self) -> &'static str {
         self.id
     }
     fn version(&self) -> u32 {
         // Version 1 did not distinguish translations made for 32-lane hosts.
-        2
+        // Version 2 was VSH1 (HostShader only; required XBCH inflate + ISA decode on hits).
+        // Version 3 is VSH2 (HostShader + compact NativeMeta + code-rule verification).
+        3
     }
-    fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
-        self.ran.store(true, Ordering::Relaxed);
-        let shader = (self.translate)(&input[KEYED..]).map_err(anyhow::Error::msg)?;
-        let _zone = larp_tracy::zone!("shader cache: encode");
-        Ok(encode(&shader))
+    fn convert(&self, _input: &[u8]) -> anyhow::Result<Vec<u8>> {
+        unreachable!("shader cache streams inputs via get_or_insert_with")
     }
 }
 
-/// The key's bytes before the container: the build, the host wave mode, the
-/// diagnostics mark and the rules.
-const KEYED: usize = 32 + 1 + 1 + 32;
-
-/// `diagnostics`: whether this build's translation of the container is one a
-/// build without the diagnostics feature does not make
-/// (`larp_shader::emit::differs_by_diagnostics`). Only those entries are
-/// kept apart: every other translation is the same in both builds, which
-/// share them. `rules`: the digest of the rules by hash that apply to the
-/// container's program (`larp_shader::emit::rules_for`).
-fn cached(
+#[allow(clippy::too_many_arguments)]
+fn cached_with(
     cache: &Cache,
     id: &'static str,
     build: &[u8; 32],
     wave32: bool,
     diagnostics: bool,
-    rules: &[u8; 32],
+    c: &Container<'_>,
+    hash64: u64,
+    strips: Strips,
     container: &[u8],
-    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
-) -> Result<HostShader, String> {
-    let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat();
-    debug_assert_eq!(input.len(), KEYED + container.len());
-    let converter = Translate {
-        id,
-        translate,
-        ran: AtomicBool::new(false),
+    translate_fn: impl FnOnce() -> Result<ColdTranslated, String>,
+) -> Result<(HostShader, NativeMeta), String> {
+    let static_rules = postfx_key(emit::static_rules_for(c, hash64), strips);
+    let wave_byte = [u8::from(wave32)];
+    let diag_byte = [u8::from(diagnostics)];
+    let key = CacheKey::from_parts(
+        &KeyConverter { id },
+        &[build, &wave_byte, &diag_byte, &static_rules, container],
+    );
+    let path = cache.path_for(&key);
+    let ((shader, meta), hit) = cache
+        .get_or_insert_with(
+            &key,
+            |bytes| {
+                let entry = decode_entry(bytes)?;
+                let expected = emit::code_rules_digest(entry.code_key);
+                (entry.code_rules == expected).then_some((entry.shader, entry.meta))
+            },
+            || {
+                let (shader, meta, code_key, code_rules) =
+                    translate_fn().map_err(anyhow::Error::msg)?;
+                let bytes = {
+                    let _zone = larp_tracy::zone!("shader cache: encode");
+                    encode_entry(&shader, &meta, code_key, &code_rules)
+                };
+                Ok(((shader, meta), bytes))
+            },
+        )
+        .map_err(|e| format!("{e:#}"))?;
+    let (counter, what) = if hit {
+        (&HITS, "from the cache")
+    } else {
+        (&MISSES, "translated and cached")
     };
-    for _ in 0..2 {
-        let path = cache
-            .get_or_convert(&converter, &input)
-            .map_err(|e| format!("{e:#}"))?;
-        let read = {
-            let _zone = larp_tracy::zone!("shader cache: read");
-            std::fs::read(&path).ok().and_then(|b| decode(&b))
-        };
-        if let Some(shader) = read {
-            let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
-                (&MISSES, "translated and cached")
-            } else {
-                (&HITS, "from the cache")
-            };
-            counter.fetch_add(1, Ordering::Relaxed);
-            tracing::trace!(path = %path.display(), "shader cache: {what}");
-            return Ok(shader);
-        }
-        tracing::debug!(path = %path.display(), "shader cache: entry unreadable, translated again");
-        let _ = std::fs::remove_file(&path);
-    }
-    MISSES.fetch_add(1, Ordering::Relaxed);
-    (converter.translate)(container)
+    counter.fetch_add(1, Ordering::Relaxed);
+    tracing::trace!(path = %path.display(), "shader cache: {what}");
+    Ok((shader, meta))
 }
 
-const MAGIC: &[u8; 4] = b"VSH1";
+const MAGIC: &[u8; 4] = b"VSH2";
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -539,14 +714,46 @@ fn root_type(code: u32) -> RootType {
     }
 }
 
-/// Little-endian words and length-prefixed lists.
-fn encode(s: &HostShader) -> Vec<u8> {
-    let mut out = MAGIC.to_vec();
-    let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
+fn resource_code(k: ResourceType) -> u32 {
+    match k {
+        ResourceType::Srv => 0,
+        ResourceType::Sampler => 1,
+        ResourceType::Cbv => 2,
+        ResourceType::Uav => 3,
+        ResourceType::Other(x) => 4 + u32::from(x),
+    }
+}
+
+fn resource_type(code: u32) -> Option<ResourceType> {
+    match code {
+        0 => Some(ResourceType::Srv),
+        1 => Some(ResourceType::Sampler),
+        2 => Some(ResourceType::Cbv),
+        3 => Some(ResourceType::Uav),
+        x => u8::try_from(x - 4).ok().map(ResourceType::Other),
+    }
+}
+
+/// Little-endian words and length-prefixed lists (`VSH2`: [`HostShader`] + [`NativeMeta`] + code-rule verification).
+fn encode_entry(
+    s: &HostShader,
+    meta: &NativeMeta,
+    code_key: Option<CodeKey>,
+    code_rules: &[u8; 32],
+) -> Vec<u8> {
+    let estimated = 128
+        + s.dxil.len()
+        + s.user_data.len() * 16
+        + s.samplers.len() * 16
+        + s.static_samplers.len() * 40
+        + meta.used.len() * 24;
+    let mut out = Vec::with_capacity(estimated);
+    out.extend_from_slice(MAGIC);
+    let word = |out: &mut Vec<u8>, v: u32| out.extend_from_slice(&v.to_le_bytes());
     let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u32;
     word(&mut out, stage);
     word(&mut out, s.dxil.len() as u32);
-    out.extend(&s.dxil);
+    out.extend_from_slice(&s.dxil);
     word(&mut out, s.user_data.len() as u32);
     for u in &s.user_data {
         for v in [u.index, u32::from(u.slot), root_code(u.root), u.dword] {
@@ -580,7 +787,7 @@ fn encode(s: &HostShader) -> Vec<u8> {
     }
     for slots in [&s.root_cbvs, &s.root_srvs, &s.root_uavs] {
         word(&mut out, slots.len() as u32);
-        out.extend(slots);
+        out.extend_from_slice(slots);
     }
     word(&mut out, s.root_indexed_views.len() as u32);
     for view in &s.root_indexed_views {
@@ -614,10 +821,47 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
+
+    let flags = u32::from(meta.stores)
+        | (u32::from(meta.stores_by_address) << 1)
+        | (u32::from(meta.stores_images) << 2)
+        | (u32::from(meta.depth_first) << 3)
+        | (u32::from(meta.threads.is_some()) << 4)
+        | (u32::from(meta.diag.is_some()) << 5)
+        | (u32::from(code_key.is_some()) << 6)
+        | (u32::from(meta.builder_spilled) << 7);
+    word(&mut out, flags);
+    if let Some(threads) = meta.threads {
+        for n in threads {
+            word(&mut out, n);
+        }
+    }
+    if let Some((kills, lane_reads)) = meta.diag {
+        word(&mut out, kills);
+        for n in lane_reads {
+            word(&mut out, n);
+        }
+    }
+    if let Some((len, fnv)) = code_key {
+        word(&mut out, len);
+        out.extend_from_slice(&fnv.to_le_bytes());
+    }
+    out.extend_from_slice(code_rules);
+    word(&mut out, meta.used.len() as u32);
+    for u in &meta.used {
+        word(&mut out, resource_code(u.kind));
+        word(&mut out, root_code(u.root));
+        word(&mut out, u.table_offset_dwords);
+        word(&mut out, u.lower_bound);
+        word(&mut out, u.stride);
+        let packed =
+            u32::from(u.dwords) | (u32::from(u.user_data) << 8) | (u32::from(u.slot) << 16);
+        word(&mut out, packed);
+    }
     out
 }
 
-fn decode(bytes: &[u8]) -> Option<HostShader> {
+fn decode_entry(bytes: &[u8]) -> Option<CachedEntry> {
     struct Reader<'a>(&'a [u8]);
     impl<'a> Reader<'a> {
         fn take(&mut self, n: usize) -> Option<&'a [u8]> {
@@ -627,6 +871,9 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         }
         fn word(&mut self) -> Option<u32> {
             Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+        }
+        fn qword(&mut self) -> Option<u64> {
+            Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
         }
         fn list(&mut self) -> Option<Vec<u8>> {
             let n = self.word()? as usize;
@@ -699,63 +946,82 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
-    r.0.is_empty().then_some(HostShader {
-        stage,
-        dxil,
-        user_data,
-        samplers,
-        static_samplers,
-        root_cbvs,
-        root_srvs,
-        root_uavs,
-        root_indexed_views,
-        half_views,
-        half_accesses,
-        lds_meetings,
-        constant_reads,
-        slot_views,
+
+    let flags = r.word()?;
+    if flags & !0xFF != 0 {
+        return None;
+    }
+    let threads = if flags & (1 << 4) != 0 {
+        Some([r.word()?, r.word()?, r.word()?])
+    } else {
+        None
+    };
+    let diag = if flags & (1 << 5) != 0 {
+        Some((r.word()?, [r.word()?, r.word()?, r.word()?]))
+    } else {
+        None
+    };
+    let code_key = if flags & (1 << 6) != 0 {
+        Some((r.word()?, r.qword()?))
+    } else {
+        None
+    };
+    let code_rules: [u8; 32] = r.take(32)?.try_into().ok()?;
+    let n = r.word()? as usize;
+    let mut used = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        let kind = resource_type(r.word()?)?;
+        let root = root_type(r.word()?);
+        let table_offset_dwords = r.word()?;
+        let lower_bound = r.word()?;
+        let stride = r.word()?;
+        let packed = r.word()?;
+        if packed >> 24 != 0 {
+            return None;
+        }
+        used.push(UsedResource {
+            kind,
+            root,
+            table_offset_dwords,
+            lower_bound,
+            stride,
+            dwords: packed as u8,
+            user_data: (packed >> 8) as u8,
+            slot: (packed >> 16) as u8,
+        });
+    }
+
+    r.0.is_empty().then_some(CachedEntry {
+        shader: HostShader {
+            stage,
+            dxil,
+            user_data,
+            samplers,
+            static_samplers,
+            root_cbvs,
+            root_srvs,
+            root_uavs,
+            root_indexed_views,
+            half_views,
+            half_accesses,
+            lds_meetings,
+            constant_reads,
+            slot_views,
+        },
+        meta: NativeMeta {
+            used,
+            stores: flags & 1 != 0,
+            stores_by_address: flags & (1 << 1) != 0,
+            stores_images: flags & (1 << 2) != 0,
+            threads,
+            depth_first: flags & (1 << 3) != 0,
+            builder_spilled: flags & (1 << 7) != 0,
+            diag,
+        },
+        code_key,
+        code_rules,
     })
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_a_stripped_program_gets_a_key_of_its_own() {
-        let none = Strips::default();
-        // Nothing left out: the key part is the rules' own, as before the strips existed.
-        assert_eq!(postfx_key([7; 32], none), [7; 32]);
-        assert_eq!(postfx_key([0; 32], none), [0; 32]);
-        let keys = [
-            postfx_key([7; 32], Strips { vignette: true, ..none }),
-            postfx_key([7; 32], Strips { gradient: true, ..none }),
-            postfx_key([7; 32], Strips { dof: true, ..none }),
-            postfx_key([7; 32], Strips { heat_haze: true, ..none }),
-            postfx_key([7; 32], Strips { vignette: true, gradient: true, ..none }),
-            postfx_key([7; 32], Strips { vignette: true, gradient: true, dof: true, heat_haze: true }),
-        ];
-        for (n, key) in keys.iter().enumerate() {
-            assert_ne!(*key, [7; 32]);
-            assert!(keys[n + 1..].iter().all(|other| other != key));
-        }
-        // And of the rules too.
-        assert_ne!(postfx_key([8; 32], Strips { vignette: true, ..none }), keys[0]);
-    }
-
-    #[test]
-    fn each_effect_left_out_is_its_own_strip() {
-        let none = Strips::default();
-        // Every effect kept, as by default: nothing is left out.
-        assert_eq!(strips_of(true, true, true, true), none);
-        assert!(!strips_of(true, true, true, true).any());
-        assert_eq!(strips_of(false, true, true, true), Strips { dof: true, ..none });
-        assert_eq!(strips_of(true, false, true, true), Strips { vignette: true, ..none });
-        assert_eq!(strips_of(true, true, false, true), Strips { gradient: true, ..none });
-        assert_eq!(strips_of(true, true, true, false), Strips { heat_haze: true, ..none });
-        assert_eq!(
-            strips_of(false, false, false, false),
-            Strips { vignette: true, gradient: true, dof: true, heat_haze: true }
-        );
-    }
-}
+mod tests;

@@ -1,11 +1,10 @@
 //! The offline batch: every shader found goes through the translator, and
 //! what it cannot handle yet is tallied (decision 0003).
 
-use std::borrow::Cow;
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::Result;
 use larp_shader::emit::host::{self, Host};
@@ -163,45 +162,63 @@ impl Tally {
 }
 
 /// The optional checks after emission, one set per thread: a validator of
-/// its own, and the one host device the threads share ([`open_host`]).
+/// its own, and the shared host device ([`open_host`]) and vertex stub cache.
 struct Checks<'a> {
     validator: Option<Validator>,
     host: Option<&'a (Host, emit::HostShader)>,
-    stubs: VertexStubs,
+    stubs: &'a VertexStubs,
 }
 
 #[derive(Default)]
-struct VertexStubs(VecDeque<(Box<[u8]>, emit::HostShader)>);
+struct VertexStubCache {
+    entries: HashMap<Box<[u8]>, Arc<emit::HostShader>>,
+    order: VecDeque<Box<[u8]>>,
+}
+
+#[derive(Default)]
+struct VertexStubs(RwLock<VertexStubCache>);
 
 impl VertexStubs {
-    const LIMIT: usize = 16;
+    const LIMIT: usize = 512;
 
-    // stub_vs reads only the pixel shader's ISG1. Keep the last few signatures
-    // on each worker, without retaining the pixel shaders themselves.
-    fn vertex(&mut self, ps: &emit::HostShader) -> Result<Cow<'_, emit::HostShader>, String> {
+    // stub_vs reads only the pixel shader's ISG1. Share compiled stubs across
+    // all workers with FIFO eviction, without retaining the pixel shaders.
+    fn vertex(&self, ps: &emit::HostShader) -> Result<Arc<emit::HostShader>, String> {
         let container = Container::parse(&ps.dxil).map_err(|e| e.to_string())?;
         let Some(input) = container.part(FourCC::ISG1) else {
-            return host::stub_vs(ps).map(Cow::Owned);
+            return host::stub_vs(ps).map(Arc::new);
         };
-        if let Some(i) = self.0.iter().position(|(key, _)| key.as_ref() == input.data) {
-            return Ok(Cow::Borrowed(&self.0[i].1));
+        {
+            let cache = self.0.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(vs) = cache.entries.get(input.data) {
+                return Ok(Arc::clone(vs));
+            }
         }
         let vs = host::stub_vs(ps)?;
         if input.data.len() + vs.dxil.capacity() > 16 * 1024 {
-            return Ok(Cow::Owned(vs));
+            return Ok(Arc::new(vs));
         }
-        if self.0.len() == Self::LIMIT {
-            self.0.pop_front();
+        let vs = Arc::new(vs);
+        let mut cache = self.0.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = cache.entries.get(input.data) {
+            return Ok(Arc::clone(existing));
         }
-        self.0.push_back((input.data.into(), vs));
-        Ok(Cow::Borrowed(&self.0.back().unwrap().1))
+        if cache.entries.len() == Self::LIMIT
+            && let Some(oldest) = cache.order.pop_front()
+        {
+            cache.entries.remove(&oldest);
+        }
+        let key: Box<[u8]> = input.data.into();
+        cache.order.push_back(key.clone());
+        cache.entries.insert(key, Arc::clone(&vs));
+        Ok(vs)
     }
 }
 
 fn check_pipeline(
     (h, stub_ps): &(Host, emit::HostShader),
     shader: &emit::HostShader,
-    stubs: &mut VertexStubs,
+    stubs: &VertexStubs,
 ) -> Result<(), String> {
     match shader.stage {
         HwStage::Vs => h.pipeline(shader, stub_ps).map(drop),
@@ -247,6 +264,7 @@ pub fn run(
     );
     let seen = Mutex::new(HashSet::new());
     let total = Mutex::new(Tally::default());
+    let stubs = VertexStubs::default();
     for root in &paths {
         for entry in walkdir::WalkDir::new(root)
             .into_iter()
@@ -275,7 +293,7 @@ pub fn run(
                         .then(|| Validator::load(dll.as_deref()).ok())
                         .flatten(),
                     host: device,
-                    stubs: VertexStubs::default(),
+                    stubs: &stubs,
                 };
                 while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
                     translate(job, entry.path(), &seen, &mut t, &mut checks);
@@ -635,7 +653,7 @@ fn check(
     if let Some(device) = checks.host
         && !larp_gpu::pipeline::left_out_on_amd(hash)
     {
-        match check_pipeline(device, &shader, &mut checks.stubs) {
+        match check_pipeline(device, &shader, checks.stubs) {
             Ok(()) => {
                 *counter(t, shader.stage, 3) += 1;
                 if t.list {
@@ -1010,15 +1028,17 @@ mod tests {
         fn shared<T: Send + Sync>() {}
         shared::<Host>();
         shared::<emit::HostShader>();
+        shared::<VertexStubs>();
     }
 
     #[test]
     fn vertex_stubs_reuse_matching_inputs_and_evict_old_entries() {
-        let mut stubs = VertexStubs::default();
+        let stubs = VertexStubs::default();
         let mut ps = host::stub_ps();
-        let first = stubs.vertex(&ps).unwrap().dxil.as_ptr();
+        let first = stubs.vertex(&ps).unwrap();
         ps.dxil[4] ^= 1; // A different digest with the same input signature.
-        assert_eq!(first, stubs.vertex(&ps).unwrap().dxil.as_ptr());
+        let second = stubs.vertex(&ps).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
 
         // One ISG1 part with a float4 TEXCOORD. Vary only the semantic index.
         ps.dxil = vec![0; 32];
@@ -1031,19 +1051,42 @@ mod tests {
         }
         ps.dxil.extend(b"TEXCOORD\0\0\0\0");
         ps.dxil[24] = ps.dxil.len() as u8;
-        for index in 0..VertexStubs::LIMIT {
-            ps.dxil[60] = index as u8;
-            assert_eq!(*stubs.vertex(&ps).unwrap(), host::stub_vs(&ps).unwrap());
+        let mut idx0 = None;
+        let mut idx1 = None;
+        for index in 0..VertexStubs::LIMIT as u32 {
+            ps.dxil[60..64].copy_from_slice(&index.to_le_bytes());
+            let stub = stubs.vertex(&ps).unwrap();
+            assert_eq!(*stub, host::stub_vs(&ps).unwrap());
+            if index == 0 {
+                idx0 = Some(stub);
+            } else if index == 1 {
+                idx1 = Some(stub);
+            }
         }
-        assert_eq!(stubs.0.len(), VertexStubs::LIMIT);
-        assert!(stubs.0.iter().all(|(key, _)| key.len() == 52));
+        {
+            let cache = stubs.0.read().unwrap();
+            assert_eq!(cache.entries.len(), VertexStubs::LIMIT);
+            assert_eq!(cache.order.len(), VertexStubs::LIMIT);
+            assert!(cache.entries.keys().all(|key| key.len() == 52));
+        }
+
+        // Inserting one more evicts index 0 (FIFO) while keeping index 1 cached.
+        ps.dxil[60..64].copy_from_slice(&(VertexStubs::LIMIT as u32).to_le_bytes());
+        assert_eq!(*stubs.vertex(&ps).unwrap(), host::stub_vs(&ps).unwrap());
+        ps.dxil[60..64].copy_from_slice(&1u32.to_le_bytes());
+        assert!(Arc::ptr_eq(&idx1.unwrap(), &stubs.vertex(&ps).unwrap()));
+        ps.dxil[60..64].copy_from_slice(&0u32.to_le_bytes());
+        assert!(!Arc::ptr_eq(&idx0.unwrap(), &stubs.vertex(&ps).unwrap()));
+        let cache = stubs.0.read().unwrap();
+        assert_eq!(cache.entries.len(), VertexStubs::LIMIT);
+        assert_eq!(cache.order.len(), VertexStubs::LIMIT);
     }
 
     #[test]
     fn invalid_absent_and_oversized_signatures_do_not_populate_the_stub_cache() {
         let mut ps = host::stub_ps();
         let input = Container::parse(&ps.dxil).unwrap().part(FourCC::ISG1).unwrap().offset;
-        let mut stubs = VertexStubs::default();
+        let stubs = VertexStubs::default();
         ps.dxil[input + 4..input + 8].fill(0);
         assert_eq!(stubs.vertex(&ps).unwrap_err(), host::stub_vs(&ps).unwrap_err());
 
@@ -1057,7 +1100,9 @@ mod tests {
         ps.dxil[24..28].copy_from_slice(&len.to_le_bytes());
         ps.dxil[input + 4..input + 8].copy_from_slice(&16384u32.to_le_bytes());
         assert_eq!(*stubs.vertex(&ps).unwrap(), host::stub_vs(&ps).unwrap());
-        assert!(stubs.0.is_empty());
+        let cache = stubs.0.read().unwrap();
+        assert!(cache.entries.is_empty());
+        assert!(cache.order.is_empty());
     }
 
     #[test]

@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::UserData;
-use super::bitcode::{Attr, Bin, Cast, Module, Rmw, Term, V, pred};
+use super::bitcode::{Attr, Bin, Cast, FxHashMap, FxHasher, Module, Rmw, Term, V, pred};
 use super::container::SigElement;
 use super::shader::{Shader, flags};
 use crate::ShaderError;
@@ -36,6 +36,8 @@ mod meshcounts;
 use super::meshexact::MeshExact;
 
 type Why = &'static str;
+type FxHashSet<K> = HashSet<K, std::hash::BuildHasherDefault<FxHasher>>;
+static EMPTY_HALVES: std::collections::BTreeSet<(u8, u32)> = std::collections::BTreeSet::new();
 
 /// The console's first lane of a wave64 `v_readfirstlane_b32` run as two 32-lane host waves:
 /// the lower half's (`lo`) unless only the upper half (`hi`) has a lane in EXEC (`lo_has`,
@@ -401,25 +403,78 @@ fn color_outputs(stage: &StageIo, outputs: &[SigElement], exports: &[Export]) ->
     if slots == (1 << count) - 1 { compact } else { direct }
 }
 
-struct Shared {
-    phi_at: HashMap<Value, (usize, usize)>,
+struct Shared<'a> {
+    phi_at: FxHashMap<Value, (usize, usize)>,
     readers: Readers,
-    def_block: HashMap<Value, usize>,
+    params: FxHashMap<Value, (usize, u32)>,
+    descriptors: HashMap<(Site, bool), &'a Source>,
+    scalar: HashMap<Site, Address>,
+    exports: HashMap<Site, &'a Export>,
+    color_outputs: [Option<usize>; 8],
+    interps: HashMap<Site, &'a Interp>,
+    io_inputs: FxHashMap<Value, Input>,
+    def_block: FxHashMap<Value, usize>,
+    order: Vec<usize>,
+    rpo: Vec<usize>,
+    loop_headers: Vec<usize>,
     round16: Vec<Option<u8>>,
     whole_blocks: std::cell::OnceCell<Option<Vec<bool>>>,
+    quad_whole: std::cell::OnceCell<Option<Vec<bool>>>,
     uniform_joins: std::cell::OnceCell<Option<UniformJoins>>,
+    halves_only: std::cell::OnceCell<std::collections::BTreeSet<(u8, u32)>>,
+    joined_alike_memo: std::cell::RefCell<FxHashMap<(*const Source, usize), bool>>,
+    every: Option<Vec<bool>>,
+    left: Vec<crate::ir::Left>,
+    inner: Vec<Option<usize>>,
+    ways: Vec<Option<crate::ir::Way>>,
+    sections: FxHashMap<usize, HashMap<usize, super::wave::Section>>,
+    section_out: FxHashSet<Value>,
+    half_outputs: HashMap<u8, (bool, Option<u8>)>,
+    writes_uavs: bool,
+    has_class_check: bool,
+    ordered_views: bool,
+    coherent_views: bool,
+    threads: Option<[u32; 3]>,
+    lds_dwords: u32,
+    wave_size: Option<u32>,
+    mesh: Option<super::shader::Mesh>,
+    console_lanes: bool,
+    split_lds: bool,
+    lds_meet: Option<(Vec<bool>, Vec<Meetings>)>,
+    lds_left: LdsLeft,
+    exchange: Option<(u32, bool, Vec<bool>)>,
+    halves: Option<u32>,
+    batch_slots: Option<(u32, u32)>,
+    gone_slot: Option<u32>,
+    alike: Option<super::alike::Alike>,
+    uniform: FxHashSet<Value>,
+    own_bits: super::own_bits::OwnBits,
+    made_of: Made,
+    scalars: super::made::Made,
+    no_barrier: FxHashSet<usize>,
+    mesh_mode: MeshExact,
+    mesh_plan: Option<super::meshexact::Plan>,
+    mesh_class: Option<&'static str>,
+    local: bool,
+    local_any: bool,
+    rules: super::by_hash::Rules,
 }
 
-impl Shared {
-    fn of(x: &Parts) -> Self {
+impl<'a> Shared<'a> {
+    fn of(x: &'a Parts<'a>) -> Self {
         let p = x.p;
-        let mut phi_at = HashMap::new();
+        let order = crate::ir::reverse_postorder(&p.blocks);
+        let mut rpo = vec![usize::MAX; p.blocks.len()];
+        for (n, &b) in order.iter().enumerate() {
+            rpo[b] = n;
+        }
+        let mut phi_at = FxHashMap::default();
         for (b, block) in p.blocks.iter().enumerate() {
             for (i, phi) in block.phis.iter().enumerate() {
                 phi_at.insert(phi.value, (b, i));
             }
         }
-        let def_block = p
+        let def_block: FxHashMap<Value, usize> = p
             .blocks
             .iter()
             .enumerate()
@@ -431,19 +486,465 @@ impl Shared {
                     .chain(block.phis.iter().map(move |phi| (phi.value, b)))
             })
             .collect();
+        let (sections, section_out) = find_sections(p);
+        let whole_blocks = std::cell::OnceCell::new();
+        let raw_left = crate::ir::left(p);
+        let every = if raw_left.is_empty() {
+            None
+        } else {
+            whole_blocks.get_or_init(|| all_lane_blocks(x.st)).clone()
+        };
+        let left = if crate::ir::gone_on() { raw_left } else { Vec::new() };
+        let mut inner = vec![None; p.blocks.len()];
+        let mut ways = Vec::new();
+        if !left.is_empty() {
+            // the innermost region around each block is that of the branch lowered last
+            // (every region lies behind its branch, `ir::unfit`)
+            for (k, site) in left.iter().enumerate() {
+                for b in (0..p.blocks.len()).filter(|&b| site.region[b]) {
+                    let later = |o: usize| rpo[left[o].block] < rpo[site.block];
+                    if rpo[site.block] != usize::MAX && inner[b].is_none_or(later) {
+                        inner[b] = Some(k);
+                    }
+                }
+            }
+            ways = crate::ir::ways(p);
+        }
+        // Loop headers count iterations (`LOOP_LIMIT`), but those of loops
+        // that count to a literal (`super::counted`): they end by what
+        // the code states.
+        let mut loop_headers = Vec::new();
+        let mut counted = None;
+        for &b in &order {
+            let back = |q: usize| rpo[q] != usize::MAX && rpo[b] <= rpo[q];
+            let header = p.blocks[b].preds.iter().any(|&q| back(q))
+                && counted
+                    .get_or_insert_with(|| super::counted::Counted::new(p))
+                    .passes(b, back)
+                    .is_none();
+            if header {
+                loop_headers.push(b);
+            }
+        }
+        let mut writes_uavs = false;
+        let mut has_class_check = false;
+        for b in &p.blocks {
+            for i in &b.insts {
+                if !writes_uavs
+                    && matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
+                    && (i.name().contains("store") || i.name().contains("atomic"))
+                {
+                    writes_uavs = true;
+                }
+                if !has_class_check
+                    && matches!(
+                        i.name(),
+                        "v_cmp_class_f32"
+                            | "v_cmp_class_f16"
+                            | "v_cmpx_class_f32"
+                            | "v_cmpx_class_f16"
+                    )
+                {
+                    has_class_check = true;
+                }
+                if writes_uavs && has_class_check {
+                    break;
+                }
+            }
+        }
+        let lowering = super::by_hash::current_lowering();
+        let ordered_views = lowering.ordered_views;
+        let local_waves = LOCAL_WAVES.get();
+        let insts = || p.blocks.iter().flat_map(|b| &b.insts);
+        let mut coherent_views = false;
+        if matches!(x.native.stage, HwStage::Cs) && coherent_views_enabled() {
+            let memory = |i: &Inst| matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. });
+            coherent_views = insts().any(|i| i.name() == "s_barrier")
+                && insts().any(|i| memory(i) && i.name().contains("load"))
+                && insts().any(|i| memory(i) && (i.name().contains("store") || i.name().contains("atomic")));
+        }
+        let mut threads: Option<[u32; 3]> = None;
+        let mut lds_dwords: u32 = 0;
+        let mut wave_size: Option<u32> = None;
+        let mut mesh: Option<super::shader::Mesh> = None;
+        let mut console_lanes = false;
+        // LDS accesses get a group barrier each (a console wave split in two host waves)
+        let mut split_lds = false;
+        // with `split_lds`, LDS accesses in lane branches: the blocks every lane runs, and
+        // where the host waves meet around those branches (`lds_meetings`)
+        let mut lds_meet: Option<(Vec<bool>, Vec<Meetings>)> = None;
+        // with `split_lds`, the meetings left out (`lds_left_out`)
+        let mut lds_left = LdsLeft::default();
+        // a console wave64 program in two host waves of 32 (`exchange`)
+        let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
+        // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
+        let mut halves: Option<u32> = None;
+        // by hash: the blocks every lane runs are those the whole console wave reaches together
+        let mut alike: Option<super::alike::Alike> = None;
+        let mut alike_computed = false;
+        let mut batch_slots: Option<(u32, u32)> = None;
+        let mut gone_slot: Option<u32> = None;
+        if let StageIo::Cs(cs) = x.native.io {
+            threads = Some(cs.threads);
+            // (by hash: more than the header's, for code that keeps more there: `LDS_BYTES`)
+            lds_dwords = super::by_hash::lds_bytes(&x.native.code, &cs) / 4;
+            // by hash: the LDS the program's own arrays take, short of what the console allocates
+            let own_barriers = lowering.own_barriers;
+            if let Some(own) = own_barriers {
+                lds_dwords = lds_dwords.min(own);
+            }
+            // each host wave on its own, with no barrier but the console's ([`super::by_hash::OWN_BARRIERS`])
+            let own_barriers = own_barriers.is_some() && local_waves;
+            // Code reading other lanes needs the console's wave size and
+            // lane order; so do lane masks read as numbers, and LDS shared
+            // within one wave, where the console compiler leaves out barriers.
+            console_lanes = insts().any(|i| {
+                let n = i.name();
+                implicit_derivatives(n)
+                    || n.starts_with("ds_swizzle")
+                    || n.contains("permute")
+                    || n.starts_with("v_mbcnt")
+                    || matches!(n, "v_readlane_b32" | "v_writelane_b32")
+                    || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
+                    || reads_mask_as_data(x.st, i)
+            }) || lane_constant_masks(x.st)
+                // (a branch the wave takes together asks the wave)
+                || !x.st.wide.is_empty();
+            let mut wave = if x.native.wave64 { 64 } else { 32 };
+            let group = cs.threads.iter().product::<u32>();
+            let one_wave = group <= wave;
+            // A host whose waves are at most 32 lanes (NVIDIA) refuses `WaveSize(64)`. A console
+            // wave64 program whose cross-lane code stays inside 32-lane halves - DPP rows,
+            // `ds_swizzle`, `v_permlane16` / `v_permlanex16`, which the ISA confines there - runs
+            // exactly in waves of 32: the thread relabelling makes each host wave one half of a
+            // console wave (lanes 32k..32k+31); so does `ds_bpermute`, which permutes within
+            // each half of a wave of 64. Not when it crosses halves (`v_mbcnt`,
+            // `v_readlane`, `v_writelane`, `ds_permute`, masks as numbers or lane-constant
+            // masks), nor when LDS may be shared within the console wave without barriers (a
+            // group over 32 threads with LDS): those still need 64-lane waves.
+            if wave == 64 && host_uses_wave32() && (console_lanes || one_wave && lds_dwords > 0) {
+                let crosses = insts().any(|i| {
+                    let n = i.name();
+                    n.starts_with("v_mbcnt")
+                        || matches!(n, "v_readlane_b32" | "v_writelane_b32")
+                        || n.starts_with("ds_permute")
+                        || reads_mask_as_data(x.st, i)
+                }) || lane_constant_masks(x.st)
+                    || !x.st.wide.is_empty();
+                if !crosses && (lds_dwords == 0 || group <= 32) {
+                    wave = 32;
+                } else {
+                    // (Groups of several console waves too: each console wave is two host
+                    // waves, which exchange through their own pair of dwords.)
+                    // LDS the console shares within its one wave without barriers: split into
+                    // two waves of 32, a group barrier before every LDS access keeps their order
+                    // - where every thread of the group gets there (no lane branch around it,
+                    // no guard), else a barrier would hang the group
+                    let lds = |i: &Inst| {
+                        matches!(i.fields, Fields::Ds { .. })
+                            && !(i.name().starts_with("ds_swizzle") || i.name().contains("permute"))
+                    };
+                    if lowering.alike {
+                        alike = super::alike::find_with(
+                            p,
+                            x.st,
+                            &x.res.waterfall.reads,
+                            &order,
+                            &sections,
+                        );
+                        alike_computed = true;
+                    }
+                    let every = match &alike {
+                        Some(a) => Some(a.all.clone()),
+                        None => whole_blocks.get_or_init(|| all_lane_blocks(x.st)).clone(),
+                    };
+                    if let Some(all) = every {
+                        let within = |blocks: &[bool]| {
+                            p.blocks.iter().enumerate().all(|(b, blk)| {
+                                blk.insts.iter().all(|inst| {
+                                    !lds(inst) || blocks.get(b).copied().unwrap_or(false)
+                                })
+                            })
+                        };
+                        let split = lds_dwords > 0 && group > 32;
+                        let mut lds_ok = !split || within(&all);
+                        // A barrier is passed by every thread of the group, each time: not so
+                        // in the test of a loop each lane leaves on its own, which the lanes
+                        // pass a different number of times ([`own_loop_tests`]) - a thread
+                        // that left early would wait at the barrier behind the loop while the
+                        // others wait at this one, and from there on the group's barriers are
+                        // no longer the same ones for all (CS_SortRayTiles, a1bf269d5b19f025:
+                        // its four loops over a thread's share of the tile list, `ds_add_u32`
+                        // and `ds_add_rtn_u32` in them; on an RTX 5090 tiles drop out of the
+                        // list whenever the host waves of the group go around a different
+                        // number of times). For the accesses' barriers such a block counts
+                        // with those only some lanes run: the waves meet before the loop and
+                        // behind it ([`lds_meetings`]), as the console has no barrier in the
+                        // loop either. Where that cannot keep the order (a read and a write
+                        // in the loop) the accesses keep their barriers as before.
+                        let tests = own_loop_tests(x.st).unwrap_or_default();
+                        let once: Vec<bool> = all
+                            .iter()
+                            .enumerate()
+                            .map(|(b, &a)| a && !tests.get(b).copied().unwrap_or(false))
+                            .collect();
+                        if split && !own_barriers && !within(&once) {
+                            let lane = half_lane(p, x.native);
+                            if let Some(meet) = lds_meetings(p, x.st, &once, lane) {
+                                lds_meet = Some((once, meet));
+                                lds_ok = true;
+                            } else if !lds_ok
+                                && let Some(meet) = lds_meetings(p, x.st, &all, lane)
+                            {
+                                lds_meet = Some((all.clone(), meet));
+                                lds_ok = true;
+                            }
+                        }
+                        if !lds_ok && !own_barriers {
+                            // (the blocks whose LDS accesses not every lane runs: with the
+                            // branches around them taken wave-wide they get their barriers)
+                            for (b, blk) in p.blocks.iter().enumerate() {
+                                if !all.get(b).copied().unwrap_or(false) && blk.insts.iter().any(lds) {
+                                    need(b);
+                                }
+                            }
+                        }
+                        if lds_ok || own_barriers {
+                            wave = 32;
+                            split_lds = lds_dwords > 0 && group > 32 && !own_barriers;
+                            if split_lds {
+                                // (over the blocks the accesses' meetings were placed by: with
+                                // `lds_meet`, its own, which leave out the tests of loops each
+                                // lane leaves on its own)
+                                let (blocks, meet) = match &lds_meet {
+                                    Some((blocks, meet)) => (&blocks[..], Some(&meet[..])),
+                                    None => (&all[..], None),
+                                };
+                                lds_left = lds_left_out(p, x.st, blocks, meet, &sections);
+                            }
+                            if crosses {
+                                // lanes 32..63 are the other host wave: masks, lane reads and lane
+                                // numbers go through two exchange dwords past the program's LDS
+                                // (none for host waves on their own, which exchange nothing)
+                                exchange = Some((lds_dwords, group <= 32, all));
+                                if !own_barriers {
+                                    lds_dwords += 2 * group.div_ceil(64);
+                                }
+                                // by hash: a dword for each lane read of the block that has
+                                // the most, per console wave
+                                if lowering.batch && group > 32 {
+                                    let most = p
+                                        .blocks
+                                        .iter()
+                                        .map(|blk| blk.insts.iter().filter(|i| i.name() == "v_readlane_b32").count())
+                                        .max()
+                                        .unwrap_or(0) as u32;
+                                    if most > 1 {
+                                        batch_slots = Some((lds_dwords, most));
+                                        lds_dwords += most * group.div_ceil(64);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if wave == 32 && x.native.wave64 {
+                // console threads go to host waves in the order the waves take them (`wave_base`)
+                halves = Some(lds_dwords);
+                lds_dwords += 1;
+            }
+            // a stripped form: one dword per host wave of a group, for the waves to say
+            // together whether a lane is left at a branch the form left out (`gone`)
+            if group > 32 && !left.is_empty() {
+                gone_slot = Some(lds_dwords);
+                lds_dwords += group.div_ceil(32);
+            }
+            if console_lanes || one_wave && lds_dwords > 0 {
+                wave_size = Some(wave);
+            }
+        }
+        let mut no_barrier = FxHashSet::default();
+        let (mut mesh_mode, mut mesh_plan, mut mesh_class) = (MeshExact::Off, None, None);
+        if let StageIo::Ms(ms) = &x.native.io {
+            mesh_mode = super::mesh_exact();
+            if mesh_mode != MeshExact::Off {
+                let blocks: HashSet<usize> = x.io.exports.iter().map(|e| e.site.0).collect();
+                match super::meshexact::plan(p, &blocks, GS_ALLOC_REQ) {
+                    Ok(plan) => {
+                        mesh_plan = Some(plan);
+                        mesh_class = Some("exact");
+                    }
+                    Err(why) => mesh_class = Some(why),
+                }
+            }
+            threads = Some([ms.threads, 1, 1]);
+            lds_dwords = ms.lds_bytes.div_ceil(4);
+            mesh = Some(super::shader::Mesh {
+                max_vertices: ms.max_vertices,
+                max_primitives: ms.max_primitives,
+                topology: ms.topology,
+            });
+            // Barriers order the lanes' LDS accesses; the console's
+            // allocation request needs them too, but the host does not. One
+            // lane sends that request, and what it dominates (the path for
+            // counts out of range) runs in that lane alone, so its barrier
+            // would hang the host.
+            let idom = crate::ir::idoms(&p.blocks, &order, &rpo);
+            let alloc: Vec<usize> = (0..p.blocks.len())
+                .filter(|&b| {
+                    p.blocks[b].insts.iter().any(|i| {
+                        i.name() == "s_sendmsg"
+                            && matches!(i.fields, Fields::Sopp { imm } if imm & 0xF == GS_ALLOC_REQ)
+                    })
+                })
+                .collect();
+            for &b in &order {
+                let mut d = b;
+                let dominated = loop {
+                    if alloc.contains(&d) {
+                        break true;
+                    }
+                    if idom[d] == d || idom[d] == usize::MAX {
+                        break false;
+                    }
+                    d = idom[d];
+                };
+                if ms.lds_bytes == 0 || dominated {
+                    no_barrier.insert(b);
+                }
+            }
+        }
+        let own_bits: super::own_bits::OwnBits = match &exchange {
+            Some((_, false, _)) if !local_waves => super::own_bits::find(p, x.st),
+            _ => Default::default(),
+        };
+        let made_of = match &exchange {
+            Some((_, false, all)) if CONSOLE_BRANCHES.get() && !local_waves => {
+                let mut per_lane = x.res.waterfall.reads.clone();
+                per_lane.extend(own_bits.totals.iter().chain(&own_bits.alike).copied());
+                scalar_made(p, x.st, all, &per_lane, &def_block, &order, &sections)
+            }
+            _ => Made::default(),
+        };
+        // a console wave in two host waves that exchange: the first-lane reads that need no
+        // exchange ([`with_made`])
+        let scalars = match &exchange {
+            Some((_, false, all)) if !local_waves && MADE.get() => super::made::find(p, x.st, all),
+            _ => Default::default(),
+        };
+        // Where a native wave runs on one host wave, a uniform lane read can be
+        // replaced even when there is no cross-half exchange to avoid.
+        if !alike_computed
+            && exchange.is_none()
+            && matches!(x.native.io, StageIo::Cs(_))
+            && (wave_size == Some(if p.wave64 { 64 } else { 32 })
+                || !p.wave64 && host_uses_wave32())
+            && insts().any(|i| i.name() == "v_readfirstlane_b32")
+        {
+            alike = super::alike::find_with(p, x.st, &x.res.waterfall.reads, &order, &sections);
+        }
+        let uniform = match &exchange {
+            Some((_, false, all)) if !local_waves => lane_uniform(p, x.st, all, &order),
+            _ => FxHashSet::default(),
+        };
+        let alike = if exchange.as_ref().is_none_or(|e| !e.1) && !local_waves {
+            alike
+        } else {
+            None
+        };
+        let batch_slots = if local_waves { None } else { batch_slots };
+        let local = exchange.is_some() && local_waves;
+        let local_any = LOCAL_ANY.get();
+        let rules = super::by_hash::current();
+        let round16 = round16(p, &order);
         Shared {
             phi_at,
             readers: Readers::of(p, x.res),
+            params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
+            descriptors: x
+                .res
+                .descriptors
+                .iter()
+                .map(|d| ((d.site, d.role == Role::Sampler), &d.source))
+                .collect(),
+            scalar: x.res.scalar.iter().copied().collect(),
+            exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
+            color_outputs: color_outputs(&x.native.io, &x.outputs, &x.io.exports),
+            interps: {
+                let mut m: HashMap<Site, &Interp> =
+                    x.io.interps.iter().map(|(s, i)| (*s, i)).collect();
+                // A first half whose result is also read as data (an f16 second half keeps
+                // the other half of its dst, PS_DeferredTextured): evaluated as the pair it
+                // starts. Approximate for those other bits (P0 + i P10 on the console); a
+                // first half only the second half reads is gone before lowering.
+                for (_, i) in &x.io.interps {
+                    if let Interp::Interpolated { first, .. } = i {
+                        for s in first {
+                            m.entry(*s).or_insert(i);
+                        }
+                    }
+                }
+                m
+            },
+            io_inputs: x.io.inputs.iter().copied().collect(),
             def_block,
-            round16: round16(p),
-            whole_blocks: std::cell::OnceCell::new(),
+            order,
+            rpo,
+            loop_headers,
+            round16,
+            whole_blocks,
+            quad_whole: std::cell::OnceCell::new(),
             uniform_joins: std::cell::OnceCell::new(),
+            halves_only: std::cell::OnceCell::new(),
+            joined_alike_memo: std::cell::RefCell::new(FxHashMap::default()),
+            every,
+            left,
+            inner,
+            ways,
+            sections,
+            section_out,
+            half_outputs: half_outputs(&x.native.io, &x.outputs),
+            writes_uavs,
+            has_class_check,
+            ordered_views,
+            coherent_views,
+            threads,
+            lds_dwords,
+            wave_size,
+            mesh,
+            console_lanes,
+            split_lds,
+            lds_meet,
+            lds_left,
+            exchange,
+            halves,
+            batch_slots,
+            gone_slot,
+            alike,
+            uniform,
+            own_bits,
+            made_of,
+            scalars,
+            no_barrier,
+            mesh_mode,
+            mesh_plan,
+            mesh_class,
+            local,
+            local_any,
+            rules,
         }
     }
 
     fn whole_blocks(&self, st: &Structured) -> Option<&[bool]> {
         self.whole_blocks
             .get_or_init(|| all_lane_blocks(st))
+            .as_deref()
+    }
+
+    fn quad_blocks(&self, st: &Structured) -> Option<&[bool]> {
+        self.quad_whole
+            .get_or_init(|| quad_blocks(st))
             .as_deref()
     }
 
@@ -454,10 +955,53 @@ impl Shared {
                     return None;
                 }
                 let whole = self.whole_blocks(x.st)?;
-                Some(UniformJoins::of(x, whole))
+                Some(UniformJoins::of(x, whole, &self.order, &self.rpo))
             })
             .as_ref()
     }
+}
+
+/// Finds the whole-wave sections and the values they leave.
+fn find_sections(
+    p: &Program,
+) -> (
+    FxHashMap<usize, HashMap<usize, super::wave::Section>>,
+    FxHashSet<Value>,
+) {
+    let mut sections: FxHashMap<usize, HashMap<usize, super::wave::Section>> = FxHashMap::default();
+    let mut section_out: FxHashSet<Value> = FxHashSet::default();
+    let mut inside: FxHashMap<Value, (usize, usize, usize)> = FxHashMap::default();
+    for b in 0..p.blocks.len() {
+        let found = super::wave::sections(p, b);
+        for (&start, sec) in &found {
+            for i in start + 1..sec.end {
+                for &(_, w) in &p.blocks[b].insts[i].writes {
+                    inside.insert(w, (b, start, sec.end));
+                }
+            }
+        }
+        if !found.is_empty() {
+            sections.insert(b, found);
+        }
+    }
+    if inside.is_empty() {
+        return (sections, section_out);
+    }
+    for (b, block) in p.blocks.iter().enumerate() {
+        for phi in &block.phis {
+            section_out.extend(phi.args.iter().filter(|a| inside.contains_key(a)));
+        }
+        for (i, inst) in block.insts.iter().enumerate() {
+            for &(_, r) in &inst.reads {
+                if let Some(&(sb, start, end)) = inside.get(&r)
+                    && !(sb == b && i > start && i < end)
+                {
+                    section_out.insert(r);
+                }
+            }
+        }
+    }
+    (sections, section_out)
 }
 
 /// Control-flow and scalar-uniformity facts proving that an acyclic [`Source::Phi`] inside an
@@ -469,19 +1013,14 @@ struct UniformJoins {
     succ: Vec<Vec<usize>>,
     /// SGPR and SCC values computed solely from uniform inputs, constants, uniform scalar
     /// operations/loads, and uniform joins.
-    wave_uniform: HashSet<Value>,
+    wave_uniform: FxHashSet<Value>,
 }
 
 impl UniformJoins {
-    fn of(x: &Parts, whole: &[bool]) -> Self {
+    fn of(x: &Parts, whole: &[bool], order: &[usize], rpo: &[usize]) -> Self {
         let (p, st, res) = (x.p, x.st, x.res);
         let n = p.blocks.len();
-        let order = crate::ir::reverse_postorder(&p.blocks);
-        let mut rpo = vec![usize::MAX; n];
-        for (idx, &b) in order.iter().enumerate() {
-            rpo[b] = idx;
-        }
-        let idom = crate::ir::idoms(&p.blocks, &order, &rpo);
+        let idom = crate::ir::idoms(&p.blocks, order, rpo);
         let mut succ = vec![Vec::new(); n];
         for (b, e) in st.exits.iter().enumerate() {
             match *e {
@@ -501,13 +1040,13 @@ impl UniformJoins {
                 && !is_mask(v)
                 && !st.scc_some.contains_key(&v)
         };
-        let mut wave_uniform = HashSet::new();
+        let mut wave_uniform = FxHashSet::default();
         for &(reg, v) in &p.inputs {
             if is_scalar_val(reg, v) {
                 wave_uniform.insert(v);
             }
         }
-        let mut vgpr_uniform = lane_uniform(p, st, whole);
+        let mut vgpr_uniform = lane_uniform(p, st, whole, order);
         for &(_, v) in &p.inputs {
             if x.io
                 .inputs
@@ -518,12 +1057,12 @@ impl UniformJoins {
             }
         }
         let made = made_on() || CONSOLE_BRANCHES.get();
-        let read_is_uniform = |reg: Reg, rv: Value, wu: &HashSet<Value>| -> bool {
+        let read_is_uniform = |reg: Reg, rv: Value, wu: &FxHashSet<Value>| -> bool {
             matches!(reg, Reg::S(_) | Reg::Scc) && (wu.contains(&rv) || (!made && is_mask(rv)))
         };
         loop {
             let mut changed = false;
-            for &b in &order {
+            for &b in order {
                 for phi in &p.blocks[b].phis {
                     if !wave_uniform.contains(&phi.value) && is_scalar_val(phi.reg, phi.value) {
                         let args_ok = p.blocks[b]
@@ -542,7 +1081,7 @@ impl UniformJoins {
                                 || Self::hammock_is_uniform(
                                     p,
                                     st,
-                                    &rpo,
+                                    rpo,
                                     &idom,
                                     &succ,
                                     &wave_uniform,
@@ -654,7 +1193,7 @@ impl UniformJoins {
             }
         }
         UniformJoins {
-            rpo,
+            rpo: rpo.to_vec(),
             idom,
             succ,
             wave_uniform,
@@ -682,7 +1221,7 @@ impl UniformJoins {
         rpo: &[usize],
         idom: &[usize],
         succ: &[Vec<usize>],
-        wave_uniform: &HashSet<Value>,
+        wave_uniform: &FxHashSet<Value>,
         join: usize,
         use_block: Option<usize>,
     ) -> bool {
@@ -927,19 +1466,26 @@ fn half_shift(width: u32) -> u32 {
 /// all translation time.
 pub(super) struct Readers {
     /// The phis a value is an argument of.
-    pub(super) phis: HashMap<Value, Vec<Value>>,
+    pub(super) phis: FxHashMap<Value, Vec<Value>>,
     /// The instructions that read a value.
-    pub(super) insts: HashMap<Value, Vec<Site>>,
+    pub(super) insts: FxHashMap<Value, Vec<Site>>,
     /// The descriptors built from what a load loads.
     taken: HashMap<Site, HashSet<Site>>,
+    /// Per scalar load, the resource descriptors with a leaf made of its dwords: (descriptor,
+    /// first dword of its first such leaf), in descriptor order ([`Lower::descriptor_data`]).
+    pub(super) loaded_uses: HashMap<Site, Vec<(Site, u8)>>,
+    /// The scalar loads whose dwords make a leaf of a sampler's descriptor.
+    pub(super) sampler_loads: HashSet<Site>,
 }
 
 impl Readers {
     fn of(p: &Program, res: &Resources) -> Self {
         let mut r = Readers {
-            phis: HashMap::new(),
-            insts: HashMap::new(),
+            phis: FxHashMap::default(),
+            insts: FxHashMap::default(),
             taken: HashMap::new(),
+            loaded_uses: HashMap::new(),
+            sampler_loads: HashSet::new(),
         };
         for (b, block) in p.blocks.iter().enumerate() {
             for phi in &block.phis {
@@ -954,9 +1500,22 @@ impl Readers {
             }
         }
         for d in &res.descriptors {
+            let mut mine: Vec<Site> = Vec::new();
             for leaf in d.source.leaves() {
                 if let Source::Loaded { load, .. } | Source::Fetched { load, .. } = leaf {
                     r.taken.entry(*load).or_default().insert(d.site);
+                }
+                if let Source::Loaded { load, first } = *leaf {
+                    match d.role {
+                        Role::Resource if !mine.contains(&load) => {
+                            mine.push(load);
+                            r.loaded_uses.entry(load).or_default().push((d.site, first));
+                        }
+                        Role::Sampler => {
+                            r.sampler_loads.insert(load);
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -966,9 +1525,11 @@ impl Readers {
     #[cfg(test)]
     pub(super) fn from_program(p: &Program) -> Self {
         let mut r = Readers {
-            phis: HashMap::new(),
-            insts: HashMap::new(),
+            phis: FxHashMap::default(),
+            insts: FxHashMap::default(),
             taken: HashMap::new(),
+            loaded_uses: HashMap::new(),
+            sampler_loads: HashSet::new(),
         };
         for (b, block) in p.blocks.iter().enumerate() {
             for phi in &block.phis {
@@ -983,6 +1544,57 @@ impl Readers {
             }
         }
         r
+    }
+}
+
+/// Conditions [`Lower::live_edges`] keeps on its way back from a join (the last ones).
+const MAX_KNOWN: usize = 4;
+
+/// The sets of conditions [`Lower::live_edges`] has walked back from each join with, each
+/// sorted and without repeats (`None` past its end).
+struct Walked<C> {
+    sets: HashSet<
+        (Value, [Option<C>; MAX_KNOWN]),
+        std::hash::BuildHasherDefault<super::bitcode::FxHasher>,
+    >,
+}
+
+impl<C> Default for Walked<C> {
+    fn default() -> Self {
+        Walked { sets: HashSet::default() }
+    }
+}
+
+impl<C: Copy + Ord + std::hash::Hash> Walked<C> {
+    /// Whether a walk back from join `v` knowing `known` (at most [`MAX_KNOWN`] conditions,
+    /// as a set) is new, which it records: not when every condition of a set walked from `v`
+    /// before is among them (these lanes are some of those).
+    fn first(&mut self, v: Value, known: &[C]) -> bool {
+        debug_assert!(known.len() <= MAX_KNOWN);
+        let mut set = [None; MAX_KNOWN];
+        let mut n = 0;
+        for &c in known {
+            if !set[..n].contains(&Some(c)) {
+                set[n] = Some(c);
+                n += 1;
+            }
+        }
+        set[..n].sort_unstable();
+        let seen = (0u32..1 << n).rev().any(|pick| {
+            let mut sub = [None; MAX_KNOWN];
+            let mut m = 0;
+            for (j, &c) in set[..n].iter().enumerate() {
+                if pick >> j & 1 != 0 {
+                    sub[m] = c;
+                    m += 1;
+                }
+            }
+            self.sets.contains(&(v, sub))
+        });
+        if !seen {
+            self.sets.insert((v, set));
+        }
+        !seen
     }
 }
 
@@ -1027,11 +1639,11 @@ pub(super) fn computed_with_readers(p: &Program, readers: &Readers, v: Value, de
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
-    shared: &'a Shared,
+    shared: &'a Shared<'a>,
     bad: &'a HashMap<Value, Why>,
-    lane_fail: HashMap<Value, Why>,
-    vals: HashMap<Value, Val>,
-    floats: HashMap<Value, V>,
+    lane_fail: FxHashMap<Value, Why>,
+    vals: FxHashMap<Value, Val>,
+    floats: FxHashMap<Value, V>,
     /// DXIL block per IR block (unreachable: none).
     block: Vec<Option<usize>>,
     cur: usize,
@@ -1040,19 +1652,19 @@ struct Lower<'a> {
     bools: HashMap<(usize, bool, Bool), V>,
     /// The lane booleans as they are lowered ([`Self::boolean`]).
     reordered: Reordered,
-    lane_bits: HashMap<Value, V>,
+    lane_bits: FxHashMap<Value, V>,
     /// IR phi location by value.
-    phi_at: &'a HashMap<Value, (usize, usize)>,
+    phi_at: &'a FxHashMap<Value, (usize, usize)>,
     /// Who reads each value, for [`Self::read_as_numbers`].
     readers: &'a Readers,
     /// Descriptor dwords with no host value (addresses, formats, all of a constant
     /// buffer's): no program reads them as numbers ([`Self::dead`]).
     stale: HashSet<Value>,
-    mask_phis: HashMap<Value, V>,
+    mask_phis: FxHashMap<Value, V>,
     pending_masks: Vec<(V, usize, usize)>,
     data_phis: Vec<(V, usize, usize)>,
     read_phis: HashSet<Value>,
-    params: HashMap<Value, (usize, u32)>,
+    params: &'a FxHashMap<Value, (usize, u32)>,
     user_data: Option<V>,
     user_reads: BTreeMap<u32, UserData>,
     /// Table places the code moves halves through
@@ -1071,14 +1683,14 @@ struct Lower<'a> {
     /// place the code does not fix. ([`super::HostShader::slot_views`].)
     slot_entries: std::collections::BTreeSet<(u8, u32)>,
     /// [`Self::places_read_as_halves`], found before the code is lowered.
-    halves_only: std::collections::BTreeSet<(u8, u32)>,
+    halves_only: &'a std::collections::BTreeSet<(u8, u32)>,
     samplers: Vec<[u32; 4]>,
-    descriptors: HashMap<(Site, bool), &'a Source>,
-    scalar: HashMap<Site, Address>,
-    exports: HashMap<Site, &'a Export>,
+    descriptors: &'a HashMap<(Site, bool), &'a Source>,
+    scalar: &'a HashMap<Site, Address>,
+    exports: &'a HashMap<Site, &'a Export>,
     /// DXIL output element per hardware color export slot ([`color_outputs`]).
     color_outputs: [Option<usize>; 8],
-    interps: HashMap<Site, &'a Interp>,
+    interps: &'a HashMap<Site, &'a Interp>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
@@ -1094,7 +1706,7 @@ struct Lower<'a> {
     /// Per IR block: a `done` export is behind every lane entering it.
     exported: Vec<bool>,
     /// Reverse-postorder index per IR block.
-    rpo: Vec<usize>,
+    rpo: &'a [usize],
     /// DXIL block each IR block ends in (guarded stores split blocks).
     tail: Vec<Option<usize>>,
     /// The program writes UAVs: barriers fence them too.
@@ -1107,22 +1719,22 @@ struct Lower<'a> {
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
-    no_barrier: HashSet<usize>,
+    no_barrier: &'a FxHashSet<usize>,
     /// A group barrier before every LDS access (a console wave run as two host waves), but where
     /// `lds_left` leaves it out.
     split_lds: bool,
     /// With `split_lds`, LDS accesses in lane branches: per IR block whether every lane runs
     /// it, and where the host waves meet at its start and before its exit ([`lds_meetings`]).
-    lds_meet: Option<(Vec<bool>, Vec<Meetings>)>,
+    lds_meet: &'a Option<(Vec<bool>, Vec<Meetings>)>,
     /// With `split_lds`: the meetings left out where no LDS write can lie since the halves last
     /// met ([`lds_left_out`]).
-    lds_left: LdsLeft,
+    lds_left: &'a LdsLeft,
     /// With `split_lds`: the LDS meetings made and those left out, for the log.
     lds_counts: [u32; 2],
     /// A console wave64 program run as two host waves of 32 that exchange through LDS: the first
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
-    exchange: Option<(u32, bool, Vec<bool>)>,
+    exchange: &'a Option<(u32, bool, Vec<bool>)>,
     /// With `exchange`: nothing is exchanged, each host wave acts as a wave
     /// of its own ([`with_local_waves`]).
     local: bool,
@@ -1134,17 +1746,14 @@ struct Lower<'a> {
     local_any: bool,
     /// With `exchange`: VGPR values every lane holds alike ([`lane_uniform`]); a first-lane
     /// read of one needs nothing from the other host wave.
-    uniform: HashSet<Value>,
-    /// Memoized [`Self::joined_alike_at`] results by `(Source pointer, use block)` so shared DAG
-    /// nodes are O(1).
-    joined_alike_memo: std::cell::RefCell<HashMap<(*const Source, usize), bool>>,
+    uniform: &'a FxHashSet<Value>,
     /// A widenable descriptor join needed its per-lane branch taken wave-wide
     /// ([`Self::split_join`]); lowering continues across the blocks to gather every such join's
     /// predecessors in one pass before stopping with [`LANE_MASK`].
     split_join_needed: bool,
     /// With `exchange` and `by_hash::ALIKE`: what every lane of the console wave holds
     /// alike and where the wave stands together ([`super::alike`]), instead of `uniform`.
-    alike: Option<super::alike::Alike>,
+    alike: Option<&'a super::alike::Alike>,
     /// With `exchange` and `by_hash::BATCHED_LANE_READS`: LDS dwords for the lane reads of one block
     /// (the first, and how many per console wave), and the reads already fetched with an
     /// earlier one of their block, by IR block and machine offset ([`Self::lane_reads`]).
@@ -1152,7 +1761,7 @@ struct Lower<'a> {
     lane_batch: HashMap<(usize, usize), V>,
     /// With `exchange`: the wave ORs that only steer a loop over each lane's own bits, which
     /// a host wave takes over its own lanes wherever they stand ([`super::own_bits`]).
-    own_bits: super::own_bits::OwnBits,
+    own_bits: &'a super::own_bits::OwnBits,
     /// The console lane (0..63) of this thread, made in the entry block.
     clane: Option<V>,
     /// The first exchange dword of this thread's console wave ([`Self::exchange_pair`]).
@@ -1163,19 +1772,19 @@ struct Lower<'a> {
     wave_base: Option<V>,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword, and the row packed after it.
-    half_outputs: HashMap<u8, (bool, Option<u8>)>,
+    half_outputs: &'a HashMap<u8, (bool, Option<u8>)>,
     /// How lane masks become data.
     mask_data: MaskData,
     /// The instruction being lowered may read lane masks as data.
     mask_ok: bool,
     /// Ballots of masks read as data, by low dword: (low, high).
-    ballots: HashMap<Value, (V, V)>,
+    ballots: FxHashMap<Value, (V, V)>,
     /// Masks whose ballot is being built: a mask whose lane bit needs its
     /// own value as a number (an opaque mask keyed by a dword it shares
     /// with another) would otherwise recurse until the stack overflows.
     balloting: HashSet<Value>,
     /// Block writing each value.
-    def_block: &'a HashMap<Value, usize>,
+    def_block: &'a FxHashMap<Value, usize>,
     /// IR block being lowered.
     cur_ir: usize,
     /// The console instruction being lowered: its block and index there.
@@ -1183,8 +1792,8 @@ struct Lower<'a> {
     /// [`with_console_branches`]: the VGPR values made of scalars ([`scalar_made`]), the number
     /// each was made as (the same in every lane of the console wave), and the joins of such
     /// numbers still to fill (the phi, the IR block and its phi).
-    made_of: Made,
-    made: HashMap<Value, V>,
+    made_of: &'a Made,
+    made: FxHashMap<Value, V>,
     made_phis: Vec<(V, usize, usize)>,
     /// An instruction is being evaluated for every lane, whatever EXEC ([`Self::make`]).
     unguarded: bool,
@@ -1192,11 +1801,11 @@ struct Lower<'a> {
     cur_inst: usize,
     /// With `exchange` and [`with_made`]: the values made of scalars alone and the first-lane
     /// reads they serve ([`super::made`]).
-    scalars: super::made::Made,
+    scalars: &'a super::made::Made,
     /// For the values of `scalars`: what the scalars make, computed by every thread whether or
     /// not its lane is in EXEC (the instruction's result before its guard picks between it
     /// and the register's old value).
-    free: HashMap<Value, V>,
+    free: FxHashMap<Value, V>,
     /// The instruction being lowered is one of `scalars`: its VGPR operands are read as what
     /// the scalars make ([`Self::get`]).
     free_on: bool,
@@ -1206,9 +1815,9 @@ struct Lower<'a> {
     /// `lane_bits` holds the compare's answer for them in every thread.
     free_bits: HashSet<Value>,
     /// Whole-wave sections by block and start index.
-    sections: HashMap<usize, HashMap<usize, super::wave::Section>>,
+    sections: &'a FxHashMap<usize, HashMap<usize, super::wave::Section>>,
     /// Values written in a section that code outside it reads.
-    section_out: HashSet<Value>,
+    section_out: &'a FxHashSet<Value>,
     /// The program's constant table (the code from the first byte read
     /// through `s_getpc_b64` on): global, first byte, dwords.
     code_table: Option<(V, u32, u32)>,
@@ -1224,12 +1833,12 @@ struct Lower<'a> {
     /// The branches a stripped form left out ([`crate::ir::left`]): where the console's
     /// wave leaves (or skips a region) when it has no lane left, and every lane goes on
     /// here. See [`Self::gone`].
-    left: Vec<crate::ir::Left>,
+    left: &'a [crate::ir::Left],
     /// Per IR block: the innermost of `left` whose region holds it.
-    inner: Vec<Option<usize>>,
+    inner: &'a [Option<usize>],
     /// Per IR block: the way a wave with no lane left takes at its branch
     /// ([`crate::ir::ways`]).
-    ways: Vec<Option<crate::ir::Way>>,
+    ways: &'a [Option<crate::ir::Way>],
     /// Per branch of `left` asked so far: [`Gone`].
     gone: HashMap<usize, Gone>,
     /// The branches of `left` (by block) where the whole thread group answers together.
@@ -1245,18 +1854,13 @@ struct Lower<'a> {
     /// This thread's dword of those (made in the entry block).
     gone_own: Option<V>,
     /// Per IR block: every lane runs it ([`all_lane_blocks`]); with `left` only.
-    every: Option<Vec<bool>>,
+    every: &'a Option<Vec<bool>>,
     /// Each [`Atom::QuadLive`] as its kill's branch takes it ([`Self::quad_live`]), and
     /// those taken as true there.
     quad_live: HashMap<Value, V>,
     quad_live_on: HashSet<Value>,
-    /// [`quad_blocks`], made at the first kill.
-    quad_whole: Option<Option<Vec<bool>>>,
     /// A pixel lane's position in its quad, once asked ([`Self::quad_position`]).
     quad_pos: Option<V>,
-    /// [`all_lane_blocks`], made at a compute program's first sample with derivatives
-    /// ([`Self::quad_lanes`]).
-    quad_every: Option<Option<Vec<bool>>>,
     /// Loads being lowered behind `gone`: see [`Span`].
     span: Option<Span>,
     /// A guard and "the wave is not gone" together, by DXIL block and guard.
@@ -1321,14 +1925,13 @@ fn round16_after(inst: &Inst, mode: Option<u8>) -> Option<u8> {
 /// program's start, then as the MODE writes on the way set it; `None` where paths that set
 /// it differently join (or a write is not a constant). (The start: every program record of
 /// the title holds 0xC0 at +0x44, read as its FLOAT_MODE: every rounding to nearest even.)
-fn round16(p: &Program) -> Vec<Option<u8>> {
+fn round16(p: &Program, order: &[usize]) -> Vec<Option<u8>> {
     // None: not reached yet; Some(m): the mode (m None: not known).
     let mut entry: Vec<Option<Option<u8>>> = vec![None; p.blocks.len()];
     entry[0] = Some(Some(0));
-    let order = crate::ir::reverse_postorder(&p.blocks);
     loop {
         let mut changed = false;
-        for &b in &order {
+        for &b in order {
             let Some(mut m) = entry[b] else { continue };
             for inst in &p.blocks[b].insts {
                 m = round16_after(inst, m);
@@ -1499,6 +2102,7 @@ pub(super) fn branch_regions(st: &Structured, every: bool) -> Option<Vec<(usize,
     let own = CONSOLE_BRANCHES.get();
     let mut regions = Vec::with_capacity(branches.len());
     let mut stack: Vec<usize> = Vec::new();
+    let mut preds_opt: Option<Vec<Vec<usize>>> = None;
     for d in branches {
         let e = st.exits[d];
         // blocks reachable from the lane branch that do not post-dominate it
@@ -1528,6 +2132,15 @@ pub(super) fn branch_regions(st: &Structured, every: bool) -> Option<Vec<(usize,
         // branch, are not whole either.
         if own && seen[d] {
             seen[d] = true;
+            let preds = preds_opt.get_or_insert_with(|| {
+                let mut pr = vec![Vec::new(); n];
+                for (q, &(qs, qcnt)) in succ.iter().enumerate() {
+                    for &t in &qs[..qcnt as usize] {
+                        pr[t].push(q);
+                    }
+                }
+                pr
+            });
             let reach = |from: usize, inside: Option<&[bool]>, back: bool| {
                 let mut r = vec![false; n];
                 let mut stack = vec![from];
@@ -1536,10 +2149,7 @@ pub(super) fn branch_regions(st: &Structured, every: bool) -> Option<Vec<(usize,
                         continue;
                     }
                     if back {
-                        stack.extend((0..n).filter(|&q| {
-                            let (qs, qcnt) = succ[q];
-                            qs[..qcnt as usize].contains(&b)
-                        }));
+                        stack.extend_from_slice(&preds[b]);
                     } else {
                         let (bs, bcnt) = succ[b];
                         stack.extend_from_slice(&bs[..bcnt as usize]);
@@ -1824,10 +2434,15 @@ fn need(block: usize) {
 /// wave-uniform data in VGPRs and fetches it with `v_readfirstlane`.
 /// shortcut: a value joined by a phi counts only where every predecessor is a block all lanes
 /// run (no lane branch can have split the arriving lanes); loop-carried values never do.
-pub(super) fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSet<Value> {
+pub(super) fn lane_uniform(
+    p: &Program,
+    st: &Structured,
+    all: &[bool],
+    order: &[usize],
+) -> FxHashSet<Value> {
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
-    let mut same: HashSet<Value> = HashSet::new();
-    for b in crate::ir::reverse_postorder(&p.blocks) {
+    let mut same: FxHashSet<Value> = FxHashSet::default();
+    for &b in order {
         let block = &p.blocks[b];
         let whole = block.preds.iter().all(|&q| all.get(q).copied().unwrap_or(false));
         for phi in &block.phis {
@@ -1837,7 +2452,7 @@ pub(super) fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSe
         }
         for (i, inst) in block.insts.iter().enumerate() {
             let name = inst.name();
-            let ops: Vec<Operand> = match &inst.fields {
+            let ops: &[Operand] = match &inst.fields {
                 Fields::Valu(v)
                     if v.dpp.is_none()
                         && v.sdwa.is_none()
@@ -1845,7 +2460,7 @@ pub(super) fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSe
                         && !name.starts_with("v_cmpx")
                         && !name.contains("lane") =>
                 {
-                    v.src.clone()
+                    &v.src
                 }
                 _ => continue,
             };
@@ -1855,9 +2470,18 @@ pub(super) fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSe
             let alike = ops.iter().all(|op| match *op {
                 Operand::Vector { reg, .. } => {
                     // every dword of the operand the instruction reads from that register on
-                    let read: Vec<Value> =
-                        inst.reads.iter().filter(|r| matches!(r.0, Reg::V(x) if x >= reg)).map(|r| r.1).collect();
-                    !read.is_empty() && read.iter().all(|x| same.contains(x))
+                    let mut any = false;
+                    let mut all_same = true;
+                    for r in &inst.reads {
+                        if matches!(r.0, Reg::V(x) if x >= reg) {
+                            any = true;
+                            if !same.contains(&r.1) {
+                                all_same = false;
+                                break;
+                            }
+                        }
+                    }
+                    any && all_same
                 }
                 // a scalar is one value; a lane mask is not, unless a compare of such values made it
                 Operand::Scalar { code, .. } if code != NULL => {
@@ -1877,11 +2501,11 @@ pub(super) fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSe
 #[derive(Default)]
 struct Made {
     /// The instructions and VGPR joins that make such a value.
-    makes: HashSet<Value>,
+    makes: FxHashSet<Value>,
     /// The instructions among them, by site: evaluated once more in every lane, whatever EXEC.
-    evals: HashSet<(usize, usize)>,
+    evals: FxHashSet<(usize, usize)>,
     /// `v_readfirstlane_b32` sites that read one where the lanes in EXEC hold it.
-    reads: HashSet<(usize, usize)>,
+    reads: FxHashSet<(usize, usize)>,
 }
 
 /// The compiler computes with scalars in VGPRs (a float operation has no scalar form) and
@@ -1903,7 +2527,15 @@ struct Made {
 // shortcut: with no lane in EXEC the console's first-lane read gives lane 0's register, which
 // such a lane does not hold as made; the made number is given all the same. The compiler reads
 // a first lane only for values it uses under that EXEC.
-fn scalar_made(p: &Program, st: &Structured, all: &[bool], per_lane: &[Value]) -> Made {
+fn scalar_made(
+    p: &Program,
+    st: &Structured,
+    all: &[bool],
+    per_lane: &[Value],
+    def: &FxHashMap<Value, usize>,
+    order: &[usize],
+    sections: &FxHashMap<usize, HashMap<usize, super::wave::Section>>,
+) -> Made {
     const PLAIN: &[&str] = &[
         "v_mov_b32", "v_add_f32", "v_sub_f32", "v_subrev_f32", "v_mul_f32", "v_mul_legacy_f32",
         "v_rcp_f32", "v_rcp_iflag_f32", "v_rsq_f32", "v_sqrt_f32", "v_max_f32", "v_min_f32",
@@ -1920,12 +2552,7 @@ fn scalar_made(p: &Program, st: &Structured, all: &[bool], per_lane: &[Value]) -
     // scalars that derive from a per-lane or per-host-wave scalar (through scalars: what a
     // VGPR or a lane mask gives back to a scalar is a first lane, a lane or a ballot)
     let scalar = |r: Reg| matches!(r, Reg::Scc) || matches!(r, Reg::S(c) if c != EXEC && c != EXEC + 1);
-    let mut tainted: HashSet<Value> = per_lane.iter().copied().collect();
-    let mut def: HashMap<Value, usize> = HashMap::new();
-    for (b, block) in p.blocks.iter().enumerate() {
-        def.extend(block.phis.iter().map(|phi| (phi.value, b)));
-        def.extend(block.insts.iter().flat_map(|i| i.writes.iter().map(move |w| (w.1, b))));
-    }
+    let mut tainted: FxHashSet<Value> = per_lane.iter().copied().collect();
     let mut changed = !tainted.is_empty();
     while changed {
         changed = false;
@@ -1990,14 +2617,12 @@ fn scalar_made(p: &Program, st: &Structured, all: &[bool], per_lane: &[Value]) -
             })
         })
     };
-    let sections: Vec<_> = (0..n).map(|b| super::wave::sections(p, b)).collect();
-    let mut sites: HashMap<Value, Vec<(usize, usize)>> = HashMap::new();
+    let mut sites: FxHashMap<Value, Vec<(usize, usize)>> = FxHashMap::default();
     let mut out = Made::default();
-    let order = crate::ir::reverse_postorder(&p.blocks);
     let mut changed = true;
     while changed {
         changed = false;
-        for &b in &order {
+        for &b in order {
             let block = &p.blocks[b];
             for phi in &block.phis {
                 if !matches!(phi.reg, Reg::V(_))
@@ -2014,12 +2639,13 @@ fn scalar_made(p: &Program, st: &Structured, all: &[bool], per_lane: &[Value]) -
                 out.makes.insert(phi.value);
                 changed = true;
             }
+            let b_secs = sections.get(&b);
             for (i, inst) in block.insts.iter().enumerate() {
                 let name = inst.name();
-                if sections[b].iter().any(|(s, sec)| i > *s && i < sec.end) {
+                if b_secs.is_some_and(|m| m.iter().any(|(s, sec)| i > *s && i < sec.end)) {
                     continue;
                 }
-                let made_at = |reg: u8, sites: &HashMap<Value, Vec<(usize, usize)>>, covers: &dyn Fn(&[(usize, usize)], (usize, usize)) -> bool| {
+                let made_at = |reg: u8, sites: &FxHashMap<Value, Vec<(usize, usize)>>, covers: &dyn Fn(&[(usize, usize)], (usize, usize)) -> bool| {
                     inst.read(Reg::V(reg)).is_some_and(|y| sites.get(&y).is_some_and(|s| covers(s, (b, i))))
                 };
                 if name == "v_readfirstlane_b32" {
@@ -2588,7 +3214,7 @@ struct Meetings {
 #[derive(Default)]
 struct LdsLeft {
     /// LDS reads in blocks every lane runs, by (IR block, instruction).
-    reads: HashSet<(usize, usize)>,
+    reads: FxHashSet<(usize, usize)>,
     /// Per IR block: the meetings of [`lds_meetings`] at its start and before its exit.
     start: Vec<bool>,
     exit: Vec<bool>,
@@ -2629,7 +3255,13 @@ fn lds_use(inst: &Inst) -> LdsUse {
 /// every block, which then holds all the accesses). `meet`: [`lds_meetings`]. The program's
 /// `s_barrier` in such a block counts as a meeting kept; the barriers the lowering adds for its
 /// own dwords (`group_sync`) do not count.
-fn lds_left_out(p: &Program, st: &Structured, all: &[bool], meet: Option<&[Meetings]>) -> LdsLeft {
+fn lds_left_out(
+    p: &Program,
+    st: &Structured,
+    all: &[bool],
+    meet: Option<&[Meetings]>,
+    sections: &FxHashMap<usize, HashMap<usize, super::wave::Section>>,
+) -> LdsLeft {
     let n = p.blocks.len().min(st.exits.len()).min(all.len());
     let none = Meetings::default();
     let meet_at = |b: usize| meet.map_or(none, |m| m.get(b).copied().unwrap_or(none));
@@ -2637,16 +3269,20 @@ fn lds_left_out(p: &Program, st: &Structured, all: &[bool], meet: Option<&[Meeti
     let own = |b: usize| meet.is_none() || all[b];
     // the instructions of a whole-wave section past its first, which `Lower::inst` does not
     // lower (no meeting is made for them)
-    let inside: Vec<HashSet<usize>> = (0..n)
+    let inside: Vec<FxHashSet<usize>> = (0..n)
         .map(|b| {
-            super::wave::sections(p, b).iter().flat_map(|(&start, sec)| start + 1..sec.end).collect()
+            sections
+                .get(&b)
+                .into_iter()
+                .flat_map(|m| m.iter().flat_map(|(&start, sec)| start + 1..sec.end))
+                .collect()
         })
         .collect();
-    let succ = |b: usize| -> Vec<usize> {
+    let succ = |b: usize| -> ([usize; 2], usize) {
         match st.exits[b] {
-            LaneExit::Jump(t) => vec![t],
-            LaneExit::Branch { taken, not_taken, .. } => vec![taken, not_taken],
-            LaneExit::End | LaneExit::Indirect => Vec::new(),
+            LaneExit::Jump(t) => ([t, 0], 1),
+            LaneExit::Branch { taken, not_taken, .. } => ([taken, not_taken], 2),
+            LaneExit::End | LaneExit::Indirect => ([0, 0], 0),
         }
     };
     // Through block `b` entered with `dirty` (a write may lie after the last meeting kept): the
@@ -2689,7 +3325,8 @@ fn lds_left_out(p: &Program, st: &Structured, all: &[bool], meet: Option<&[Meeti
             if !walk(b, dirty_in[b], None) {
                 continue;
             }
-            for t in succ(b) {
+            let (ts, cnt) = succ(b);
+            for &t in &ts[..cnt] {
                 if t < n && !dirty_in[t] {
                     dirty_in[t] = true;
                     changed = true;
@@ -2700,7 +3337,11 @@ fn lds_left_out(p: &Program, st: &Structured, all: &[bool], meet: Option<&[Meeti
             break;
         }
     }
-    let mut left = LdsLeft { reads: HashSet::new(), start: vec![false; n], exit: vec![false; n] };
+    let mut left = LdsLeft {
+        reads: FxHashSet::default(),
+        start: vec![false; n],
+        exit: vec![false; n],
+    };
     for b in 0..n {
         walk(b, dirty_in[b], Some(&mut left));
     }
@@ -3441,7 +4082,7 @@ pub(super) fn early_depth(io: &StageIo, outputs: &[SigElement]) -> bool {
 impl<'a> Lower<'a> {
     fn new(
         x: &'a Parts<'a>,
-        shared: &'a Shared,
+        shared: &'a Shared<'a>,
         bad: &'a HashMap<Value, Why>,
         ask: &'a HashSet<usize>,
         together: &'a HashSet<usize>,
@@ -3473,432 +4114,121 @@ impl<'a> Lower<'a> {
         if !quad_mask && early_depth(&x.native.io, &x.outputs) {
             s.flags |= flags::EARLY_DEPTH;
         }
-        s.ordered_views = super::by_hash::current_lowering().ordered_views;
-        if matches!(x.native.stage, HwStage::Cs) && coherent_views_enabled() {
-            let insts = || p.blocks.iter().flat_map(|b| &b.insts);
-            let memory = |i: &Inst| matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. });
-            s.coherent_views = insts().any(|i| i.name() == "s_barrier")
-                && insts().any(|i| memory(i) && i.name().contains("load"))
-                && insts().any(|i| memory(i) && (i.name().contains("store") || i.name().contains("atomic")));
-        }
-        let insts = || p.blocks.iter().flat_map(|b| &b.insts);
-        let writes_uavs = insts().any(|i| {
-            matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
-                && (i.name().contains("store") || i.name().contains("atomic"))
-        });
-        let mut console_lanes = false;
-        // LDS accesses get a group barrier each (a console wave split in two host waves)
-        let mut split_lds = false;
-        // with `split_lds`, LDS accesses in lane branches: the blocks every lane runs, and
-        // where the host waves meet around those branches (`lds_meetings`)
-        let mut lds_meet: Option<(Vec<bool>, Vec<Meetings>)> = None;
-        // with `split_lds`, the meetings left out (`lds_left_out`)
-        let mut lds_left = LdsLeft::default();
-        // a console wave64 program in two host waves of 32 (`exchange`)
-        let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
-        // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
-        let mut halves: Option<u32> = None;
-        // by hash: the blocks every lane runs are those the whole console wave reaches together
-        let mut alike: Option<super::alike::Alike> = None;
-        let mut batch_slots: Option<(u32, u32)> = None;
-        let mut gone_slot: Option<u32> = None;
-        if let StageIo::Cs(cs) = x.native.io {
-            s.threads = Some(cs.threads);
-            // (by hash: more than the header's, for code that keeps more there: `LDS_BYTES`)
-            s.lds_dwords = super::by_hash::lds_bytes(&x.native.code, &cs) / 4;
-            // by hash: the LDS the program's own arrays take, short of what the console allocates
-            let own_barriers = super::by_hash::current_lowering().own_barriers;
-            if let Some(own) = own_barriers {
-                s.lds_dwords = s.lds_dwords.min(own);
-            }
-            // each host wave on its own, with no barrier but the console's ([`super::by_hash::OWN_BARRIERS`])
-            let own_barriers = own_barriers.is_some() && LOCAL_WAVES.get();
-            // Code reading other lanes needs the console's wave size and
-            // lane order; so do lane masks read as numbers, and LDS shared
-            // within one wave, where the console compiler leaves out barriers.
-            console_lanes = insts().any(|i| {
-                let n = i.name();
-                implicit_derivatives(n)
-                    || n.starts_with("ds_swizzle")
-                    || n.contains("permute")
-                    || n.starts_with("v_mbcnt")
-                    || matches!(n, "v_readlane_b32" | "v_writelane_b32")
-                    || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
-                    || reads_mask_as_data(x.st, i)
-            }) || lane_constant_masks(x.st)
-                // (a branch the wave takes together asks the wave)
-                || !x.st.wide.is_empty();
-            let mut wave = if x.native.wave64 { 64 } else { 32 };
-            let group = cs.threads.iter().product::<u32>();
-            let one_wave = group <= wave;
-            // A host whose waves are at most 32 lanes (NVIDIA) refuses `WaveSize(64)`. A console
-            // wave64 program whose cross-lane code stays inside 32-lane halves â€“ DPP rows,
-            // `ds_swizzle`, `v_permlane16` / `v_permlanex16`, which the ISA confines there â€“ runs
-            // exactly in waves of 32: the thread relabelling makes each host wave one half of a
-            // console wave (lanes 32k..32k+31); so does `ds_bpermute`, which permutes within
-            // each half of a wave of 64. Not when it crosses halves (`v_mbcnt`,
-            // `v_readlane`, `v_writelane`, `ds_permute`, masks as numbers or lane-constant
-            // masks), nor when LDS may be shared within the console wave without barriers (a
-            // group over 32 threads with LDS): those still need 64-lane waves.
-            if wave == 64 && host_uses_wave32() && (console_lanes || one_wave && s.lds_dwords > 0) {
-                let crosses = insts().any(|i| {
-                    let n = i.name();
-                    n.starts_with("v_mbcnt")
-                        || matches!(n, "v_readlane_b32" | "v_writelane_b32")
-                        || n.starts_with("ds_permute")
-                        || reads_mask_as_data(x.st, i)
-                }) || lane_constant_masks(x.st)
-                    || !x.st.wide.is_empty();
-                if !crosses && (s.lds_dwords == 0 || group <= 32) {
-                    wave = 32;
-                } else {
-                    // (Groups of several console waves too: each console wave is two host
-                    // waves, which exchange through their own pair of dwords.)
-                    // LDS the console shares within its one wave without barriers: split into
-                    // two waves of 32, a group barrier before every LDS access keeps their order
-                    // â€“ where every thread of the group gets there (no lane branch around it,
-                    // no guard), else a barrier would hang the group
-                    let lds = |i: &Inst| {
-                        matches!(i.fields, Fields::Ds { .. })
-                            && !(i.name().starts_with("ds_swizzle") || i.name().contains("permute"))
-                    };
-                    if super::by_hash::current_lowering().alike {
-                        alike = super::alike::find(p, x.st, &x.res.waterfall.reads);
-                    }
-                    let every = match &alike {
-                        Some(a) => Some(a.all.clone()),
-                        None => all_lane_blocks(x.st),
-                    };
-                    if let Some(all) = every {
-                        let within = |blocks: &[bool]| {
-                            p.blocks.iter().enumerate().all(|(b, blk)| {
-                                blk.insts.iter().all(|inst| {
-                                    !lds(inst) || blocks.get(b).copied().unwrap_or(false)
-                                })
-                            })
-                        };
-                        let split = s.lds_dwords > 0 && group > 32;
-                        let mut lds_ok = !split || within(&all);
-                        // A barrier is passed by every thread of the group, each time: not so
-                        // in the test of a loop each lane leaves on its own, which the lanes
-                        // pass a different number of times ([`own_loop_tests`]) â€“ a thread
-                        // that left early would wait at the barrier behind the loop while the
-                        // others wait at this one, and from there on the group's barriers are
-                        // no longer the same ones for all (CS_SortRayTiles, a1bf269d5b19f025:
-                        // its four loops over a thread's share of the tile list, `ds_add_u32`
-                        // and `ds_add_rtn_u32` in them; on an RTX 5090 tiles drop out of the
-                        // list whenever the host waves of the group go around a different
-                        // number of times). For the accesses' barriers such a block counts
-                        // with those only some lanes run: the waves meet before the loop and
-                        // behind it ([`lds_meetings`]), as the console has no barrier in the
-                        // loop either. Where that cannot keep the order (a read and a write
-                        // in the loop) the accesses keep their barriers as before.
-                        let tests = own_loop_tests(x.st).unwrap_or_default();
-                        let once: Vec<bool> = all
-                            .iter()
-                            .enumerate()
-                            .map(|(b, &a)| a && !tests.get(b).copied().unwrap_or(false))
-                            .collect();
-                        if split && !own_barriers && !within(&once) {
-                            let lane = half_lane(p, x.native);
-                            if let Some(meet) = lds_meetings(p, x.st, &once, lane) {
-                                lds_meet = Some((once, meet));
-                                lds_ok = true;
-                            } else if !lds_ok
-                                && let Some(meet) = lds_meetings(p, x.st, &all, lane)
-                            {
-                                lds_meet = Some((all.clone(), meet));
-                                lds_ok = true;
-                            }
-                        }
-                        if !lds_ok && !own_barriers {
-                            // (the blocks whose LDS accesses not every lane runs: with the
-                            // branches around them taken wave-wide they get their barriers)
-                            for (b, blk) in p.blocks.iter().enumerate() {
-                                if !all.get(b).copied().unwrap_or(false) && blk.insts.iter().any(lds) {
-                                    need(b);
-                                }
-                            }
-                        }
-                        if lds_ok || own_barriers {
-                            wave = 32;
-                            split_lds = s.lds_dwords > 0 && group > 32 && !own_barriers;
-                            if split_lds {
-                                // (over the blocks the accesses' meetings were placed by: with
-                                // `lds_meet`, its own, which leave out the tests of loops each
-                                // lane leaves on its own)
-                                let (blocks, meet) = match &lds_meet {
-                                    Some((blocks, meet)) => (&blocks[..], Some(&meet[..])),
-                                    None => (&all[..], None),
-                                };
-                                lds_left = lds_left_out(p, x.st, blocks, meet);
-                            }
-                            if crosses {
-                                // lanes 32..63 are the other host wave: masks, lane reads and lane
-                                // numbers go through two exchange dwords past the program's LDS
-                                // (none for host waves on their own, which exchange nothing)
-                                exchange = Some((s.lds_dwords, group <= 32, all));
-                                if !own_barriers {
-                                    s.lds_dwords += 2 * group.div_ceil(64);
-                                }
-                                // by hash: a dword for each lane read of the block that has
-                                // the most, per console wave
-                                if super::by_hash::current_lowering().batch && group > 32 {
-                                    let most = p
-                                        .blocks
-                                        .iter()
-                                        .map(|blk| blk.insts.iter().filter(|i| i.name() == "v_readlane_b32").count())
-                                        .max()
-                                        .unwrap_or(0) as u32;
-                                    if most > 1 {
-                                        batch_slots = Some((s.lds_dwords, most));
-                                        s.lds_dwords += most * group.div_ceil(64);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if wave == 32 && x.native.wave64 {
-                // console threads go to host waves in the order the waves take them (`wave_base`)
-                halves = Some(s.lds_dwords);
-                s.lds_dwords += 1;
-            }
-            // a stripped form: one dword per host wave of a group, for the waves to say
-            // together whether a lane is left at a branch the form left out (`gone`)
-            if group > 32 && crate::ir::gone_on() && !crate::ir::left(p).is_empty() {
-                gone_slot = Some(s.lds_dwords);
-                s.lds_dwords += group.div_ceil(32);
-            }
-            if console_lanes || one_wave && s.lds_dwords > 0 {
-                s.wave_size = Some(wave);
-            }
-        }
-        let mut no_barrier = HashSet::new();
-        let (mut mesh_mode, mut mesh_plan, mut mesh_class) = (MeshExact::Off, None, None);
-        if let StageIo::Ms(ms) = &x.native.io {
-            mesh_mode = super::mesh_exact();
-            if mesh_mode != MeshExact::Off {
-                let blocks: HashSet<usize> = x.io.exports.iter().map(|e| e.site.0).collect();
-                match super::meshexact::plan(p, &blocks, GS_ALLOC_REQ) {
-                    Ok(plan) => {
-                        mesh_plan = Some(plan);
-                        mesh_class = Some("exact");
-                    }
-                    Err(why) => mesh_class = Some(why),
-                }
-            }
+        s.ordered_views = shared.ordered_views;
+        s.coherent_views = shared.coherent_views;
+        s.threads = shared.threads;
+        s.lds_dwords = shared.lds_dwords;
+        s.wave_size = shared.wave_size;
+        s.mesh = shared.mesh;
+        if matches!(x.native.io, StageIo::Ms(_)) {
             s.prims = x.prims.clone();
-            s.threads = Some([ms.threads, 1, 1]);
-            s.lds_dwords = ms.lds_bytes.div_ceil(4);
-            s.mesh = Some(super::shader::Mesh {
-                max_vertices: ms.max_vertices,
-                max_primitives: ms.max_primitives,
-                topology: ms.topology,
-            });
-            // Barriers order the lanes' LDS accesses; the console's
-            // allocation request needs them too, but the host does not. One
-            // lane sends that request, and what it dominates (the path for
-            // counts out of range) runs in that lane alone, so its barrier
-            // would hang the host.
-            let order = crate::ir::reverse_postorder(&p.blocks);
-            let mut index = vec![usize::MAX; p.blocks.len()];
-            for (n, &b) in order.iter().enumerate() {
-                index[b] = n;
-            }
-            let idom = crate::ir::idoms(&p.blocks, &order, &index);
-            let alloc: Vec<usize> = (0..p.blocks.len())
-                .filter(|&b| {
-                    p.blocks[b].insts.iter().any(|i| {
-                        i.name() == "s_sendmsg"
-                            && matches!(i.fields, Fields::Sopp { imm } if imm & 0xF == GS_ALLOC_REQ)
-                    })
-                })
-                .collect();
-            for &b in &order {
-                let mut d = b;
-                let dominated = loop {
-                    if alloc.contains(&d) {
-                        break true;
-                    }
-                    if idom[d] == d || idom[d] == usize::MAX {
-                        break false;
-                    }
-                    d = idom[d];
-                };
-                if ms.lds_bytes == 0 || dominated {
-                    no_barrier.insert(b);
-                }
-            }
         }
-        let own_bits: super::own_bits::OwnBits = match &exchange {
-            Some((_, false, _)) if !LOCAL_WAVES.get() => {
-                super::own_bits::find(p, x.st)
-            }
-            _ => Default::default(),
-        };
-        let made_of = match &exchange {
-            Some((_, false, all)) if CONSOLE_BRANCHES.get() && !LOCAL_WAVES.get() => {
-                let mut per_lane = x.res.waterfall.reads.clone();
-                per_lane.extend(own_bits.totals.iter().chain(&own_bits.alike).copied());
-                scalar_made(p, x.st, all, &per_lane)
-            }
-            _ => Made::default(),
-        };
-        // a console wave in two host waves that exchange: the first-lane reads that need no
-        // exchange ([`with_made`])
-        let scalars = match &exchange {
-            Some((_, false, all)) if !LOCAL_WAVES.get() && MADE.get() => super::made::find(p, x.st, all),
-            _ => Default::default(),
-        };
-        // Where a native wave runs on one host wave, a uniform lane read can be
-        // replaced even when there is no cross-half exchange to avoid.
-        if exchange.is_none()
-            && matches!(x.native.io, StageIo::Cs(_))
-            && (s.wave_size == Some(if p.wave64 { 64 } else { 32 })
-                || !p.wave64 && host_uses_wave32())
-            && insts().any(|i| i.name() == "v_readfirstlane_b32")
-        {
-            alike = super::alike::find(p, x.st, &x.res.waterfall.reads);
-        }
-        let has_class_check = insts().any(|i| {
-            matches!(
-                i.name(),
-                "v_cmp_class_f32" | "v_cmp_class_f16" | "v_cmpx_class_f32" | "v_cmpx_class_f16"
-            )
-        });
         Lower {
             s,
             x,
             shared,
             bad,
-            lane_fail: HashMap::new(),
-            vals: HashMap::new(),
-            floats: HashMap::new(),
+            lane_fail: FxHashMap::default(),
+            vals: FxHashMap::default(),
+            floats: FxHashMap::default(),
             block: vec![None; p.blocks.len()],
             cur: 0,
             bools: HashMap::new(),
             reordered: Reordered::new(&x.st.bools),
-            lane_bits: HashMap::new(),
+            lane_bits: FxHashMap::default(),
             phi_at: &shared.phi_at,
             readers: &shared.readers,
-            mask_phis: HashMap::new(),
+            mask_phis: FxHashMap::default(),
             pending_masks: Vec::new(),
             data_phis: Vec::new(),
             read_phis: HashSet::new(),
             stale: HashSet::new(),
-            params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
+            params: &shared.params,
             user_data: None,
             user_reads: BTreeMap::new(),
             half_views: Default::default(),
             half_accesses: 0,
             constant_reads: BTreeMap::new(),
             slot_entries: Default::default(),
-            halves_only: Default::default(),
+            halves_only: &EMPTY_HALVES,
             samplers: Vec::new(),
-            descriptors: x
-                .res
-                .descriptors
-                .iter()
-                .map(|d| ((d.site, d.role == Role::Sampler), &d.source))
-                .collect(),
-            scalar: x.res.scalar.iter().copied().collect(),
-            exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
-            color_outputs: color_outputs(&x.native.io, &x.outputs, &x.io.exports),
-            interps: {
-                let mut m: HashMap<Site, &Interp> = x.io.interps.iter().map(|(s, i)| (*s, i)).collect();
-                // A first half whose result is also read as data (an f16 second half keeps
-                // the other half of its dst, PS_DeferredTextured): evaluated as the pair it
-                // starts. Approximate for those other bits (P0 + i P10 on the console); a
-                // first half only the second half reads is gone before lowering.
-                for (_, i) in &x.io.interps {
-                    if let Interp::Interpolated { first, .. } = i {
-                        for s in first {
-                            m.entry(*s).or_insert(i);
-                        }
-                    }
-                }
-                m
-            },
+            descriptors: &shared.descriptors,
+            scalar: &shared.scalar,
+            exports: &shared.exports,
+            color_outputs: shared.color_outputs,
+            interps: &shared.interps,
             handles: HashMap::new(),
             strides: HashMap::new(),
             shifts: HashMap::new(),
             constants: HashMap::new(),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
-            rpo: vec![usize::MAX; p.blocks.len()],
+            rpo: &shared.rpo,
             tail: vec![None; p.blocks.len()],
-            writes_uavs,
+            writes_uavs: shared.writes_uavs,
             src0: None,
-            console_lanes,
-            split_lds,
-            lds_meet,
-            lds_left,
+            console_lanes: shared.console_lanes,
+            split_lds: shared.split_lds,
+            lds_meet: &shared.lds_meet,
+            lds_left: &shared.lds_left,
             lds_counts: [0; 2],
-            local: exchange.is_some() && LOCAL_WAVES.get(),
+            local: shared.local,
             local_ok: false,
-            local_any: LOCAL_ANY.get(),
-            uniform: match &exchange {
-                Some((_, false, all)) if !LOCAL_WAVES.get() => lane_uniform(p, x.st, all),
-                _ => HashSet::new(),
-            },
-            joined_alike_memo: std::cell::RefCell::new(HashMap::new()),
+            local_any: shared.local_any,
+            uniform: &shared.uniform,
             split_join_needed: false,
-            alike: if exchange.as_ref().is_none_or(|e| !e.1) && !LOCAL_WAVES.get() { alike } else { None },
-            batch_slots: if LOCAL_WAVES.get() { None } else { batch_slots },
+            alike: shared.alike.as_ref(),
+            batch_slots: shared.batch_slots,
             lane_batch: HashMap::new(),
-            own_bits,
-            exchange,
+            own_bits: &shared.own_bits,
+            exchange: &shared.exchange,
             clane: None,
             pair: None,
-            halves,
+            halves: shared.halves,
             wave_base: None,
             flat: None,
-            no_barrier,
-            half_outputs: half_outputs(&x.native.io, &x.outputs),
+            no_barrier: &shared.no_barrier,
+            half_outputs: &shared.half_outputs,
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
                 HwStage::Ps | HwStage::Vs => MaskData::Host,
                 _ => MaskData::None,
             },
             mask_ok: false,
-            ballots: HashMap::new(),
+            ballots: FxHashMap::default(),
             balloting: HashSet::new(),
             def_block: &shared.def_block,
             cur_ir: 0,
             cur_site: (0, 0),
-            made_of,
-            made: HashMap::new(),
+            made_of: &shared.made_of,
+            made: FxHashMap::default(),
             made_phis: Vec::new(),
             unguarded: false,
             cur_inst: 0,
-            scalars,
-            free: HashMap::new(),
+            scalars: &shared.scalars,
+            free: FxHashMap::default(),
             free_on: false,
             free_phis: Vec::new(),
             free_bits: HashSet::new(),
-            sections: HashMap::new(),
-            section_out: HashSet::new(),
+            sections: &shared.sections,
+            section_out: &shared.section_out,
             code_table: None,
             counters: HashMap::new(),
             abort: None,
-            rules: super::by_hash::current(),
+            rules: shared.rules,
             meets: Vec::new(),
-            every: if crate::ir::left(p).is_empty() { None } else { all_lane_blocks(x.st) },
+            every: &shared.every,
             quad_live: HashMap::new(),
             quad_live_on: HashSet::new(),
-            quad_whole: None,
             quad_pos: None,
-            quad_every: None,
-            left: if crate::ir::gone_on() { crate::ir::left(p) } else { Vec::new() },
-            inner: vec![None; p.blocks.len()],
-            ways: Vec::new(),
+            left: &shared.left,
+            inner: &shared.inner,
+            ways: &shared.ways,
             gone: HashMap::new(),
             ask,
             together,
             wavewise,
-            gone_slot,
+            gone_slot: shared.gone_slot,
             gone_own: None,
             span: None,
             live_guards: HashMap::new(),
@@ -3907,16 +4237,16 @@ impl<'a> Lower<'a> {
             ray_queries: HashMap::new(),
             user_zero: None,
             user_zero_loading: false,
-            mesh_mode,
-            mesh_plan,
-            mesh_class,
+            mesh_mode: shared.mesh_mode,
+            mesh_plan: shared.mesh_plan,
+            mesh_class: shared.mesh_class,
             mesh_counts: None,
             mesh_report: None,
             mesh_shape: Default::default(),
             mesh_call: None,
             mesh_writes: Vec::new(),
             f16_sites: Default::default(),
-            has_class_check,
+            has_class_check: shared.has_class_check,
         }
     }
 
@@ -4097,43 +4427,6 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(reg + k as u8), x, guard);
         }
         Ok(())
-    }
-
-    /// Finds the whole-wave sections and the values they leave.
-    fn find_sections(&mut self) {
-        let p = self.x.p;
-        let mut inside: HashMap<Value, (usize, usize, usize)> = HashMap::new();
-        for b in 0..p.blocks.len() {
-            let found = super::wave::sections(p, b);
-            for (&start, sec) in &found {
-                for i in start + 1..sec.end {
-                    for &(_, w) in &p.blocks[b].insts[i].writes {
-                        inside.insert(w, (b, start, sec.end));
-                    }
-                }
-            }
-            if !found.is_empty() {
-                self.sections.insert(b, found);
-            }
-        }
-        if inside.is_empty() {
-            return;
-        }
-        for (b, block) in p.blocks.iter().enumerate() {
-            for phi in &block.phis {
-                self.section_out
-                    .extend(phi.args.iter().filter(|a| inside.contains_key(a)));
-            }
-            for (i, inst) in block.insts.iter().enumerate() {
-                for &(_, r) in &inst.reads {
-                    if let Some(&(sb, start, end)) = inside.get(&r)
-                        && !(sb == b && i > start && i < end)
-                    {
-                        self.section_out.insert(r);
-                    }
-                }
-            }
-        }
     }
 
     /// An instruction inside a whole-wave section: the values that leave
@@ -4443,7 +4736,7 @@ impl<'a> Lower<'a> {
             return Err("a wave sum of 16-bit floats in a half-wave");
         }
         // two host waves of 32 that exchange, or one host wave of 64 lanes
-        let halves = match (&self.exchange, self.s.wave_size) {
+        let halves = match (self.exchange, self.s.wave_size) {
             (Some((_, false, _)), _) => true,
             (None, Some(64)) if self.x.p.wave64 => false,
             _ => return Err("a wave sum of 16-bit floats on these waves"),
@@ -4451,7 +4744,7 @@ impl<'a> Lower<'a> {
         let every = if halves {
             self.all_lanes(self.cur_ir)
         } else {
-            all_lane_blocks(self.x.st).is_some_and(|all| all.get(self.cur_ir).copied().unwrap_or(false))
+            self.shared.whole_blocks(self.x.st).is_some_and(|all| all.get(self.cur_ir).copied().unwrap_or(false))
         };
         if !every {
             if halves {
@@ -4486,12 +4779,11 @@ impl<'a> Lower<'a> {
     }
 
     fn run(mut self) -> Result<Lowered, Stop> {
+        let shared = self.shared;
         let p = self.x.p;
-        self.halves_only = self.places_read_as_halves();
-        let order = crate::ir::reverse_postorder(&p.blocks);
-        for (n, &b) in order.iter().enumerate() {
-            self.rpo[b] = n;
-        }
+        let halves_only = shared.halves_only.get_or_init(|| self.places_read_as_halves());
+        self.halves_only = halves_only;
+        let order = &shared.order;
         for (n, &b) in order.iter().enumerate() {
             self.block[b] = Some(if n == 0 {
                 self.s.entry
@@ -4499,35 +4791,12 @@ impl<'a> Lower<'a> {
                 self.s.m.new_block()
             });
         }
-        // Loop headers count iterations (`LOOP_LIMIT`), but those of loops
-        // that count to a literal (`super::counted`): they end by what
-        // the code states.
-        let mut counted = None;
-        for &b in &order {
-            let back = |q: usize| self.block[q].is_some() && self.rpo[b] <= self.rpo[q];
-            let header = p.blocks[b].preds.iter().any(|&q| back(q))
-                && counted.get_or_insert_with(|| super::counted::Counted::new(p)).passes(b, back).is_none();
-            if header {
-                let blk = self.block[b].expect("reachable");
-                let phi = self.s.m.phi(blk, self.s.t.i32);
-                self.counters.insert(b, (phi, Vec::new()));
-            }
-        }
-        if !self.left.is_empty() {
-            // the innermost region around each block is that of the branch lowered last
-            // (every region lies behind its branch, `ir::unfit`)
-            for (k, site) in self.left.iter().enumerate() {
-                for b in (0..p.blocks.len()).filter(|&b| site.region[b]) {
-                    let later = |o: usize| self.rpo[self.left[o].block] < self.rpo[site.block];
-                    if self.rpo[site.block] != usize::MAX && self.inner[b].is_none_or(later) {
-                        self.inner[b] = Some(k);
-                    }
-                }
-            }
-            self.ways = crate::ir::ways(p);
+        for &b in &shared.loop_headers {
+            let blk = self.block[b].expect("reachable");
+            let phi = self.s.m.phi(blk, self.s.t.i32);
+            self.counters.insert(b, (phi, Vec::new()));
         }
         self.cur = self.s.entry;
-        self.find_sections();
         self.inputs()?;
         if self.s.pixel && QUAD_MASK.get() {
             let position = self.s.inputs.iter().position(|e| e.kind == 3).expect("declared in `Lower::new`");
@@ -4539,7 +4808,7 @@ impl<'a> Lower<'a> {
             self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
             self.block[order[0]] = Some(self.cur);
         }
-        for &b in &order {
+        for &b in order {
             self.cur = self.block[b].expect("reachable");
             self.cur_ir = b;
             let preds: Vec<usize> = p.blocks[b]
@@ -4686,7 +4955,8 @@ impl<'a> Lower<'a> {
 
     /// Values of the program's input registers.
     fn inputs(&mut self) -> Result<(), Stop> {
-        let io_inputs: HashMap<Value, Input> = self.x.io.inputs.iter().copied().collect();
+        let shared = self.shared;
+        let io_inputs = &shared.io_inputs;
         for &(reg, v) in &self.x.p.inputs {
             let val = match reg {
                 Reg::S(_) if self.params.contains_key(&v) => continue, // loaded on first use
@@ -7012,7 +7282,7 @@ impl<'a> Lower<'a> {
         }
         let p = self.x.p;
         let offset = |b: usize| p.blocks[b].insts.last().map_or(p.blocks[b].offset, |i| i.machine.offset);
-        for site in &self.left {
+        for site in self.left {
             // No lane wakes in the region that was not in EXEC at the branch (what a
             // whole-wave section does to every lane is not seen outside it), and the
             // region hands on no such lane.
@@ -7581,9 +7851,8 @@ impl<'a> Lower<'a> {
                 && self.block[self.cur_ir] == Some(c)
                 && super::shader_opt() & super::bitcode::opt::IDIOMS != 0
                 && self
-                    .quad_whole
-                    .get_or_insert_with(|| quad_blocks(self.x.st))
-                    .as_ref()
+                    .shared
+                    .quad_blocks(self.x.st)
                     .is_some_and(|blocks| blocks[self.cur_ir])
             {
                 self.s.m.mark_whole_quad(c);
@@ -7638,8 +7907,8 @@ impl<'a> Lower<'a> {
     /// gives it.
     fn quad_lanes(&mut self, v: Value, x: V) -> [V; 3] {
         self.s.flags |= flags::WAVE_OPS;
-        let every = self.quad_every.get_or_insert_with(|| all_lane_blocks(self.x.st)).clone();
-        let runs = |b: usize| every.as_ref().is_some_and(|e| e.get(b).copied().unwrap_or(false));
+        let every = self.shared.whole_blocks(self.x.st);
+        let runs = |b: usize| every.is_some_and(|e| e.get(b).copied().unwrap_or(false));
         let mut at = if runs(self.cur_ir) {
             self.cur
         } else {
@@ -7733,9 +8002,9 @@ impl<'a> Lower<'a> {
             }
             return Ok(t);
         }
-        let whole = self.quad_whole.get_or_insert_with(|| quad_blocks(self.x.st));
+        let whole = self.shared.quad_blocks(self.x.st);
         let live = self.x.st.masks.get(&v).copied();
-        let (true, Some(live)) = (whole.as_ref().is_some_and(|w| w[self.cur_ir]), live) else {
+        let (true, Some(live)) = (whole.is_some_and(|w| w[self.cur_ir]), live) else {
             if self.quad_live_on.insert(v) {
                 LIVE_QUADS.with(|n| n.set([n.get()[0], n.get()[1] + 1]));
             }
@@ -9559,18 +9828,8 @@ impl<'a> Lower<'a> {
         // How the program uses the descriptor tells the view's kind: an image or buffer
         // instruction before a scalar buffer load, which reads any buffer.
         let x = self.x;
-        let uses = |of: Site| {
-            x.res
-                .descriptors
-                .iter()
-                .filter(|d| d.role == Role::Resource)
-                .filter_map(move |d| {
-                    d.source.leaves().into_iter().find_map(|l| match *l {
-                        Source::Loaded { load, first } if load == of => Some((d.site, first)),
-                        _ => None,
-                    })
-                })
-        };
+        let loaded_uses = &self.readers.loaded_uses;
+        let uses = |of: Site| loaded_uses.get(&of).into_iter().flatten().copied();
         let by_scalar_load = |u: &(Site, u8)| {
             matches!(x.p.blocks[u.0.0].insts[u.0.1].fields, Fields::Smem { .. })
         };
@@ -9674,12 +9933,7 @@ impl<'a> Lower<'a> {
             // A sampler's descriptor: no program reads its dwords as numbers, so where one
             // meets numbers at a join the register is dead on that path (`dead`), as a
             // descriptor's address or format is.
-            let sampler = x.res.descriptors.iter().any(|d| {
-                d.role == Role::Sampler
-                    && d.source.leaves().into_iter().any(
-                        |l| matches!(*l, Source::Loaded { load, .. } if load == site),
-                    )
-            });
+            let sampler = self.readers.sampler_loads.contains(&site);
             if sampler {
                 self.stale.extend(inst.writes.iter().map(|w| w.1));
                 return Err("a sampler's descriptor read as data");
@@ -10318,7 +10572,7 @@ impl<'a> Lower<'a> {
 
     fn joined_alike_at(&self, src: &Source, at_block: usize) -> bool {
         let key = (src as *const Source, at_block);
-        if let Some(&cached) = self.joined_alike_memo.borrow().get(&key) {
+        if let Some(&cached) = self.shared.joined_alike_memo.borrow().get(&key) {
             return cached;
         }
         let ans = match src {
@@ -10346,7 +10600,7 @@ impl<'a> Lower<'a> {
             Source::Loaded { load, .. } => !self.x.res.waterfall.loads.contains(load),
             Source::Built { .. } | Source::Constant(_) => true,
         };
-        self.joined_alike_memo.borrow_mut().insert(key, ans);
+        self.shared.joined_alike_memo.borrow_mut().insert(key, ans);
         ans
     }
 
@@ -12173,7 +12427,7 @@ impl<'a> Lower<'a> {
                 // two host waves that exchange: the console's first lane may be in the other
                 // one, unless every lane holds the same value
                 let alike = match v.src.first() {
-                    Some(&Operand::Vector { reg, .. }) => inst.read(Reg::V(reg)).is_some_and(|x| match &self.alike {
+                    Some(&Operand::Vector { reg, .. }) => inst.read(Reg::V(reg)).is_some_and(|x| match self.alike {
                         Some(al) => al.holds(x, self.cur_ir),
                         None => self.uniform.contains(&x),
                     }),
@@ -16040,25 +16294,22 @@ impl<'a> Lower<'a> {
     /// names the same values on both edges; the control flow is reducible.) An edge the
     /// program's own rules name for the join's register (`by_hash::Unread`) is dead.
     fn live_edges(&self) -> HashSet<(Value, usize)> {
-        const MAX_KNOWN: usize = 4;
         let (p, st) = (self.x.p, self.x.st);
         let mut roots: Vec<Value> = self.read_phis.iter().copied().collect();
         roots.sort_unstable_by_key(|v| v.0);
         let mut work: std::collections::VecDeque<(Value, Vec<(Bool, bool)>)> =
             roots.into_iter().map(|v| (v, Vec::new())).collect();
         let mut live = HashSet::new();
-        let mut seen = HashMap::<Value, Vec<Vec<(Bool, bool)>>>::new();
+        let mut walked = Walked::default();
         let mut meets = crate::structure::Meets::default();
         while let Some((v, known)) = work.pop_front() {
             let Some(&(b, i)) = self.phi_at.get(&v) else {
                 continue;
             };
-            let done = seen.entry(v).or_default();
             // Known of fewer lanes than before: nothing new is live.
-            if done.iter().any(|d| d.iter().all(|c| known.contains(c))) {
+            if !walked.first(v, &known) {
                 continue;
             }
-            done.push(known.clone());
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
                 if self.tail[q].is_none() {
                     continue;
@@ -17132,5 +17383,61 @@ mod user_zero_tests {
         assert!(user_zero_for(true, HwStage::Vs));
         assert!(!user_zero_for(true, HwStage::Cs));
         assert!(!user_zero_for(false, HwStage::Ps));
+    }
+}
+
+#[cfg(test)]
+mod walked_tests {
+    use super::{MAX_KNOWN, Walked};
+    use crate::ir::Value;
+    use std::collections::HashMap;
+
+    fn next(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    #[test]
+    fn walked_is_the_subset_test_of_every_list_kept() {
+        let mut state = 0x2545_F491_4F6C_DD1D;
+        let mut walked = Walked::default();
+        let mut lists: HashMap<Value, Vec<Vec<(u32, bool)>>> = HashMap::new();
+        let (mut new, mut old) = (0, 0);
+        for _ in 0..20_000 {
+            let v = Value(next(&mut state) as u32 % 64);
+            let r = next(&mut state) as usize;
+            let len = if r.is_multiple_of(64) { 0 } else { 1 + r % MAX_KNOWN };
+            let known: Vec<(u32, bool)> = (0..len)
+                .map(|_| {
+                    let r = next(&mut state);
+                    (r as u32 % 8, r >> 32 & 1 != 0)
+                })
+                .collect();
+            let done = lists.entry(v).or_default();
+            let expected = !done.iter().any(|d| d.iter().all(|c| known.contains(c)));
+            if expected {
+                done.push(known.clone());
+                new += 1;
+            } else {
+                old += 1;
+            }
+            assert_eq!(walked.first(v, &known), expected, "{v:?} {known:?}");
+        }
+        assert!(new > 100 && old > 100, "{new} new, {old} old");
+    }
+
+    #[test]
+    fn walked_takes_a_set() {
+        let mut walked = Walked::default();
+        assert!(walked.first(Value(1), &[(3, true), (1, false)]));
+        assert!(!walked.first(Value(1), &[(1, false), (3, true), (1, false)]));
+        assert!(!walked.first(Value(1), &[(1, false), (2, true), (3, true)]));
+        assert!(walked.first(Value(2), &[(1, false), (3, true)]));
+        assert!(walked.first(Value(1), &[(3, true)]));
+        assert!(!walked.first(Value(1), &[(3, true), (0, true)]));
+        assert!(walked.first(Value(1), &[]));
+        assert!(!walked.first(Value(1), &[(0, false)]));
     }
 }

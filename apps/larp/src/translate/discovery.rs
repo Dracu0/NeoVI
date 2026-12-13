@@ -15,6 +15,7 @@ use memchr::memmem;
 use super::{MAX_FILE, sources};
 
 const BLOCK: usize = 1 << 20;
+const READ_BLOCK: usize = 4 << 20;
 // Match larp-shader/src/dxbc.rs. Reject impossible tables before a large
 // body can coalesce every other valid candidate into a single read.
 const MAX_DXBC_PARTS: usize = 256;
@@ -31,9 +32,9 @@ const AFTER: usize = 31;
 
 // Nearby candidates share a read. Never split an overlapping pair:
 // a nested marker must be visited only once, in its original order.
-fn cover(spans: &mut Vec<Range<usize>>, bytes: Range<usize>) {
+fn cover(spans: &mut Vec<Range<usize>>, bytes: Range<usize>, block: usize) {
     if let Some(last) = spans.last_mut()
-        && (bytes.start < last.end || bytes.end - last.start <= BLOCK)
+        && (bytes.start < last.end || bytes.end - last.start <= block)
     {
         last.end = last.end.max(bytes.end);
     } else {
@@ -62,24 +63,29 @@ pub(super) fn visit(path: &Path, mut emit: impl FnMut(Cow<'_, [u8]>) -> bool) ->
         }
         return Ok(());
     }
-    scan(&mut file, len, emit)
+    scan_with_block(&mut file, len, READ_BLOCK, emit)
 }
 
-fn scan(
+fn scan_with_block(
     input: &mut (impl Read + Seek),
     mut len: usize,
+    block: usize,
     mut emit: impl FnMut(Cow<'_, [u8]>) -> bool,
 ) -> io::Result<()> {
+    let dxbc = memmem::Finder::new(b"DXBC");
+    let magic = sgd5::magic_finder();
+    let marker = sgd5::marker_finder();
+
     let mut raw = Vec::new();
     let mut packed = Vec::new();
     let mut archive = false;
     let mut buf = Vec::new();
-    reserve(&mut buf, len.min(BLOCK + BEFORE + AFTER))?;
+    reserve(&mut buf, len.min(block + BEFORE + AFTER))?;
     let mut previous = 0;
     let mut start = 0usize;
     while start < len {
         let left = start.saturating_sub(BEFORE);
-        let right = (start + BLOCK + AFTER).min(len);
+        let right = (start + block + AFTER).min(len);
         buf.drain(..left - previous);
         previous = left;
         // A file can shrink between metadata and either read. Only inspect
@@ -88,12 +94,14 @@ fn scan(
         if input.by_ref().take(need as u64).read_to_end(&mut buf)? < need {
             len = left + buf.len();
         }
-        let until = (start + BLOCK).min(len);
+        let until = (start + block).min(len);
         let data = &buf[..];
-        archive = archive || sgd5::is_sgd5(data);
+        if !archive {
+            archive = magic.find(data).is_some();
+        }
         let from = start - left;
         let markers = &data[from..(until - left + 3).min(data.len())];
-        for pos in memmem::find_iter(markers, b"DXBC") {
+        for pos in dxbc.find_iter(markers) {
             // Size is only a read hint. Container::parse still validates
             // the complete header, offsets and parts below.
             let at = start + pos;
@@ -106,14 +114,14 @@ fn scan(
                     && parts <= MAX_DXBC_PARTS
                     && parts <= (size - 32) / 4
                 {
-                    cover(&mut raw, at..at + size);
+                    cover(&mut raw, at..at + size, block);
                 }
             }
         }
-        for (offset, size) in sgd5::record_headers(data) {
+        for (offset, size) in sgd5::record_headers_with(data, &marker) {
             let at = left + offset;
             if (start..until).contains(&at) && size <= len - at {
-                cover(&mut packed, at - BEFORE..at + size);
+                cover(&mut packed, at - BEFORE..at + size, block);
             }
         }
         start = until;
@@ -136,7 +144,7 @@ fn scan(
             }
             let data = &buf[..];
             if is_packed {
-                for record in sgd5::records(data) {
+                for record in sgd5::records_with(data, &marker) {
                     if let Some(bytes) = record.unpack()
                         && !emit(Cow::Owned(bytes))
                     {
@@ -144,7 +152,7 @@ fn scan(
                     }
                 }
             } else {
-                for at in memmem::find_iter(data, b"DXBC") {
+                for at in dxbc.find_iter(data) {
                     if let Ok(shader) = Container::parse(&data[at..])
                         && !emit(Cow::Borrowed(shader.raw))
                     {
@@ -167,7 +175,7 @@ mod tests {
         len: usize,
         mut emit: impl FnMut(Cow<'_, [u8]>),
     ) -> io::Result<()> {
-        super::scan(input, len, |bytes| {
+        super::scan_with_block(input, len, BLOCK, |bytes| {
             emit(bytes);
             true
         })
@@ -329,5 +337,30 @@ mod tests {
         })
         .unwrap();
         assert_eq!(second, first);
+    }
+
+    #[test]
+    fn read_block_scan_matches_sources_across_window_boundary() {
+        let mut data = vec![0; READ_BLOCK + 128];
+        data[..32].copy_from_slice(&raw(1, 32));
+        let raw_at = READ_BLOCK - 3;
+        data[raw_at..raw_at + 32].copy_from_slice(&raw(2, 32));
+        let packed_at = READ_BLOCK + 48;
+        data[packed_at..packed_at + PACKED.len()].copy_from_slice(PACKED);
+        let magic_at = data.len() - 4;
+        data[magic_at..].copy_from_slice(b"SGD5");
+
+        let expected: Vec<_> = sources(&data)
+            .into_iter()
+            .filter_map(|source| source.bytes().map(Cow::into_owned))
+            .collect();
+        let mut got = Vec::new();
+        scan_with_block(&mut Cursor::new(&data), data.len(), READ_BLOCK, |s| {
+            got.push(s.into_owned());
+            true
+        })
+        .unwrap();
+        assert_eq!(got, expected);
+        assert_eq!(got, [raw(0, 32), raw(1, 32), raw(2, 32)]);
     }
 }

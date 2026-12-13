@@ -1,6 +1,8 @@
 //! Host D3D12 checks for emitted shaders: pipeline creation.
 
+use std::collections::HashMap;
 use std::ffi::CString;
+use std::sync::{OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -33,6 +35,13 @@ pub unsafe fn create_pipeline(desc: PipelineDesc<'_>) -> windows::core::Result<I
     }
 }
 
+#[derive(Hash, PartialEq, Eq)]
+struct RootSigKey {
+    constants: Vec<(u32, i32)>,
+    views: Vec<(u8, u8)>,
+    samplers: Vec<(i32, [i32; 3], u32, u32, i32, i32, u32, u32, i32)>,
+}
+
 /// A host device for the checks. One is shared by every thread of a batch
 /// (`larp` `translate`): `ID3D12Device` is `Send` and `Sync` in the
 /// `windows` crate and D3D12 devices are free-threaded, pipeline and root
@@ -42,6 +51,8 @@ pub unsafe fn create_pipeline(desc: PipelineDesc<'_>) -> windows::core::Result<I
 /// refused at once can carry each other's messages, or none.
 pub struct Host {
     pub device: ID3D12Device,
+    device2: OnceLock<Option<ID3D12Device2>>,
+    roots: RwLock<HashMap<RootSigKey, ID3D12RootSignature>>,
     create: unsafe fn(PipelineDesc<'_>) -> windows::core::Result<ID3D12PipelineState>,
 }
 
@@ -98,7 +109,12 @@ impl Host {
         device: ID3D12Device,
         create: unsafe fn(PipelineDesc<'_>) -> windows::core::Result<ID3D12PipelineState>,
     ) -> Self {
-        Self { device, create }
+        Self {
+            device,
+            device2: OnceLock::new(),
+            roots: RwLock::new(HashMap::new()),
+            create,
+        }
     }
 
     /// The default adapter, or WARP with `LARP_WARP=1`.
@@ -155,7 +171,12 @@ impl Host {
                     sm.HighestShaderModel.0
                 ));
             }
-            Ok(Host { device, create: create_pipeline })
+            Ok(Host {
+                device,
+                device2: OnceLock::new(),
+                roots: RwLock::new(HashMap::new()),
+                create: create_pipeline,
+            })
         }
     }
 
@@ -179,6 +200,50 @@ impl Host {
         &self,
         stages: &[(&HostShader, D3D12_SHADER_VISIBILITY)],
     ) -> Result<ID3D12RootSignature, String> {
+        // By slot, then kind: 0 CBV, 1 SRV, 2 UAV.
+        let mut views: Vec<(u8, u8)> = stages
+            .iter()
+            .flat_map(|(s, _)| {
+                let cbvs = s.root_cbvs.iter().map(|&r| (r, 0));
+                let srvs = s.root_srvs.iter().map(|&r| (r, 1));
+                cbvs.chain(srvs).chain(s.root_uavs.iter().map(|&r| (r, 2)))
+            })
+            .collect();
+        views.sort_unstable();
+        views.dedup();
+        let key = RootSigKey {
+            constants: stages
+                .iter()
+                .map(|&(s, vis)| (s.user_data_dwords().max(1), vis.0))
+                .collect(),
+            views: views.clone(),
+            samplers: stages
+                .iter()
+                .flat_map(|&(s, vis)| {
+                    s.static_samplers.iter().map(move |d| {
+                        (
+                            d.filter as i32,
+                            d.address.map(|a| a as i32),
+                            d.mip_lod_bias.to_bits(),
+                            d.max_anisotropy,
+                            d.comparison as i32,
+                            d.border as i32,
+                            d.min_lod.to_bits(),
+                            d.max_lod.to_bits(),
+                            vis.0,
+                        )
+                    })
+                })
+                .collect(),
+        };
+        if let Some(cached) = self
+            .roots
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+        {
+            return Ok(cached.clone());
+        }
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = stages
             .iter()
             .map(|&(s, vis)| D3D12_ROOT_PARAMETER1 {
@@ -193,17 +258,6 @@ impl Host {
                 ShaderVisibility: vis,
             })
             .collect();
-        // By slot, then kind: 0 CBV, 1 SRV, 2 UAV.
-        let mut views: Vec<(u8, u8)> = stages
-            .iter()
-            .flat_map(|(s, _)| {
-                let cbvs = s.root_cbvs.iter().map(|&r| (r, 0));
-                let srvs = s.root_srvs.iter().map(|&r| (r, 1));
-                cbvs.chain(srvs).chain(s.root_uavs.iter().map(|&r| (r, 2)))
-            })
-            .collect();
-        views.sort_unstable();
-        views.dedup();
         for (slot, kind) in views {
             params.push(D3D12_ROOT_PARAMETER1 {
                 ParameterType: match kind {
@@ -257,7 +311,7 @@ impl Host {
             },
         };
         // SAFETY: the description points at live arrays.
-        unsafe {
+        let root: ID3D12RootSignature = unsafe {
             let mut blob = None;
             let mut error = None;
             D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error))
@@ -267,9 +321,11 @@ impl Host {
                 blob.GetBufferPointer().cast::<u8>(),
                 blob.GetBufferSize(),
             );
-            let root: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes).map_err(err)?;
-            Ok(root)
-        }
+            self.device.CreateRootSignature(0, bytes).map_err(err)?
+        };
+        let mut cache = self.roots.write().unwrap_or_else(|e| e.into_inner());
+        let entry = cache.entry(key).or_insert(root);
+        Ok(entry.clone())
     }
 
     /// A compute pipeline; user data is root parameter 0.
@@ -527,10 +583,14 @@ impl Host {
             SizeInBytes: size_of::<Stream>(),
             pPipelineStateSubobjectStream: (&raw mut stream).cast(),
         };
-        let device: ID3D12Device2 = self.device.cast().map_err(err)?;
+        let device = self
+            .device2
+            .get_or_init(|| self.device.cast::<ID3D12Device2>().ok())
+            .as_ref()
+            .ok_or_else(|| "ID3D12Device2 unavailable".to_owned())?;
         let _zone = larp_tracy::zone!("pipeline: create (mesh)");
         // SAFETY: the stream points at live data and outlives the call.
-        unsafe { (self.create)(PipelineDesc::Stream(&device, &desc)) }.map_err(err)
+        unsafe { (self.create)(PipelineDesc::Stream(device, &desc)) }.map_err(err)
     }
 }
 

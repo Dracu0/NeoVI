@@ -45,9 +45,10 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{
-    AtomicU64, AtomicUsize,
+    AtomicBool, AtomicU64, AtomicUsize,
     Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 use std::sync::mpsc::{Sender, channel};
@@ -343,13 +344,50 @@ fn parse_hex<const N: usize>(hex: &str) -> Option<[u8; N]> {
     Some(bytes)
 }
 
+/// O(1) identity hasher for 16-byte BLAKE3 key prefixes in [`DiskIndex`].
+/// Keys are already uniformly distributed cryptographic digests; reading the
+/// first 8 bytes directly (and folding the upper 8 bytes when present so the
+/// shared shard-prefix byte in `key[0]` never clusters low `hashbrown` bits)
+/// avoids per-lookup SipHash overhead.
+#[derive(Default)]
+struct IdentityHasher(u64);
+
+impl Hasher for IdentityHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let word = if let Some((lo, rest)) = bytes.split_first_chunk::<8>() {
+            let mut v = u64::from_ne_bytes(*lo);
+            if let Some(hi) = rest.first_chunk::<8>() {
+                v ^= u64::from_ne_bytes(*hi);
+            }
+            v
+        } else {
+            let mut buf = [0u8; 8];
+            buf[..bytes.len()].copy_from_slice(bytes);
+            u64::from_ne_bytes(buf)
+        };
+        self.0 ^= word;
+    }
+}
+
+type KeySet = HashSet<[u8; 16], BuildHasherDefault<IdentityHasher>>;
+
+fn scan_thread_count(bucket_count: usize, logical: usize) -> usize {
+    bucket_count.min(logical.clamp(1, 16))
+}
+
 /// The 256 pipeline key prefixes. The scan records candidate files from
 /// directory metadata; a normal load verifies the header and payload hash.
-struct DiskIndex([RwLock<HashSet<[u8; 16]>>; 256]);
+struct DiskIndex([RwLock<KeySet>; 256]);
 
 impl DiskIndex {
     fn scan(dir: &Path) -> Self {
-        let index = Self(std::array::from_fn(|_| RwLock::new(HashSet::new())));
+        let index = Self(std::array::from_fn(|_| RwLock::new(KeySet::default())));
         let Ok(entries) = std::fs::read_dir(dir) else {
             return index;
         };
@@ -393,8 +431,10 @@ impl DiskIndex {
                     .extend(keys);
             }
         };
+        let logical = std::thread::available_parallelism().map_or(8, |n| n.get());
+        let threads = scan_thread_count(buckets.len(), logical);
         std::thread::scope(|scope| {
-            for _ in 1..buckets.len().min(8) {
+            for _ in 1..threads {
                 let _ = std::thread::Builder::new().spawn_scoped(scope, &scan_buckets);
             }
             scan_buckets();
@@ -786,7 +826,7 @@ enum Job {
 /// the creating threads waiting for room among them ([`queue`]).
 ///
 /// Unbounded, the queue outgrew the writers: up to 24 compiling workers at
-/// normal priority against 2 to 4 writers below it, each blob held in
+/// normal priority against 2 to 8 writers below it, each blob held in
 /// memory until written, and the commit charge rose with them (issue #129).
 struct ByteGate {
     bytes: Mutex<u64>,
@@ -896,39 +936,91 @@ fn run_writer(
     }
 }
 
+/// Tracks created blob shard directories with a lock-free `[AtomicBool; 256]`
+/// fast path for the active cache's `00`..`ff` buckets, falling back to an
+/// `RwLock<HashSet<PathBuf>>` for any non-hex or out-of-tree parent directory.
+struct DirCache {
+    buckets: [AtomicBool; 256],
+    other: RwLock<HashSet<PathBuf>>,
+}
+
+impl DirCache {
+    fn new() -> Self {
+        Self {
+            buckets: [const { AtomicBool::new(false) }; 256],
+            other: RwLock::new(HashSet::new()),
+        }
+    }
+
+    fn bucket_slot(base: Option<&Path>, parent: &Path) -> Option<usize> {
+        let dir = base?;
+        if parent.parent() != Some(dir) {
+            return None;
+        }
+        let [bucket] = parse_hex(parent.file_name()?.to_str()?)?;
+        Some(usize::from(bucket))
+    }
+
+    fn ensure(&self, base: Option<&Path>, parent: &Path) -> std::io::Result<()> {
+        if let Some(slot) = Self::bucket_slot(base, parent) {
+            if !self.buckets[slot].load(Acquire) {
+                std::fs::create_dir_all(parent)?;
+                self.buckets[slot].store(true, Release);
+            }
+            return Ok(());
+        }
+        if !self
+            .other
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(parent)
+        {
+            std::fs::create_dir_all(parent)?;
+            self.other
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(parent.to_path_buf());
+        }
+        Ok(())
+    }
+
+    fn invalidate(&self, base: Option<&Path>, parent: &Path) {
+        if let Some(slot) = Self::bucket_slot(base, parent) {
+            self.buckets[slot].store(false, Release);
+        } else {
+            self.other
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(parent);
+        }
+    }
+}
+
 static FLUSH: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
-static CREATED_DIRS: OnceLock<RwLock<HashSet<PathBuf>>> = OnceLock::new();
+static CREATED_DIRS: OnceLock<DirCache> = OnceLock::new();
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn writer_count(logical: usize) -> usize {
-    (logical / 4).clamp(2, 4)
+    (logical / 4).clamp(2, 8)
 }
 
 fn shard(name: &str, count: usize) -> usize {
-    use std::hash::{DefaultHasher, Hash, Hasher};
+    use std::hash::{DefaultHasher, Hash};
     let mut hash = DefaultHasher::new();
     name.hash(&mut hash);
     hash.finish() as usize % count
 }
 
-fn created_dirs() -> &'static RwLock<HashSet<PathBuf>> {
-    CREATED_DIRS.get_or_init(|| RwLock::new(HashSet::new()))
+fn created_dirs() -> &'static DirCache {
+    CREATED_DIRS.get_or_init(DirCache::new)
 }
 
 fn ensure_parent_dir(parent: &Path) -> std::io::Result<()> {
-    let cache = created_dirs();
-    if !cache
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains(parent)
-    {
-        std::fs::create_dir_all(parent)?;
-        cache
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(parent.to_path_buf());
-    }
-    Ok(())
+    created_dirs().ensure(entries(), parent)
+}
+
+fn invalidate_parent_dir(parent: &Path) {
+    created_dirs().invalidate(entries(), parent);
 }
 
 /// Hands `blob` to the writer, once the writers' queue has room for it
@@ -1065,10 +1157,7 @@ fn write(dir: &Path, index: &DiskIndex, name: &str, blob: &[u8], replace: bool) 
         ensure_parent_dir(parent)?;
         let mut file = match std::fs::File::create(&tmp) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                created_dirs()
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(parent);
+                invalidate_parent_dir(parent);
                 ensure_parent_dir(parent)?;
                 std::fs::File::create(&tmp)?
             }
@@ -1207,6 +1296,113 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identity_hasher_hashes_blake3_keys_without_shard_collisions() {
+        use std::hash::{BuildHasher, Hash};
+
+        // Short (<8), exact (8), and 16-byte slices all hash deterministically.
+        let hash_slice = |bytes: &[u8]| {
+            let mut h = IdentityHasher::default();
+            h.write(bytes);
+            h.finish()
+        };
+        assert_eq!(hash_slice(&[0x12, 0x34]), u64::from_ne_bytes([0x12, 0x34, 0, 0, 0, 0, 0, 0]));
+        assert_eq!(
+            hash_slice(&[1, 2, 3, 4, 5, 6, 7, 8]),
+            u64::from_ne_bytes([1, 2, 3, 4, 5, 6, 7, 8])
+        );
+        let key16 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        assert_eq!(
+            hash_slice(&key16),
+            u64::from_ne_bytes([1, 2, 3, 4, 5, 6, 7, 8]) ^ u64::from_ne_bytes([9, 10, 11, 12, 13, 14, 15, 16])
+        );
+
+        // Keys sharing shard byte `key[0]` produce well-distributed hashes and
+        // exact membership lookups in `KeySet`.
+        let mut set = KeySet::default();
+        let mut hashes = HashSet::new();
+        let mut inserted = Vec::with_capacity(1024);
+        let build = BuildHasherDefault::<IdentityHasher>::default();
+        for i in 0u32..1024 {
+            let digest = blake3::hash(&i.to_le_bytes());
+            let mut key: [u8; 16] = digest.as_bytes()[..16].try_into().unwrap();
+            key[0] = 0xab;
+            let mut h = build.build_hasher();
+            key.hash(&mut h);
+            hashes.insert(h.finish());
+            assert!(set.insert(key));
+            inserted.push(key);
+        }
+        assert_eq!(set.len(), 1024);
+        assert_eq!(hashes.len(), 1024, "BLAKE3 prefixes must not collide in IdentityHasher");
+        for key in &inserted {
+            assert!(set.contains(key));
+        }
+        let mut absent = inserted[0];
+        absent[15] ^= 1;
+        assert!(!set.contains(&absent));
+    }
+
+    #[test]
+    fn scan_thread_count_scales_up_to_sixteen_within_available_buckets() {
+        assert_eq!(scan_thread_count(0, 32), 0);
+        assert_eq!(scan_thread_count(4, 32), 4);
+        assert_eq!(scan_thread_count(256, 1), 1);
+        assert_eq!(scan_thread_count(256, 8), 8);
+        assert_eq!(scan_thread_count(256, 16), 16);
+        assert_eq!(scan_thread_count(256, 32), 16);
+        assert_eq!(scan_thread_count(12, 32), 12);
+    }
+
+    #[test]
+    fn writer_count_scales_up_to_eight() {
+        assert_eq!(writer_count(1), 2);
+        assert_eq!(writer_count(4), 2);
+        assert_eq!(writer_count(8), 2);
+        assert_eq!(writer_count(12), 3);
+        assert_eq!(writer_count(16), 4);
+        assert_eq!(writer_count(24), 6);
+        assert_eq!(writer_count(32), 8);
+        assert_eq!(writer_count(64), 8);
+    }
+
+    #[test]
+    fn dir_cache_uses_lock_free_buckets_and_recovers_after_removal() -> std::io::Result<()> {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_nanos();
+        let root = std::env::temp_dir().join(format!("larp-dir-cache-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&root)?;
+        let cache = DirCache::new();
+
+        // Two-hex-digit child of `base` takes the lock-free `[AtomicBool; 256]` fast path.
+        let bucket = root.join("af");
+        cache.ensure(Some(&root), &bucket)?;
+        assert!(bucket.is_dir());
+        assert!(cache.buckets[0xaf].load(Acquire));
+        assert!(cache.other.read().unwrap().is_empty());
+
+        // External deletion + invalidation clears the atomic bit and recreates cleanly.
+        std::fs::remove_dir(&bucket)?;
+        assert!(!bucket.exists());
+        cache.invalidate(Some(&root), &bucket);
+        assert!(!cache.buckets[0xaf].load(Acquire));
+        cache.ensure(Some(&root), &bucket)?;
+        assert!(bucket.is_dir());
+        assert!(cache.buckets[0xaf].load(Acquire));
+
+        // Non-hex parent falls back to the `RwLock<HashSet<PathBuf>>`.
+        let non_hex = root.join("custom");
+        cache.ensure(Some(&root), &non_hex)?;
+        assert!(non_hex.is_dir());
+        assert!(cache.other.read().unwrap().contains(&non_hex));
+        std::fs::remove_dir(&non_hex)?;
+        cache.invalidate(Some(&root), &non_hex);
+        assert!(!cache.other.read().unwrap().contains(&non_hex));
+        cache.ensure(Some(&root), &non_hex)?;
+        assert!(non_hex.is_dir());
+
+        std::fs::remove_dir_all(&root)
+    }
 
     #[test]
     fn only_graphics_and_mesh_record_warm_manifest_names() {

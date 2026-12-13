@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 memchr.workspace = true
 larp-core.workspace = true
+larp-deflate.workspace = true
 larp-formats.workspace = true
 zlib-rs.workspace = true
 

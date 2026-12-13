@@ -31,15 +31,18 @@
 //! Also used to remove redundant first-lane reads when a compute wave runs natively.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasherDefault;
 
+use super::bitcode::{FxHashMap, FxHasher};
 use super::wave::{self, Shape};
 use crate::gfx10::{Fields, Operand};
 use crate::ir::{EXEC, Inst, Program, Reg, VCC, Value};
 use crate::structure::{Atom, Bool, LaneExit, Structured};
 
+type FxHashSet<K> = HashSet<K, BuildHasherDefault<FxHasher>>;
+
 /// A natural loop: its blocks, and its blocks that end in a branch with a way out.
 struct Loop {
-    header: usize,
     blocks: Vec<bool>,
     exits: Vec<usize>,
 }
@@ -47,9 +50,9 @@ struct Loop {
 pub(super) struct Alike {
     /// Values (scalars, SCC, VGPR dwords) alike in every lane of the console wave where they
     /// are written.
-    same: HashSet<Value>,
+    same: FxHashSet<Value>,
     /// Block writing each value (none: a program input).
-    def: HashMap<Value, usize>,
+    def: FxHashMap<Value, usize>,
     loops: Vec<Loop>,
     /// Per block: the loops it lies in.
     inside: Vec<Vec<usize>>,
@@ -98,7 +101,8 @@ impl Alike {
         let wave_any = |d: usize| st.wave_any.get(d).copied().flatten().is_some();
         let mut out = Vec::new();
         let mut made = vec![false; p.blocks.len()];
-        let mut seen = HashSet::new();
+        let mut seen = FxHashSet::default();
+        let mut sections: FxHashMap<usize, HashMap<usize, wave::Section>> = FxHashMap::default();
         for (d, region) in &self.regions {
             if self.together[*d]
                 || !needs
@@ -114,7 +118,7 @@ impl Alike {
                     if let Atom::Uniform(v) | Atom::Lane(v) = atom
                         && !self.holds(v, *d)
                     {
-                        self.makers(p, st, v, &mut made, &mut seen);
+                        self.makers(p, st, v, &mut made, &mut seen, &mut sections);
                     }
                 }
             }
@@ -146,7 +150,8 @@ impl Alike {
         st: &Structured,
         v: Value,
         made: &mut [bool],
-        seen: &mut HashSet<Value>,
+        seen: &mut FxHashSet<Value>,
+        sections: &mut FxHashMap<usize, HashMap<usize, wave::Section>>,
     ) {
         let is_mask = |x: Value| st.masks.contains_key(&x) || st.highs.contains_key(&x);
         let exec = |r: Reg| matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1);
@@ -155,7 +160,6 @@ impl Alike {
                 made[b] = true;
             }
         };
-        let mut sections: HashMap<usize, HashMap<usize, wave::Section>> = HashMap::new();
         let mut work = vec![v];
         while let Some(v) = work.pop() {
             // (a value once: SSA values have one writer, and a loop's joins lead back to
@@ -182,19 +186,21 @@ impl Alike {
                 continue;
             };
             let inst = &block.insts[i];
-            let mut from = Vec::new();
             // inside a whole-wave section: by what the simulation found the value to be, as
             // `find` judges it (before any rule)
             let in_block = sections.entry(d).or_insert_with(|| wave::sections(p, d));
             if let Some((_, sec)) = in_block.iter().find(|(s, sec)| i > **s && i < sec.end) {
                 match sec.shapes.get(&v) {
-                    Some(&Shape::Value(x)) => from.push(x),
+                    Some(&Shape::Value(x)) => {
+                        if !self.holds(x, d) {
+                            work.push(x);
+                        }
+                    }
                     // a reduction over the wave: the halves exchange it where both stand
                     Some(Shape::Active(..) | Shape::ActiveF64(..)) => mark(d),
                     // a constant is alike, any other shape alike nowhere
                     _ => {}
                 }
-                work.extend(from.into_iter().filter(|&x| !self.holds(x, d)));
                 continue;
             }
             if alike_nowhere(inst) {
@@ -227,8 +233,8 @@ impl Alike {
                             if let Some(&w) = self.def.get(&lo) {
                                 mark(w);
                             }
-                        } else {
-                            from.push(x);
+                        } else if !self.holds(x, d) {
+                            work.push(x);
                         }
                     }
                 }
@@ -237,20 +243,108 @@ impl Alike {
                         let lo = st.highs.get(&x).copied().unwrap_or(x);
                         match st.masks.get(&lo) {
                             Some(&m) if matches!(r, Reg::S(_)) && is_mask(x) => {
-                                from.extend(st.bools.support(m).into_iter().filter_map(
-                                    |a| match a {
-                                        Atom::Uniform(u) | Atom::Lane(u) => Some(u),
-                                        _ => None,
-                                    },
-                                ));
+                                for a in st.bools.support(m) {
+                                    if let Atom::Uniform(u) | Atom::Lane(u) = a
+                                        && !self.holds(u, d)
+                                    {
+                                        work.push(u);
+                                    }
+                                }
                             }
-                            _ => from.push(x),
+                            _ => {
+                                if !self.holds(x, d) {
+                                    work.push(x);
+                                }
+                            }
                         }
                     }
                 }
             }
-            work.extend(from.into_iter().filter(|&x| !self.holds(x, d)));
         }
+    }
+}
+
+struct Cache<'a> {
+    p: &'a Program,
+    st: &'a Structured,
+    /// Per `Bool`: `Some(vals)` when its support has only `Atom::Uniform`/`Atom::Lane`, else `None`.
+    support: FxHashMap<Bool, Option<Vec<Value>>>,
+    /// Per `(block, inst)`: pre-filtered operand reads (`vals`, `mask_bools`), or `None` if an
+    /// operand mask has no entry in `st.masks` (statically false).
+    operands: FxHashMap<(usize, usize), Option<(Vec<Value>, Vec<Bool>)>>,
+}
+
+fn bool_alike_cached(
+    st: &Structured,
+    support: &mut FxHashMap<Bool, Option<Vec<Value>>>,
+    a: &Alike,
+    b: Bool,
+    at: usize,
+) -> bool {
+    let vals = support.entry(b).or_insert_with(|| {
+        let atoms = st.bools.support(b);
+        let mut out = Vec::with_capacity(atoms.len());
+        for atom in atoms {
+            match atom {
+                Atom::Uniform(v) | Atom::Lane(v) => out.push(v),
+                _ => return None,
+            }
+        }
+        Some(out)
+    });
+    vals.as_deref()
+        .is_some_and(|vs| vs.iter().all(|&v| a.holds(v, at)))
+}
+
+impl<'a> Cache<'a> {
+    fn new(p: &'a Program, st: &'a Structured) -> Self {
+        Cache {
+            p,
+            st,
+            support: FxHashMap::default(),
+            operands: FxHashMap::default(),
+        }
+    }
+
+    fn bool_alike(&mut self, a: &Alike, b: Bool, at: usize) -> bool {
+        bool_alike_cached(self.st, &mut self.support, a, b, at)
+    }
+
+    fn operands_alike(&mut self, a: &Alike, b: usize, i: usize, inst: &Inst) -> bool {
+        let p = self.p;
+        let st = self.st;
+        let entry = self.operands.entry((b, i)).or_insert_with(|| {
+            let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
+            let exec = |r: Reg| matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1);
+            let regs = crate::ir::operand_reads(p, inst);
+            let mut vals = Vec::new();
+            let mut bools = Vec::new();
+            for &(reg, x) in &inst.reads {
+                if !regs.contains(&reg) || exec(reg) {
+                    continue;
+                }
+                match reg {
+                    Reg::S(_) if is_mask(x) => {
+                        let lo = st.highs.get(&x).copied().unwrap_or(x);
+                        match st.masks.get(&lo) {
+                            Some(&m) => bools.push(m),
+                            None => return None,
+                        }
+                    }
+                    _ => vals.push(x),
+                }
+            }
+            Some((vals, bools))
+        });
+        let Some((vals, bools)) = entry.as_ref() else {
+            return false;
+        };
+        if !vals.iter().all(|&x| a.holds(x, b)) {
+            return false;
+        }
+        bools
+            .iter()
+            .all(|&m| bool_alike_cached(st, &mut self.support, a, m, b))
     }
 }
 
@@ -258,14 +352,35 @@ impl Alike {
 /// the lane's own value by another rule (a waterfall loop's descriptor dwords), which differ
 /// from lane to lane. `None` with an indirect exit.
 pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<Alike> {
+    if st.exits.iter().any(|e| matches!(e, LaneExit::Indirect)) {
+        return None;
+    }
+    let order = crate::ir::reverse_postorder(&p.blocks);
+    let mut sections: FxHashMap<usize, HashMap<usize, wave::Section>> = FxHashMap::default();
+    for b in 0..p.blocks.len() {
+        let found = wave::sections(p, b);
+        if !found.is_empty() {
+            sections.insert(b, found);
+        }
+    }
+    find_with(p, st, own_reads, &order, &sections)
+}
+
+/// [`find`] reusing precomputed reverse postorder and whole-wave sections.
+pub(super) fn find_with(
+    p: &Program,
+    st: &Structured,
+    own_reads: &[Value],
+    order: &[usize],
+    sections: &FxHashMap<usize, HashMap<usize, wave::Section>>,
+) -> Option<Alike> {
     let n = p.blocks.len();
     let regions = super::lower::branch_regions(st, true)?;
-    let order = crate::ir::reverse_postorder(&p.blocks);
     let mut index = vec![usize::MAX; n];
     for (k, &b) in order.iter().enumerate() {
         index[b] = k;
     }
-    let idom = crate::ir::idoms(&p.blocks, &order, &index);
+    let idom = crate::ir::idoms(&p.blocks, order, &index);
     let dominates = |a: usize, mut b: usize| loop {
         if a == b {
             break true;
@@ -276,82 +391,174 @@ pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<
         }
         b = d;
     };
-    let succ = |b: usize| -> Vec<usize> {
-        match st.exits[b] {
-            LaneExit::Jump(t) => vec![t],
-            LaneExit::Branch { taken, not_taken, .. } => vec![taken, not_taken],
-            LaneExit::End | LaneExit::Indirect => Vec::new(),
-        }
-    };
     let reached = |b: usize| index[b] != usize::MAX;
     // ---- loops ----
     let mut loops: Vec<Loop> = Vec::new();
-    for &h in &order {
-        let mut work: Vec<usize> = p.blocks[h].preds.iter().copied().filter(|&q| reached(q) && dominates(h, q)).collect();
+    let mut loop_members: Vec<Vec<usize>> = Vec::new();
+    let mut loop_of_header: Vec<Option<usize>> = vec![None; n];
+    let mut work: Vec<usize> = Vec::new();
+    for &h in order {
+        work.clear();
+        work.extend(
+            p.blocks[h]
+                .preds
+                .iter()
+                .copied()
+                .filter(|&q| reached(q) && dominates(h, q)),
+        );
         if work.is_empty() {
             continue;
         }
         let mut blocks = vec![false; n];
         blocks[h] = true;
+        let mut members = vec![h];
         while let Some(b) = work.pop() {
             if !blocks[b] {
                 blocks[b] = true;
+                members.push(b);
                 work.extend(p.blocks[b].preds.iter().copied().filter(|&q| reached(q)));
             }
         }
-        let exits = (0..n)
-            .filter(|&b| blocks[b] && matches!(st.exits[b], LaneExit::Branch { .. }) && succ(b).iter().any(|&t| !blocks[t]))
+        let exits = members
+            .iter()
+            .copied()
+            .filter(|&b| match st.exits[b] {
+                LaneExit::Branch { taken, not_taken, .. } => !blocks[taken] || !blocks[not_taken],
+                _ => false,
+            })
             .collect();
-        loops.push(Loop { header: h, blocks, exits });
+        loop_of_header[h] = Some(loops.len());
+        loops.push(Loop { blocks, exits });
+        loop_members.push(members);
     }
-    let inside: Vec<Vec<usize>> = (0..n).map(|b| (0..loops.len()).filter(|&l| loops[l].blocks[b]).collect()).collect();
-    // ---- the blocks between a join and its dominator ----
+    let mut inside: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (l, members) in loop_members.iter().enumerate() {
+        for &b in members {
+            inside[b].push(l);
+        }
+    }
+    // ---- the non-wide branch blocks between each join and its dominator ----
     // (from the dominator on without passing the join, and from which the join is reached
     // without passing the dominator: where the lanes arriving at the join may have parted)
-    let between = |b: usize| -> Vec<usize> {
+    let is_narrow_branch = |x: usize| {
+        matches!(st.exits[x], LaneExit::Branch { .. }) && !st.wide.contains(&x)
+    };
+    let mut fwd = vec![false; n];
+    let mut back = vec![false; n];
+    let mut fwd_touched: Vec<usize> = Vec::new();
+    let mut back_touched: Vec<usize> = Vec::new();
+    let mut join_checks: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for &b in order {
+        let block = &p.blocks[b];
+        if block.phis.is_empty() {
+            continue;
+        }
+        let lp = loop_of_header[b];
+        let mut need_between = true;
+        if let Some(l) = lp {
+            let latches = block
+                .preds
+                .iter()
+                .filter(|&&q| reached(q) && dominates(b, q))
+                .count();
+            let entries = block.preds.iter().filter(|&&q| reached(q)).count() - latches;
+            if latches > 1 {
+                join_checks[b].extend(
+                    loop_members[l]
+                        .iter()
+                        .copied()
+                        .filter(|&x| is_narrow_branch(x)),
+                );
+            }
+            if entries <= 1 {
+                need_between = false;
+            }
+        }
+        if !need_between {
+            continue;
+        }
         let d = idom[b];
         if d == usize::MAX || d == b {
-            return Vec::new();
+            continue;
         }
-        let mut fwd = vec![false; n];
-        let mut work = vec![d];
-        while let Some(x) = work.pop() {
-            if fwd[x] || x == b {
-                continue;
-            }
-            fwd[x] = true;
-            work.extend(succ(x));
-        }
-        let mut back = vec![false; n];
-        let mut work: Vec<usize> = p.blocks[b].preds.clone();
+        work.clear();
+        work.extend_from_slice(&block.preds);
         while let Some(x) = work.pop() {
             if back[x] || !reached(x) {
                 continue;
             }
             back[x] = true;
+            back_touched.push(x);
             if x != d {
-                work.extend(p.blocks[x].preds.iter().copied());
+                work.extend_from_slice(&p.blocks[x].preds);
             }
         }
-        (0..n).filter(|&x| fwd[x] && back[x]).collect()
-    };
-    let joins: HashMap<usize, Vec<usize>> =
-        (0..n).filter(|&b| reached(b) && !p.blocks[b].phis.is_empty()).map(|b| (b, between(b))).collect();
+        // Every simple path from `d` to a block in `fwd ∩ back` avoiding `b` stays inside `back`,
+        // since `st.exits` has the exact same CFG edges as `p.blocks[..].preds`.
+        if back[d] {
+            work.clear();
+            work.push(d);
+            while let Some(x) = work.pop() {
+                if !back[x] || fwd[x] || x == b {
+                    continue;
+                }
+                fwd[x] = true;
+                fwd_touched.push(x);
+                match st.exits[x] {
+                    LaneExit::Jump(t) => work.push(t),
+                    LaneExit::Branch { taken, not_taken, .. } => {
+                        work.push(taken);
+                        work.push(not_taken);
+                    }
+                    LaneExit::End | LaneExit::Indirect => {}
+                }
+            }
+        }
+        match lp {
+            Some(l) => {
+                let lo_blocks = &loops[l].blocks;
+                join_checks[b].extend(
+                    fwd_touched
+                        .iter()
+                        .copied()
+                        .filter(|&x| !lo_blocks[x] && is_narrow_branch(x)),
+                );
+            }
+            None => {
+                join_checks[b].extend(
+                    fwd_touched
+                        .iter()
+                        .copied()
+                        .filter(|&x| is_narrow_branch(x)),
+                );
+            }
+        }
+        for x in fwd_touched.drain(..) {
+            fwd[x] = false;
+        }
+        for x in back_touched.drain(..) {
+            back[x] = false;
+        }
+    }
     // ---- everything alike until a rule says otherwise ----
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
-    let mut def: HashMap<Value, usize> = HashMap::new();
-    let mut same: HashSet<Value> = HashSet::new();
+    let own_set: FxHashSet<Value> = own_reads.iter().copied().collect();
+    let mut def: FxHashMap<Value, usize> = FxHashMap::default();
+    let mut same: FxHashSet<Value> = FxHashSet::default();
     for &(reg, v) in &p.inputs {
         // (the wave's scalars on entry; not the lanes' thread ids)
         if matches!(reg, Reg::S(c) if c != EXEC && c != EXEC + 1) {
             same.insert(v);
         }
     }
-    let sections: Vec<HashMap<usize, wave::Section>> = (0..n).map(|b| wave::sections(p, b)).collect();
     for (b, block) in p.blocks.iter().enumerate() {
+        let b_reached = reached(b);
         for phi in &block.phis {
             def.insert(phi.value, b);
-            if reached(b) && !matches!(phi.reg, Reg::S(c) if c == EXEC || c == EXEC + 1) && !is_mask(phi.value) {
+            if b_reached
+                && !matches!(phi.reg, Reg::S(c) if c == EXEC || c == EXEC + 1)
+                && !is_mask(phi.value)
+            {
                 same.insert(phi.value);
             }
         }
@@ -360,13 +567,51 @@ pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<
                 def.insert(w, b);
                 // A lane mask is no number. One a compare wrote stands for the lanes' own bits
                 // of the compare (`Atom::Lane`), alike when what it compares is.
-                let compare = matches!(inst.fields, Fields::Valu(_)) && matches!(reg, Reg::S(_)) && is_mask(w);
-                if reached(b) && (compare || !is_mask(w)) && !matches!(reg, Reg::S(c) if c == EXEC || c == EXEC + 1) {
+                let compare =
+                    matches!(inst.fields, Fields::Valu(_)) && matches!(reg, Reg::S(_)) && is_mask(w);
+                if b_reached
+                    && (compare || !is_mask(w))
+                    && !matches!(reg, Reg::S(c) if c == EXEC || c == EXEC + 1)
+                {
                     same.insert(w);
                 }
             }
         }
     }
+    let mut active_phi_blocks: Vec<(usize, Vec<usize>)> = Vec::new();
+    let mut active_insts: Vec<(usize, usize, Option<&wave::Section>)> = Vec::new();
+    for &b in order {
+        let block = &p.blocks[b];
+        if !block.phis.is_empty() {
+            let phis: Vec<usize> = block
+                .phis
+                .iter()
+                .enumerate()
+                .filter_map(|(pi, phi)| same.contains(&phi.value).then_some(pi))
+                .collect();
+            if !phis.is_empty() {
+                active_phi_blocks.push((b, phis));
+            }
+        }
+        let b_secs = sections.get(&b);
+        for (i, inst) in block.insts.iter().enumerate() {
+            if !inst.writes.iter().any(|w| same.contains(&w.1)) {
+                continue;
+            }
+            let sec = b_secs.and_then(|m| {
+                m.iter()
+                    .find(|&(s, sec)| i > *s && i < sec.end)
+                    .map(|(_, sec)| sec)
+            });
+            active_insts.push((b, i, sec));
+        }
+    }
+    let narrow_branches: Vec<(usize, Bool)> = (0..n)
+        .filter_map(|b| match st.exits[b] {
+            LaneExit::Branch { when, .. } if !st.wide.contains(&b) => Some((b, when)),
+            _ => None,
+        })
+        .collect();
     let mut a = Alike {
         same,
         def,
@@ -378,96 +623,104 @@ pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<
         all: vec![true; n],
         own: own_reads.to_vec(),
     };
+    let mut cache = Cache::new(p, st);
+    let mut region_applied = vec![false; a.regions.len()];
+    let mut flip: Vec<usize> = Vec::new();
+    let mut struck: Vec<Value> = Vec::new();
     loop {
         // the branches the whole wave takes one way, and where it stands together
-        let bool_alike = |a: &Alike, b: Bool, at: usize| {
-            st.bools.support(b).iter().all(|atom| match *atom {
-                Atom::Uniform(v) | Atom::Lane(v) => a.holds(v, at),
-                _ => false,
-            })
-        };
-        let together: Vec<bool> = (0..n)
-            .map(|b| match st.exits[b] {
-                LaneExit::Branch { when, .. } => st.wide.contains(&b) || bool_alike(&a, when, b),
-                _ => true,
-            })
-            .collect();
-        a.together = together;
-        a.left_together = a.loops.iter().map(|l| l.exits.iter().all(|&e| a.together[e])).collect();
-        let mut all = vec![true; n];
-        for (d, region) in &a.regions {
-            if !a.together[*d] {
-                for b in (0..n).filter(|&b| region[b]) {
-                    all[b] = false;
+        flip.clear();
+        for &(b, when) in &narrow_branches {
+            if a.together[b] && !cache.bool_alike(&a, when, b) {
+                flip.push(b);
+            }
+        }
+        if !flip.is_empty() {
+            for b in flip.drain(..) {
+                a.together[b] = false;
+            }
+            for (l, lo) in a.loops.iter().enumerate() {
+                if a.left_together[l] && !lo.exits.iter().all(|&e| a.together[e]) {
+                    a.left_together[l] = false;
+                }
+            }
+            for (idx, (d, region)) in a.regions.iter().enumerate() {
+                if !a.together[*d] && !region_applied[idx] {
+                    region_applied[idx] = true;
+                    for (b, &inside_region) in region.iter().enumerate() {
+                        if inside_region {
+                            a.all[b] = false;
+                        }
+                    }
                 }
             }
         }
-        a.all = all;
-        let mut struck: Vec<Value> = Vec::new();
-        for &b in &order {
+        struck.clear();
+        for (b, phi_idxs) in &active_phi_blocks {
+            let b = *b;
             let block = &p.blocks[b];
-            // joins: every lane arrives by the same edge, with a value alike on it
-            if !block.phis.is_empty() {
-                let lp = a.loops.iter().position(|l| l.header == b);
-                let latches = block.preds.iter().filter(|&&q| reached(q) && dominates(b, q)).count();
-                let arrive = match lp {
-                    Some(l) => {
-                        let lo = &a.loops[l];
-                        let entries = block.preds.iter().filter(|&&q| reached(q)).count() - latches;
-                        let inner = latches <= 1
-                            || (0..n).all(|x| !lo.blocks[x] || a.together[x]);
-                        let outer = entries <= 1 || joins[&b].iter().all(|&x| lo.blocks[x] || a.together[x]);
-                        inner && outer
-                    }
-                    None => joins[&b].iter().all(|&x| a.together[x]),
-                };
-                for phi in &block.phis {
-                    if !a.same.contains(&phi.value) {
-                        continue;
-                    }
-                    let ok = arrive
-                        && block.preds.iter().zip(&phi.args).all(|(&q, &arg)| !reached(q) || a.holds(arg, q));
-                    if !ok {
-                        struck.push(phi.value);
-                    }
+            let arrive = join_checks[b].iter().all(|&x| a.together[x]);
+            for &pi in phi_idxs {
+                let phi = &block.phis[pi];
+                let ok = arrive
+                    && block
+                        .preds
+                        .iter()
+                        .zip(&phi.args)
+                        .all(|(&q, &arg)| !reached(q) || a.holds(arg, q));
+                if !ok {
+                    struck.push(phi.value);
                 }
             }
-            for (i, inst) in block.insts.iter().enumerate() {
-                if !inst.writes.iter().any(|w| a.same.contains(&w.1)) {
-                    continue;
-                }
-                // inside a whole-wave section: by what the simulation found the value to be
-                if let Some((_, sec)) = sections[b].iter().find(|(s, sec)| i > **s && i < sec.end) {
-                    for &(_, w) in &inst.writes {
-                        let ok = match sec.shapes.get(&w) {
-                            Some(&Shape::K(_)) => true,
-                            Some(&Shape::Value(v)) => a.holds(v, b),
-                            // a reduction over the wave: the halves exchange it where both stand
-                            Some(&Shape::Active(..) | &Shape::ActiveF64(..)) => a.all[b],
-                            _ => false,
-                        };
-                        if !ok && a.same.contains(&w) {
-                            struck.push(w);
-                        }
+        }
+        for &(b, i, sec) in &active_insts {
+            let inst = &p.blocks[b].insts[i];
+            // inside a whole-wave section: by what the simulation found the value to be
+            if let Some(sec) = sec {
+                for &(_, w) in &inst.writes {
+                    if !a.same.contains(&w) {
+                        continue;
                     }
-                    continue;
-                }
-                let (numbers, bits) = rule(p, st, &a, b, i, inst, own_reads, &bool_alike);
-                for &(reg, w) in &inst.writes {
-                    let compare = matches!(inst.fields, Fields::Valu(_)) && matches!(reg, Reg::S(_)) && is_mask(w);
-                    let ok = if compare { bits } else { numbers };
-                    if !ok && a.same.contains(&w) {
+                    let ok = match sec.shapes.get(&w) {
+                        Some(&Shape::K(_)) => true,
+                        Some(&Shape::Value(v)) => a.holds(v, b),
+                        // a reduction over the wave: the halves exchange it where both stand
+                        Some(&Shape::Active(..) | &Shape::ActiveF64(..)) => a.all[b],
+                        _ => false,
+                    };
+                    if !ok {
                         struck.push(w);
                     }
+                }
+                continue;
+            }
+            let (numbers, bits) = rule(st, &a, b, i, inst, &own_set, &mut cache);
+            for &(reg, w) in &inst.writes {
+                if !a.same.contains(&w) {
+                    continue;
+                }
+                let compare =
+                    matches!(inst.fields, Fields::Valu(_)) && matches!(reg, Reg::S(_)) && is_mask(w);
+                let ok = if compare { bits } else { numbers };
+                if !ok {
+                    struck.push(w);
                 }
             }
         }
         if struck.is_empty() {
             return Some(a);
         }
-        for v in struck {
+        for v in struck.drain(..) {
             a.same.remove(&v);
         }
+        active_phi_blocks.retain_mut(|(b, phi_idxs)| {
+            let phis = &p.blocks[*b].phis;
+            phi_idxs.retain(|&pi| a.same.contains(&phis[pi].value));
+            !phi_idxs.is_empty()
+        });
+        active_insts.retain(|&(b, i, _)| {
+            p.blocks[b].insts[i].writes.iter().any(|w| a.same.contains(&w.1))
+        });
     }
 }
 
@@ -475,44 +728,41 @@ pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<
 /// wave, and (a compare, a carry) lane bits alike in every lane, given what is alike so far.
 #[allow(clippy::too_many_arguments)]
 fn rule(
-    p: &Program,
     st: &Structured,
     a: &Alike,
     b: usize,
     i: usize,
     inst: &Inst,
-    own_reads: &[Value],
-    bool_alike: &dyn Fn(&Alike, Bool, usize) -> bool,
+    own_reads: &FxHashSet<Value>,
+    cache: &mut Cache<'_>,
 ) -> (bool, bool) {
     let name = inst.name();
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
     let exec = |r: Reg| matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1);
     // a lane mask as an operand: every lane's bit of it alike
-    let mask_alike = |v: Value| {
+    let mask_alike = |cache: &mut Cache<'_>, v: Value| {
         let lo = st.highs.get(&v).copied().unwrap_or(v);
-        st.masks.get(&lo).is_some_and(|&m| bool_alike(a, m, b))
-    };
-    // every register the instruction reads as an operand (not EXEC, which masks it, nor the
-    // old value of a VGPR it writes, which only lanes outside EXEC keep)
-    let operands = || {
-        let regs = crate::ir::operand_reads(p, inst);
-        inst.reads.iter().filter(|r| regs.contains(&r.0) && !exec(r.0)).all(|&(reg, x)| match reg {
-            Reg::S(_) if is_mask(x) => mask_alike(x),
-            _ => a.holds(x, b),
-        })
+        st.masks.get(&lo).is_some_and(|&m| cache.bool_alike(a, m, b))
     };
     // lanes outside EXEC keep the old value: alike only if every lane is outside or none is,
     // and the old value is alike too
-    let guard = || match st.guards[b][i] {
+    let guard = |cache: &mut Cache<'_>| match st.guards[b][i] {
         None => true,
         Some(g) => {
-            bool_alike(a, g, b)
-                && inst.writes.iter().filter(|w| matches!(w.0, Reg::V(_))).all(|w| inst.read(w.0).is_none_or(|old| a.holds(old, b)))
+            cache.bool_alike(a, g, b)
+                && inst
+                    .writes
+                    .iter()
+                    .filter(|w| matches!(w.0, Reg::V(_)))
+                    .all(|w| inst.read(w.0).is_none_or(|old| a.holds(old, b)))
         }
     };
     match &inst.fields {
         Fields::Sop { .. } => {
-            let masky = inst.writes.iter().any(|&(r, w)| matches!(r, Reg::S(_)) && (is_mask(w) || exec(r)));
+            let masky = inst
+                .writes
+                .iter()
+                .any(|&(r, w)| matches!(r, Reg::S(_)) && (is_mask(w) || exec(r)));
             if masky {
                 // SCC of a mask operation as data is "some lane of the wave has it": the halves
                 // exchange it where both stand
@@ -564,18 +814,19 @@ fn rule(
             };
             let lane_bit = if name == "v_cndmask_b32" || name.contains("_co_ci_") {
                 matches!(v.src.get(2), Some(Operand::Scalar { code, .. })
-                    if inst.read(Reg::S(*code)).is_some_and(mask_alike))
+                    if inst.read(Reg::S(*code)).is_some_and(|x| mask_alike(cache, x)))
             } else if name.starts_with("v_div_fmas_") {
-                inst.read(Reg::S(VCC)).is_some_and(mask_alike)
+                inst.read(Reg::S(VCC)).is_some_and(|x| mask_alike(cache, x))
             } else {
                 true
             };
-            let ops = accumulator && lane_bit && operands();
-            (ops && guard(), ops)
+            let ops = accumulator && lane_bit && cache.operands_alike(a, b, i, inst);
+            (ops && guard(cache), ops)
         }
         // a load at an address alike in every lane reads one value
         Fields::Buffer { .. } | Fields::Image { .. } if !alike_nowhere(inst) => {
-            (operands() && guard(), false)
+            let ops = cache.operands_alike(a, b, i, inst);
+            (ops && guard(cache), false)
         }
         _ => (false, false),
     }

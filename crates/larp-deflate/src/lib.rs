@@ -6,6 +6,15 @@ use std::ffi::c_void;
 unsafe extern "C" {
     fn libdeflate_alloc_decompressor() -> *mut c_void;
     fn libdeflate_free_decompressor(d: *mut c_void);
+    fn libdeflate_deflate_decompress_ex(
+        d: *mut c_void,
+        input: *const c_void,
+        in_nbytes: usize,
+        out: *mut c_void,
+        out_nbytes_avail: usize,
+        actual_in_nbytes_ret: *mut usize,
+        actual_out_nbytes_ret: *mut usize,
+    ) -> i32;
     fn libdeflate_zlib_decompress_ex(
         d: *mut c_void,
         input: *const c_void,
@@ -30,6 +39,25 @@ impl Decompressor {
         // SAFETY: a plain call; null when out of memory.
         let d = unsafe { libdeflate_alloc_decompressor() };
         (!d.is_null()).then_some(Decompressor(d))
+    }
+
+    /// Decompresses the raw DEFLATE stream at the start of `input` into `out`: the bytes written
+    /// (the stream may be shorter than `out`; bytes after the stream in `input` are left alone).
+    pub fn deflate(&mut self, input: &[u8], out: &mut [u8]) -> Result<usize, Error> {
+        let (mut used, mut written) = (0usize, 0usize);
+        // SAFETY: a live decompressor; the input and output hold what is passed.
+        let r = unsafe {
+            libdeflate_deflate_decompress_ex(
+                self.0,
+                input.as_ptr().cast(),
+                input.len(),
+                out.as_mut_ptr().cast(),
+                out.len(),
+                &mut used,
+                &mut written,
+            )
+        };
+        if r == 0 { Ok(written) } else { Err(Error(r)) }
     }
 
     /// Decompresses the zlib stream at the start of `input` into `out`: the bytes written (the stream may be
@@ -96,6 +124,30 @@ mod tests {
         // The decompressor is good for the next stream after an error.
         out.fill(0xaa);
         assert_eq!(d.zlib(stream, &mut out), Ok(text.len()));
+        assert_eq!(&out[..text.len()], text);
+    }
+
+    #[test]
+    fn raw_deflate_stream_and_its_errors() {
+        let text = b"hello hello hello hello";
+        // Strip the 2-byte zlib header and 4-byte Adler-32 trailer.
+        let stream = &HELLO[2..12];
+        let mut d = Decompressor::new().unwrap();
+        let mut out = [0xaau8; 32];
+        assert_eq!(d.deflate(stream, &mut out), Ok(text.len()));
+        assert_eq!(&out[..text.len()], text);
+        // Exact-size buffer with trailing bytes after the stream.
+        out.fill(0xaa);
+        assert_eq!(d.deflate(&HELLO[2..], &mut out[..text.len()]), Ok(text.len()));
+        assert_eq!(&out[..text.len()], text);
+        assert!(out[text.len()..].iter().all(|&b| b == 0xaa));
+        // Insufficient space and bad/truncated data.
+        assert_eq!(d.deflate(stream, &mut out[..text.len() - 1]), Err(Error(3)));
+        assert_eq!(d.deflate(&stream[..stream.len() - 2], &mut out), Err(Error(1)));
+        assert_eq!(d.deflate(&[], &mut out), Err(Error(1)));
+        // Reusable after errors.
+        out.fill(0xaa);
+        assert_eq!(d.deflate(stream, &mut out), Ok(text.len()));
         assert_eq!(&out[..text.len()], text);
     }
 }

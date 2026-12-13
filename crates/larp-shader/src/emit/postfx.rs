@@ -505,6 +505,11 @@ fn patches(native: &NativeProgram, strips: Strips) -> Vec<(usize, u32)> {
     out
 }
 
+/// Whether any screen effect is left out on this thread.
+pub(super) fn active() -> bool {
+    STRIPS.get().any()
+}
+
 /// Patches `native` with what [`with_postfx_strips`] asks.
 pub(super) fn apply(native: &mut NativeProgram) {
     let found = patches(native, STRIPS.get());

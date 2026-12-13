@@ -459,10 +459,32 @@ fn unpack(blob: &[u8]) -> Result<Vec<u8>, ShaderError> {
     Ok(out)
 }
 
-/// Inflates a zlib stream incrementally up to `expected` bytes, rejecting
-/// truncated, corrupt, under-filled, or oversized streams without eagerly
-/// allocating the full declared size up front.
+/// Inflates a zlib stream up to `expected` bytes, rejecting truncated,
+/// corrupt, under-filled, or oversized streams without eagerly allocating
+/// an implausibly large declared size up front.
 fn inflate_zlib_exact(source: &[u8], expected: usize) -> Option<Vec<u8>> {
+    // Fast path: whole-buffer libdeflate with a thread-local decompressor when
+    // the declared output size is plausible relative to the compressed stream.
+    let eager_limit = source.len().saturating_mul(16).max(65536);
+    if expected <= eager_limit {
+        thread_local! {
+            static DECOMPRESSOR: std::cell::RefCell<Option<larp_deflate::Decompressor>> =
+                std::cell::RefCell::new(larp_deflate::Decompressor::new());
+        }
+        let fast = DECOMPRESSOR.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let d = slot.as_mut()?;
+            let mut out = vec![0u8; expected];
+            match d.zlib(source, &mut out) {
+                Ok(written) => Some((written == expected).then_some(out)),
+                Err(_) => Some(None),
+            }
+        });
+        if let Some(result) = fast {
+            return result;
+        }
+    }
+
     let mut state = zlib_rs::Inflate::new(true, 15);
     let mut out = Vec::new();
     let (mut in_pos, mut out_pos) = (0usize, 0usize);

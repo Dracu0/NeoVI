@@ -259,6 +259,7 @@ name = "larp-game"
 version = "0.1.0"
 dependencies = [
  "larp-core",
+ "larp-deflate",
  "larp-formats",
  "larp-loader",
  "memchr",
@@ -354,6 +355,7 @@ name = "larp-shader"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "larp-deflate",
  "larp-tracy",
  "thiserror",
  "windows",

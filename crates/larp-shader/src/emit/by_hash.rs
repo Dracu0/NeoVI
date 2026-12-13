@@ -59,6 +59,9 @@ const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 
 const S_NOP: u32 = 0xBF80_0000;
 
+/// The `(length, [`code_key`])` of a program's code as stored, which picks its [`CODE`] rules.
+pub type CodeKey = (u32, u64);
+
 /// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
 /// order: a program may have several, each a stretch of its own.
 pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
@@ -66,8 +69,12 @@ pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
 }
 
 fn code_rules_for(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
+    code_rules_for_wave(len, fnv, super::host_uses_wave32())
+}
+
+fn code_rules_for_wave(len: usize, fnv: u64, wave32: bool) -> impl Iterator<Item = &'static Code> {
     CODE.iter()
-        .filter(|r| r.every_host || super::host_uses_wave32())
+        .filter(move |r| r.every_host || wave32)
         .filter(move |r| r.len == len && r.fnv == fnv)
 }
 
@@ -272,12 +279,7 @@ const WHOLE: &[(u64, Rule)] = include!("by_hash/whole.rs");
 // that the other programs' translations stay as they are.
 const IDLE_LDS_READS: &[u64] = include!("by_hash/idle_lds_reads.rs");
 
-/// Whether the program in `c` is one of [`IDLE_LDS_READS`].
-pub(super) fn idle_lds_reads(c: &Container) -> bool {
-    idle_lds_reads_of(hash(c))
-}
-
-fn idle_lds_reads_of(h: u64) -> bool {
+pub(super) fn idle_lds_reads_of(h: u64) -> bool {
     IDLE_LDS_READS.contains(&h)
 }
 
@@ -386,12 +388,7 @@ pub(super) struct Lowering {
     pub uint_buffer: Option<(u8, u32)>,
 }
 
-/// The lowering details of the program in `c`.
-pub(super) fn lowering(c: &Container) -> Lowering {
-    lowering_of(hash(c))
-}
-
-fn lowering_of(h: u64) -> Lowering {
+pub(super) fn lowering_of(h: u64) -> Lowering {
     Lowering {
         alike: ALIKE.contains(&h),
         halves: HALF_WAVE_LDS.contains(&h),
@@ -487,16 +484,11 @@ pub(super) const LOOPS_OPEN: &[u64] = &[
 ];
 
 /// Whether the program in `c` is one of [`LOOPS_OPEN`].
-pub(super) fn loops_open(c: &Container) -> bool {
-    LOOPS_OPEN.contains(&hash(c))
+pub(super) fn loops_open_of(h: u64) -> bool {
+    LOOPS_OPEN.contains(&h)
 }
 
-/// Whether the program in `c` is one of [`STRIPPED_GONE`].
-pub(super) fn stripped_gone(c: &Container) -> bool {
-    stripped_gone_of(hash(c))
-}
-
-fn stripped_gone_of(h: u64) -> bool {
+pub(super) fn stripped_gone_of(h: u64) -> bool {
     STRIPPED_GONE.contains(&h)
 }
 
@@ -506,12 +498,7 @@ pub(super) fn hash(c: &Container) -> u64 {
     u64::from_be_bytes(h.as_bytes()[..8].try_into().expect("8 bytes"))
 }
 
-/// The rule for the program in `c`, if it has one.
-pub(super) fn rule(c: &Container) -> Option<Rule> {
-    rule_of(hash(c))
-}
-
-fn rule_of(h: u64) -> Option<Rule> {
+pub(super) fn rule_of(h: u64) -> Option<Rule> {
     WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
 }
 
@@ -527,17 +514,55 @@ pub const NO_RULES: [u8; 32] = [0; 32];
 /// (`by_hash/`, `sites/`) are not among the translator's sources ([`crate::sources`]): an
 /// entry edited, added or removed changes the key of the programs it applies to and of no
 /// other. What an entry's fields mean is this file's and the lowering's code, which are.
-pub fn rules_for(container: &[u8]) -> [u8; 32] {
-    let Ok(c) = Container::parse(container) else {
+/// The digest of tags 2–7 alone (the tables, [`WHOLE`], the lowering lists,
+/// [`IDLE_LDS_READS`], [`STRIPPED_GONE`] and [`super::sites`]): computable without
+/// decompressing `XBCH`. The shader cache keys on it; [`code_rules_digest`] verifies
+/// tags 1 and 10 ([`CODE`] and [`LDS_BYTES`]) on cache hits without decoding `XBCH`.
+pub(crate) fn static_rules_for(c: &Container, h: u64) -> [u8; 32] {
+    let mut f = Feed(blake3::Hasher::new());
+    if feed_static(c, h, &mut f) {
+        *f.0.finalize().as_bytes()
+    } else {
+        NO_RULES
+    }
+}
+
+/// Digest of tags 1 and 10 ([`CODE`] and [`LDS_BYTES`]) for a program's [`CodeKey`].
+/// [`NO_RULES`] when neither table names it.
+pub(crate) fn code_rules_digest(code: Option<CodeKey>) -> [u8; 32] {
+    let Some((len, fnv)) = code else {
         return NO_RULES;
     };
-    let h = hash(&c);
-    let mut f = Feed(blake3::Hasher::new());
-    // Hash the stored code once for both the replacements and their LDS allocation.
-    let mut any = super::translated_program(&c)
-        .is_ok_and(|p| feed_code(&mut f, p.code.len(), code_key(&p.code)));
+    let wave32 = super::host_uses_wave32();
+    let retry_wave32 = super::host_is_amd() && super::lower::host_runs_wave64() && !wave32;
+    let digest = |w32: bool| {
+        let mut f = Feed(blake3::Hasher::new());
+        if feed_code_for_wave(&mut f, len as usize, fnv, w32) {
+            *f.0.finalize().as_bytes()
+        } else {
+            NO_RULES
+        }
+    };
+    let own = digest(wave32);
+    if !retry_wave32 {
+        return own;
+    }
+    let forced = digest(true);
+    if forced == own {
+        return own;
+    }
+    let mut both = blake3::Hasher::new();
+    both.update(b"code-rules-wave32-retry");
+    both.update(&own);
+    both.update(&forced);
+    *both.finalize().as_bytes()
+}
+
+/// Tags 2–7 into `f`; returns whether any static rule applied.
+fn feed_static(c: &Container, h: u64, f: &mut Feed) -> bool {
+    let mut any = false;
     // [`TABLE`], by the code's key
-    let r = rules(&c);
+    let r = rules(c);
     if r != Rules::default() {
         let Rules { swizzle_exec, unread } = r;
         f.u64(2);
@@ -563,7 +588,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         any = true;
     }
     // the lowering lists
-    any |= feed_lowering(&mut f, lowering_of(h));
+    any |= feed_lowering(f, lowering_of(h));
     if idle_lds_reads_of(h) {
         f.u64(5);
         any = true;
@@ -573,7 +598,20 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         any = true;
     }
     // (tag 7)
-    any |= super::sites::feed(h, &mut f);
+    any |= super::sites::feed(h, f);
+    any
+}
+
+pub fn rules_for(container: &[u8]) -> [u8; 32] {
+    let Ok(c) = Container::parse(container) else {
+        return NO_RULES;
+    };
+    let h = hash(&c);
+    let mut f = Feed(blake3::Hasher::new());
+    // Hash the stored code once for both the replacements and their LDS allocation.
+    let mut any = super::translated_program(&c)
+        .is_ok_and(|p| feed_code(&mut f, p.code.len(), code_key(&p.code)));
+    any |= feed_static(&c, h, &mut f);
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 
@@ -620,8 +658,12 @@ fn feed_lowering(f: &mut Feed, l: Lowering) -> bool {
 }
 
 fn feed_code(f: &mut Feed, len: usize, fnv: u64) -> bool {
+    feed_code_for_wave(f, len, fnv, super::host_uses_wave32())
+}
+
+fn feed_code_for_wave(f: &mut Feed, len: usize, fnv: u64, wave32: bool) -> bool {
     let mut any = false;
-    for rule in code_rules_for(len, fnv) {
+    for rule in code_rules_for_wave(len, fnv, wave32) {
         let Code { len, fnv, from, to, words, every_host } = rule;
         f.u64(1);
         f.usize(*len);
