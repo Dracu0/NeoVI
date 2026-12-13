@@ -166,8 +166,14 @@ if ($Publish) {
     }
 
     $releaseExists = $false
-    & gh release view $tag -R $Repo *> $null
-    if ($LASTEXITCODE -eq 0) { $releaseExists = $true }
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & gh release view $tag -R $Repo *> $null
+        if ($LASTEXITCODE -eq 0) { $releaseExists = $true }
+    } finally {
+        $ErrorActionPreference = $prevPref
+    }
 
     if ($releaseExists) {
         if (-not $Replace) {
