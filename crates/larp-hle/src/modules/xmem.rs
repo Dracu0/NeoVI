@@ -565,6 +565,9 @@ struct Physical {
     /// The placeholders known to cover exactly a range (`map` needs no
     /// split there).
     placeholders: Placeholders,
+    /// Reusable scratch for [`unmap`] so unmapping or cutting views does not
+    /// allocate a `Vec` on every call.
+    unmap_hit: Vec<usize>,
 }
 
 /// Placeholders known to cover exactly `[start, start + len)`, by start:
@@ -577,7 +580,7 @@ struct Physical {
 /// Belief is never trusted: a view mapped where a placeholder is believed
 /// to be, and failing, is mapped again after the split the belief spared.
 #[derive(Default)]
-struct Placeholders(BTreeMap<usize, usize>);
+struct Placeholders(BTreeMap<usize, usize>, Vec<usize>);
 
 impl Placeholders {
     /// Whether `[base, base + len)` is known to be exactly one placeholder.
@@ -603,8 +606,9 @@ impl Placeholders {
         {
             self.0.remove(&at);
         }
-        let inside: Vec<usize> = self.0.range(base..end).map(|(&at, _)| at).collect();
-        for at in inside {
+        self.1.clear();
+        self.1.extend(self.0.range(base..end).map(|(&at, _)| at));
+        for &at in &self.1 {
             self.0.remove(&at);
         }
     }
@@ -686,6 +690,84 @@ fn physical() -> MutexGuard<'static, Physical> {
     PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn eager_commit_from(value: Option<&std::ffi::OsStr>) -> bool {
+    let Some(raw) = value else {
+        return false;
+    };
+    match raw.to_string_lossy().trim().to_ascii_lowercase().as_str() {
+        "" | "0" | "off" | "false" | "no" => false,
+        "1" | "on" | "true" | "yes" => true,
+        other => {
+            tracing::warn!(
+                value = other,
+                "LARP_XMEM_EAGER_COMMIT: expected 1 or 0; treating as 1"
+            );
+            true
+        }
+    }
+}
+
+fn eager_commit() -> bool {
+    static EAGER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *EAGER.get_or_init(|| {
+        let eager = eager_commit_from(std::env::var_os("LARP_XMEM_EAGER_COMMIT").as_deref());
+        tracing::info!(
+            eager,
+            "physical pages: commit mode (lazy SEC_RESERVE by default; LARP_XMEM_EAGER_COMMIT=1 restores eager SEC_COMMIT)"
+        );
+        eager
+    })
+}
+
+fn allocate_physical_section(
+    n: usize,
+    size: usize,
+    pool: bool,
+    eager: bool,
+) -> Option<Arc<Section>> {
+    // A pagefile-backed section of `size` bytes. Non-pool sections default
+    // to `SEC_RESERVE` so unmapped pages charge zero Windows pagefile commit,
+    // with each page committed when first mapped (`commit`); setting
+    // `LARP_XMEM_EAGER_COMMIT=1` opts back into upfront `SEC_COMMIT` (with
+    // `SEC_RESERVE` fallback on commit-limit failure).
+    let make = |kind| {
+        // SAFETY: plain section creation.
+        unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE | kind,
+                (size as u64 >> 32) as u32,
+                size as u32,
+                std::ptr::null(),
+            )
+        }
+    };
+    let mut handle = if !pool && eager {
+        make(SEC_COMMIT)
+    } else {
+        make(SEC_RESERVE)
+    };
+    let whole = !pool && eager && !handle.is_null();
+    if !pool && eager && !whole {
+        let error = std::io::Error::last_os_error();
+        tracing::warn!(
+            n,
+            %error,
+            "physical pages: a section could not be committed whole, made reserved with its pages committed as they are mapped"
+        );
+        handle = make(SEC_RESERVE);
+    }
+    if handle.is_null() {
+        return None;
+    }
+    // Every page of a section committed whole is committed.
+    let committed = (0..n.div_ceil(64))
+        .map(|_| std::sync::atomic::AtomicU64::new(if whole { u64::MAX } else { 0 }))
+        .collect();
+    Some(Arc::new(Section(handle, committed, size, Mutex::default(), pool)))
+}
+
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
 pub extern "system" fn XMemAllocatePhysicalPages(
     flags: u64,
@@ -700,52 +782,22 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
-    // A pagefile-backed section of `size` bytes, committed whole. Under
-    // Wine it is a sparse file, free until touched; on Windows it is
-    // charged to the commit limit at once, and the title asks for 6.1 GiB
-    // at a time, which a busy host may not have (errors 1450, 1455): then a
-    // reserved section, its pages committed when first mapped or written
-    // (`commit`).
-    let make = |kind| {
-        // SAFETY: plain section creation.
-        unsafe {
-            CreateFileMappingW(
-                INVALID_HANDLE_VALUE,
-                std::ptr::null(),
-                PAGE_READWRITE | kind,
-                (size as u64 >> 32) as u32,
-                size as u32,
-                std::ptr::null(),
-            )
-        }
-    };
     let pool = n == ALIAS_POOL_PAGES.load(std::sync::atomic::Ordering::Relaxed);
-    let mut handle = if pool { make(SEC_RESERVE) } else { make(SEC_COMMIT) };
-    let whole = !pool && !handle.is_null();
-    if !whole && !pool {
-        let error = std::io::Error::last_os_error();
-        tracing::warn!(
-            n,
-            %error,
-            "physical pages: a section could not be committed whole, made reserved with its pages committed as they are mapped"
-        );
-        handle = make(SEC_RESERVE);
-    }
-    if handle.is_null() {
+    let eager = !pool && eager_commit();
+    let Some(section) = allocate_physical_section(n, size, pool, eager) else {
         let error = std::io::Error::last_os_error();
         tracing::warn!(n, %error, "XMemAllocatePhysicalPages: failed");
         // SAFETY: checked non-null.
         unsafe { count.write(0) };
         return 0;
-    }
+    };
     tracing::debug!(
         n,
         flags = format_args!("{flags:#x}"),
+        pool,
+        eager,
         "XMemAllocatePhysicalPages: allocated"
     );
-    // Every page of a section committed whole is committed.
-    let committed = (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(if whole { u64::MAX } else { 0 })).collect();
-    let section = Arc::new(Section(handle, committed, size, Mutex::default(), pool));
     let mut physical = physical();
     let first = physical.next_page;
     physical.next_page += n * FRAMES;
@@ -944,6 +996,79 @@ fn shown_already(physical: &Physical, base: usize, pages: &[usize]) -> bool {
     })
 }
 
+thread_local! {
+    /// Reusable per-thread walk buffer for [`XMemMapPhysicalPagesScatter`] so
+    /// scatter map/unmap calls avoid allocating a `Vec<bool>` on every call.
+    static SCATTER_SHOWN: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn with_scatter_buf<R>(mut f: impl FnMut(&mut Vec<bool>) -> R) -> R {
+    match SCATTER_SHOWN.try_with(|cell| match cell.try_borrow_mut() {
+        Ok(mut buf) => f(&mut buf),
+        Err(_) => f(&mut Vec::new()),
+    }) {
+        Ok(res) => res,
+        Err(_) => f(&mut Vec::new()),
+    }
+}
+
+fn collect_scatter_shown(
+    physical: &Physical,
+    addresses: &[*mut c_void],
+    pages: Option<&[usize]>,
+    shown: &mut Vec<bool>,
+) {
+    shown.clear();
+    shown.extend((0..addresses.len()).map(|i| {
+        let Some(pages) = pages else {
+            return false;
+        };
+        pages[i] != 0 && shown_already(physical, addresses[i] as usize, &pages[i..i + 1])
+    }));
+}
+
+fn map_scatter_with_buf(
+    addresses: &[*mut c_void],
+    pages: Option<&[usize]>,
+    shown: &mut Vec<bool>,
+) -> BOOL {
+    // Pages shown already where the title maps them stay out of the runs
+    // (a run with one of them inside would be taken away and mapped again
+    // whole, a gap over a page that does not change).
+    {
+        let physical = physical();
+        collect_scatter_shown(&physical, addresses, pages, shown);
+    }
+    let clear = |i: usize| pages.is_none_or(|p| p[i] == 0);
+    let mut i = 0;
+    while i < addresses.len() {
+        if shown[i] {
+            larp_gpu::mapping_note(3, 1);
+            i += 1;
+            continue;
+        }
+        let mut run = 1;
+        let base = addresses[i] as usize;
+        let is_clear = clear(i);
+        while i + run < addresses.len()
+            && !shown[i + run]
+            && base.checked_add(run * PAGE) == Some(addresses[i + run] as usize)
+            && clear(i + run) == is_clear
+        {
+            run += 1;
+        }
+        let page = match pages {
+            Some(p) if !is_clear => p[i..].as_ptr(),
+            _ => std::ptr::null(),
+        };
+        if XMemMapPhysicalPages(addresses[i], run, page).is_null() {
+            return 0;
+        }
+        i += run;
+    }
+    1
+}
+
 /// One page at each address; null `pages`, or a page number 0, unmaps
 /// (the title passes 0 for addresses to clear).
 pub extern "system" fn XMemMapPhysicalPagesScatter(
@@ -991,45 +1116,14 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         IN_SCATTER.set(true);
         Scattering
     };
-    // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
-    let address = |i: usize| unsafe { *addresses.add(i) };
-    // SAFETY: as above.
-    let clear = |i: usize| pages.is_null() || unsafe { *pages.add(i) } == 0;
-    // Pages shown already where the title maps them stay out of the runs
-    // (a run with one of them inside would be taken away and mapped again
-    // whole, a gap over a page that does not change).
-    let shown: Vec<bool> = {
-        let physical = physical();
-        (0..n)
-            .map(|i| {
-                // SAFETY: inside the title's `n` pages.
-                !clear(i) && shown_already(&physical, address(i) as usize, unsafe { std::slice::from_raw_parts(pages.add(i), 1) })
-            })
-            .collect()
-    };
-    let mut i = 0;
-    while i < n {
-        if shown[i] {
-            larp_gpu::mapping_note(3, 1);
-            i += 1;
-            continue;
-        }
-        let mut run = 1;
-        while i + run < n
-            && !shown[i + run]
-            && address(i + run) as usize == address(i) as usize + run * PAGE
-            && clear(i + run) == clear(i)
-        {
-            run += 1;
-        }
-        // SAFETY: inside the title's `n` pages.
-        let page = if clear(i) { std::ptr::null() } else { unsafe { pages.add(i) } };
-        if XMemMapPhysicalPages(address(i), run, page).is_null() {
-            return 0;
-        }
-        i += run;
+    if n == 0 {
+        return 1;
     }
-    1
+    // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
+    let addresses = unsafe { std::slice::from_raw_parts(addresses, n) };
+    // SAFETY: as above.
+    let pages = (!pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, n) });
+    with_scatter_buf(|shown| map_scatter_with_buf(addresses, pages, shown))
 }
 
 /// The most a view grows to by joining its neighbours ([`map_joined`]). A
@@ -1352,6 +1446,23 @@ fn reach(physical: &Physical, base: usize, len: usize) -> (usize, usize) {
     reach
 }
 
+fn collect_unmap_hits(
+    views: &BTreeMap<usize, (usize, Slice)>,
+    base: usize,
+    end: usize,
+    hit: &mut Vec<usize>,
+) {
+    hit.clear();
+    // Views do not overlap: the one holding `base`, then those starting
+    // inside.
+    let first = views
+        .range(..=base)
+        .next_back()
+        .filter(|(at, (size, _))| *at + size > base)
+        .map(|(at, _)| *at);
+    hit.extend(first.into_iter().chain(views.range(base + 1..end).map(|(at, _)| *at)));
+}
+
 /// Returns `[base, base + len)` to placeholders; views reaching past it
 /// are mapped again outside it.
 fn unmap(physical: &mut Physical, base: usize, len: usize) {
@@ -1362,19 +1473,9 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         return;
     }
     let end = base + len;
-    // Views do not overlap: the one holding `base`, then those starting
-    // inside.
-    let first = physical
-        .views
-        .range(..=base)
-        .next_back()
-        .filter(|(at, (size, _))| *at + size > base)
-        .map(|(at, _)| *at);
-    let hit: Vec<usize> = first
-        .into_iter()
-        .chain(physical.views.range(base + 1..end).map(|(at, _)| *at))
-        .collect();
-    for at in hit {
+    let mut hit = std::mem::take(&mut physical.unmap_hit);
+    collect_unmap_hits(&physical.views, base, end, &mut hit);
+    for &at in &hit {
         let Some((size, slice)) = physical.views.remove(&at) else {
             continue;
         };
@@ -1419,6 +1520,8 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             map(physical, end, at + size - end, Slice { index, ..slice }, (end, end));
         }
     }
+    hit.clear();
+    physical.unmap_hit = hit;
 }
 
 /// The oldest layout we know; newer titles pass other flag values (Minecraft
@@ -1728,5 +1831,195 @@ mod default_allocator_tests {
     fn an_allocation_whose_registration_fails_is_null() {
         let block = alloc_default(1000, 0, |_, _| false);
         assert!(block.is_null());
+    }
+}
+
+#[cfg(test)]
+mod physical_pages_tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::sync::atomic::Ordering::Acquire;
+    use windows_sys::Win32::System::Memory::VirtualQuery;
+
+    fn release_test_placeholders(base: usize, len: usize) {
+        physical().placeholders.forget(base, len);
+        let mut at = base;
+        while at < base + len {
+            let mut info = MEMORY_BASIC_INFORMATION::default();
+            // SAFETY: querying our test reservation.
+            let got = unsafe { VirtualQuery(at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+            assert_ne!(got, 0);
+            // SAFETY: releasing a placeholder owned by this test.
+            assert_ne!(unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) }, 0);
+            at += info.RegionSize;
+        }
+    }
+
+    #[test]
+    fn eager_commit_env_defaults_to_lazy_reserve_and_accepts_explicit_fallback() {
+        assert!(!eager_commit_from(None));
+        for off in ["", "   ", "0", " 0 ", "off", "FALSE", "no"] {
+            assert!(!eager_commit_from(Some(OsStr::new(off))), "{off:?}");
+        }
+        for on in ["1", " 1 ", "on", "TRUE", "yes", "other"] {
+            assert!(eager_commit_from(Some(OsStr::new(on))), "{on:?}");
+        }
+    }
+
+    #[test]
+    fn non_pool_sections_default_to_sec_reserve_unless_eager_is_requested() {
+        let lazy = allocate_physical_section(4, 4 * PAGE, false, false).expect("SEC_RESERVE section");
+        assert!(!lazy.4);
+        assert_eq!(lazy.1.len(), 1);
+        assert_eq!(lazy.1[0].load(Acquire), 0, "lazy section starts uncommitted");
+
+        let eager = allocate_physical_section(4, 4 * PAGE, false, true).expect("SEC_COMMIT section");
+        assert!(!eager.4);
+        assert_eq!(eager.1.len(), 1);
+        assert_eq!(eager.1[0].load(Acquire), u64::MAX, "eager section marks all pages committed");
+
+        let pool = allocate_physical_section(4, 4 * PAGE, true, true).expect("pool SEC_RESERVE section");
+        assert!(pool.4);
+        assert_eq!(pool.1[0].load(Acquire), 0, "alias pool stays uncommitted even with eager=true");
+    }
+
+    #[test]
+    fn physical_pages_commit_lazily_on_map_and_share_commit_across_aliases() {
+        let mut count = 4usize;
+        let mut pages = [0usize; 4];
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut count, pages.as_mut_ptr()), 1);
+        assert_eq!(count, 4);
+        if !eager_commit() {
+            let physical = physical();
+            let sec = physical.pages[&pages[0]].section.clone();
+            assert!(!sec.4);
+            assert_eq!(sec.1[0].load(Acquire), 0, "XMemAllocatePhysicalPages defaults to SEC_RESERVE");
+        }
+
+        let base = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            4 * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            GRAPHICS,
+            PAGE_READWRITE,
+        ) as usize;
+        assert_ne!(base, 0);
+
+        // Map page 0 at slot 0: commits only page 0 and makes it readable/writable.
+        assert_eq!(XMemMapPhysicalPages(base as *mut c_void, 1, &pages[0]) as usize, base);
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: querying our mapped view.
+        assert_ne!(
+            unsafe { VirtualQuery(base as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) },
+            0
+        );
+        assert_eq!(info.State, MEM_COMMIT);
+        assert_eq!(info.Protect, PAGE_READWRITE);
+        // SAFETY: committed 64 KiB view owned by this test.
+        unsafe { (base as *mut u64).write(0x1234_5678_9ABC_DEF0) };
+
+        {
+            let physical = physical();
+            let placed = physical.placed(pages[0]).expect("mapped page has a slice");
+            let mask = placed.section.1[placed.index / 64].load(Acquire);
+            if !eager_commit() {
+                assert_eq!(mask, 1u64 << (placed.index % 64), "only the mapped page is committed");
+            }
+        }
+
+        // Alias the same physical page at slot 2: prototype PTE commit is visible across views.
+        let alias = base + 2 * PAGE;
+        assert_eq!(XMemMapPhysicalPages(alias as *mut c_void, 1, &pages[0]) as usize, alias);
+        let mut alias_info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: querying our aliased view.
+        assert_ne!(
+            unsafe { VirtualQuery(alias as *const c_void, &mut alias_info, size_of::<MEMORY_BASIC_INFORMATION>()) },
+            0
+        );
+        assert_eq!(alias_info.State, MEM_COMMIT);
+        // SAFETY: committed alias of the same section slice.
+        assert_eq!(unsafe { (alias as *const u64).read() }, 0x1234_5678_9ABC_DEF0);
+
+        assert_eq!(XMemMapPhysicalPages(base as *mut c_void, 4, std::ptr::null()) as usize, base);
+        physical().reservations.remove(&base);
+        release_test_placeholders(base, 4 * PAGE);
+        assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn scatter_and_unmap_walk_buffers_reuse_capacity_without_reallocating() {
+        let mut count = 4usize;
+        let mut pages = [0usize; 4];
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut count, pages.as_mut_ptr()), 1);
+
+        let base = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            4 * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            GRAPHICS,
+            PAGE_READWRITE,
+        ) as usize;
+        assert_ne!(base, 0);
+
+        let addrs: [*mut c_void; 4] = std::array::from_fn(|i| (base + i * PAGE) as *mut c_void);
+        assert_eq!(XMemMapPhysicalPagesScatter(addrs.as_ptr(), 4, pages.as_ptr()), 1);
+        let (cap1, ptr1) = SCATTER_SHOWN.with(|cell| {
+            let b = cell.borrow();
+            (b.capacity(), b.as_ptr())
+        });
+        assert!(cap1 >= 4);
+
+        // Repeat with mixed already-shown, replaced, and cleared slots; TLS buffer must not reallocate.
+        let next_addrs = [addrs[0], addrs[1], addrs[2]];
+        let next_pages = [pages[0], 0, pages[3]];
+        assert_eq!(XMemMapPhysicalPagesScatter(next_addrs.as_ptr(), 3, next_pages.as_ptr()), 1);
+        let (cap2, ptr2) = SCATTER_SHOWN.with(|cell| {
+            let b = cell.borrow();
+            (b.capacity(), b.as_ptr())
+        });
+        assert_eq!(cap2, cap1);
+        assert_eq!(ptr2, ptr1);
+
+        // Unmap through scatter (pages = null) and verify all slots return to placeholders.
+        assert_eq!(XMemMapPhysicalPagesScatter(addrs.as_ptr(), 4, std::ptr::null()), 1);
+        for addr in addrs {
+            let mut info = MEMORY_BASIC_INFORMATION::default();
+            // SAFETY: querying our own placeholder reservation.
+            assert_ne!(unsafe { VirtualQuery(addr, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) }, 0);
+            assert_eq!(info.State, MEM_RESERVE);
+        }
+
+        // Verify unmap walk buffer reuse on an isolated Physical state across multi-view unmap and middle cut.
+        let mut local = Physical::default();
+        let sec = allocate_physical_section(4, 4 * PAGE, false, false).unwrap();
+        for i in 0..4 {
+            let slice = Slice { section: sec.clone(), index: i };
+            assert!(map(&mut local, base + i * PAGE, PAGE, slice, (base + i * PAGE, base + (i + 1) * PAGE)));
+        }
+        unmap(&mut local, base, 4 * PAGE);
+        let hit_cap1 = local.unmap_hit.capacity();
+        let hit_ptr1 = local.unmap_hit.as_ptr();
+        assert!(hit_cap1 >= 4);
+        assert!(local.unmap_hit.is_empty());
+
+        // Map two separate views, unmap all, then join+map a 4-page view and cut out the middle page.
+        for i in [0, 2] {
+            let slice = Slice { section: sec.clone(), index: i };
+            assert!(map(&mut local, base + i * PAGE, PAGE, slice, (base + i * PAGE, base + (i + 1) * PAGE)));
+        }
+        unmap(&mut local, base, 4 * PAGE);
+        assert_eq!(local.unmap_hit.capacity(), hit_cap1);
+        assert_eq!(local.unmap_hit.as_ptr(), hit_ptr1);
+
+        assert!(map(&mut local, base, 4 * PAGE, Slice { section: sec, index: 0 }, (base, base + 4 * PAGE)));
+        unmap(&mut local, base + PAGE, PAGE);
+        assert_eq!(local.unmap_hit.capacity(), hit_cap1);
+        assert_eq!(local.unmap_hit.as_ptr(), hit_ptr1);
+        assert!(local.views.contains_key(&base) && local.views.contains_key(&(base + 2 * PAGE)));
+
+        unmap(&mut local, base, 4 * PAGE);
+        physical().reservations.remove(&base);
+        release_test_placeholders(base, 4 * PAGE);
+        assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
     }
 }

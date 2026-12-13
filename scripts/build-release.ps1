@@ -31,6 +31,12 @@ Codegen units for neovi.exe (0 defaults to 16 for 'thin' and 1 for 'fat').
 Uses the default MSVC link.exe instead of rust-lld.
 .PARAMETER NoSccache
 Disables sccache (clears RUSTC_WRAPPER/CARGO_BUILD_RUSTC_WRAPPER and overrides Cargo config during builds).
+.PARAMETER PgoInstrument
+Builds neovi.exe with LLVM PGO instrumentation (-C profile-generate=<PgoProfileDir>). Mutually exclusive with -PgoProfData.
+.PARAMETER PgoProfileDir
+Output directory for PGO .profraw files when -PgoInstrument is set. Defaults to <TargetDir>\pgo-data.
+.PARAMETER PgoProfData
+Path to merged LLVM .profdata file for PGO-optimized neovi.exe builds (-C profile-use=<path>). Mutually exclusive with -PgoInstrument.
 .EXAMPLE
 .\scripts\build-release.ps1 -TargetDir F:\DevCaches\neovi-fat
 #>
@@ -48,6 +54,9 @@ param(
     [int]$CodegenUnits = 0,
     [switch]$UseMsvcLinker,
     [switch]$NoSccache,
+    [switch]$PgoInstrument,
+    [string]$PgoProfileDir,
+    [string]$PgoProfData,
     [switch]$Help
 )
 
@@ -56,6 +65,13 @@ Set-StrictMode -Version Latest
 if ($Help) {
     Get-Help $PSCommandPath -Detailed
     return
+}
+
+if ($PgoInstrument -and $PgoProfData) {
+    throw 'Cannot pass both -PgoInstrument and -PgoProfData.'
+}
+if ($PgoProfileDir -and -not $PgoInstrument) {
+    throw '-PgoProfileDir can only be used with -PgoInstrument.'
 }
 
 # PowerShell 7 binds a $null argument to an empty string, so SetEnvironmentVariable
@@ -272,6 +288,26 @@ if ($SkipBuild) {
     }
     $buildId = $ids[0]
 } else {
+    $effectivePgoDir = $null
+    $resolvedPgoProfData = $null
+    if ($PgoInstrument) {
+        $effectivePgoDir = if ($PgoProfileDir) {
+            $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PgoProfileDir)
+        } else {
+            Join-Path $TargetDir 'pgo-data'
+        }
+        if (-not (Test-Path -LiteralPath $effectivePgoDir -PathType Container)) {
+            [void][IO.Directory]::CreateDirectory($effectivePgoDir)
+        }
+        $effectivePgoDir = (Resolve-Path -LiteralPath $effectivePgoDir).ProviderPath
+    } elseif ($PgoProfData) {
+        $resolvedPgoProfData = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PgoProfData)
+        if (-not (Test-Path -LiteralPath $resolvedPgoProfData -PathType Leaf)) {
+            throw "PGO profile data file not found at '$resolvedPgoProfData'."
+        }
+        $resolvedPgoProfData = (Resolve-Path -LiteralPath $resolvedPgoProfData).ProviderPath
+    }
+
     $buildId = $commit.Substring(0, 12) + '-' + (Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmss')
     $dxc = Find-Dxc
     & $dxc -help | Out-Null
@@ -339,18 +375,34 @@ if ($SkipBuild) {
     }
 
     # neovi.exe: configurable LTO and codegen units (defaults to thin LTO, 16 CGUs).
-    Write-Host "Building neovi.exe (lto=$Lto, codegen-units=$effectiveCgu)..."
+    $pgoLabel = if ($PgoInstrument) {
+        ", pgo=instrument ($effectivePgoDir)"
+    } elseif ($PgoProfData) {
+        ", pgo=use ($resolvedPgoProfData)"
+    } else {
+        ''
+    }
+    Write-Host "Building neovi.exe (lto=$Lto, codegen-units=$effectiveCgu$pgoLabel)..."
+    $neoviRustFlags = '-C target-cpu=x86-64-v3'
+    $neoviEncodedRustFlags = $null
+    if ($PgoInstrument) {
+        $neoviRustFlags = $null
+        $neoviEncodedRustFlags = (@('-C', 'target-cpu=x86-64-v3', '-C', "profile-generate=$effectivePgoDir") -join [char]0x1f)
+    } elseif ($PgoProfData) {
+        $neoviRustFlags = $null
+        $neoviEncodedRustFlags = (@('-C', 'target-cpu=x86-64-v3', '-C', "profile-use=$resolvedPgoProfData") -join [char]0x1f)
+    }
     $neoviEnv = @{
         DXC = $dxc
-        RUSTFLAGS = '-C target-cpu=x86-64-v3'
-        CARGO_ENCODED_RUSTFLAGS = $null
+        RUSTFLAGS = $neoviRustFlags
+        CARGO_ENCODED_RUSTFLAGS = $neoviEncodedRustFlags
         CARGO_TARGET_DIR = $TargetDir
         CARGO_PROFILE_RELEASE_LTO = $Lto
         CARGO_PROFILE_RELEASE_CODEGEN_UNITS = [string]$effectiveCgu
         NEOVI_BUILD_ID = $buildId
     }
     foreach ($key in $cargoCommonEnv.Keys) { $neoviEnv[$key] = $cargoCommonEnv[$key] }
-    Invoke-Build $repo $neoviEnv { cargo @cargoExtraArgs build --release --locked -p larp --target $targetTriple }
+    Invoke-Build $repo $neoviEnv { cargo @cargoExtraArgs build --release --locked -p larp --target $targetTriple --features release-log-cap }
 
     # Embed the web UI built above.
     $launcherEnv = @{

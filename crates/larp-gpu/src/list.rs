@@ -116,7 +116,7 @@ struct List {
     /// calls record into (decision 0007), and the draw state the title set.
     uploads: std::sync::Mutex<Vec<Vec<u8>>>,
     host: Option<crate::host::HostList>,
-    state: std::sync::Mutex<crate::draw::State>,
+    state: std::sync::Mutex<ListState>,
     /// The parts of the recording before `host`, in order, each closed: the
     /// list is cut at its waits for memory values ([`cut`]).
     earlier: Vec<Part>,
@@ -145,9 +145,69 @@ struct Part {
 const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 
-/// Runs `f` with the host list and draw state of a title list, if there
-/// is a host GPU.
-pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+trait ResettableState {
+    fn reset_state(&mut self, pipeline: This);
+    fn set_state_pipeline(&mut self, pipeline: This);
+}
+
+impl ResettableState for crate::draw::State {
+    #[inline]
+    fn reset_state(&mut self, pipeline: This) {
+        self.reset(pipeline);
+    }
+
+    #[inline]
+    fn set_state_pipeline(&mut self, pipeline: This) {
+        self.set_pipeline(pipeline);
+    }
+}
+
+/// Draw state wrapper tracking whether the state was just popped clean from
+/// [`SPARE_STATES`] (already cleared in [`recycle`]) and has not been mutated
+/// since, so an untouched [`reset`] skips a duplicate `State::clear` (`#4219`).
+#[derive(Default)]
+struct ListState<S = crate::draw::State> {
+    inner: S,
+    clean: bool,
+}
+
+impl<S> ListState<S> {
+    #[inline]
+    fn clean(inner: S) -> Self {
+        Self { inner, clean: true }
+    }
+
+    #[inline]
+    fn reset_with(&mut self, pipeline: This)
+    where
+        S: ResettableState,
+    {
+        if std::mem::take(&mut self.clean) {
+            self.inner.set_state_pipeline(pipeline);
+        } else {
+            self.inner.reset_state(pipeline);
+        }
+    }
+}
+
+impl<S> std::ops::Deref for ListState<S> {
+    type Target = S;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl<S> std::ops::DerefMut for ListState<S> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.clean = false;
+        &mut self.inner
+    }
+}
+
+fn with_state_raw(this: This, f: impl FnOnce(&crate::host::HostList, &mut ListState)) {
     // A title list written down: the list of ours, its stream translated so far.
     let this = thin::for_external(this);
     if this.is_null() {
@@ -164,6 +224,12 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
+}
+
+/// Runs `f` with the host list and draw state of a title list, if there
+/// is a host GPU.
+pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+    with_state_raw(this, |list, state| f(list, state));
 }
 
 /// The submission of `lists` has run: each gives its descriptor tables'
@@ -277,7 +343,8 @@ impl Detached {
 
 /// A host list that has run and waits to be used again, and the bytes of
 /// upload memory it keeps.
-struct Idle(crate::host::HostList, u64);
+struct IdleItem<H>(H, u64);
+type Idle = IdleItem<crate::host::HostList>;
 
 // SAFETY: D3D12 objects are free-threaded, and an idle list is touched by
 // nobody until it is taken out again.
@@ -320,23 +387,107 @@ const SPARE_STATES_MOST: usize = 128;
 /// state taken new there grew its vectors and maps again in every
 /// recording. At most [`SPARE_STATES_MOST`] of them.
 static SPARE_STATES: std::sync::Mutex<Vec<crate::draw::State>> = std::sync::Mutex::new(Vec::new());
+static SPARE_STATES_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn pop_spare_state<S: Default>(
+    spare_mutex: &std::sync::Mutex<Vec<S>>,
+    full: &std::sync::atomic::AtomicBool,
+    most: usize,
+) -> ListState<S> {
+    let popped = {
+        let mut spare = spare_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        let popped = spare.pop();
+        if popped.is_some() && spare.len() < most {
+            full.store(false, std::sync::atomic::Ordering::Release);
+        }
+        popped
+    };
+    match popped {
+        Some(inner) => ListState::clean(inner),
+        None => ListState::default(),
+    }
+}
+
+fn push_spare_states<S>(
+    states: &mut Vec<S>,
+    spare_mutex: &std::sync::Mutex<Vec<S>>,
+    full: &std::sync::atomic::AtomicBool,
+    most: usize,
+) {
+    if states.is_empty() {
+        return;
+    }
+    let mut overflow = Vec::new();
+    {
+        let mut spare = spare_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        let room = most.saturating_sub(spare.len());
+        let take = states.len().min(room);
+        spare.extend(states.drain(..take));
+        if spare.len() >= most {
+            full.store(true, std::sync::atomic::Ordering::Release);
+        }
+        if !states.is_empty() {
+            overflow = std::mem::take(states);
+        }
+    }
+    drop(overflow);
+}
 
 /// A cleared draw state ([`SPARE_STATES`]), or a new one.
-fn spare_state() -> crate::draw::State {
-    let spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).pop();
-    spare.unwrap_or_default()
+fn spare_state() -> ListState {
+    pop_spare_state(&SPARE_STATES, &SPARE_STATES_FULL, SPARE_STATES_MOST)
+}
+
+fn pop_idle<H>(
+    idle_mutex: &std::sync::Mutex<([Vec<IdleItem<H>>; 2], u64)>,
+    full: &std::sync::atomic::AtomicBool,
+    most_count: usize,
+    compute: bool,
+) -> Option<H> {
+    let mut idle = idle_mutex.lock().unwrap_or_else(|e| e.into_inner());
+    let IdleItem(list, bytes) = idle.0[usize::from(compute)].pop()?;
+    if idle.0[0].len() + idle.0[1].len() < most_count {
+        full.store(false, std::sync::atomic::Ordering::Release);
+    }
+    idle.1 -= bytes;
+    Some(list)
+}
+
+fn push_idle_batch<H>(
+    to_idle: Vec<(H, usize, u64)>,
+    idle_mutex: &std::sync::Mutex<([Vec<IdleItem<H>>; 2], u64)>,
+    full: &std::sync::atomic::AtomicBool,
+    most: (usize, u64),
+) -> usize {
+    if to_idle.is_empty() {
+        return 0;
+    }
+    let mut overflow = Vec::new();
+    {
+        let mut idle = idle_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        let mut kept = idle.0[0].len() + idle.0[1].len();
+        for (item, pool, bytes) in to_idle {
+            if kept < most.0 && idle.1 + bytes <= most.1 {
+                idle.0[pool].push(IdleItem(item, bytes));
+                idle.1 += bytes;
+                kept += 1;
+                if kept >= most.0 {
+                    full.store(true, std::sync::atomic::Ordering::Release);
+                }
+            } else {
+                overflow.push(item);
+            }
+        }
+    }
+    let over = overflow.len();
+    drop(overflow);
+    over
 }
 
 /// A host list that has run and was given back ([`IDLE`]), if one of the
 /// type asked for (`compute`, as `HostList::compute`) is kept.
 fn idle_list(compute: bool) -> Option<crate::host::HostList> {
-    let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-    let Idle(list, bytes) = idle.0[usize::from(compute)].pop()?;
-    if idle.0[0].len() + idle.0[1].len() == IDLE_MOST.0 - 1 {
-        IDLE_FULL.store(false, std::sync::atomic::Ordering::Release);
-    }
-    idle.1 -= bytes;
-    Some(list)
+    pop_idle(&IDLE, &IDLE_FULL, IDLE_MOST.0, compute)
 }
 
 /// Whether the host lists of a title list of `kind` are compute ones
@@ -373,14 +524,22 @@ fn spare_list(compute: bool) -> Option<crate::host::HostList> {
 /// (their allocators with them) and kept for [`fresh_list`] and
 /// [`spare_list`].
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+    let mut states = Vec::with_capacity(lists.len().min(SPARE_STATES_MOST));
+    let mut to_idle = Vec::with_capacity(lists.len());
+    let mut states_full = SPARE_STATES_FULL.load(std::sync::atomic::Ordering::Acquire);
+    let idle_full = IDLE_FULL.load(std::sync::atomic::Ordering::Acquire);
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named
         // (the state cleared as dropping it did, and kept for another).
         if let Some(mut state) = _state {
-            state.clear();
-            let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
-            if spare.len() < SPARE_STATES_MOST {
-                spare.push(state);
+            if !states_full && states.len() < SPARE_STATES_MOST {
+                state.clear();
+                states.push(state);
+                if states.len() >= SPARE_STATES_MOST {
+                    states_full = true;
+                }
+            } else {
+                drop(state);
             }
         }
         drop(_uploads);
@@ -389,7 +548,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
             continue;
         }
-        if IDLE_FULL.load(std::sync::atomic::Ordering::Acquire) {
+        if idle_full || to_idle.len() >= IDLE_MOST.0 {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsOver, 1);
             continue;
@@ -399,19 +558,16 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         host.release();
         let bytes = host.scratch_kept();
         let pool = usize::from(host.compute);
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        let kept = idle.0[0].len() + idle.0[1].len();
-        if kept < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0[pool].push(Idle(host, bytes));
-            idle.1 += bytes;
-            if kept + 1 == IDLE_MOST.0 {
-                IDLE_FULL.store(true, std::sync::atomic::Ordering::Release);
-            }
-        } else {
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::HostListsOver, 1);
-        }
+        to_idle.push((host, pool, bytes));
     }
+    push_spare_states(&mut states, &SPARE_STATES, &SPARE_STATES_FULL, SPARE_STATES_MOST);
+    let over = push_idle_batch(to_idle, &IDLE, &IDLE_FULL, IDLE_MOST);
+    #[cfg(feature = "diagnostics")]
+    if over > 0 {
+        crate::copystat::add(crate::copystat::C::HostListsOver, over as u64);
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = over;
 }
 
 /// A wait for a memory value recorded into list `this`: the list is cut
@@ -672,7 +828,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let spare = spare_state();
-        let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
+        let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare).inner;
         let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
             .into_iter()
@@ -770,7 +926,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         let earlier = std::mem::take(&mut list.earlier);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let spare = spare_state();
-        let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
+        let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare).inner;
         let start = taken.len();
         for part in earlier {
             taken.push(Detached {
@@ -912,7 +1068,7 @@ fn boxed(kind: u32, pipeline: This, made: Made) -> Box<List> {
         state: {
             let mut state = crate::draw::State::default();
             state.reset(pipeline);
-            std::sync::Mutex::new(state)
+            std::sync::Mutex::new(ListState::clean(state))
         },
         earlier: Vec::new(),
         gate: Vec::new(),
@@ -955,11 +1111,83 @@ extern "system" fn close(this: This) -> HRESULT {
     }
     S_OK
 }
+fn record_priority_flag(value: Option<&std::ffi::OsStr>) -> bool {
+    value
+        .and_then(|v| v.to_str())
+        .map(str::trim)
+        .is_none_or(|v| {
+            v != "0"
+                && !v.eq_ignore_ascii_case("off")
+                && !v.eq_ignore_ascii_case("false")
+                && !v.eq_ignore_ascii_case("no")
+        })
+}
+
+fn record_priority_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = record_priority_flag(std::env::var_os("LARP_RECORD_PRIORITY").as_deref());
+        tracing::info!(
+            on,
+            "perf: title recording threads at HIGHEST priority (LARP_RECORD_PRIORITY)"
+        );
+        on
+    })
+}
+
+#[cfg(any(windows, test))]
+#[inline]
+fn should_raise_priority(current: i32, target: i32) -> bool {
+    // `GetThreadPriority` returns `THREAD_PRIORITY_ERROR_RETURN` (`i32::MAX`) on failure;
+    // threads already at or above `target` (e.g., `TIME_CRITICAL` audio) are never lowered.
+    current != i32::MAX && current < target
+}
+
+/// `LARP_RECORD_PRIORITY` (default on; `0`/`off`/`false`/`no` disables):
+/// monotonically raises each thread that resets a command list once per thread
+/// to `THREAD_PRIORITY_HIGHEST` if its current priority is below it.
+fn raise_recording_thread() {
+    if !record_priority_enabled() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use std::cell::Cell;
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, GetCurrentThreadId, GetThreadPriority, SetThreadPriority,
+            THREAD_PRIORITY_HIGHEST,
+        };
+        thread_local! {
+            static CHECKED: Cell<bool> = const { Cell::new(false) };
+        }
+        CHECKED.with(|checked| {
+            if checked.get() {
+                return;
+            }
+            checked.set(true);
+            // SAFETY: the pseudo-handle and thread ID of the calling thread.
+            unsafe {
+                let thread = GetCurrentThread();
+                let now = GetThreadPriority(thread);
+                let raised = should_raise_priority(now, THREAD_PRIORITY_HIGHEST.0)
+                    && SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST).is_ok();
+                tracing::info!(
+                    thread = GetCurrentThreadId(),
+                    priority = now,
+                    "recording threads: a thread that records the title's lists {}",
+                    if raised { "raised to HIGHEST" } else { "left as it is" },
+                );
+            }
+        });
+    }
+}
+
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
     if allocator.is_null() {
         return E_INVALIDARG;
     }
     larp_tracy::title_thread_name("title: records lists");
+    raise_recording_thread();
     let _zone = larp_tracy::zone!("list: reset");
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.
@@ -977,10 +1205,10 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
         list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
     }
-    with_state(this, |host, state| {
+    with_state_raw(this, |host, state| {
         host.reset();
         crate::cardzones::own(host, crate::cardzones::START);
-        state.reset(pipeline);
+        state.reset_with(pipeline);
     });
     S_OK
 }
@@ -3196,5 +3424,170 @@ mod legacy_barrier_tests {
         assert!(out_title.first.is_null());
         assert!(held_twins.is_empty());
         assert!(held_owned.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod record_priority_tests {
+    use std::ffi::OsStr;
+
+    use super::{record_priority_flag, should_raise_priority};
+
+    #[test]
+    fn record_priority_defaults_on_and_honors_kill_switches() {
+        assert!(record_priority_flag(None));
+        for on in ["", "1", "on", "ON", "true", "yes", " 1 "] {
+            assert!(record_priority_flag(Some(OsStr::new(on))), "{on:?} should leave it ON");
+        }
+        for off in [
+            "0", "off", "OFF", "Off", "false", "FALSE", "False", "no", "NO", " 0 ", " off\r\n",
+            "\tfalse ",
+        ] {
+            assert!(
+                !record_priority_flag(Some(OsStr::new(off))),
+                "{off:?} must disable LARP_RECORD_PRIORITY"
+            );
+        }
+    }
+
+    #[test]
+    fn priority_only_raises_monotonically_below_highest() {
+        const HIGHEST: i32 = 2;
+        const TIME_CRITICAL: i32 = 15;
+        assert!(should_raise_priority(-2, HIGHEST));
+        assert!(should_raise_priority(-1, HIGHEST));
+        assert!(should_raise_priority(0, HIGHEST));
+        assert!(should_raise_priority(1, HIGHEST));
+        assert!(!should_raise_priority(HIGHEST, HIGHEST));
+        assert!(!should_raise_priority(TIME_CRITICAL, HIGHEST));
+        assert!(!should_raise_priority(i32::MAX, HIGHEST));
+    }
+}
+
+#[cfg(test)]
+mod recycle_tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::{
+        IdleItem, ListState, ResettableState, This, pop_idle, pop_spare_state, push_idle_batch,
+        push_spare_states,
+    };
+
+    #[derive(Default)]
+    struct FakeState {
+        resets: usize,
+        set_pipelines: usize,
+        pipeline: usize,
+        dirty_probe: bool,
+    }
+
+    impl ResettableState for FakeState {
+        fn reset_state(&mut self, pipeline: This) {
+            self.resets += 1;
+            self.dirty_probe = false;
+            self.pipeline = pipeline as usize;
+        }
+
+        fn set_state_pipeline(&mut self, pipeline: This) {
+            self.set_pipelines += 1;
+            self.pipeline = pipeline as usize;
+        }
+    }
+
+    #[test]
+    fn recycled_clean_state_skips_duplicate_clear_until_mutated() {
+        let p1 = 0x1000usize as This;
+        let p2 = 0x2000usize as This;
+        let p3 = 0x3000usize as This;
+
+        // Clean state from `SPARE_STATES`: skips `reset_state()` (`State::clear`) once.
+        let mut state = ListState::clean(FakeState {
+            dirty_probe: true,
+            ..Default::default()
+        });
+        state.reset_with(p1);
+        assert_eq!(state.inner.resets, 0);
+        assert_eq!(state.inner.set_pipelines, 1);
+        assert_eq!(state.inner.pipeline, p1 as usize);
+        assert!(state.inner.dirty_probe);
+
+        // Second consecutive reset is no longer untouched, so it runs full `reset_state()`.
+        state.reset_with(p2);
+        assert_eq!(state.inner.resets, 1);
+        assert_eq!(state.inner.set_pipelines, 1);
+        assert!(!state.inner.dirty_probe);
+
+        // Mutating via `DerefMut` dirties a clean recycled state.
+        let mut state = ListState::clean(FakeState::default());
+        state.dirty_probe = true;
+        state.reset_with(p3);
+        assert_eq!(state.inner.resets, 1);
+        assert_eq!(state.inner.set_pipelines, 0);
+        assert!(!state.inner.dirty_probe);
+
+        // Fresh `Default` (`clean == false`) runs full `reset_state()` to initialize.
+        let mut fresh = ListState::<FakeState>::default();
+        fresh.reset_with(p1);
+        assert_eq!(fresh.inner.resets, 1);
+        assert_eq!(fresh.inner.set_pipelines, 0);
+    }
+
+    #[test]
+    fn spare_state_pool_batches_caps_and_clears_full_flag() {
+        let pool: Mutex<Vec<crate::draw::State>> = Mutex::new(Vec::new());
+        let full = AtomicBool::new(false);
+
+        let mut batch = vec![
+            crate::draw::State::default(),
+            crate::draw::State::default(),
+            crate::draw::State::default(),
+        ];
+        push_spare_states(&mut batch, &pool, &full, 2);
+        assert!(batch.is_empty(), "excess states are drained and dropped outside lock");
+        assert!(full.load(Ordering::Acquire));
+        assert_eq!(pool.lock().unwrap().len(), 2);
+
+        let popped = pop_spare_state(&pool, &full, 2);
+        assert!(popped.clean);
+        assert!(!full.load(Ordering::Acquire));
+
+        let popped2 = pop_spare_state(&pool, &full, 2);
+        assert!(popped2.clean);
+
+        let empty = pop_spare_state(&pool, &full, 2);
+        assert!(!empty.clean);
+    }
+
+    #[test]
+    fn idle_pool_batches_enforces_count_and_byte_limits() {
+        let idle: Mutex<([Vec<IdleItem<u32>>; 2], u64)> = Mutex::new(([Vec::new(), Vec::new()], 0));
+        let full = AtomicBool::new(false);
+        let most = (3, 100);
+
+        let over = push_idle_batch(
+            vec![(1, 0, 40), (2, 1, 50), (3, 0, 20), (4, 1, 5), (5, 0, 5)],
+            &idle,
+            &full,
+            most,
+        );
+        // Item 3 (20 bytes) exceeds 100-byte cap (40+50=90), items 4 (5 bytes -> 95, count=3) fits,
+        // item 5 exceeds count cap (3). So 2 items overflowed.
+        assert_eq!(over, 2);
+        assert!(full.load(Ordering::Acquire));
+        {
+            let guard = idle.lock().unwrap();
+            assert_eq!(guard.0[0].len(), 1);
+            assert_eq!(guard.0[1].len(), 2);
+            assert_eq!(guard.1, 95);
+        }
+
+        assert_eq!(pop_idle(&idle, &full, most.0, true), Some(4));
+        assert!(!full.load(Ordering::Acquire));
+        assert_eq!(idle.lock().unwrap().1, 90);
+        assert_eq!(pop_idle(&idle, &full, most.0, false), Some(1));
+        assert_eq!(pop_idle(&idle, &full, most.0, true), Some(2));
+        assert_eq!(pop_idle(&idle, &full, most.0, false), None);
+        assert_eq!(idle.lock().unwrap().1, 0);
     }
 }

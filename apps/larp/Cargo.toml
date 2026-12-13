@@ -47,6 +47,9 @@ tracy = ["larp-tracy/tracy"]
 # NVIDIA's Aftermath on Windows (`larp-gpu` `aftermath.rs`, `LARP_AFTERMATH`): built only
 # when asked for (`--features aftermath`).
 aftermath = ["larp-hle/aftermath"]
+# Compile out `debug!` and `trace!` call sites in release builds (`scripts/build-release.ps1`),
+# keeping `profile.diag` / `--features diagnostics` intact.
+release-log-cap = ["tracing/release_max_level_info"]
 
 [lints]
 workspace = true

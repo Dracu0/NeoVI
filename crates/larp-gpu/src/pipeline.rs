@@ -135,11 +135,19 @@ fn reload_dxil(container: &[u8], full_hash: Option<&[u8; 32]>, quad: bool) -> Op
 /// Drops translated DXIL bytecodes from non-replaced shaders once warmup has
 /// finished, keeping `Shader::container` and binding metadata resident. Late
 /// pipelines reload DXIL on demand via `Shader::dxil_bytes` without re-pinning.
-/// Only sheds a slot whose reload probe returns the held bytes, so a shed
-/// entry is always persisted/reproducible from the shader cache.
+/// Only sheds a slot once `persisted` is confirmed (from a `shader_cache` hit or
+/// a verified cache probe), skipping synchronous disk reads for cached shaders.
 pub(crate) fn shed_dxil() {
     if !shed_dxil_enabled() {
         return;
+    }
+    let (hits, misses) = crate::shader_cache::counts();
+    if hits == 0 && misses == 0 {
+        return;
+    }
+    if misses > 0 {
+        // Best-effort flush of recently queued async `VSH2` writes before probing/shedding.
+        crate::shader_cache::end();
     }
     let snapshot: Vec<Arc<Shader>> = {
         let guard = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
@@ -162,6 +170,18 @@ pub(crate) fn shed_dxil() {
     if count > 0 {
         tracing::info!(count, freed_mb = format_args!("{:.1}", freed as f64 / (1024.0 * 1024.0)), "shader translations: shed DXIL blobs after warmup (reloaded from shader cache on demand)");
     }
+}
+
+/// Probes `shader_cache` to verify `container` is persisted on disk or in-flight
+/// in its pending write map (never treating an uncached cold fallback as persisted).
+fn probe_cached_dxil(container: &[u8], full_hash: Option<&[u8; 32]>, quad: bool) -> Option<Arc<[u8]>> {
+    let (hits_before, misses_before) = crate::shader_cache::counts();
+    if hits_before == 0 && misses_before == 0 {
+        return None;
+    }
+    let reloaded = reload_dxil(container, full_hash, quad)?;
+    let (hits_after, misses_after) = crate::shader_cache::counts();
+    (hits_after > hits_before && misses_after == misses_before).then_some(reloaded)
 }
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
@@ -220,6 +240,9 @@ pub(crate) struct Translated {
     pub(crate) replaced: bool,
     /// Host DXIL bytecode; shed after warmup ([`shed_dxil`]) and reloaded from the on-disk shader cache on demand.
     dxil: Mutex<Option<Arc<[u8]>>>,
+    /// Set once `shader_cache` confirms this entry is cached/persisted (either via a
+    /// hit during translation or a verified probe), so [`shed_slot`] skips redundant disk reads.
+    persisted: AtomicBool,
     plan: OnceLock<Arc<host::Plan>>,
 }
 
@@ -283,7 +306,7 @@ impl Shader {
     }
     /// Sheds held DXIL when safely reloadable; returns bytes freed. Never sheds `container`.
     pub(crate) fn shed_dxil_if_safe(&self, quad: bool) -> Option<u64> {
-        self.shed_dxil_if_safe_with(quad, shed_dxil_enabled(), &|c, q| reload_dxil(c, Some(&self.blake3), q))
+        self.shed_dxil_if_safe_with(quad, shed_dxil_enabled(), &|c, q| probe_cached_dxil(c, Some(&self.blake3), q))
     }
     fn shed_dxil_if_safe_with(&self, quad: bool, enabled: bool, reload: &dyn Fn(&[u8], bool) -> Option<Arc<[u8]>>) -> Option<u64> {
         if !enabled || self.container.is_empty() {
@@ -293,7 +316,7 @@ impl Shader {
         shed_slot(slot, &self.container, quad, reload)
     }
     pub(crate) fn shed_unreplaced_if_safe(&self) -> Option<u64> {
-        self.shed_unreplaced_if_safe_with(shed_dxil_enabled(), &|c, q| reload_dxil(c, Some(&self.blake3), q))
+        self.shed_unreplaced_if_safe_with(shed_dxil_enabled(), &|c, q| probe_cached_dxil(c, Some(&self.blake3), q))
     }
     fn shed_unreplaced_if_safe_with(&self, enabled: bool, reload: &dyn Fn(&[u8], bool) -> Option<Arc<[u8]>>) -> Option<u64> {
         if !enabled || self.container.is_empty() {
@@ -550,15 +573,20 @@ impl Shader {
     }
 }
 
-/// Sheds one translation slot's DXIL only when `reload` reproduces the held bytes (persisted in the shader cache). Never touches the container.
+/// Sheds one translation slot's DXIL once persisted in the shader cache. Skips
+/// calling `reload` once `persisted` is true; otherwise verifies `reload` reproduces
+/// the held bytes before marking `persisted` and dropping DXIL. Never touches `container`.
 fn shed_slot(slot: &OnceLock<Option<Translated>>, container: &[u8], quad: bool, reload: &dyn Fn(&[u8], bool) -> Option<Arc<[u8]>>) -> Option<u64> {
     let t = slot.get()?.as_ref()?;
     if t.replaced {
         return None;
     }
-    let held = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
-    if reload(container, quad).as_deref() != Some(&held[..]) {
-        return None;
+    if !t.persisted.load(Ordering::Acquire) {
+        let held = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+        if reload(container, quad).as_deref() != Some(&held[..]) {
+            return None;
+        }
+        t.persisted.store(true, Ordering::Release);
     }
     let taken = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).take()?;
     let len = taken.len() as u64;
@@ -616,6 +644,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         diag: None,
         replaced: false,
         dxil: Mutex::new(Some(dxil)),
+        persisted: AtomicBool::new(false),
         plan: OnceLock::new(),
     }));
     Some(Arc::new(Shader {
@@ -653,7 +682,7 @@ fn untranslated(
         .iter()
         .find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs))?;
     let host = crate::shader_replace::without_translation(hash, stage, native)?;
-    Some(translated_from_meta(host, meta))
+    Some(translated_from_meta(host, meta, false))
 }
 
 /// The translation of `container`, or with `quad_masked` its quad mask variant
@@ -666,20 +695,27 @@ fn translate(
 ) -> Result<Translated, String> {
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
+    let (hits_before, misses_before) = crate::shader_cache::counts();
     let (host, meta) = if quad_masked {
         crate::shader_cache::host_shader_quad_masked(container, full_hash)?
     } else {
         crate::shader_cache::host_shader(container, full_hash)?
     };
+    let (hits_after, misses_after) = crate::shader_cache::counts();
+    // Only mark persisted here on an unambiguous cache hit (no concurrent misses);
+    // misses queue async `VSH2` writes that may still be in flight or shed under
+    // queue pressure and are verified by `shed_slot` if needed.
+    let persisted = hits_after > hits_before && misses_after == misses_before;
     if let Some(cell) = builder_spilled {
         let _ = cell.set(meta.builder_spilled);
     }
-    Ok(translated_from_meta(host, meta))
+    Ok(translated_from_meta(host, meta, persisted))
 }
 
 fn translated_from_meta(
     host: larp_shader::emit::HostShader,
     meta: crate::shader_cache::NativeMeta,
+    persisted: bool,
 ) -> Translated {
     Translated {
         host,
@@ -692,6 +728,7 @@ fn translated_from_meta(
         diag: meta.diag,
         replaced: false,
         dxil: Mutex::new(None),
+        persisted: AtomicBool::new(persisted),
         plan: OnceLock::new(),
     }
 }
@@ -1349,10 +1386,13 @@ mod shed_tests {
     fn host_shader(dxil: Vec<u8>) -> larp_shader::emit::HostShader {
         larp_shader::emit::HostShader { stage: larp_shader::HwStage::Ps, dxil, user_data: Vec::new(), samplers: Vec::new(), static_samplers: Vec::new(), root_cbvs: Vec::new(), root_srvs: Vec::new(), root_uavs: Vec::new(), root_indexed_views: Vec::new(), half_views: Vec::new(), half_accesses: 0, lds_meetings: [0; 2], constant_reads: Vec::new(), slot_views: Vec::new() }
     }
-    fn translated(dxil: Vec<u8>, replaced: bool) -> Translated {
-        let mut t = Translated { host: host_shader(dxil), used: Vec::new(), stores: false, stores_by_address: false, stores_images: false, threads: None, depth_first: false, diag: None, replaced, dxil: Mutex::new(None), plan: OnceLock::new() };
+    fn translated_persisted(dxil: Vec<u8>, replaced: bool, persisted: bool) -> Translated {
+        let mut t = Translated { host: host_shader(dxil), used: Vec::new(), stores: false, stores_by_address: false, stores_images: false, threads: None, depth_first: false, diag: None, replaced, dxil: Mutex::new(None), persisted: AtomicBool::new(persisted), plan: OnceLock::new() };
         t.store_dxil();
         t
+    }
+    fn translated(dxil: Vec<u8>, replaced: bool) -> Translated {
+        translated_persisted(dxil, replaced, false)
     }
     fn shader(stage: &'static str, container: &[u8], normal: Option<Translated>, quad: Option<Translated>) -> Shader {
         let translated = OnceLock::new();
@@ -1379,7 +1419,7 @@ mod shed_tests {
     #[test]
     fn store_dxil_moves_host_dxil_into_sheddable_slot() {
         let _fixture = DXIL_FIXTURES.lock().unwrap_or_else(|e| e.into_inner());
-        let mut t = Translated { host: host_shader(vec![1, 2, 3, 4]), used: Vec::new(), stores: false, stores_by_address: false, stores_images: false, threads: None, depth_first: false, diag: None, replaced: false, dxil: Mutex::new(None), plan: OnceLock::new() };
+        let mut t = Translated { host: host_shader(vec![1, 2, 3, 4]), used: Vec::new(), stores: false, stores_by_address: false, stores_images: false, threads: None, depth_first: false, diag: None, replaced: false, dxil: Mutex::new(None), persisted: AtomicBool::new(false), plan: OnceLock::new() };
         let before = kept();
         t.store_dxil();
         assert!(t.host.dxil.is_empty());
@@ -1428,5 +1468,54 @@ mod shed_tests {
         assert_eq!(u.shed_dxil_if_safe_with(false, true, &reload), None);
         assert!(u.translated().unwrap().dxil.lock().unwrap().is_some());
         rebalance(u.translated().unwrap());
+    }
+    #[test]
+    fn shed_slot_skips_disk_probe_once_persisted_and_verifies_when_unpersisted() {
+        use std::sync::atomic::AtomicUsize;
+
+        let _fixture = DXIL_FIXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        let probes = AtomicUsize::new(0);
+        let never_probe = |_: &[u8], _: bool| -> Option<Arc<[u8]>> {
+            probes.fetch_add(1, Ordering::Relaxed);
+            panic!("persisted slot must not touch disk cache")
+        };
+
+        // Pre-persisted normal, quad, and unreplaced slots shed without calling `reload`.
+        let p = shader(
+            "pixel",
+            b"fake-container-persisted",
+            Some(translated_persisted(vec![1, 2, 3, 4], false, true)),
+            Some(translated_persisted(vec![5, 6, 7], false, true)),
+        );
+        let _ = p.unreplaced.set(Some(translated_persisted(vec![8, 9], false, true)));
+        assert_eq!(p.shed_dxil_if_safe_with(false, true, &never_probe), Some(4));
+        assert_eq!(p.shed_dxil_if_safe_with(true, true, &never_probe), Some(3));
+        assert_eq!(p.shed_unreplaced_if_safe_with(true, &never_probe), Some(2));
+        // Repeated calls after shedding still skip probing.
+        assert_eq!(p.shed_dxil_if_safe_with(false, true, &never_probe), None);
+        assert_eq!(probes.load(Ordering::Relaxed), 0);
+
+        // Unpersisted slot probes once: fails while absent/mismatched, then marks persisted once confirmed.
+        let unpersisted = shader("pixel", b"fake-container-delayed", Some(translated(vec![10, 20, 30], false)), None);
+        let probe_calls = AtomicUsize::new(0);
+        let missing = |_: &[u8], _: bool| {
+            probe_calls.fetch_add(1, Ordering::Relaxed);
+            None
+        };
+        assert_eq!(unpersisted.shed_dxil_if_safe_with(false, true, &missing), None);
+        assert_eq!(probe_calls.load(Ordering::Relaxed), 1);
+        assert!(!unpersisted.translated().unwrap().persisted.load(Ordering::Acquire));
+        assert!(unpersisted.translated().unwrap().dxil.lock().unwrap().is_some());
+
+        let persisted_now = |_: &[u8], _: bool| {
+            probe_calls.fetch_add(1, Ordering::Relaxed);
+            Some(Arc::from(&[10u8, 20, 30][..]))
+        };
+        assert_eq!(unpersisted.shed_dxil_if_safe_with(false, true, &persisted_now), Some(3));
+        assert_eq!(probe_calls.load(Ordering::Relaxed), 2);
+        assert!(unpersisted.translated().unwrap().persisted.load(Ordering::Acquire));
+        assert!(unpersisted.translated().unwrap().dxil.lock().unwrap().is_none());
+        // Already shed & persisted: subsequent passes never probe again.
+        assert_eq!(unpersisted.shed_dxil_if_safe_with(false, true, &never_probe), None);
     }
 }

@@ -41,8 +41,12 @@ fn main() {
     // `/EHsc` MSVC catches it but runs no destructor on the way, so a lock
     // taken by a guard stays taken. GCC and Clang unwind by default.
     // (LarpCity PR #5691.)
+    println!("cargo:rerun-if-env-changed=RUSTFLAGS");
     if build.get_compiler().is_like_msvc() {
-        build.flag("/EHsc");
+        build.flag("/EHsc").flag("/Ob2");
+        if targets_avx2() {
+            build.flag("/arch:AVX2");
+        }
     }
     build.compile("larp_d3d12ma");
     // Keep MSVC's SEH in plain C, separate from the C++ shim's /EHsc.
@@ -107,4 +111,46 @@ fn fnv1a_128(bytes: &[u8]) -> u128 {
     bytes
         .iter()
         .fold(OFFSET, |h, &b| (h ^ u128::from(b)).wrapping_mul(PRIME))
+}
+
+/// Whether the current x86-64 target enables AVX2 (via `CARGO_CFG_TARGET_FEATURE`,
+/// `CARGO_ENCODED_RUSTFLAGS`, or `RUSTFLAGS`) so MSVC D3D12MA builds match
+/// `x86-64-v3` codegen while keeping baseline x86-64 builds portable.
+fn targets_avx2() -> bool {
+    if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("x86_64") {
+        return false;
+    }
+    if std::env::var("CARGO_CFG_TARGET_FEATURE")
+        .unwrap_or_default()
+        .split(',')
+        .any(|f| f == "avx2")
+    {
+        return true;
+    }
+    let has_avx2 = |raw: &str| {
+        let mut enable = false;
+        let mut disable = false;
+        for tok in raw.split(['\x1f', ' ', '\t', '\r', '\n']) {
+            let opt = tok
+                .strip_prefix("-C")
+                .or_else(|| tok.strip_prefix("--codegen="))
+                .unwrap_or(tok);
+            if let Some(cpu) = opt.strip_prefix("target-cpu=") {
+                if cpu == "x86-64-v3" {
+                    enable = true;
+                }
+            } else if let Some(feats) = opt.strip_prefix("target-feature=") {
+                for feat in feats.split(',') {
+                    if feat == "+avx2" {
+                        enable = true;
+                    } else if feat == "-avx2" {
+                        disable = true;
+                    }
+                }
+            }
+        }
+        enable && !disable
+    };
+    has_avx2(&std::env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default())
+        || has_avx2(&std::env::var("RUSTFLAGS").unwrap_or_default())
 }

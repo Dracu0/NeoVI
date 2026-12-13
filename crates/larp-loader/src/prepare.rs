@@ -43,7 +43,22 @@ impl PreparedImage {
 /// * `FORCE_INTEGRITY` cleared, checksum zeroed: the copy is unsigned.
 pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
     let info = ImageInfo::parse(original)?;
-    let mut bytes = original.to_vec();
+    let original_hash = blake3::hash(original);
+    prepare_parsed(original.to_vec(), info, original_hash)
+}
+
+/// Prepares an owned image in place, avoiding a second full-size allocation.
+pub fn prepare_owned(original: Vec<u8>) -> Result<PreparedImage, PrepareError> {
+    let info = ImageInfo::parse(&original)?;
+    let original_hash = blake3::hash(&original);
+    prepare_parsed(original, info, original_hash)
+}
+
+fn prepare_parsed(
+    mut bytes: Vec<u8>,
+    info: ImageInfo,
+    original_hash: blake3::Hash,
+) -> Result<PreparedImage, PrepareError> {
 
     let fh = layout::file_header_offset(&bytes).ok_or(PrepareError::Patch("no file header"))?;
     let opt =
@@ -111,7 +126,7 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
     Ok(PreparedImage {
         info,
         bytes,
-        original_hash: blake3::hash(original),
+        original_hash,
     })
 }
 
@@ -259,5 +274,39 @@ mod tests {
         let prepared = prepare(&original).unwrap();
         assert_eq!(layout::read_u64(&prepared.bytes, 0x418), Some(0));
         assert_eq!(u16_at(&prepared.bytes, DATA + 8), 0xa010);
+    }
+
+    #[test]
+    fn prepare_owned_reuses_input_allocation_and_matches_borrowed_output() {
+        let original = image(0x1000, 0x1000, &[0xa010, 0xa018, 0x3018, 0]);
+        let borrowed = prepare(&original).unwrap();
+
+        let owned_input = original.clone();
+        let input_ptr = owned_input.as_ptr();
+        let owned = prepare_owned(owned_input).unwrap();
+
+        assert_eq!(
+            owned.bytes.as_ptr(),
+            input_ptr,
+            "owned preparation must reuse the input allocation"
+        );
+        assert_eq!(
+            owned.bytes, borrowed.bytes,
+            "owned and borrowed paths must produce identical patched bytes"
+        );
+        assert_eq!(owned.original_hash, blake3::hash(&original));
+        assert_eq!(owned.original_hash, borrowed.original_hash);
+        assert_eq!(owned.info.machine, borrowed.info.machine);
+        assert_eq!(owned.info.size_of_image, borrowed.info.size_of_image);
+        assert_eq!(owned.info.sections.len(), borrowed.info.sections.len());
+        assert_eq!(
+            owned.info.tls.as_ref().map(|t| t.callbacks_va),
+            borrowed.info.tls.as_ref().map(|t| t.callbacks_va)
+        );
+    }
+
+    #[test]
+    fn prepare_owned_rejects_invalid_pe() {
+        assert!(prepare_owned(vec![0; 16]).is_err());
     }
 }

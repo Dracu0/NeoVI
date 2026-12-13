@@ -4,14 +4,36 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, TryLockError};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DIMENSION_BUFFER, ID3D12Resource};
 
+fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
+    value
+        .and_then(|v| v.to_str())
+        .map(str::trim)
+        .is_none_or(|v| {
+            v != "0"
+                && !v.eq_ignore_ascii_case("off")
+                && !v.eq_ignore_ascii_case("false")
+                && !v.eq_ignore_ascii_case("no")
+        })
+}
+
+fn enabled_with(var: &str, read: impl FnOnce(&str) -> Option<std::ffi::OsString>) -> bool {
+    flag_on(read(var).as_deref())
+}
+
 fn enabled(var: &str) -> bool {
-    // The other render options remain opt-in. They are independent of slot locking.
-    std::env::var(var).is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+    let on = enabled_with(var, |k| std::env::var_os(k));
+    tracing::info!(on, "perf: {var}");
+    on
 }
 
 pub(crate) fn release_held() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| enabled("LARP_OPT_RELEASE_HELD"))
+}
+
+pub(crate) fn view_mirror() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| enabled("LARP_OPT_VIEW_MIRROR"))
 }
 
 // Streaming bursts can touch several thousand descriptors in one drain.
@@ -47,9 +69,7 @@ impl Made {
         // thread drains earlier writes. Serialize by slot, so an unrelated
         // view cannot block the whole heap. Keep the old path for A/B tests.
         static STRIPED: OnceLock<bool> = OnceLock::new();
-        let striped = *STRIPED.get_or_init(|| {
-            !std::env::var("LARP_VIEW_STRIPES").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"))
-        });
+        let striped = *STRIPED.get_or_init(|| enabled("LARP_VIEW_STRIPES"));
         Self::with_stripes(count, striped)
     }
 
@@ -161,15 +181,16 @@ pub(crate) struct Mirror {
 
 impl Mirror {
     pub(crate) fn new(words: usize, slots: usize) -> Option<Box<Self>> {
-        static ENABLED: OnceLock<bool> = OnceLock::new();
-        ENABLED
-            .get_or_init(|| enabled("LARP_OPT_VIEW_MIRROR"))
-            .then(|| {
-                Box::new(Self {
-                    strides: (0..words).map(|_| AtomicU32::new(0)).collect(),
-                    buffers: (0..slots.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
-                })
+        Self::new_if(view_mirror(), words, slots)
+    }
+
+    fn new_if(enabled: bool, words: usize, slots: usize) -> Option<Box<Self>> {
+        enabled.then(|| {
+            Box::new(Self {
+                strides: (0..words).map(|_| AtomicU32::new(0)).collect(),
+                buffers: (0..slots.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             })
+        })
     }
 
     /// Only the slot's holder writes its word, both here and in the WC mapping.
@@ -309,4 +330,58 @@ pub(crate) fn reap(resources: impl IntoIterator<Item = ID3D12Resource>) {
         WAKE.notify_one();
     }
     drop(overflow);
+}
+
+#[cfg(test)]
+mod switch_tests {
+    use std::ffi::OsString;
+
+    use super::{Mirror, enabled_with, flag_on, release_held, view_mirror};
+
+    #[test]
+    fn release_held_and_view_mirror_default_on_and_honor_kill_switches() {
+        for var in ["LARP_OPT_RELEASE_HELD", "LARP_OPT_VIEW_MIRROR"] {
+            assert!(enabled_with(var, |_| None), "{var} must default ON");
+            for on in ["", "1", "on", "ON", "true", "yes", " 1 "] {
+                assert!(
+                    enabled_with(var, |_| Some(OsString::from(on))),
+                    "{var}={on:?} should keep switch ON"
+                );
+            }
+            for off in [
+                "0", "off", "OFF", "Off", "false", "FALSE", "False", "no", "NO", " 0 ", " off\r\n",
+                "\tfalse ",
+            ] {
+                assert!(
+                    !enabled_with(var, |_| Some(OsString::from(off))),
+                    "{var}={off:?} must disable switch"
+                );
+            }
+        }
+        assert!(flag_on(None));
+        if std::env::var_os("LARP_OPT_RELEASE_HELD").is_none() {
+            assert!(release_held());
+        }
+        if std::env::var_os("LARP_OPT_VIEW_MIRROR").is_none() {
+            assert!(view_mirror());
+            assert!(Mirror::new(4, 64).is_some());
+        }
+    }
+
+    #[test]
+    fn mirror_tracks_strides_and_buffer_membership_and_can_be_disabled() {
+        assert!(Mirror::new_if(false, 4, 128).is_none());
+        let mirror = Mirror::new_if(true, 4, 129).expect("mirror enabled");
+        assert!(!mirror.stride_changes(0, 0));
+        assert!(mirror.stride_changes(0, 16));
+        assert!(!mirror.stride_changes(0, 16));
+        assert!(mirror.stride_changes(0, 0));
+
+        assert!(!mirror.is_buffer(65));
+        mirror.set_buffer(65, true);
+        assert!(mirror.is_buffer(65));
+        assert!(!mirror.is_buffer(64));
+        mirror.set_buffer(65, false);
+        assert!(!mirror.is_buffer(65));
+    }
 }

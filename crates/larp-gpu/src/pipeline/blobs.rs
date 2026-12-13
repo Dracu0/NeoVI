@@ -43,7 +43,7 @@
 //! - The list of the title's creations (`created`) is appended to by the
 //!   writer (at most every 20 s, from the sweep), and at the end.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::path::{Path, PathBuf};
@@ -1089,6 +1089,93 @@ fn forget(name: &str, blob: &Arc<[u8]>) {
     }
 }
 
+/// Queue depth at which blob writer threads boost from `BELOW_NORMAL` to
+/// `THREAD_PRIORITY_NORMAL`, and the lower watermark (with hysteresis) at
+/// which they drop back to `BELOW_NORMAL`.
+const WRITER_RAISE_AT: u64 = 1024;
+const WRITER_LOWER_AT: u64 = 256;
+
+/// Maximum seconds clean shutdown waits for queued PSO blobs to reach disk,
+/// and bounds for `LARP_BLOB_FLUSH_S`.
+const FLUSH_DEFAULT_S: u64 = 90;
+const FLUSH_LEAST_S: u64 = 2;
+const FLUSH_MOST_S: u64 = 600;
+const FLUSH_PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Set once clean shutdown ([`end`]) begins so writers stay at normal priority
+/// until every queued blob is written.
+static ENDING: AtomicBool = AtomicBool::new(false);
+
+fn writer_wants_normal(queued: u64, raised: bool, bulk: bool, ending: bool) -> bool {
+    bulk || ending || queued >= WRITER_RAISE_AT || (raised && queued > WRITER_LOWER_AT)
+}
+
+fn sync_writer_priority(current_normal: &Cell<Option<bool>>) {
+    let mut state = current_normal.get();
+    let raised = state.unwrap_or(false);
+    let want = writer_wants_normal(
+        COUNTS.queue.load(Relaxed),
+        raised,
+        super::make::bulk_building(),
+        ENDING.load(Acquire),
+    );
+    super::make::sync_worker_priority(want, &mut state);
+    current_normal.set(state);
+}
+
+fn flush_timeout_s(value: Option<&str>) -> u64 {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(FLUSH_DEFAULT_S, |s| s.clamp(FLUSH_LEAST_S, FLUSH_MOST_S))
+}
+
+fn flush_queue_with(
+    limit: Duration,
+    progress_every: Duration,
+    queue: &AtomicU64,
+    flush: &(Mutex<()>, Condvar),
+    mut on_progress: impl FnMut(u64, Duration),
+) -> (u64, Duration) {
+    let began = Instant::now();
+    let (lock, done) = flush;
+    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut next_progress = progress_every;
+    loop {
+        let left = queue.load(Acquire);
+        if left == 0 {
+            return (0, began.elapsed());
+        }
+        let elapsed = began.elapsed();
+        let remaining = limit.saturating_sub(elapsed);
+        if remaining.is_zero() {
+            return (left, elapsed);
+        }
+        let slice = if progress_every.is_zero() {
+            remaining
+        } else {
+            remaining.min(next_progress.saturating_sub(elapsed).max(Duration::from_millis(1)))
+        };
+        let (next_held, _) = done
+            .wait_timeout_while(held, slice, |_| queue.load(Acquire) > 0)
+            .unwrap_or_else(|e| e.into_inner());
+        held = next_held;
+        let left = queue.load(Acquire);
+        if left == 0 {
+            return (0, began.elapsed());
+        }
+        let elapsed = began.elapsed();
+        if elapsed >= limit {
+            return (left, elapsed);
+        }
+        if !progress_every.is_zero() && elapsed >= next_progress {
+            on_progress(left, elapsed);
+            while next_progress <= elapsed {
+                next_progress += progress_every;
+            }
+        }
+    }
+}
+
 /// Sends `job` to a writer shard, starting the pool on first use.
 fn send(job: Job) -> bool {
     static WRITERS: OnceLock<Vec<Sender<Job>>> = OnceLock::new();
@@ -1099,23 +1186,23 @@ fn send(job: Job) -> bool {
         for i in 0..count {
             let (sender, jobs) = channel();
             let worker = std::thread::Builder::new().name(format!("larp-pipeline-blobs-{i}")).spawn(move || {
-                // At the compiling workers' priority while the title is held
-                // for its pipelines, so the queue they fill is written as
-                // fast; below the title's threads in play
-                // (`super::make::sync_worker_priority`).
-                let mut current_bulk = None;
-                super::make::sync_worker_priority(super::make::bulk_building(), &mut current_bulk);
+                // At the compiling workers' priority during bulk builds, backlog
+                // spikes (>= 1024 queued with hysteresis down to <= 256), and
+                // clean shutdown; below the title's threads in steady play.
+                let current_normal = Cell::new(None);
+                sync_writer_priority(&current_normal);
                 run_writer(
                     jobs,
                     &CREATED_WANTED,
                     |name, blob, replace| {
-                        super::make::sync_worker_priority(super::make::bulk_building(), &mut current_bulk);
+                        sync_writer_priority(&current_normal);
                         if let Some(dir) = entries() {
                             write(dir, disk_index(dir), &name, &blob, replace);
                         }
                         forget(&name, &blob);
                     },
                     || {
+                        sync_writer_priority(&current_normal);
                         save_created();
                         say("a save of the list");
                     },
@@ -1223,17 +1310,49 @@ pub(crate) fn save_soon() {
     send(Job::Created);
 }
 
-/// At the end (`end_title`): waits up to 2 s for the
-/// writer's queue to be written, then says the counts.
+/// At the end (`end_title`): keeps blob writers at normal priority and waits
+/// up to 90 s (`LARP_BLOB_FLUSH_S`, 2..=600 s) with periodic progress logging
+/// for queued PSO blobs to reach disk, then says the counts.
 pub(crate) fn end() {
-    let (lock, done) = &FLUSH;
-    let held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    drop(
-        done.wait_timeout_while(held, Duration::from_secs(2), |_| {
-            COUNTS.queue.load(Acquire) > 0
-        })
-        .unwrap_or_else(|e| e.into_inner()),
-    );
+    ENDING.store(true, Release);
+    let queued = COUNTS.queue.load(Acquire);
+    let env = std::env::var("LARP_BLOB_FLUSH_S")
+        .or_else(|_| std::env::var("LARP_NEO_BLOB_FLUSH_S"))
+        .ok();
+    let limit = Duration::from_secs(flush_timeout_s(env.as_deref()));
+    if queued > 0 {
+        tracing::info!(
+            queued,
+            at_most_s = limit.as_secs(),
+            "pipeline blobs: writing queued compiled pipelines before exit (LARP_BLOB_FLUSH_S)"
+        );
+        let (left, waited) = flush_queue_with(
+            limit,
+            FLUSH_PROGRESS_INTERVAL,
+            &COUNTS.queue,
+            &FLUSH,
+            |remaining, elapsed| {
+                tracing::info!(
+                    remaining,
+                    elapsed_s = elapsed.as_secs(),
+                    at_most_s = limit.as_secs(),
+                    "pipeline blobs: still flushing queued compiled pipelines"
+                );
+            },
+        );
+        if left > 0 {
+            tracing::warn!(
+                left,
+                waited_s = waited.as_secs(),
+                "pipeline blobs: shutdown flush timed out with blobs still queued; the next start compiles those again"
+            );
+        } else if waited >= Duration::from_millis(100) {
+            tracing::info!(
+                waited_ms = waited.as_millis() as u64,
+                "pipeline blobs: every queued blob written"
+            );
+        }
+    }
     say("the end");
 }
 
@@ -1643,5 +1762,100 @@ mod tests {
         assert!(stopped, "the writer stops once its senders are gone");
         assert_eq!(gate.queued(), 0);
         assert!(peak.load(Relaxed) <= 8 * 1024, "never more queued than the cap");
+    }
+
+    #[test]
+    fn writer_priority_hysteresis_and_phase_overrides() {
+        // Steady gameplay: below normal until queue hits `WRITER_RAISE_AT` (1024).
+        assert!(!writer_wants_normal(0, false, false, false));
+        assert!(!writer_wants_normal(WRITER_RAISE_AT - 1, false, false, false));
+        assert!(writer_wants_normal(WRITER_RAISE_AT, false, false, false));
+
+        // Once raised, stays at normal through the hysteresis band down to > 256,
+        // dropping back to below normal at <= `WRITER_LOWER_AT` (256).
+        assert!(writer_wants_normal(WRITER_RAISE_AT - 1, true, false, false));
+        assert!(writer_wants_normal(WRITER_LOWER_AT + 1, true, false, false));
+        assert!(!writer_wants_normal(WRITER_LOWER_AT, true, false, false));
+        assert!(!writer_wants_normal(0, true, false, false));
+
+        // Bulk startup compilation and clean shutdown keep writers at normal regardless of depth.
+        for queued in [0, WRITER_LOWER_AT, WRITER_RAISE_AT] {
+            for raised in [false, true] {
+                assert!(writer_wants_normal(queued, raised, true, false));
+                assert!(writer_wants_normal(queued, raised, false, true));
+            }
+        }
+    }
+
+    #[test]
+    fn flush_timeout_seconds_clamped_and_parsed() {
+        assert_eq!(flush_timeout_s(None), FLUSH_DEFAULT_S);
+        assert_eq!(flush_timeout_s(Some("")), FLUSH_DEFAULT_S);
+        assert_eq!(flush_timeout_s(Some("soon")), FLUSH_DEFAULT_S);
+        assert_eq!(flush_timeout_s(Some(" 45 ")), 45);
+        assert_eq!(flush_timeout_s(Some("0")), FLUSH_LEAST_S);
+        assert_eq!(flush_timeout_s(Some("1")), FLUSH_LEAST_S);
+        assert_eq!(flush_timeout_s(Some("99999")), FLUSH_MOST_S);
+    }
+
+    #[test]
+    fn flush_queue_waits_for_drain_logs_progress_and_bounds_timeout() {
+        // Already empty returns immediately with zero progress reports.
+        let empty = AtomicU64::new(0);
+        let flush = (Mutex::new(()), Condvar::new());
+        let mut ticks = 0usize;
+        let (left, _) = flush_queue_with(
+            Duration::from_secs(5),
+            Duration::from_millis(10),
+            &empty,
+            &flush,
+            |_, _| ticks += 1,
+        );
+        assert_eq!(left, 0);
+        assert_eq!(ticks, 0);
+
+        // Draining across multiple progress slices wakes on completion and reports progress.
+        let draining = Arc::new(AtomicU64::new(3));
+        let flush = Arc::new((Mutex::new(()), Condvar::new()));
+        let worker_q = Arc::clone(&draining);
+        let worker_f = Arc::clone(&flush);
+        let drainer = std::thread::spawn(move || {
+            for next in [2, 1, 0] {
+                std::thread::sleep(Duration::from_millis(25));
+                worker_q.store(next, Release);
+                if next == 0 {
+                    let (lock, done) = &*worker_f;
+                    let _held = lock.lock().unwrap();
+                    done.notify_all();
+                }
+            }
+        });
+        let mut progress = Vec::new();
+        let (left, waited) = flush_queue_with(
+            Duration::from_secs(5),
+            Duration::from_millis(15),
+            &draining,
+            &flush,
+            |rem, elapsed| progress.push((rem, elapsed)),
+        );
+        drainer.join().unwrap();
+        assert_eq!(left, 0);
+        assert!(waited < Duration::from_secs(2));
+        assert!(!progress.is_empty(), "expected periodic progress callbacks while draining");
+
+        // Stalled queue stops once `limit` elapses.
+        let stalled = AtomicU64::new(42);
+        let flush = (Mutex::new(()), Condvar::new());
+        let mut stalled_ticks = 0usize;
+        let (left, waited) = flush_queue_with(
+            Duration::from_millis(55),
+            Duration::from_millis(20),
+            &stalled,
+            &flush,
+            |_, _| stalled_ticks += 1,
+        );
+        assert_eq!(left, 42);
+        assert!(waited >= Duration::from_millis(50));
+        assert!(stalled_ticks >= 1);
     }
 }

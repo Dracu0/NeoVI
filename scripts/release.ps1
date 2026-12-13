@@ -42,6 +42,15 @@ Disable sccache during preflight checks and release builds.
 .PARAMETER NoNextest
 Use classic cargo test instead of cargo-nextest in scripts/check.ps1.
 
+.PARAMETER PgoInstrument
+Build neovi.exe with LLVM PGO instrumentation (-C profile-generate=<PgoProfileDir>) in scripts/build-release.ps1.
+
+.PARAMETER PgoProfileDir
+Output directory for PGO .profraw files passed to scripts/build-release.ps1 when -PgoInstrument is set.
+
+.PARAMETER PgoProfData
+Path to merged LLVM .profdata file passed to scripts/build-release.ps1 for PGO-optimized neovi.exe builds.
+
 .PARAMETER Publish
 Create/update the GitHub Release on Dracu0/NeoVI for tag v<VERSION>.
 
@@ -74,6 +83,9 @@ param(
     [switch]$UseMsvcLinker,
     [switch]$NoSccache,
     [switch]$NoNextest,
+    [switch]$PgoInstrument,
+    [string]$PgoProfileDir,
+    [string]$PgoProfData,
     [switch]$Publish,
     [string]$Repo = 'Dracu0/NeoVI',
     [switch]$Draft,
@@ -87,6 +99,19 @@ Set-StrictMode -Version Latest
 $repoRoot = Split-Path -Parent $PSScriptRoot
 if (-not $Dist) { $Dist = Join-Path $repoRoot 'dist' }
 $Dist = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Dist)
+
+if ($PgoInstrument -and $PgoProfData) {
+    throw 'Cannot pass both -PgoInstrument and -PgoProfData.'
+}
+if ($PgoProfileDir -and -not $PgoInstrument) {
+    throw '-PgoProfileDir can only be used with -PgoInstrument.'
+}
+if ($PgoProfData -and -not $SkipBuild) {
+    $resolvedPgoProfData = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PgoProfData)
+    if (-not (Test-Path -LiteralPath $resolvedPgoProfData -PathType Leaf)) {
+        throw "PGO profile data file not found at '$resolvedPgoProfData'."
+    }
+}
 
 Write-Host '=== NeoVI Release: Version Alignment Check ==='
 $global:LASTEXITCODE = 0
@@ -143,6 +168,9 @@ if ($useSkipInstaller) { $buildParams['SkipInstaller'] = $true }
 if ($ForcePnpmInstall) { $buildParams['ForcePnpmInstall'] = $true }
 if ($UseMsvcLinker) { $buildParams['UseMsvcLinker'] = $true }
 if ($NoSccache) { $buildParams['NoSccache'] = $true }
+if ($PgoInstrument) { $buildParams['PgoInstrument'] = $true }
+if ($PgoProfileDir) { $buildParams['PgoProfileDir'] = $PgoProfileDir }
+if ($PgoProfData) { $buildParams['PgoProfData'] = $PgoProfData }
 
 & (Join-Path $PSScriptRoot 'build-release.ps1') @buildParams
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

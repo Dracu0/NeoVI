@@ -1145,10 +1145,84 @@ pub(crate) fn quads() -> HashSet<String> {
     read_keys(&dir.join(QUADS_FILE))
 }
 
-/// The keys of the graphics pipelines actually drawn in earlier runs.
+/// Maximum previously-drawn graphics pipelines kept resident on 16 GB class
+/// PCs (`total_ram_gib <= LOW_RAM_PRELOAD_GIB`): each kept PSO pins ~150-200 KB
+/// of host RAM and ~70 KB of VRAM, so an unbounded history growing over many
+/// sessions would exhaust tight RAM. `>= 24 GiB` hosts keep all drawn keys
+/// (`usize::MAX`), and `LARP_DRAWN_CAP` overrides (`0`: no cap).
+const LOW_RAM_DRAWN_CAP: usize = 6_000;
+
+fn default_drawn_cap(ram_gib: Option<u64>) -> usize {
+    if ram_gib.is_some_and(|gb| gb <= super::make::LOW_RAM_PRELOAD_GIB) {
+        LOW_RAM_DRAWN_CAP
+    } else {
+        usize::MAX
+    }
+}
+
+/// `LARP_DRAWN_CAP`: unset or not a number uses [`default_drawn_cap`]; `0` no cap.
+fn drawn_cap(value: Option<&str>, ram_gib: Option<u64>) -> usize {
+    match value.map(str::trim).and_then(|v| v.parse::<usize>().ok()) {
+        Some(0) => usize::MAX,
+        Some(n) => n,
+        None => default_drawn_cap(ram_gib),
+    }
+}
+
+/// `make::key_of` emits 32 hex digits. Only a short hex suffix is a torn key.
+/// Preserve complete keys without LF and leave unfamiliar records intact.
+fn drawn_whole_prefix(bytes: &[u8]) -> usize {
+    let start = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    let tail = &bytes[start..];
+    let partial = !tail.is_empty() && tail.len() < 32 && tail.iter().all(u8::is_ascii_hexdigit);
+    if partial { start } else { bytes.len() }
+}
+
+/// The last `cap` distinct keys of the drawn list's `bytes` (its whole lines,
+/// ignoring a torn trailing key), plus whether earlier distinct keys were dropped.
+fn latest_drawn_capped(bytes: &[u8], cap: usize) -> (HashSet<String>, bool) {
+    let whole = drawn_whole_prefix(bytes);
+    let mut latest = HashSet::new();
+    let mut truncated = false;
+    for line in bytes[..whole].split(|&b| b == b'\n').rev() {
+        let Some(key) = std::str::from_utf8(line).ok().map(str::trim).filter(|k| !k.is_empty()) else {
+            continue;
+        };
+        if latest.len() < cap {
+            latest.insert(key.to_owned());
+        } else if !latest.contains(key) {
+            truncated = true;
+            break;
+        }
+    }
+    (latest, truncated)
+}
+
+#[cfg(test)]
+fn latest_drawn(bytes: &[u8], cap: usize) -> HashSet<String> {
+    latest_drawn_capped(bytes, cap).0
+}
+
+/// The keys of the graphics pipelines actually drawn in earlier runs, keeping
+/// at most the latest [`drawn_cap`] distinct keys (the file is appended in the
+/// order pipelines were first drawn; the file on disk is left untouched).
 pub(crate) fn drawn() -> HashSet<String> {
-    let Some(dir) = super::blobs::dir() else { return HashSet::new() };
-    read_keys(&dir.join(DRAWN_FILE))
+    super::blobs::dir()
+        .and_then(|dir| std::fs::read(dir.join(DRAWN_FILE)).ok())
+        .map_or_else(HashSet::new, |bytes| {
+            let ram_gib = super::make::total_ram_gib();
+            let cap = drawn_cap(std::env::var("LARP_DRAWN_CAP").ok().as_deref(), ram_gib);
+            let (latest, truncated) = latest_drawn_capped(&bytes, cap);
+            if truncated {
+                tracing::info!(
+                    kept = latest.len(),
+                    cap,
+                    ram_gib = ?ram_gib,
+                    "pipelines: the drawn list is longer than its cap; the pipelines first drawn longest ago are not kept resident (LARP_DRAWN_CAP)"
+                );
+            }
+            latest
+        })
 }
 
 type Shaders = Vec<(&'static str, String)>;
@@ -1778,6 +1852,39 @@ mod tests {
         assert_eq!(std::fs::read(&path)?, b"one\ntwo\none\n");
         assert_eq!(read_keys(&path), HashSet::from(["one".to_owned(), "two".to_owned()]));
         std::fs::remove_file(path)
+    }
+
+    #[test]
+    fn drawn_list_scales_cap_by_ram_and_keeps_latest_keys() {
+        let text = b"aaa\nbbb\nccc\nbbb\nddd\n";
+        assert_eq!(latest_drawn(text, 2), HashSet::from(["ddd".to_owned(), "bbb".to_owned()]));
+        assert!(latest_drawn_capped(text, 2).1);
+        assert_eq!(latest_drawn(text, 10).len(), 4);
+        assert!(!latest_drawn_capped(text, 10).1);
+        assert!(!latest_drawn_capped(b"aaa\nbbb\naaa\n", 2).1, "duplicate earlier key is not truncation");
+        assert!(latest_drawn(b"", 10).is_empty());
+        // A torn last key is excluded while a full 32-hex line without LF is kept.
+        assert_eq!(latest_drawn(b"aaa\nbb", 10), HashSet::from(["aaa".to_owned()]));
+        let full_hex = "0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            latest_drawn(format!("aaa\n{full_hex}").as_bytes(), 10),
+            HashSet::from(["aaa".to_owned(), full_hex.to_owned()])
+        );
+
+        // RAM-scaled defaults: <= 20 GiB caps at 6,000; >= 24 GiB and unknown are uncapped.
+        for ram_16gb in [Some(8), Some(15), Some(16), Some(20)] {
+            assert_eq!(drawn_cap(None, ram_16gb), LOW_RAM_DRAWN_CAP);
+            assert_eq!(drawn_cap(Some(""), ram_16gb), LOW_RAM_DRAWN_CAP);
+            assert_eq!(drawn_cap(Some("lots"), ram_16gb), LOW_RAM_DRAWN_CAP);
+            assert_eq!(drawn_cap(Some("0"), ram_16gb), usize::MAX);
+            assert_eq!(drawn_cap(Some(" 300 "), ram_16gb), 300);
+        }
+        for ram_high in [Some(23), Some(24), Some(31), Some(32), Some(63), Some(64), None] {
+            assert_eq!(drawn_cap(None, ram_high), usize::MAX);
+            assert_eq!(drawn_cap(Some("lots"), ram_high), usize::MAX);
+            assert_eq!(drawn_cap(Some("0"), ram_high), usize::MAX);
+            assert_eq!(drawn_cap(Some(" 4500 "), ram_high), 4500);
+        }
     }
 
     #[cfg(windows)]

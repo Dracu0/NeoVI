@@ -53,28 +53,42 @@ const TIER_NO_DEPTH_SHADOW: u8 = 2;
 /// Remaining non-depth-tested graphics pipelines (lighting, post-FX, UI, decals).
 const TIER_NO_DEPTH_OTHER: u8 = 3;
 
+/// Physical RAM threshold (GiB, rounded down from `GlobalMemoryStatusEx`) at
+/// or below which native Windows defaults `LARP_PRELOAD_NO_DEPTH` to
+/// [`PreloadNoDepthMode::Drawn`] and caps `drawn-pipelines.txt` preloads.
+/// Windows reports ~15.2–16.0 GiB on 16 GB PCs and ~23–24+ GiB on 24 GB+ PCs,
+/// so `<= 20` cleanly selects 16 GB class systems while keeping `>= 24 GiB` PCs
+/// in [`PreloadNoDepthMode::Auto`].
+pub(super) const LOW_RAM_PRELOAD_GIB: u64 = 20;
+
 /// `LARP_PRELOAD_NO_DEPTH` policy for keeping non-async graphics pipelines
 /// resident in RAM during startup to eliminate mid-gameplay draw stalls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PreloadNoDepthMode {
-    /// Default on native Windows: preload previously drawn/bake/cull pipelines
-    /// plus all `rts == 0` depth-only shadow-caster `graphics_no_depth` PSOs
-    /// (~18k PSOs, ~15 s startup, ~600 MB RAM), stopping unseen preloads if
-    /// RAM/commit headroom drops below the safety floor.
+    /// Default on native Windows with `>= 24 GiB` RAM: preload previously
+    /// drawn/bake/cull pipelines plus all `rts == 0` depth-only shadow-caster
+    /// `graphics_no_depth` PSOs (~18k PSOs, ~15 s startup, ~600 MB RAM),
+    /// stopping unseen preloads if RAM/commit headroom drops below the safety
+    /// floor.
     Auto,
     /// Preload `drawn` + all `graphics_no_depth` (~73k PSOs, ~2 min startup)
     /// guarded by the 4 GiB RAM floor (`force` lowers floor to 1.5 GiB).
     All,
     /// Preload `drawn` + all `graphics_no_depth` down to an emergency 1.5 GiB floor.
     Force,
-    /// Preload only previously drawn, bake, and cull pipelines (default on Wine).
+    /// Preload only previously drawn, bake, and cull pipelines (default on
+    /// Wine and on `<= 20 GiB` / 16 GB class native Windows PCs).
     Drawn,
     /// Legacy behavior: only compute pipelines stay resident at startup.
     Off,
 }
 
-fn parse_preload_no_depth_mode(val: Option<&str>, on_wine: bool) -> PreloadNoDepthMode {
-    let default = if on_wine {
+fn parse_preload_no_depth_mode(
+    val: Option<&str>,
+    on_wine: bool,
+    ram_gib: Option<u64>,
+) -> PreloadNoDepthMode {
+    let default = if on_wine || ram_gib.is_some_and(|gb| gb <= LOW_RAM_PRELOAD_GIB) {
         PreloadNoDepthMode::Drawn
     } else {
         PreloadNoDepthMode::Auto
@@ -108,8 +122,9 @@ fn preload_no_depth_mode() -> PreloadNoDepthMode {
     static MODE: OnceLock<PreloadNoDepthMode> = OnceLock::new();
     *MODE.get_or_init(|| {
         let env = std::env::var("LARP_PRELOAD_NO_DEPTH").ok();
-        let mode = parse_preload_no_depth_mode(env.as_deref(), crate::host::on_wine());
-        tracing::info!(?mode, "pipelines: graphics_no_depth startup preload mode");
+        let ram_gib = total_ram_gib();
+        let mode = parse_preload_no_depth_mode(env.as_deref(), crate::host::on_wine(), ram_gib);
+        tracing::info!(?mode, ram_gib = ?ram_gib, "pipelines: graphics_no_depth startup preload mode");
         mode
     })
 }
@@ -2235,7 +2250,7 @@ fn memory_status() -> Option<MemoryStatusEx> {
 }
 
 /// Installed physical RAM in GiB (rounded down), or `None` if unavailable.
-fn total_ram_gib() -> Option<u64> {
+pub(super) fn total_ram_gib() -> Option<u64> {
     memory_status().filter(|m| m.ull_total_phys > 0).map(|m| m.ull_total_phys >> 30)
 }
 
@@ -3448,14 +3463,30 @@ mod tests {
 
     #[test]
     fn preload_no_depth_mode_parsing_and_ram_floors() {
-        assert_eq!(parse_preload_no_depth_mode(None, false), PreloadNoDepthMode::Auto);
-        assert_eq!(parse_preload_no_depth_mode(None, true), PreloadNoDepthMode::Drawn);
-        assert_eq!(parse_preload_no_depth_mode(Some("all"), true), PreloadNoDepthMode::All);
-        assert_eq!(parse_preload_no_depth_mode(Some("force"), false), PreloadNoDepthMode::Force);
-        assert_eq!(parse_preload_no_depth_mode(Some("shadows"), false), PreloadNoDepthMode::Auto);
-        assert_eq!(parse_preload_no_depth_mode(Some("drawn"), false), PreloadNoDepthMode::Drawn);
-        assert_eq!(parse_preload_no_depth_mode(Some("0"), false), PreloadNoDepthMode::Off);
-        assert_eq!(parse_preload_no_depth_mode(Some("off"), false), PreloadNoDepthMode::Off);
+        // RAM-scaled defaults on native Windows: <= 20 GiB (16 GB PCs reporting ~15-16 GiB)
+        // selects `Drawn`; >= 24 GiB (reporting ~23-24+ GiB) and unknown keep `Auto`.
+        for ram_16gb in [Some(8), Some(15), Some(16), Some(20)] {
+            assert_eq!(parse_preload_no_depth_mode(None, false, ram_16gb), PreloadNoDepthMode::Drawn);
+            assert_eq!(parse_preload_no_depth_mode(Some(""), false, ram_16gb), PreloadNoDepthMode::Drawn);
+            assert_eq!(parse_preload_no_depth_mode(Some("bogus"), false, ram_16gb), PreloadNoDepthMode::Drawn);
+            assert_eq!(parse_preload_no_depth_mode(None, true, ram_16gb), PreloadNoDepthMode::Drawn);
+        }
+        for ram_high in [Some(23), Some(24), Some(31), Some(32), Some(63), Some(64), None] {
+            assert_eq!(parse_preload_no_depth_mode(None, false, ram_high), PreloadNoDepthMode::Auto);
+            assert_eq!(parse_preload_no_depth_mode(Some(""), false, ram_high), PreloadNoDepthMode::Auto);
+            assert_eq!(parse_preload_no_depth_mode(None, true, ram_high), PreloadNoDepthMode::Drawn);
+        }
+        // Explicit `LARP_PRELOAD_NO_DEPTH` overrides the RAM-based and Wine defaults.
+        for ram in [Some(15), Some(16), Some(23), Some(24), Some(32), Some(64), None] {
+            assert_eq!(parse_preload_no_depth_mode(Some("auto"), false, ram), PreloadNoDepthMode::Auto);
+            assert_eq!(parse_preload_no_depth_mode(Some("auto"), true, ram), PreloadNoDepthMode::Auto);
+            assert_eq!(parse_preload_no_depth_mode(Some("shadows"), false, ram), PreloadNoDepthMode::Auto);
+            assert_eq!(parse_preload_no_depth_mode(Some("all"), true, ram), PreloadNoDepthMode::All);
+            assert_eq!(parse_preload_no_depth_mode(Some("force"), false, ram), PreloadNoDepthMode::Force);
+            assert_eq!(parse_preload_no_depth_mode(Some("drawn"), false, ram), PreloadNoDepthMode::Drawn);
+            assert_eq!(parse_preload_no_depth_mode(Some("0"), false, ram), PreloadNoDepthMode::Off);
+            assert_eq!(parse_preload_no_depth_mode(Some("off"), false, ram), PreloadNoDepthMode::Off);
+        }
 
         // Auto preloads drawn and rts=0 shadow casters, skipping unseen non-shadow and graphics_depth.
         assert_eq!(preload_floor_for(PreloadNoDepthMode::Auto, TIER_NONE), None);

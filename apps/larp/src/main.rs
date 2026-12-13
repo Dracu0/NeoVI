@@ -37,12 +37,15 @@ static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[global_allocator]
 static HEAP: larp_gpu::Counting<mimalloc::MiMalloc> = larp_gpu::Counting(mimalloc::MiMalloc);
 
-/// mimalloc commit tuning, from DarlingLucia `03ad2d8` (on the MiniXS
-/// v2.1 base): purge freed pages after 200 ms instead of v3's 1000 ms and
-/// commit page memory on demand, part of the lower commit charge of
-/// DarlingLucia's v2.1.1 low-spec preset. Enum ids of `mi_option_e` in the mimalloc v3 the
-/// `mimalloc` 0.1.52 / `libmimalloc-sys` 0.1.49 crates build (their default;
-/// no `v2` feature here), checked against `c_src/mimalloc/v3/include/mimalloc.h`:
+/// mimalloc commit tuning: purge freed pages at once (`0` ms instead of v3's
+/// 1000 ms, overriding the earlier 200 ms setting) and commit page memory on
+/// demand (`1`), part of the lower commit charge tuning. `LARP_MIMALLOC_PURGE_DELAY`
+/// accepts `-1..=10000` ms or `default` (leaves mimalloc's own 1000 ms);
+/// `MIMALLOC_PURGE_DELAY` and `MIMALLOC_PAGE_COMMIT_ON_DEMAND` always win when set.
+///
+/// Enum ids of `mi_option_e` in the mimalloc v3 the `mimalloc` 0.1.52 /
+/// `libmimalloc-sys` 0.1.49 crates build (their default; no `v2` feature here),
+/// checked against `c_src/mimalloc/v3/include/mimalloc.h`:
 /// `mi_option_purge_delay` = 15, `mi_option_page_commit_on_demand` = 40.
 /// Recheck both when bumping `libmimalloc-sys` (v2 has no
 /// `page_commit_on_demand`; its option list ends at 38).
@@ -58,14 +61,42 @@ unsafe extern "C" {
     fn mi_option_set_default(option: i32, value: std::ffi::c_long);
 }
 
-/// Sets mimalloc's defaults (DarlingLucia / MiniXS tuning above). Defaults
-/// only: a `MIMALLOC_PURGE_DELAY` / `MIMALLOC_PAGE_COMMIT_ON_DEMAND`
-/// environment variable marks its option initialised and still wins.
+/// Parses `LARP_MIMALLOC_PURGE_DELAY`: unset or empty -> `Some(0)` (immediate
+/// purge); `default` -> `None` (keeps mimalloc's own default); `-1..=10000` ->
+/// `Some(ms)`; anything else falls back to `Some(0)`.
+#[cfg(any(windows, test))]
+fn purge_delay_asked(value: Option<&str>) -> Option<i32> {
+    match value.map(str::trim) {
+        None | Some("") => Some(0),
+        Some(v) if v.eq_ignore_ascii_case("default") => None,
+        Some(v) => Some(v.parse::<i32>().ok().filter(|ms| (-1..=10_000).contains(ms)).unwrap_or(0)),
+    }
+}
+
+/// Resolves the purge-delay default to apply, letting `MIMALLOC_PURGE_DELAY`
+/// win whenever it is set and non-empty.
+#[cfg(any(windows, test))]
+fn resolve_purge_delay(mimalloc_env_set: bool, larp_env: Option<&str>) -> Option<i32> {
+    if mimalloc_env_set {
+        return None;
+    }
+    purge_delay_asked(larp_env)
+}
+
+/// Sets mimalloc's defaults (immediate purge `0` ms unless overridden by
+/// `MIMALLOC_PURGE_DELAY` / `LARP_MIMALLOC_PURGE_DELAY`, and page commit on
+/// demand `1`). Uses `mi_option_set_default` so `MIMALLOC_*` environment
+/// variables still win even when initialized earlier.
 #[cfg(windows)]
 fn tune_allocator() {
-    // SAFETY: writes mimalloc's option table for valid v3 option ids only.
+    let mimalloc_env_set = std::env::var_os("MIMALLOC_PURGE_DELAY").is_some_and(|v| !v.is_empty());
+    let larp_env = std::env::var("LARP_MIMALLOC_PURGE_DELAY").ok();
+    let purge_delay = resolve_purge_delay(mimalloc_env_set, larp_env.as_deref());
+    // SAFETY: writes mimalloc's default option table for valid v3 option ids only.
     unsafe {
-        mi_option_set_default(MI_OPTION_PURGE_DELAY, 200);
+        if let Some(ms) = purge_delay {
+            mi_option_set_default(MI_OPTION_PURGE_DELAY, std::ffi::c_long::from(ms));
+        }
         mi_option_set_default(MI_OPTION_PAGE_COMMIT_ON_DEMAND, 1);
     }
 }
@@ -360,5 +391,27 @@ mod tests {
         let text = help.to_string();
         assert!(text.split_whitespace().any(|word| word == "nvprofile"), "{text}");
         assert!(text.contains("nv-profile"), "{text}");
+    }
+
+    #[test]
+    fn purge_delay_defaults_to_zero_and_respects_overrides() {
+        assert_eq!(purge_delay_asked(None), Some(0));
+        assert_eq!(purge_delay_asked(Some("")), Some(0));
+        assert_eq!(purge_delay_asked(Some(" ")), Some(0));
+        assert_eq!(purge_delay_asked(Some("default")), None);
+        assert_eq!(purge_delay_asked(Some(" Default ")), None);
+        assert_eq!(purge_delay_asked(Some("0")), Some(0));
+        assert_eq!(purge_delay_asked(Some("250")), Some(250));
+        assert_eq!(purge_delay_asked(Some(" 10000 ")), Some(10_000));
+        assert_eq!(purge_delay_asked(Some("-1")), Some(-1));
+        assert_eq!(purge_delay_asked(Some("-2")), Some(0));
+        assert_eq!(purge_delay_asked(Some("10001")), Some(0));
+        assert_eq!(purge_delay_asked(Some("soon")), Some(0));
+
+        assert_eq!(resolve_purge_delay(false, None), Some(0));
+        assert_eq!(resolve_purge_delay(false, Some("250")), Some(250));
+        assert_eq!(resolve_purge_delay(false, Some("default")), None);
+        assert_eq!(resolve_purge_delay(true, None), None);
+        assert_eq!(resolve_purge_delay(true, Some("250")), None);
     }
 }

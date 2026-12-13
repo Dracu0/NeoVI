@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::ffi::{CString, c_void};
+use std::io::{ErrorKind, Read};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -16,7 +17,6 @@ use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
 use crate::thunks::{ImportSite, ThunkBlock, UnimplementedPolicy};
 use crate::{
     DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH, ImportResolver, PreparedImage, Provenance, Resolution,
-    prepare,
 };
 
 /// A title image mapped into this process. A clone names the same mapping
@@ -154,8 +154,10 @@ fn map_dll(
         return Ok(());
     }
     let original = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-    let prepared = prepare(&original).with_context(|| format!("preparing {}", path.display()))?;
+    let prepared = crate::prepare::prepare_owned(original)
+        .with_context(|| format!("preparing {}", path.display()))?;
     let image = load(&prepared, dirs.1).with_context(|| format!("loading {}", path.display()))?;
+    drop(prepared);
     map_imports(&image.info, dirs, wanted, seen, loaded)?;
     loaded.push((name, image));
     Ok(())
@@ -185,13 +187,53 @@ impl ImportResolver for WithTitleDlls<'_> {
 }
 
 fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<()> {
-    if std::fs::read(path).is_ok_and(|existing| existing == bytes) {
+    if std::fs::File::open(path).is_ok_and(|file| same_image(file, bytes)) {
         return Ok(());
     }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("renaming to {}", path.display()))?;
-    Ok(())
+    publish(path, bytes)
+}
+
+/// `<file-name>.<pid>.tmp` next to `path`. Only two larp processes can race on
+/// one image (loads inside a process run one after another), so the pid is
+/// enough. The name is appended to the whole file name, so `image.dll` and
+/// `image.exe` never share a staging file.
+fn staging_path(path: &Path, pid: u32) -> PathBuf {
+    let name = path.file_name().map(|n| n.to_string_lossy());
+    path.with_file_name(format!("{}.{pid}.tmp", name.unwrap_or_default()))
+}
+
+/// Stages `bytes` in [`staging_path`] and renames it over `path`. The staging
+/// file is removed on any failure. If the rename fails but `path` already
+/// holds exactly `bytes` (another launch published the same image and has it
+/// mapped), that copy is accepted.
+fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = staging_path(path, std::process::id());
+    let written = std::fs::write(&tmp, bytes)
+        .with_context(|| format!("writing {}", tmp.display()))
+        .and_then(|()| {
+            std::fs::rename(&tmp, path).with_context(|| format!("renaming to {}", path.display()))
+        });
+    let Err(error) = written else {
+        return Ok(());
+    };
+    let _ = std::fs::remove_file(&tmp);
+    if std::fs::File::open(path).is_ok_and(|file| same_image(file, bytes)) {
+        return Ok(());
+    }
+    Err(error)
+}
+
+/// Compare the cached image without allocating another executable-sized buffer.
+fn same_image(mut file: impl Read, bytes: &[u8]) -> bool {
+    const CHUNK: usize = 64 * 1024;
+    let mut buffer = vec![0; bytes.len().min(CHUNK)];
+    for chunk in bytes.chunks(CHUNK) {
+        let read = &mut buffer[..chunk.len()];
+        if file.read_exact(read).is_err() || read != chunk {
+            return false;
+        }
+    }
+    matches!(file.read_exact(&mut [0]), Err(e) if e.kind() == ErrorKind::UnexpectedEof)
 }
 
 impl LoadedImage {
@@ -369,26 +411,12 @@ impl LoadedImage {
         unsafe { write_slot(slot, rva, pointer) }
     }
 
-    /// Protects and restores each slot on its own: import tables can sit in
-    /// sections with different protections (delay-load tables in `.didat`).
+    /// Protects and restores each 4 KiB page once for all IAT slots on it:
+    /// import tables can sit in sections with different protections (delay-load
+    /// tables in `.didat`), so each page's original protection is restored
+    /// individually.
     fn write_slots(&self, slots: &[(u32, usize)]) -> Result<()> {
-        for &(rva, address) in slots {
-            let slot = (self.base() + rva as usize) as *mut u64;
-            let mut old = 0;
-            // SAFETY: the parser only yields slots inside the image.
-            if unsafe { VirtualProtect(slot as *const c_void, 8, PAGE_READWRITE, &mut old) } == 0 {
-                bail!(
-                    "VirtualProtect(IAT slot {rva:#x}) failed: {}",
-                    std::io::Error::last_os_error()
-                );
-            }
-            // SAFETY: inside the image, now writable, 8-byte aligned by the PE format.
-            unsafe { slot.write_volatile(address as u64) };
-            let mut ignored = 0;
-            // SAFETY: restoring the protection we just changed.
-            unsafe { VirtualProtect(slot as *const c_void, 8, old, &mut ignored) };
-        }
-        Ok(())
+        write_slots_at(self.base(), slots)
     }
 
     /// Calls the image's TLS callbacks with `reason` (e.g. `DLL_PROCESS_ATTACH`).
@@ -548,4 +576,560 @@ unsafe fn write_slot(slot: *mut usize, rva: u32, value: usize) -> Result<(), Slo
     let mut ignored = 0;
     unsafe { VirtualProtect(slot as *const c_void, 8, old, &mut ignored) };
     Ok(())
+}
+
+const PAGE_SIZE: usize = 0x1000;
+const SLOT_BYTES: usize = std::mem::size_of::<u64>();
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PageSpan {
+    first: usize,
+    second: Option<usize>,
+}
+
+fn slot_page_span(addr: usize) -> PageSpan {
+    let first = addr & !(PAGE_SIZE - 1);
+    let last = addr.saturating_add(SLOT_BYTES - 1) & !(PAGE_SIZE - 1);
+    PageSpan {
+        first,
+        second: (last != first).then_some(last),
+    }
+}
+
+fn visit_slot_page_groups(
+    base: usize,
+    slots: &[(u32, usize)],
+    mut visit: impl FnMut(PageSpan, &[(u32, usize)]) -> Result<()>,
+) -> Result<()> {
+    if slots.is_empty() {
+        return Ok(());
+    }
+    if slots.len() == 1 {
+        let span = slot_page_span(base.wrapping_add(slots[0].0 as usize));
+        return visit(span, slots);
+    }
+    let mut ordered = slots.to_vec();
+    ordered.sort_by_key(|&(rva, _)| {
+        let span = slot_page_span(base.wrapping_add(rva as usize));
+        (span.first, span.second)
+    });
+    for group in ordered.chunk_by(|&(a, _), &(b, _)| {
+        slot_page_span(base.wrapping_add(a as usize))
+            == slot_page_span(base.wrapping_add(b as usize))
+    }) {
+        let span = slot_page_span(base.wrapping_add(group[0].0 as usize));
+        visit(span, group)?;
+    }
+    Ok(())
+}
+
+struct ProtectGuard {
+    addr: *const c_void,
+    old: u32,
+}
+
+impl ProtectGuard {
+    /// # Safety
+    /// `page` is the base address of a committed 4 KiB page inside the image.
+    unsafe fn writable(page: usize, rva: u32) -> Result<Self> {
+        let addr = page as *const c_void;
+        let mut old = 0;
+        // SAFETY: caller guarantees `page` is a valid committed page inside the image.
+        if unsafe { VirtualProtect(addr, PAGE_SIZE, PAGE_READWRITE, &mut old) } == 0 {
+            bail!(
+                "VirtualProtect(IAT page {page:#x}, slot {rva:#x}) failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        Ok(Self { addr, old })
+    }
+}
+
+impl Drop for ProtectGuard {
+    fn drop(&mut self) {
+        let mut ignored = 0;
+        // SAFETY: restores the original protection captured in `ProtectGuard::writable`.
+        let _ = unsafe { VirtualProtect(self.addr, PAGE_SIZE, self.old, &mut ignored) };
+    }
+}
+
+/// # Safety
+/// `[addr, addr + 8)` must be committed, writable memory inside the image.
+unsafe fn write_slot_value(addr: usize, value: u64) {
+    if addr.is_multiple_of(SLOT_BYTES) {
+        let slot = addr as *mut u64;
+        // SAFETY: caller guarantees valid writable memory and alignment was checked.
+        unsafe { slot.write_volatile(value) };
+    } else {
+        let dst = addr as *mut u8;
+        for (i, byte) in value.to_le_bytes().into_iter().enumerate() {
+            // SAFETY: caller guarantees `[addr, addr + 8)` is writable; `u8` alignment is 1.
+            unsafe { dst.add(i).write_volatile(byte) };
+        }
+    }
+}
+
+fn write_slots_at(base: usize, slots: &[(u32, usize)]) -> Result<()> {
+    visit_slot_page_groups(base, slots, |span, group| {
+        let rva = group[0].0;
+        // SAFETY: callers supply RVAs validated to lie inside the mapped image.
+        let _first = unsafe { ProtectGuard::writable(span.first, rva) }?;
+        let _second = match span.second {
+            // SAFETY: a boundary-straddling slot's second page also lies inside the image.
+            Some(second) => Some(unsafe { ProtectGuard::writable(second, rva) }?),
+            None => None,
+        };
+        for &(slot_rva, address) in group {
+            let addr = base.wrapping_add(slot_rva as usize);
+            // SAFETY: the page(s) covering `[addr, addr + 8)` are protected as PAGE_READWRITE.
+            unsafe { write_slot_value(addr, address as u64) };
+        }
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod image_cache_tests {
+    use std::io::{self, ErrorKind, Read};
+
+    use super::same_image;
+
+    struct ShortReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        step: usize,
+        fail_at: Option<usize>,
+    }
+
+    impl<'a> ShortReader<'a> {
+        fn new(data: &'a [u8]) -> Self {
+            Self {
+                data,
+                pos: 0,
+                step: 0,
+                fail_at: None,
+            }
+        }
+
+        fn failing_at(data: &'a [u8], fail_at: usize) -> Self {
+            Self {
+                data,
+                pos: 0,
+                step: 0,
+                fail_at: Some(fail_at),
+            }
+        }
+    }
+
+    impl Read for ShortReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.fail_at.is_some_and(|at| self.pos >= at) {
+                return Err(io::Error::new(ErrorKind::BrokenPipe, "simulated read error"));
+            }
+            let remaining = &self.data[self.pos..];
+            if remaining.is_empty() || buf.is_empty() {
+                return Ok(0);
+            }
+            let limit = (self.step % 7) + 1;
+            self.step += 1;
+            let count = remaining.len().min(buf.len()).min(limit);
+            let count = match self.fail_at {
+                Some(at) => count.min(at.saturating_sub(self.pos).max(1)),
+                None => count,
+            };
+            buf[..count].copy_from_slice(&remaining[..count]);
+            self.pos += count;
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn cached_images_must_match_including_their_last_byte_and_length() {
+        let expected = vec![0x5a; 131_073];
+        assert!(same_image(&expected[..], &expected));
+        assert!(same_image(&[][..], &[]));
+        assert!(!same_image(&expected[..131_072], &expected));
+        assert!(!same_image(&expected[..], &expected[..131_072]));
+        let mut other = expected.clone();
+        for index in [0, 65_536, expected.len() - 1] {
+            other[index] ^= 1;
+            assert!(!same_image(&other[..], &expected));
+            other[index] ^= 1;
+        }
+    }
+
+    #[test]
+    fn short_reads_and_one_byte_suffixes_preserve_comparison_semantics() {
+        let expected: Vec<u8> = (0u32..131_073)
+            .map(|i| (i.wrapping_mul(31) & 0xff) as u8)
+            .collect();
+        assert!(same_image(ShortReader::new(&expected), &expected));
+        assert!(same_image(ShortReader::new(&[]), &[]));
+
+        for (file_len, expected_len) in [
+            (0, 1),
+            (1, 0),
+            (65_535, 65_536),
+            (65_536, 65_535),
+            (131_072, 131_073),
+            (131_073, 131_072),
+        ] {
+            assert!(!same_image(
+                ShortReader::new(&expected[..file_len]),
+                &expected[..expected_len]
+            ));
+        }
+
+        let mut other = expected.clone();
+        for index in [0, 65_536, expected.len() - 1] {
+            other[index] ^= 1;
+            assert!(!same_image(ShortReader::new(&other), &expected));
+            other[index] ^= 1;
+        }
+    }
+
+    #[test]
+    fn read_errors_mid_stream_and_at_eof_probe_report_mismatch() {
+        let expected = vec![0x5a; 131_073];
+        for fail_at in [0, 100, 65_536, 65_540, expected.len()] {
+            assert!(!same_image(
+                ShortReader::failing_at(&expected, fail_at),
+                &expected
+            ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::path::PathBuf;
+
+    use super::{publish, staging_path, write_if_changed};
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        static NEXT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "larp-loader-write-if-changed-{tag}-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            NEXT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn pattern(seed: u8, len: usize) -> Vec<u8> {
+        (0..len).map(|i| seed.wrapping_add(i as u8)).collect()
+    }
+
+    fn tmp_siblings(dir: &std::path::Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect()
+    }
+
+    #[test]
+    fn write_if_changed_preserves_bytes_and_skips_redundant_writes() {
+        let dir = tmp_dir("preserves");
+        let path = dir.join("image.dll");
+        let bytes = pattern(7, 4096);
+        write_if_changed(&path, &bytes).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+        // Hold without FILE_SHARE_DELETE: if write_if_changed attempted a rename
+        // over the unchanged file, it would be forced into publish; keeping it
+        // read-locked verifies the bounded match check short-circuits cleanly.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1) // FILE_SHARE_READ
+            .open(&path)
+            .unwrap();
+        write_if_changed(&path, &bytes).unwrap();
+        drop(held);
+
+        let updated = pattern(99, 8192);
+        write_if_changed(&path, &updated).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), updated);
+
+        let left = tmp_siblings(&dir);
+        assert!(left.is_empty(), "temp files left behind: {left:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn staging_path_appends_pid_to_whole_file_name() {
+        let dll = staging_path(std::path::Path::new("image.dll"), 42);
+        let exe = staging_path(std::path::Path::new("image.exe"), 42);
+        assert_eq!(dll, PathBuf::from("image.dll.42.tmp"));
+        assert_ne!(dll, exe);
+    }
+
+    #[test]
+    fn write_if_changed_does_not_touch_other_images_staging_file() {
+        let dir = tmp_dir("neighbour");
+        let neighbour = dir.join("image.tmp");
+        std::fs::write(&neighbour, b"other writer, mid-write").unwrap();
+        let path = dir.join("image.dll");
+        let bytes = pattern(3, 4096);
+        write_if_changed(&path, &bytes).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(
+            std::fs::read(&neighbour).unwrap(),
+            b"other writer, mid-write",
+            "another writer's staging file was clobbered or renamed away"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn publish_failure_removes_staging_file() {
+        let dir = tmp_dir("fail-cleanup");
+        let path = dir.join("image.dll");
+        std::fs::create_dir(&path).unwrap();
+        publish(&path, &pattern(1, 4096)).unwrap_err();
+        let left = tmp_siblings(&dir);
+        assert!(left.is_empty(), "staging file left behind: {left:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn publish_accepts_in_use_destination_with_same_bytes() {
+        let dir = tmp_dir("in-use-same");
+        let path = dir.join("image.dll");
+        let bytes = pattern(5, 4096);
+        std::fs::write(&path, &bytes).unwrap();
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1) // FILE_SHARE_READ
+            .open(&path)
+            .unwrap();
+        publish(&path, &bytes).unwrap();
+        let left = tmp_siblings(&dir);
+        assert!(left.is_empty(), "staging file left behind: {left:?}");
+        drop(held);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn publish_rejects_in_use_destination_with_different_bytes() {
+        let dir = tmp_dir("in-use-diff");
+        let path = dir.join("image.dll");
+        let old = pattern(5, 4096);
+        std::fs::write(&path, &old).unwrap();
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap();
+        publish(&path, &pattern(9, 4096)).unwrap_err();
+        let left = tmp_siblings(&dir);
+        assert!(left.is_empty(), "staging file left behind: {left:?}");
+        drop(held);
+        assert_eq!(std::fs::read(&path).unwrap(), old);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod write_slots_tests {
+    use std::ffi::c_void;
+
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ,
+        PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery,
+    };
+
+    use super::{PAGE_SIZE, PageSpan, slot_page_span, visit_slot_page_groups, write_slots_at};
+
+    struct PageRegion {
+        base: usize,
+    }
+
+    impl PageRegion {
+        fn new(pages: usize) -> Self {
+            // SAFETY: fresh private reservation of `pages` committed 4 KiB pages, freed on Drop.
+            let ptr = unsafe {
+                VirtualAlloc(
+                    std::ptr::null(),
+                    pages * PAGE_SIZE,
+                    MEM_COMMIT | MEM_RESERVE,
+                    PAGE_READWRITE,
+                )
+            };
+            assert!(!ptr.is_null());
+            Self { base: ptr as usize }
+        }
+
+        fn set_page_protect(&self, page_index: usize, prot: u32) {
+            let mut old = 0;
+            let addr = (self.base + page_index * PAGE_SIZE) as *const c_void;
+            // SAFETY: valid committed page inside our allocation.
+            let ok = unsafe { VirtualProtect(addr, PAGE_SIZE, prot, &mut old) };
+            assert_ne!(ok, 0);
+        }
+
+        fn page_protect(&self, page_index: usize) -> u32 {
+            // SAFETY: plain POD struct filled by VirtualQuery.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            let addr = (self.base + page_index * PAGE_SIZE) as *const c_void;
+            // SAFETY: valid committed page inside our allocation.
+            let queried = unsafe {
+                VirtualQuery(
+                    addr,
+                    &mut info,
+                    std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+                )
+            };
+            assert_ne!(queried, 0);
+            info.Protect
+        }
+
+        fn read_u64_unaligned(&self, rva: u32) -> u64 {
+            let ptr = (self.base + rva as usize) as *const [u8; 8];
+            // SAFETY: offset is within the allocated pages.
+            let bytes = unsafe { std::ptr::read(ptr) };
+            u64::from_le_bytes(bytes)
+        }
+    }
+
+    impl Drop for PageRegion {
+        fn drop(&mut self) {
+            // SAFETY: `self.base` was returned by `VirtualAlloc(..., MEM_RESERVE)`.
+            unsafe { VirtualFree(self.base as *mut c_void, 0, MEM_RELEASE) };
+        }
+    }
+
+    #[test]
+    fn empty_slots_do_not_visit_any_page() {
+        let mut visits = 0usize;
+        visit_slot_page_groups(0x1000_0000, &[], |_, _| {
+            visits += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(visits, 0);
+    }
+
+    #[test]
+    fn slots_on_same_page_are_grouped_into_one_visit_preserving_duplicate_order() {
+        let base = 0x1_4000_0000usize;
+        let slots = [
+            (0x2010, 0xA1),
+            (0x0008, 0xB1),
+            (0x2000, 0xA2),
+            (0x0FF8, 0xB2), // last aligned 8-byte slot in page 0
+            (0x1020, 0xC1),
+            (0x0008, 0xB3), // duplicate RVA must keep order after 0xB1
+        ];
+        let mut groups: Vec<(PageSpan, Vec<(u32, usize)>)> = Vec::new();
+        visit_slot_page_groups(base, &slots, |span, group| {
+            groups.push((span, group.to_vec()));
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(groups.len(), 3);
+        assert_eq!(
+            groups[0],
+            (
+                PageSpan {
+                    first: base,
+                    second: None,
+                },
+                vec![(0x0008, 0xB1), (0x0FF8, 0xB2), (0x0008, 0xB3)],
+            )
+        );
+        assert_eq!(
+            groups[1],
+            (
+                PageSpan {
+                    first: base + 0x1000,
+                    second: None,
+                },
+                vec![(0x1020, 0xC1)],
+            )
+        );
+        assert_eq!(
+            groups[2],
+            (
+                PageSpan {
+                    first: base + 0x2000,
+                    second: None,
+                },
+                vec![(0x2010, 0xA1), (0x2000, 0xA2)],
+            )
+        );
+    }
+
+    #[test]
+    fn boundary_straddling_slot_produces_two_page_span() {
+        assert_eq!(
+            slot_page_span(0x1000_0FF8),
+            PageSpan {
+                first: 0x1000_0000,
+                second: None,
+            }
+        );
+        for off in [0x0FF9usize, 0x0FFC, 0x0FFF] {
+            assert_eq!(
+                slot_page_span(0x1000_0000 + off),
+                PageSpan {
+                    first: 0x1000_0000,
+                    second: Some(0x1000_1000),
+                },
+                "offset {off:#x}"
+            );
+        }
+        assert_eq!(
+            slot_page_span(0x1000_1000),
+            PageSpan {
+                first: 0x1000_1000,
+                second: None,
+            }
+        );
+        // Unaligned base also groups by actual virtual address (`addr & !0xFFF`).
+        assert_eq!(
+            slot_page_span(0x1000_0800 + 0x07FC),
+            PageSpan {
+                first: 0x1000_0000,
+                second: Some(0x1000_1000),
+            }
+        );
+    }
+
+    #[test]
+    fn write_slots_writes_values_and_restores_distinct_page_protections() {
+        let region = PageRegion::new(3);
+        region.set_page_protect(0, PAGE_READONLY);
+        region.set_page_protect(1, PAGE_EXECUTE_READ);
+        region.set_page_protect(2, PAGE_READWRITE);
+
+        let slots = [
+            (0x2010, 0x1111_2222_3333_4444),
+            (0x0010, 0xAAAA_BBBB_CCCC_DDDD),
+            (0x0FF0, 0x0102_0304_0506_0708),
+            (0x0FFC, 0xDEAD_BEEF_CAFE_BABE), // straddles page 0 (RO) -> page 1 (RX)
+            (0x1040, 0x5555_6666_7777_8888),
+            (0x2040, 0x9999_0000_AAAA_BBBB),
+        ];
+        write_slots_at(region.base, &slots).unwrap();
+
+        for &(rva, expected) in &slots {
+            assert_eq!(
+                region.read_u64_unaligned(rva),
+                expected as u64,
+                "slot {rva:#x}"
+            );
+        }
+        assert_eq!(region.page_protect(0), PAGE_READONLY);
+        assert_eq!(region.page_protect(1), PAGE_EXECUTE_READ);
+        assert_eq!(region.page_protect(2), PAGE_READWRITE);
+    }
 }

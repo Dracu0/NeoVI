@@ -172,19 +172,16 @@ fn classed_cores() -> Result<Vec<(u8, u64)>, NoCores> {
     Ok(found)
 }
 
-/// The processors under the largest L3 cache(s), restricted to the fastest core class.
-///
-/// On symmetric multi-CCD CPUs, equally sized L3 domains would otherwise be
-/// unioned and disable `fast` placement. Pick the lowest-numbered domain only
-/// when it can provide all console processors; otherwise preserve the union.
-fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
+/// Unique L3 cache masks of the largest size that cover at least one core in
+/// `fast`, ordered by lowest processor index.
+fn largest_cache_domain_masks(caches: &[(u64, u64)], fast: u64) -> Vec<u64> {
     let largest = caches
         .iter()
         .filter(|(_, mask)| *mask & fast != 0)
         .map(|(size, _)| *size)
         .max();
     let Some(largest) = largest else {
-        return 0;
+        return Vec::new();
     };
     let mut masks: Vec<u64> = caches
         .iter()
@@ -194,7 +191,19 @@ fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
     masks.sort_unstable();
     masks.dedup();
     masks.sort_unstable_by_key(|mask| mask.trailing_zeros());
-    if masks.len() > 1
+    masks
+}
+
+/// The processors under the largest L3 cache(s), restricted to the fastest core class.
+///
+/// On symmetric multi-CCD CPUs, equally sized L3 domains would otherwise be
+/// unioned and disable `fast` placement. When `one_domain` is enabled (the
+/// default unless `LARP_CCD_PIN=0`), pick the lowest-numbered domain if it can
+/// provide all console processors; otherwise preserve the union.
+fn largest_cache_mask(caches: &[(u64, u64)], fast: u64, one_domain: bool) -> u64 {
+    let masks = largest_cache_domain_masks(caches, fast);
+    if one_domain
+        && masks.len() > 1
         && let Some(mask) = masks
             .iter()
             .copied()
@@ -205,12 +214,36 @@ fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
     masks.into_iter().fold(0, |all, mask| all | mask)
 }
 
+/// Parses `LARP_CCD_PIN`: `Some(true)` for on words, `Some(false)` for off
+/// words, `None` when unset, empty, or unrecognized.
+fn parse_ccd_pin(value: Option<&std::ffi::OsStr>) -> Option<bool> {
+    match larp_core::switch::word_in(
+        "LARP_CCD_PIN",
+        value,
+        &["1", "on", "true", "yes", "0", "off", "false", "no"],
+    ) {
+        Some("1" | "on" | "true" | "yes") => Some(true),
+        Some("0" | "off" | "false" | "no") => Some(false),
+        _ => None,
+    }
+}
+
+fn ccd_pin() -> Option<bool> {
+    static PIN: OnceLock<Option<bool>> = OnceLock::new();
+    *PIN.get_or_init(|| parse_ccd_pin(std::env::var_os("LARP_CCD_PIN").as_deref()))
+}
+
+fn one_domain(pin: Option<bool>) -> bool {
+    pin.unwrap_or(true)
+}
+
 /// The host's better cores, as a mask of their processors: of its cores of
 /// the fastest class, those under the largest third-level cache where cache
 /// sizes differ, or one sufficiently large domain when equal-sized L3 caches
-/// span multiple CCDs; otherwise all of that class. `None` where the host
-/// does not describe its cores or has several processor groups.
-fn better() -> Option<(u64, u64)> {
+/// span multiple CCDs and `one_domain` is enabled; otherwise all of that class.
+/// `None` where the host does not describe its cores or has several processor
+/// groups.
+fn better() -> Option<u64> {
     /// A cache's entry: its level at 8, its size at 12, its processors'
     /// mask at 40 and their group at 48.
     const ENTRY: usize = 56;
@@ -225,10 +258,26 @@ fn better() -> Option<(u64, u64)> {
         .map(|entry| (word(entry, 12, 4), word(entry, 40, 8)))
         .filter(|cache| cache.1 & fast != 0)
         .collect();
-    let under = largest_cache_mask(&caches, fast);
-    let preferred = if under & fast != 0 { under & fast } else { fast };
-    // A second equal-class cache domain is not an efficiency core.
-    Some((preferred, fast))
+    let pin = ccd_pin();
+    let one = one_domain(pin);
+    let dies = largest_cache_domain_masks(&caches, fast).len();
+    let under = largest_cache_mask(&caches, fast, one);
+    tracing::info!(
+        on = one,
+        from = if pin.is_some() { "set" } else { "default" },
+        dies,
+        effect = if dies > 1 {
+            if one {
+                "the title is bound to the first die that holds the console's processors, if one does"
+            } else {
+                "every die's cores stay the title's"
+            }
+        } else {
+            "none on this processor: its fastest cores share one third-level cache"
+        },
+        "thread placement: one die of several (LARP_CCD_PIN; unset: true)"
+    );
+    Some(if under & fast != 0 { under & fast } else { fast })
 }
 
 /// What `LARP_CORES` asks for (the module's text).
@@ -343,6 +392,17 @@ fn bound_to() -> Option<usize> {
     *BOUND.get_or_init(|| if mode() == Mode::Fast { chosen() } else { None })
 }
 
+/// Computes `(wanted, background)` processor masks within `allowed`, or `None`
+/// when `better` imposes no subset restriction on `allowed`.
+fn select_placement(allowed: u64, better: u64) -> Option<(u64, u64)> {
+    // (Inside what the process was started with.)
+    let wanted = better & allowed;
+    if wanted == 0 || wanted == allowed {
+        return None;
+    }
+    Some((wanted, spare_cores(allowed, wanted)))
+}
+
 fn chosen() -> Option<usize> {
     let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
     let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
@@ -351,20 +411,18 @@ fn chosen() -> Option<usize> {
         tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
         return None;
     }
-    let Some((better, fast)) = better() else {
+    let Some(better) = better() else {
         tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
         return None;
     };
-    // (Inside what the process was started with.)
-    let wanted = better & allowed as u64;
-    if wanted == 0 || wanted == allowed as u64 {
+    let Some((wanted, background)) = select_placement(allowed as u64, better) else {
         tracing::info!(
             processors = listed(allowed as u64),
             "thread placement: the host's cores are all alike to the process; nothing is bound"
         );
         return None;
-    }
-    BACKGROUND_MASK.store(spare_cores(allowed as u64, fast), Relaxed);
+    };
+    BACKGROUND_MASK.store(background, Relaxed);
     tracing::info!(
         bound = listed(wanted),
         free = listed(allowed as u64),
@@ -744,7 +802,10 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
-    use super::{CONSOLE_PROCESSORS, largest_cache_mask};
+    use super::{
+        CONSOLE_PROCESSORS, largest_cache_mask, one_domain, parse_ccd_pin, select_placement,
+    };
+    use std::ffi::OsStr;
 
     #[test]
     fn background_affinity_respects_classes_and_process_restrictions() {
@@ -755,12 +816,16 @@ mod tests {
     }
 
     #[test]
-    fn symmetric_l3_domains_choose_one_console_sized_domain() {
+    fn symmetric_l3_domains_choose_one_console_sized_domain_by_default() {
         let first = 0xffff;
         let second = 0xffff_0000;
         assert_eq!(
-            largest_cache_mask(&[(32, second), (32, first)], first | second),
+            largest_cache_mask(&[(32, second), (32, first)], first | second, true),
             first
+        );
+        assert_eq!(
+            largest_cache_mask(&[(32, second), (32, first)], first | second, false),
+            first | second
         );
     }
 
@@ -768,10 +833,12 @@ mod tests {
     fn symmetric_l3_domains_smaller_than_console_keep_the_union() {
         let first = 0x0fff;
         let second = 0x0fff_0000;
-        assert_eq!(
-            largest_cache_mask(&[(32, first), (32, second)], first | second),
-            first | second
-        );
+        for one in [false, true] {
+            assert_eq!(
+                largest_cache_mask(&[(32, first), (32, second)], first | second, one),
+                first | second
+            );
+        }
     }
 
     #[test]
@@ -781,7 +848,8 @@ mod tests {
         assert_eq!(
             largest_cache_mask(
                 &[(32, second_fourteen), (32, fourteen)],
-                fourteen | second_fourteen
+                fourteen | second_fourteen,
+                true
             ),
             fourteen
         );
@@ -791,7 +859,8 @@ mod tests {
         assert_eq!(
             largest_cache_mask(
                 &[(32, second_thirteen), (32, thirteen)],
-                thirteen | second_thirteen
+                thirteen | second_thirteen,
+                true
             ),
             thirteen | second_thirteen
         );
@@ -801,34 +870,135 @@ mod tests {
     fn unequal_l3_sizes_keep_the_largest_domain() {
         let first = 0xffff;
         let second = 0xffff_0000;
-        assert_eq!(
-            largest_cache_mask(&[(32, first), (96, second)], first | second),
-            second
-        );
+        for one in [false, true] {
+            assert_eq!(
+                largest_cache_mask(&[(32, first), (96, second)], first | second, one),
+                second
+            );
+        }
     }
 
     #[test]
     fn a_single_largest_l3_domain_keeps_existing_selection() {
         let larger_cache = 0x0fff;
         let smaller_cache = 0xffff_0000;
-        assert_eq!(
-            largest_cache_mask(
-                &[(96, larger_cache), (32, smaller_cache)],
-                larger_cache | smaller_cache
-            ),
-            larger_cache
-        );
+        for one in [false, true] {
+            assert_eq!(
+                largest_cache_mask(
+                    &[(96, larger_cache), (32, smaller_cache)],
+                    larger_cache | smaller_cache,
+                    one
+                ),
+                larger_cache
+            );
+        }
     }
 
     #[test]
     fn selected_l3_mask_is_limited_to_the_fastest_class() {
         let first = 0xffff;
         let fastest = 0x00ff;
-        assert_eq!(largest_cache_mask(&[(96, first)], fastest), fastest);
+        assert_eq!(largest_cache_mask(&[(96, first)], fastest, true), fastest);
     }
 
     #[test]
     fn no_l3_cache_data_returns_an_empty_mask() {
-        assert_eq!(largest_cache_mask(&[], u64::MAX), 0);
+        assert_eq!(largest_cache_mask(&[], u64::MAX, true), 0);
+    }
+
+    #[test]
+    fn dual_ccd_symmetric_placement_offloads_background_to_ccd1() {
+        let allowed = 0xffff_ffffu64;
+        let ccd0 = 0x0000_ffffu64;
+        let ccd1 = 0xffff_0000u64;
+        let caches = [(32, ccd1), (32, ccd0)];
+
+        // Default (LARP_CCD_PIN unset): title on CCD0, background offloaded to CCD1.
+        let better_default = largest_cache_mask(&caches, allowed, one_domain(None));
+        assert_eq!(better_default, ccd0);
+        assert_eq!(select_placement(allowed, better_default), Some((ccd0, ccd1)));
+
+        // LARP_CCD_PIN=0: union across both CCDs -> no placement restriction.
+        let better_unpinned = largest_cache_mask(&caches, allowed, one_domain(Some(false)));
+        assert_eq!(better_unpinned, allowed);
+        assert_eq!(select_placement(allowed, better_unpinned), None);
+
+        // Partial process mask on CCD0 + full CCD1 still offloads to CCD1.
+        assert_eq!(
+            select_placement(ccd1 | 0x000f, better_default),
+            Some((0x000f, ccd1))
+        );
+    }
+
+    #[test]
+    fn dual_ccd_asymmetric_x3d_placement_selects_vcache_and_offloads_other_ccd() {
+        let allowed = 0xffff_ffffu64;
+        let ccd0 = 0x0000_ffffu64;
+        let ccd1 = 0xffff_0000u64;
+
+        // 7950X3D / 9950X3D style: V-Cache on CCD0, regular L3 on CCD1.
+        for one in [false, true] {
+            let better_ccd0 = largest_cache_mask(&[(96, ccd0), (32, ccd1)], allowed, one);
+            assert_eq!(better_ccd0, ccd0);
+            assert_eq!(select_placement(allowed, better_ccd0), Some((ccd0, ccd1)));
+
+            // V-Cache on CCD1, regular L3 on CCD0.
+            let better_ccd1 = largest_cache_mask(&[(32, ccd0), (96, ccd1)], allowed, one);
+            assert_eq!(better_ccd1, ccd1);
+            assert_eq!(select_placement(allowed, better_ccd1), Some((ccd1, ccd0)));
+        }
+
+        // 7900X3D style (6C/12T per CCD): unequal L3 selects the V-Cache CCD even at 12T.
+        let half0 = 0x0fffu64;
+        let half1 = 0x0fff_0000u64;
+        let better_12t = largest_cache_mask(&[(96, half0), (32, half1)], half0 | half1, true);
+        assert_eq!(better_12t, half0);
+        assert_eq!(
+            select_placement(half0 | half1, better_12t),
+            Some((half0, half1))
+        );
+    }
+
+    #[test]
+    fn single_ccd_and_hybrid_placement_behave_as_expected() {
+        // Single-CCD 8C/16T (e.g. 5800X3D / 7800X3D / 9800X3D): nothing bound, no offload.
+        let single = 0xffffu64;
+        let better_single = largest_cache_mask(&[(96, single)], single, true);
+        assert_eq!(better_single, single);
+        assert_eq!(select_placement(single, better_single), None);
+        assert_eq!(select_placement(0x00ff, better_single), None);
+
+        // Single-CCD 6C/12T: nothing bound, no offload.
+        let single_6c = 0x0fffu64;
+        let better_6c = largest_cache_mask(&[(32, single_6c)], single_6c, true);
+        assert_eq!(select_placement(single_6c, better_6c), None);
+
+        // Hybrid P+E (e.g. 6P+8E = 12 P-threads + 8 E-threads): P-cores bound, E-cores offloaded.
+        let hybrid = 0x000f_ffffu64;
+        let p_cores = 0x0fffu64;
+        let e_cores = 0x000f_f000u64;
+        let better_hybrid = largest_cache_mask(&[(24, hybrid)], p_cores, true);
+        assert_eq!(better_hybrid, p_cores);
+        assert_eq!(select_placement(hybrid, better_hybrid), Some((p_cores, e_cores)));
+    }
+
+    #[test]
+    fn ccd_pin_switch_parses_values_and_preserves_default() {
+        assert_eq!(parse_ccd_pin(None), None);
+        for empty in ["", "   ", "\r\n"] {
+            assert_eq!(parse_ccd_pin(Some(OsStr::new(empty))), None, "{empty:?}");
+        }
+        for on in ["1", "on", "ON", "true", " YES "] {
+            assert_eq!(parse_ccd_pin(Some(OsStr::new(on))), Some(true), "{on:?}");
+        }
+        for off in ["0", "off", "OFF", "false", " no\r"] {
+            assert_eq!(parse_ccd_pin(Some(OsStr::new(off))), Some(false), "{off:?}");
+        }
+        for junk in ["2", "auto", "ccd"] {
+            assert_eq!(parse_ccd_pin(Some(OsStr::new(junk))), None, "{junk:?}");
+        }
+        assert!(one_domain(None));
+        assert!(one_domain(Some(true)));
+        assert!(!one_domain(Some(false)));
     }
 }

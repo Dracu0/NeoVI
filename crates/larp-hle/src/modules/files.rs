@@ -16,7 +16,8 @@
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
 use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
@@ -37,29 +38,52 @@ macro_rules! host {
 }
 pub(crate) use host;
 
-/// Mounted drives: upper-case letter and host root (UTF-16, no trailing
-/// separator, no NUL).
-static DRIVES: Mutex<Vec<(u16, Vec<u16>)>> = Mutex::new(Vec::new());
+/// Mounted drives indexed by `letter - b'A'` (`0..26`): host root (UTF-16,
+/// no trailing separator except for a bare drive root, no NUL).
+static DRIVES: RwLock<[Option<Box<[u16]>>; 26]> = RwLock::new([const { None }; 26]);
+/// Bitmask of mounted drive letters (`1 << (letter - b'A')`), checked without
+/// locking so non-virtual host paths (`C:\...`) take zero locks and zero
+/// ANSI-to-UTF-16 conversions.
+static MOUNTED_MASK: AtomicU32 = AtomicU32::new(0);
 
-fn drives() -> MutexGuard<'static, Vec<(u16, Vec<u16>)>> {
-    DRIVES.lock().unwrap_or_else(|e| e.into_inner())
+fn drives_read() -> RwLockReadGuard<'static, [Option<Box<[u16]>>; 26]> {
+    DRIVES.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn drives_write() -> RwLockWriteGuard<'static, [Option<Box<[u16]>>; 26]> {
+    DRIVES.write().unwrap_or_else(|e| e.into_inner())
+}
+
+#[inline]
+fn drive_index(letter: u8) -> Option<usize> {
+    letter
+        .is_ascii_alphabetic()
+        .then(|| usize::from(letter.to_ascii_uppercase() - b'A'))
+}
+
+#[inline]
+fn is_mounted(index: usize) -> bool {
+    MOUNTED_MASK.load(Ordering::Acquire) & (1u32 << index) != 0
 }
 
 /// Gives the host folder `root` a drive letter (the same one if it already
 /// has one): the highest letter neither the host nor another mount uses.
 pub fn mount(root: &Path) -> Option<char> {
-    let wide = root_wide(root);
-    let mut drives = drives();
-    if let Some(&(letter, _)) = drives.iter().find(|(_, r)| *r == wide) {
-        return char::from_u32(letter.into());
+    let wide = root_wide(root).into_boxed_slice();
+    let mut drives = drives_write();
+    if let Some(idx) = drives.iter().position(|r| r.as_deref() == Some(wide.as_ref())) {
+        return Some((b'A' + idx as u8) as char);
     }
     // SAFETY: no arguments.
     let host = unsafe { GetLogicalDrives() };
     let letter = (b'D'..=b'Z').rev().find(|&l| {
-        host >> (l - b'A') & 1 == 0 && !drives.iter().any(|(m, _)| *m == u16::from(l))
+        let idx = usize::from(l - b'A');
+        host >> idx & 1 == 0 && drives[idx].is_none()
     })?;
+    let idx = usize::from(letter - b'A');
     tracing::debug!(drive = %char::from(letter), root = %root.display(), "virtual drive: mounted");
-    drives.push((letter.into(), wide));
+    drives[idx] = Some(wide);
+    MOUNTED_MASK.fetch_or(1u32 << idx, Ordering::Release);
     Some(letter.into())
 }
 
@@ -77,9 +101,10 @@ pub fn mount_at(letter: char, root: &Path) {
     // SAFETY: no arguments.
     let hides_host_drive = unsafe { GetLogicalDrives() } >> index & 1 != 0;
     tracing::debug!(drive = %letter, root = %root.display(), hides_host_drive, "virtual drive: mounted");
-    let mut drives = drives();
-    drives.retain(|(l, _)| u32::from(*l) != u32::from(letter));
-    drives.push((letter as u16, root_wide(root)));
+    let wide = root_wide(root).into_boxed_slice();
+    let mut drives = drives_write();
+    drives[index as usize] = Some(wide);
+    MOUNTED_MASK.fetch_or(1u32 << index, Ordering::Release);
 }
 
 /// `root` as UTF-16, absolute, without trailing separators (a drive root
@@ -148,10 +173,12 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
     if colon != u16::from(b':') {
         return None;
     }
-    let letter = u8::try_from(letter).ok().filter(u8::is_ascii_alphabetic)?;
-    let letter = u16::from(letter.to_ascii_uppercase());
-    let drives = drives();
-    let (_, root) = drives.iter().find(|(l, _)| *l == letter)?;
+    let index = u8::try_from(letter).ok().and_then(drive_index)?;
+    if !is_mounted(index) {
+        return None;
+    }
+    let drives = drives_read();
+    let root = drives[index].as_deref()?;
     let tail = &rest[2..];
     if prefix.is_empty() && root.len() + tail.len() >= LONG {
         let mut out = verbatim(root, tail);
@@ -217,9 +244,10 @@ fn narrow(path: *const c_char) -> Option<Vec<u16>> {
     }
     // SAFETY: the title passes a NUL-terminated path.
     let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
-    // The drive part is ASCII in every code page; decode only candidates.
+    // The drive part is ASCII in every code page; skip Win32 conversion and
+    // allocation unless the drive letter is actually mounted.
     match bytes.strip_prefix(br"\\?\").unwrap_or(bytes) {
-        [letter, b':', ..] if letter.is_ascii_alphabetic() => {}
+        [letter, b':', ..] if drive_index(*letter).is_some_and(is_mounted) => {}
         _ => {
             tracing::trace!(path = %String::from_utf8_lossy(bytes), "title path: passed to the host");
             return None;
@@ -815,5 +843,130 @@ pub(crate) fn module() -> HleModule {
                 address: fiopen_wide as *const () as usize,
             },
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CString;
+    use std::sync::Mutex;
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn utf16(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    fn from_zutf16(w: &[u16]) -> String {
+        assert_eq!(w.last(), Some(&0), "translated path must be NUL-terminated");
+        String::from_utf16_lossy(&w[..w.len() - 1])
+    }
+
+    #[test]
+    fn translate_and_narrow_handle_case_insensitive_and_verbatim_and_skip_unmounted() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        mount_at('q', Path::new(r"C:\NeoTestRootQ"));
+
+        // Unmounted drive B: skips both wide translation and narrow Win32 conversion.
+        assert!(translate(&utf16(r"B:\Windows\win.ini")).is_none());
+        let unmounted_a = CString::new(r"B:\Windows\win.ini").unwrap();
+        assert!(narrow(unmounted_a.as_ptr()).is_none());
+
+        // Case-insensitive drive letters and relative/verbatim forms.
+        assert_eq!(
+            from_zutf16(&translate(&utf16(r"Q:\data\pack.rpf")).unwrap()),
+            r"C:\NeoTestRootQ\data\pack.rpf"
+        );
+        assert_eq!(
+            from_zutf16(&translate(&utf16(r"q:\data\pack.rpf")).unwrap()),
+            r"C:\NeoTestRootQ\data\pack.rpf"
+        );
+        assert_eq!(
+            from_zutf16(&translate(&utf16(r"q:rel.bin")).unwrap()),
+            r"C:\NeoTestRootQ\rel.bin"
+        );
+        assert_eq!(
+            from_zutf16(&translate(&utf16(r"\\?\q:\data/pack.rpf")).unwrap()),
+            r"\\?\C:\NeoTestRootQ\data\pack.rpf"
+        );
+
+        for (src, expected) in [
+            (r"Q:\data\pack.rpf", r"C:\NeoTestRootQ\data\pack.rpf"),
+            (r"q:\data\pack.rpf", r"C:\NeoTestRootQ\data\pack.rpf"),
+            (r"\\?\q:\data/pack.rpf", r"\\?\C:\NeoTestRootQ\data\pack.rpf"),
+        ] {
+            let cstr = CString::new(src).unwrap();
+            let wide = narrow(cstr.as_ptr()).expect(src);
+            assert_eq!(from_zutf16(&wide), expected);
+        }
+    }
+
+    #[test]
+    fn mount_reuses_letter_and_mount_at_overwrites_existing_mapping() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        mount_at('V', Path::new(r"C:\NeoFirstRoot"));
+        assert_eq!(
+            from_zutf16(&translate(&utf16(r"V:\a.bin")).unwrap()),
+            r"C:\NeoFirstRoot\a.bin"
+        );
+
+        mount_at('v', Path::new(r"C:\NeoSecondRoot"));
+        assert_eq!(
+            from_zutf16(&translate(&utf16(r"v:\a.bin")).unwrap()),
+            r"C:\NeoSecondRoot\a.bin"
+        );
+
+        if let Some(letter) = mount(Path::new(r"C:\NeoAutoMount")) {
+            assert_eq!(mount(Path::new(r"C:\NeoAutoMount")), Some(letter));
+            let query = utf16(&format!(r"{}:\save.dat", letter.to_ascii_lowercase()));
+            assert_eq!(
+                from_zutf16(&translate(&query).unwrap()),
+                r"C:\NeoAutoMount\save.dat"
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_repeated_lookups_match_mounted_drives_and_skip_unmounted() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        mount_at('W', Path::new(r"C:\NeoConcurrentW"));
+        mount_at('u', Path::new(r"C:\NeoConcurrentU"));
+
+        let w_upper = utf16(r"W:\levels\city\data.rpf");
+        let w_lower = utf16(r"w:\levels\city\data.rpf");
+        let u_verbatim = utf16(r"\\?\u:\cache/file.bin");
+        let unmounted_w = utf16(r"B:\Windows\System32\kernel32.dll");
+        let relative_w = utf16(r"relative\path.bin");
+        let w_narrow = CString::new(r"w:\levels\city\data.rpf").unwrap();
+        let unmounted_a = CString::new(r"B:\Windows\System32\kernel32.dll").unwrap();
+
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    for _ in 0..2_000 {
+                        assert_eq!(
+                            from_zutf16(&translate(&w_upper).unwrap()),
+                            r"C:\NeoConcurrentW\levels\city\data.rpf"
+                        );
+                        assert_eq!(
+                            from_zutf16(&translate(&w_lower).unwrap()),
+                            r"C:\NeoConcurrentW\levels\city\data.rpf"
+                        );
+                        assert_eq!(
+                            from_zutf16(&translate(&u_verbatim).unwrap()),
+                            r"\\?\C:\NeoConcurrentU\cache\file.bin"
+                        );
+                        assert!(translate(&unmounted_w).is_none());
+                        assert!(translate(&relative_w).is_none());
+                        assert_eq!(
+                            from_zutf16(&narrow(w_narrow.as_ptr()).unwrap()),
+                            r"C:\NeoConcurrentW\levels\city\data.rpf"
+                        );
+                        assert!(narrow(unmounted_a.as_ptr()).is_none());
+                    }
+                });
+            }
+        });
     }
 }

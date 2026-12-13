@@ -44,8 +44,8 @@
 //! layer's by the panel four times a second ([`now`]).
 
 use std::ffi::c_void;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -179,6 +179,98 @@ fn sub(pool: usize, place: usize, bytes: u64) {
     BYTES[pool][place].fetch_sub(bytes, Ordering::Relaxed);
 }
 
+/// Normalized, padding-free cache key for `ID3D12Device::GetResourceAllocationInfo`,
+/// including the device pointer and every field that affects allocation size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AllocKey {
+    words: [u64; 7],
+}
+
+impl AllocKey {
+    #[inline]
+    fn from_desc(device: usize, desc: &D3D12_RESOURCE_DESC) -> Self {
+        Self {
+            words: [
+                device as u64,
+                u64::from(desc.Dimension.0 as u32) | (u64::from(desc.Layout.0 as u32) << 32),
+                desc.Alignment,
+                desc.Width,
+                u64::from(desc.Height)
+                    | (u64::from(desc.DepthOrArraySize) << 32)
+                    | (u64::from(desc.MipLevels) << 48),
+                u64::from(desc.Format.0 as u32) | (u64::from(desc.Flags.0 as u32) << 32),
+                u64::from(desc.SampleDesc.Count) | (u64::from(desc.SampleDesc.Quality) << 32),
+            ],
+        }
+    }
+}
+
+impl std::hash::Hash for AllocKey {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        for word in self.words {
+            state.write_u64(word);
+        }
+    }
+}
+
+/// More shapes than this and the cache starts again (a bound, not a size ever expected).
+const ALLOC_CACHE_MOST: usize = 1 << 16;
+
+struct AllocCache {
+    most: usize,
+    entries: RwLock<Option<crate::host::FastMap<AllocKey, u64>>>,
+}
+
+impl AllocCache {
+    const fn new(most: usize) -> Self {
+        Self {
+            most,
+            entries: RwLock::new(None),
+        }
+    }
+
+    fn get_or_insert_with(
+        &self,
+        device: usize,
+        desc: &D3D12_RESOURCE_DESC,
+        query: impl FnOnce() -> u64,
+    ) -> u64 {
+        let key = AllocKey::from_desc(device, desc);
+        {
+            let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(bytes) = guard.as_ref().and_then(|map| map.get(&key).copied()) {
+                return bytes;
+            }
+        }
+        let bytes = query();
+        if bytes != u64::MAX && self.most > 0 {
+            let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
+            let map = guard.get_or_insert_with(Default::default);
+            if map.len() >= self.most && !map.contains_key(&key) {
+                map.clear();
+            }
+            map.insert(key, bytes);
+        }
+        bytes
+    }
+}
+
+/// The bytes the host device gives a resource described by `desc`
+/// (`GetResourceAllocationInfo`'s size), remembered by the normalized
+/// description and device: the answer is the device's for a description, and
+/// the same texture shape is asked about several times as it is placed and
+/// counted. `None` without a host device.
+pub(crate) fn allocation_bytes(desc: &D3D12_RESOURCE_DESC) -> Option<u64> {
+    static SIZES: AllocCache = AllocCache::new(ALLOC_CACHE_MOST);
+    let host = crate::host::host()?;
+    let device = host.device.as_raw() as usize;
+    Some(SIZES.get_or_insert_with(device, desc, || {
+        // SAFETY: a plain query on a live device.
+        unsafe { host.device.GetResourceAllocationInfo(0, &[*desc]).SizeInBytes }
+    }))
+}
+
 /// `resource`, made committed in a heap of `heap`'s properties, is counted
 /// into `pool` until the host destroys it.
 pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3D12Resource) {
@@ -187,9 +279,8 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
     let bytes = if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
         desc.Width.next_multiple_of(64 << 10)
     } else {
-        let Some(host) = crate::host::host() else { return };
-        // SAFETY: a plain query on a live device.
-        unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
+        let Some(bytes) = allocation_bytes(&desc) else { return };
+        bytes
     };
     tag(resource, pool, place_of(heap), bytes);
 }
@@ -485,5 +576,161 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, as_info: bool) {
         tracing::info!("{msg}");
     } else {
         tracing::debug!("{msg}");
+    }
+}
+
+#[cfg(test)]
+mod allocation_cache_tests {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+
+    use super::{ALLOC_CACHE_MOST, AllocCache, AllocKey};
+
+    fn sample_desc() -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Alignment: 65536,
+            Width: 1024,
+            Height: 512,
+            DepthOrArraySize: 4,
+            MipLevels: 10,
+            Format: DXGI_FORMAT(87),
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        }
+    }
+
+    fn desc_with_padding(base: &D3D12_RESOURCE_DESC, fill: u8) -> D3D12_RESOURCE_DESC {
+        let mut raw = std::mem::MaybeUninit::<D3D12_RESOURCE_DESC>::uninit();
+        let ptr = raw.as_mut_ptr();
+        // SAFETY: `ptr` points to allocated storage of `D3D12_RESOURCE_DESC`.
+        unsafe {
+            std::ptr::write_bytes(ptr.cast::<u8>(), fill, size_of::<D3D12_RESOURCE_DESC>());
+            (&raw mut (*ptr).Dimension).write(base.Dimension);
+            (&raw mut (*ptr).Alignment).write(base.Alignment);
+            (&raw mut (*ptr).Width).write(base.Width);
+            (&raw mut (*ptr).Height).write(base.Height);
+            (&raw mut (*ptr).DepthOrArraySize).write(base.DepthOrArraySize);
+            (&raw mut (*ptr).MipLevels).write(base.MipLevels);
+            (&raw mut (*ptr).Format).write(base.Format);
+            (&raw mut (*ptr).SampleDesc).write(base.SampleDesc);
+            (&raw mut (*ptr).Layout).write(base.Layout);
+            (&raw mut (*ptr).Flags).write(base.Flags);
+            raw.assume_init()
+        }
+    }
+
+    #[test]
+    fn key_normalization_ignores_padding_and_distinguishes_every_field() {
+        let base = sample_desc();
+        let pad_aa = desc_with_padding(&base, 0xAA);
+        let pad_55 = desc_with_padding(&base, 0x55);
+        let k_base = AllocKey::from_desc(0x1000, &base);
+        assert_eq!(k_base, AllocKey::from_desc(0x1000, &pad_aa));
+        assert_eq!(k_base, AllocKey::from_desc(0x1000, &pad_55));
+
+        assert_ne!(k_base, AllocKey::from_desc(0x2000, &base), "device");
+
+        let mut variants = [base; 11];
+        variants[0].Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        variants[1].Alignment = 4096;
+        variants[2].Width = 2048;
+        variants[3].Height = 256;
+        variants[4].DepthOrArraySize = 6;
+        variants[5].MipLevels = 1;
+        variants[6].Format = DXGI_FORMAT(28);
+        variants[7].SampleDesc.Count = 4;
+        variants[8].SampleDesc.Quality = 2;
+        variants[9].Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
+        variants[10].Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        for (idx, variant) in variants.iter().enumerate() {
+            assert_ne!(
+                k_base,
+                AllocKey::from_desc(0x1000, variant),
+                "field variant {idx} must produce a distinct key"
+            );
+        }
+    }
+
+    #[test]
+    fn cache_hits_evicts_at_capacity_and_skips_invalid_sentinel() {
+        assert_eq!(ALLOC_CACHE_MOST, 1 << 16);
+        let cache = AllocCache::new(3);
+        let mut d0 = sample_desc();
+        let pad0 = desc_with_padding(&d0, 0xCC);
+        let mut calls = 0usize;
+
+        let b0 = cache.get_or_insert_with(0x1000, &d0, || {
+            calls += 1;
+            4096
+        });
+        assert_eq!((b0, calls), (4096, 1));
+
+        // Same fields with different padding bytes hit without calling `query`.
+        let b0_hit = cache.get_or_insert_with(0x1000, &pad0, || {
+            calls += 1;
+            9999
+        });
+        assert_eq!((b0_hit, calls), (4096, 1));
+
+        // Different device pointer misses.
+        let b_dev2 = cache.get_or_insert_with(0x2000, &d0, || {
+            calls += 1;
+            8192
+        });
+        assert_eq!((b_dev2, calls), (8192, 2));
+
+        // `u64::MAX` invalid allocation size is returned without polluting the cache.
+        d0.Width = 9999;
+        assert_eq!(
+            cache.get_or_insert_with(0x1000, &d0, || {
+                calls += 1;
+                u64::MAX
+            }),
+            u64::MAX
+        );
+        assert_eq!(calls, 3);
+        assert_eq!(
+            cache.get_or_insert_with(0x1000, &d0, || {
+                calls += 1;
+                16384
+            }),
+            16384
+        );
+        assert_eq!(calls, 4);
+        assert_eq!(cache.entries.read().unwrap().as_ref().unwrap().len(), 3);
+
+        // Existing entry hit at full capacity does not evict.
+        assert_eq!(
+            cache.get_or_insert_with(0x1000, &pad0, || {
+                calls += 1;
+                0
+            }),
+            4096
+        );
+        assert_eq!(calls, 4);
+
+        // Inserting a 4th distinct key clears the cache to bound memory at `most`.
+        d0.Width = 4096;
+        assert_eq!(
+            cache.get_or_insert_with(0x1000, &d0, || {
+                calls += 1;
+                32768
+            }),
+            32768
+        );
+        assert_eq!(calls, 5);
+        assert_eq!(cache.entries.read().unwrap().as_ref().unwrap().len(), 1);
+
+        // Previously cached key was evicted and queries again.
+        assert_eq!(
+            cache.get_or_insert_with(0x1000, &pad0, || {
+                calls += 1;
+                4096
+            }),
+            4096
+        );
+        assert_eq!(calls, 6);
     }
 }
