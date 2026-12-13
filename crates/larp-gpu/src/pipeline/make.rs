@@ -738,8 +738,7 @@ impl Pending {
     }
 
     /// Its shaders with the title's names for them, from their containers
-    /// (diagnostics).
-    #[cfg(feature = "diagnostics")]
+    /// (diagnostics, and the slowest made: [`note_making`]).
     fn named(&self) -> String {
         let named: Vec<String> = self
             .shaders
@@ -873,8 +872,7 @@ fn forget_described() {
 }
 
 /// The title's name of a shader (`PS_<name>_<hash>_Wrapped`), as its
-/// container holds it (diagnostics).
-#[cfg(feature = "diagnostics")]
+/// container holds it (diagnostics, and the slowest made).
 fn entry_name(container: &[u8]) -> Option<&str> {
     const END: &[u8] = b"_Wrapped";
     let end = container.windows(END.len()).position(|w| w == END)? + END.len();
@@ -1429,8 +1427,7 @@ fn make_here(p: &Pending) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
     let began = Instant::now();
     p.make_caught();
-    let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
-    MAKING_NS_BY_KIND[usize::from(p.computes())].fetch_add(ns, Ordering::Relaxed);
+    note_making(p, u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX));
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
     finished(p);
@@ -1835,6 +1832,11 @@ pub fn wait_until_all_made() {
         graphics_making_s = graphics_ns / 1_000_000_000,
         "pipelines: the title's render phases are built, it was held until the pipelines it waits for were made"
     );
+    let slowest = SLOWEST.lock().unwrap_or_else(|e| e.into_inner());
+    if !slowest.is_empty() {
+        let named: Vec<String> = slowest.iter().map(|(ms, shaders)| format!("{ms} ms [{shaders}]")).collect();
+        tracing::info!(slowest = %named.join("; "), "pipelines: the slowest made so far");
+    }
 }
 
 /// Whether the title still waits at its render phases: under
@@ -1872,6 +1874,29 @@ static FINISHED: AtomicU64 = AtomicU64::new(0);
 /// Time spent making pipelines, by workers and title threads: graphics,
 /// compute.
 static MAKING_NS_BY_KIND: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The slowest pipelines made so far, slowest first, in ms with their
+/// shaders: where a cold start's time goes ([`wait_until_all_made`]).
+static SLOWEST: Mutex<Vec<(u64, String)>> = Mutex::new(Vec::new());
+const SLOWEST_KEPT: usize = 24;
+/// Faster than this is never among the slowest worth naming.
+const SLOW_MS: u64 = 500;
+
+/// Times a make of `p` that took `ns`, by kind ([`MAKING_NS_BY_KIND`]) and
+/// among the slowest ([`SLOWEST`]).
+fn note_making(p: &Pending, ns: u64) {
+    MAKING_NS_BY_KIND[usize::from(p.computes())].fetch_add(ns, Ordering::Relaxed);
+    let ms = ns / 1_000_000;
+    if ms < SLOW_MS {
+        return;
+    }
+    let mut slowest = SLOWEST.lock().unwrap_or_else(|e| e.into_inner());
+    if slowest.len() < SLOWEST_KEPT || slowest.last().is_some_and(|&(least, _)| ms > least) {
+        let at = slowest.partition_point(|&(other, _)| other >= ms);
+        slowest.insert(at, (ms, p.named()));
+        slowest.truncate(SLOWEST_KEPT);
+    }
+}
 
 /// One left the queue made.
 fn finished(p: &Pending) {
@@ -3166,7 +3191,7 @@ fn worker_makes_with_maker(maker: Option<u32>, p: &Pending, asked: Instant, make
     let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
     WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
     WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
-    MAKING_NS_BY_KIND[usize::from(p.computes())].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
+    note_making(p, ns(began.elapsed()));
     finished(p);
 }
 
@@ -3436,6 +3461,25 @@ mod tests {
         assert!(!held_at_phases(Needed, true, 40_000, 0));
         // Nothing queued: never held (a warm run).
         assert!(!held_at_phases(Needed, false, 0, 0));
+    }
+
+    #[test]
+    fn the_slowest_are_kept_slowest_first_and_bounded() {
+        let p = Pending::new(Vec::new(), None);
+        let ms = |n: u64| n * 1_000_000;
+        // Fast makes are only counted by kind.
+        note_making(&p, ms(SLOW_MS - 1));
+        let len = |s: &Mutex<Vec<(u64, String)>>| s.lock().unwrap().len();
+        let before = len(&SLOWEST);
+        // A make far slower than any real one stands first; the list stays bounded.
+        for n in 0..(SLOWEST_KEPT as u64 + 5) {
+            note_making(&p, ms(10_000_000 + n));
+        }
+        let slowest = SLOWEST.lock().unwrap();
+        assert!(before <= SLOWEST_KEPT);
+        assert_eq!(slowest.len(), SLOWEST_KEPT);
+        assert_eq!(slowest[0].0, 10_000_000 + SLOWEST_KEPT as u64 + 4);
+        assert!(slowest.windows(2).all(|w| w[0].0 >= w[1].0));
     }
 
     #[test]
