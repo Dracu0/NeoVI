@@ -57,6 +57,14 @@ const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 const END_OF_FILE: HRESULT = 0x8007_0026_u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_INVALID_DATA)`: a bad compressed stream.
 const INVALID_DATA: HRESULT = 0x8007_000D_u32 as i32;
+const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
+/// What a request reports when running it panicked on a worker
+/// (`execute_guarded`, `landed_guarded`): the worker fails it with this
+/// rather than dying and leaving its lane's staging held, its status
+/// unwritten and `close_lane` waiting on its `running` set forever.
+/// `E_FAIL`: the panic is a fault on our side, not something wrong with
+/// the title's request, so it is not reported as `E_INVALIDARG`.
+const WORKER_PANICKED: HRESULT = E_FAIL;
 
 type Out = *mut *mut c_void;
 
@@ -419,11 +427,14 @@ fn continues(last: &Request, next: &Request) -> bool {
     from_file(last) && from_file(next) && last.source == next.source && (end..=end + MERGE_GAP).contains(&next.offset)
 }
 
-/// `LARP_DSTORAGE_MERGE=0`: every request reads the disk on its own, as before.
+/// `LARP_DSTORAGE_MERGE=1`: reads that continue each other in one file come off the disk as
+/// one read. Opt-in: LarpCity keeps it on an unmerged branch (`perf/dstorage-merge-amd`), and
+/// it has not been checked in game here. Unset or any other value: every request reads the
+/// disk on its own, as before.
 fn merges() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("LARP_DSTORAGE_MERGE").is_none_or(|v| v != "0");
+        let on = std::env::var_os("LARP_DSTORAGE_MERGE").is_some_and(|v| v == "1");
         tracing::info!(on, "dstorage: contiguous reads of a file merged into one disk read (LARP_DSTORAGE_MERGE)");
         on
     })
@@ -702,7 +713,7 @@ fn work(scheduler: &'static Scheduler) {
             continue;
         };
         drop(lanes);
-        run_merged(scheduler, &mut jobs);
+        run_merged(scheduler, &mut jobs, execute, larp_gpu::mips::landed);
         lanes = scheduler.lock();
     }
 }
@@ -711,7 +722,7 @@ fn work(scheduler: &'static Scheduler) {
 /// statuses are not held back for the reads after it (with them held, the title saw its
 /// earlier reads complete later than before, and the GPU's copies of its memory went stale
 /// in 2 of 5 runs).
-fn finished(scheduler: &'static Scheduler, job: &Job, result: Result<(), HRESULT>) {
+fn finished(scheduler: &Scheduler, job: &Job, result: Result<(), HRESULT>) {
     let mut lanes = scheduler.lock();
     lanes.finish(job, result);
     if std::mem::take(&mut lanes.starved) {
@@ -724,30 +735,47 @@ fn finished(scheduler: &'static Scheduler, job: &Job, result: Result<(), HRESULT
 /// Runs `jobs` (one, or reads that continue each other in one file, [`Lanes::start_merged`]):
 /// the span they read comes off the disk in one read, which their own reads are then served from
 /// ([`read_from`]). A span that does not read leaves each to read on its own.
-fn run_merged(scheduler: &'static Scheduler, jobs: &mut [Job]) {
+fn run_merged(
+    scheduler: &Scheduler,
+    jobs: &mut [Job],
+    execute: fn(&Request, Option<&Destination>) -> Result<Served, HRESULT>,
+    landed: fn(Destination, bool),
+) {
     if jobs.len() > 1 {
         let (first, last) = (&jobs[0].request, &jobs[jobs.len() - 1].request);
         let start = first.offset;
         let mut span = vec![0; (last.offset + u64::from(last.source_size) - start) as usize];
-        let probe = Request { offset: start, source_size: span.len() as u32, ..*first };
-        if read_from(&probe, &mut span).is_ok() {
+        let probe = Request { offset: start, source_size: span.len() as u32, ..**first };
+        // A panic here only loses the span: each read then reads on its own.
+        let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read_from(&probe, &mut span)));
+        if matches!(read, Ok(Ok(()))) {
             MERGED[0].fetch_add(1, Ordering::Relaxed);
             MERGED[1].fetch_add(jobs.len() as u64, Ordering::Relaxed);
             SPAN.set(Some((first.source as usize, start, span)));
         }
     }
     for job in jobs.iter_mut() {
-        let result = run_one(scheduler, job);
+        let result = run_one(scheduler, job, execute, landed);
         finished(scheduler, job, result);
     }
     SPAN.set(None);
     say_merges();
 }
 
-/// Runs one job's request into its destination.
-fn run_one(scheduler: &'static Scheduler, job: &mut Job) -> Result<(), HRESULT> {
+/// Runs one job's request into its destination (LarpCity #4371). A panic in the request or
+/// the landing fails the request ([`WORKER_PANICKED`]) instead of killing this worker, after
+/// whose death no job of its running ones would finish: their staging would never be freed,
+/// their status never written, and their lane never closed. The caller's `finished` runs on
+/// every path, and the job's staging is released exactly once: either the early
+/// [`Lanes::release_staging`] takes it (zeroing `job.staging`) or `finish` subtracts it.
+fn run_one(
+    scheduler: &Scheduler,
+    job: &mut Job,
+    execute: fn(&Request, Option<&Destination>) -> Result<Served, HRESULT>,
+    landed: fn(Destination, bool),
+) -> Result<(), HRESULT> {
     stats::started(job.queued);
-    let result = execute(&job.request, job.into.as_ref());
+    let mut result = execute_guarded(job, execute);
     // Release source staging budget before synchronous mip landing so another
     // queued read can enter staging without waiting on GPU upload scheduling.
     if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
@@ -763,8 +791,12 @@ fn run_one(scheduler: &'static Scheduler, job: &mut Job) -> Result<(), HRESULT> 
     // (`Lanes::finish`): a view the title writes after the status never
     // names a level whose copy is not queued. Its hold on the buffer's
     // memory goes with it.
-    if let Some(into) = job.into.take() {
-        larp_gpu::mips::landed(into, result.is_ok());
+    let landed_panicked = match job.into.take() {
+        Some(into) => landed_guarded(job, into, result.is_ok(), landed),
+        None => false,
+    };
+    if landed_panicked && result.is_ok() {
+        result = Err(WORKER_PANICKED);
     }
     stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
     // Release the file handle before the scheduler lock is taken again and before
@@ -772,6 +804,69 @@ fn run_one(scheduler: &'static Scheduler, job: &mut Job) -> Result<(), HRESULT> 
     // its own reference, so a merged run's later reads keep the file open.
     job.request.release_file();
     result.map(drop)
+}
+
+/// `execute` with its panic caught: the request fails ([`WORKER_PANICKED`], said here) and
+/// this worker lives to its `finished`. The request runs without the scheduler lock held and
+/// the job is only read, so unwinding out of it leaves nothing of the scheduler's locked or
+/// borrowed. It costs nothing when the request returns: `catch_unwind` consults the unwind
+/// table only on a panic.
+fn execute_guarded(
+    job: &Job,
+    execute: fn(&Request, Option<&Destination>) -> Result<Served, HRESULT>,
+) -> Result<Served, HRESULT> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute(&job.request, job.into.as_ref()))) {
+        Ok(result) => result,
+        Err(payload) => {
+            tracing::error!(
+                lane = job.lane,
+                seq = job.seq,
+                options = format_args!("{:#x}", job.request.options),
+                offset = job.request.offset,
+                source_size = job.request.source_size,
+                destination_size = job.request.destination_size,
+                intermediate_size = job.request.intermediate_size,
+                tag = job.request.tag,
+                name = text(job.request.name),
+                panic = panic_text(&*payload),
+                hr = format_args!("{:#010x}", WORKER_PANICKED as u32),
+                "dstorage: request panicked; failing it and keeping the worker"
+            );
+            Err(WORKER_PANICKED)
+        }
+    }
+}
+
+/// `larp_gpu::mips::landed` with its panic caught (and said): whether it panicked. As in
+/// [`execute_guarded`], no scheduler lock is held.
+fn landed_guarded(job: &Job, into: Destination, ok: bool, landed: fn(Destination, bool)) -> bool {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| landed(into, ok))) {
+        Ok(()) => false,
+        Err(payload) => {
+            tracing::error!(
+                lane = job.lane,
+                seq = job.seq,
+                ok,
+                destination_size = job.request.destination_size,
+                name = text(job.request.name),
+                panic = panic_text(&*payload),
+                hr = format_args!("{:#010x}", WORKER_PANICKED as u32),
+                "dstorage: landing a read panicked; failing the request and keeping the worker"
+            );
+            true
+        }
+    }
+}
+
+/// A caught panic's message, for the log.
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_owned()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "unknown".to_owned()
+    }
 }
 
 /// How often the merge counts are said, in seconds.
@@ -884,10 +979,15 @@ impl Lanes {
     /// file ([`continues`]), up to [`MERGE_MAX`] bytes in all and while the staging buffer has
     /// room: one read of the disk serves them all ([`run_merged`]). Each is still a job of its own.
     fn start_merged(&mut self) -> Option<Vec<Job>> {
+        self.start_run(merges())
+    }
+
+    /// [`Lanes::start_merged`], merging only if `merge`.
+    fn start_run(&mut self, merge: bool) -> Option<Vec<Job>> {
         let first = self.start()?;
         let (id, class) = (first.lane, self.lanes.get(&first.lane)?.class);
         let mut jobs = vec![first];
-        if !merges() {
+        if !merge {
             return Some(jobs);
         }
         loop {
@@ -895,8 +995,13 @@ impl Lanes {
             let Some((_, next, _, _)) = self.lanes.get(&id).and_then(|l| l.reads.front()) else {
                 break;
             };
+            // `continues` first: only then is `next` past the run's start, so the span cannot
+            // underflow (a read back at the start of the file, or of another file).
+            if !continues(last, next) {
+                break;
+            }
             let span = next.offset + u64::from(next.source_size) - jobs[0].request.offset;
-            if !continues(last, next) || span > MERGE_MAX || self.staged + staging_bytes(next) > self.staging {
+            if span > MERGE_MAX || self.staged + staging_bytes(next) > self.staging {
                 break;
             }
             let Some(job) = self.take_front(id, class) else {
@@ -1847,6 +1952,82 @@ pub(crate) fn module() -> HleModule {
 mod queue_tests {
     use super::*;
 
+    fn panicking_execute(_request: &Request, _into: Option<&Destination>) -> Result<Served, HRESULT> {
+        panic!("injected execute panic");
+    }
+
+    fn succeeding_execute(_request: &Request, _into: Option<&Destination>) -> Result<Served, HRESULT> {
+        Ok(Served::Plain)
+    }
+
+    fn panicking_landed(_into: Destination, _ok: bool) {
+        panic!("injected landed panic");
+    }
+
+    fn quiet_landed(_into: Destination, _ok: bool) {}
+
+    /// A scheduler of one lane, its one compressed read started (16 staging bytes held, the job in
+    /// `running`) and a status entry after it.
+    fn scheduler_with_started_read(into: Option<Destination>) -> (Scheduler, Job, Array) {
+        let mut raw = std::ptr::null_mut();
+        assert_eq!(create_status_array(std::ptr::null(), 1, std::ptr::null(), std::ptr::null(), &mut raw), S_OK);
+        let array: Array = raw.cast();
+        let mut lanes = test_lanes(32 << 20);
+        lanes.lanes.insert(1, Lane::new(0, 8));
+        let lane = lanes.lanes.get_mut(&1).unwrap();
+        lane.unsubmitted.push(Command::Read(QueuedRequest::new(test_req(16, ZLIB)), into));
+        add_ref_instance(array);
+        unsafe { &*array }.state.entries[0].store(E_PENDING, Ordering::Release);
+        lane.unsubmitted.push(Command::Status(Status { array, index: 0, submitted: Stamp::now() }));
+        lanes.submit(1);
+        let scheduler = Scheduler { lanes: Mutex::new(lanes), work: Condvar::new(), finished: Condvar::new() };
+        let mut lanes = scheduler.lock();
+        let job = lanes.start().expect("the submitted read");
+        assert_eq!(lanes.staged, 16);
+        assert_eq!(lanes.lanes[&1].running.len(), 1);
+        drop(lanes);
+        (scheduler, job, array)
+    }
+
+    /// Runs one started job as a worker does, merged run of one included.
+    fn run_job(scheduler: &Scheduler, job: Job, execute: fn(&Request, Option<&Destination>) -> Result<Served, HRESULT>, landed: fn(Destination, bool)) {
+        run_merged(scheduler, &mut [job], execute, landed);
+    }
+
+    /// What a run must leave behind on every path: no staging held, nothing running (the set
+    /// `close_lane` waits on), the status written.
+    fn assert_lane_freed(scheduler: &Scheduler, array: Array, hr: HRESULT) {
+        let lanes = scheduler.lock();
+        assert_eq!(lanes.staged, 0, "the job's staging is released exactly once");
+        assert!(lanes.lanes[&1].running.is_empty(), "close_lane would not wait");
+        assert!(lanes.lanes[&1].statuses.is_empty(), "the status entry was written");
+        assert_eq!(status_result(array, 0), hr);
+    }
+
+    #[test]
+    fn a_panicking_execute_fails_the_request_and_frees_its_lane() {
+        let (scheduler, job, array) = scheduler_with_started_read(None);
+        run_job(&scheduler, job, panicking_execute, quiet_landed);
+        assert_lane_freed(&scheduler, array, WORKER_PANICKED);
+        release(array);
+    }
+
+    #[test]
+    fn a_panicking_landing_fails_the_request_and_frees_its_lane() {
+        let (scheduler, job, array) = scheduler_with_started_read(Some(Destination::Title));
+        run_job(&scheduler, job, succeeding_execute, panicking_landed);
+        assert_lane_freed(&scheduler, array, WORKER_PANICKED);
+        release(array);
+    }
+
+    #[test]
+    fn a_job_that_runs_and_lands_reports_success() {
+        let (scheduler, job, array) = scheduler_with_started_read(Some(Destination::Title));
+        run_job(&scheduler, job, succeeding_execute, quiet_landed);
+        assert_lane_freed(&scheduler, array, S_OK);
+        release(array);
+    }
+
     /// A mip buffer's destination is written whole: what the request does
     /// not bring is zeros, whatever the buffer held before.
     #[test]
@@ -1988,9 +2169,25 @@ mod queue_tests {
         lanes.finish(&now_fits, Ok(()));
     }
 
+    /// A real file object on a temporary file: queued reads take and drop references on their
+    /// file ([`QueuedRequest`]), so a stand-in address would be released through. The caller
+    /// gives it back with [`drop_test_file`].
+    fn test_file(tag: &str) -> (usize, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!("larp-dstorage-merge-{tag}-{}.bin", std::process::id()));
+        std::fs::write(&path, b"x").unwrap();
+        let handle = std::fs::File::open(&path).unwrap();
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(handle, None));
+        (file as usize, path)
+    }
+
+    fn drop_test_file((file, path): (usize, std::path::PathBuf)) {
+        release(file as *mut Instance<File>);
+        let _ = std::fs::remove_file(path);
+    }
+
     fn push_file_read(lanes: &mut Lanes, id: u64, file: usize, offset: u64, source_size: u32) {
-        let request = Request { source: file as *const c_void, offset, ..test_req(source_size, 0) };
-        lanes.lanes.get_mut(&id).unwrap().unsubmitted.push(Command::Read(request, None));
+        let request = Request { source: file as *const c_void, offset, ..test_req(source_size, ZLIB) };
+        lanes.lanes.get_mut(&id).unwrap().unsubmitted.push(Command::Read(QueuedRequest::new(request), None));
         lanes.submit(id);
     }
 
@@ -1999,25 +2196,29 @@ mod queue_tests {
         let mut lanes = test_lanes(16 << 20);
         lanes.lanes.insert(1, Lane::new(1, 16));
         let k = 48 << 10;
-        // Three reads one after another in file 0x1000, one 64 KiB on (still merged), then one of
+        let (a, b) = (test_file("a"), test_file("b"));
+        // Three reads one after another in file a, one 64 KiB on (still merged), then one of
         // another file, then one back at the start of the first.
-        push_file_read(&mut lanes, 1, 0x1000, 0, k);
-        push_file_read(&mut lanes, 1, 0x1000, u64::from(k), k);
-        push_file_read(&mut lanes, 1, 0x1000, u64::from(2 * k) + (64 << 10), k);
-        push_file_read(&mut lanes, 1, 0x2000, u64::from(4 * k), k);
-        push_file_read(&mut lanes, 1, 0x1000, 0, k);
-        let merged = lanes.start_merged().expect("reads queued");
+        push_file_read(&mut lanes, 1, a.0, 0, k);
+        push_file_read(&mut lanes, 1, a.0, u64::from(k), k);
+        push_file_read(&mut lanes, 1, a.0, u64::from(2 * k) + (64 << 10), k);
+        push_file_read(&mut lanes, 1, b.0, u64::from(4 * k), k);
+        push_file_read(&mut lanes, 1, a.0, 0, k);
+        let merged = lanes.start_run(true).expect("reads queued");
         assert_eq!(merged.iter().map(|j| j.request.offset).collect::<Vec<_>>(), [0, u64::from(k), u64::from(2 * k) + (64 << 10)]);
         // Each is a job of its own: each holds its own staging, and finishing them frees it all.
         assert_eq!(lanes.staged, 3 * u64::from(k));
-        let other = lanes.start_merged().expect("the other file's read");
+        let other = lanes.start_run(true).expect("the other file's read");
         assert_eq!(other.len(), 1);
-        let back = lanes.start_merged().expect("the read back at the start");
+        let back = lanes.start_run(true).expect("the read back at the start");
         assert_eq!(back.len(), 1);
         for job in merged.iter().chain(&other).chain(&back) {
             lanes.finish(job, Ok(()));
         }
         assert_eq!(lanes.staged, 0);
+        drop((merged, other, back, lanes));
+        drop_test_file(a);
+        drop_test_file(b);
     }
 
     #[test]
@@ -2026,13 +2227,16 @@ mod queue_tests {
         let mut lanes = test_lanes(16 << 20);
         lanes.lanes.insert(1, Lane::new(1, 16));
         let m = 1 << 20;
+        let a = test_file("staging");
         for i in 0..3u64 {
-            push_file_read(&mut lanes, 1, 0x1000, i * u64::from(m), m);
+            push_file_read(&mut lanes, 1, a.0, i * u64::from(m), m);
         }
         lanes.staging = 2 * u64::from(m) + 1;
-        let merged = lanes.start_merged().expect("reads queued");
+        let merged = lanes.start_run(true).expect("reads queued");
         assert_eq!(merged.len(), 2);
         assert_eq!(lanes.staged, 2 * u64::from(m));
+        drop((merged, lanes));
+        drop_test_file(a);
     }
 
     #[test]
