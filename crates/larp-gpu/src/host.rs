@@ -15574,9 +15574,10 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
-            // Every submission has finished: the present lists give back what
-            // they recorded (back-buffer references among it) before the
-            // buffers are made again; `reset` opens them for the next present.
+            // Every submission has finished: the present lists give back the
+            // resources and scratch they hold (frame warp, frame generation
+            // and HUD-less copies) before the buffers are made again;
+            // `reset` opens them for the next present.
             p.copy.release();
             for (list, _) in &p.ahead {
                 list.release();
