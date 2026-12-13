@@ -1662,6 +1662,8 @@ struct Lower<'a> {
     /// buffer's): no program reads them as numbers ([`Self::dead`]).
     stale: HashSet<Value>,
     mask_phis: FxHashMap<Value, V>,
+    /// Indices into the shader's inputs of the barycentrics elements a mode has taken.
+    bary_taken: Vec<usize>,
     pending_masks: Vec<(V, usize, usize)>,
     data_phis: Vec<(V, usize, usize)>,
     read_phis: HashSet<Value>,
@@ -4157,6 +4159,7 @@ impl<'a> Lower<'a> {
             phi_at: &shared.phi_at,
             readers: &shared.readers,
             mask_phis: FxHashMap::default(),
+            bary_taken: Vec::new(),
             pending_masks: Vec::new(),
             data_phis: Vec::new(),
             read_phis: HashSet::new(),
@@ -5252,13 +5255,29 @@ impl<'a> Lower<'a> {
         // One element per interpolation mode (the console's own, if its
         // signature declares one): DXIL allows two.
         let bary = |e: &SigElement| e.kind == 28;
-        let id = match self
+        // Two passes (VODKA #563, adapted): the element of this very mode first, and only
+        // then an element nothing reads that no other mode has taken. A single pass took
+        // the first unused element for any mode, so a shader reading two modes re-aimed
+        // one element twice and left a duplicate (a DXIL validation failure).
+        let exact = self
             .s
             .inputs
             .iter()
-            .position(|e| bary(e) && (e.interp == mode || e.usage == 0))
-        {
-            Some(id) => id,
+            .position(|e| bary(e) && e.interp == mode);
+        let unused = || {
+            self.s
+                .inputs
+                .iter()
+                .enumerate()
+                .position(|(i, e)| bary(e) && e.usage == 0 && !self.bary_taken.contains(&i))
+        };
+        let id = match exact.or_else(unused) {
+            Some(id) => {
+                if !self.bary_taken.contains(&id) {
+                    self.bary_taken.push(id);
+                }
+                id
+            }
             None => {
                 let index = self.s.inputs.iter().filter(|e| bary(e)).count() as u32;
                 if index >= 2 {
@@ -5278,6 +5297,7 @@ impl<'a> Lower<'a> {
                     usage: 0,
                     half: false,
                 });
+                self.bary_taken.push(self.s.inputs.len() - 1);
                 self.s.inputs.len() - 1
             }
         };
