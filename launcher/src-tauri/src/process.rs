@@ -402,13 +402,17 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         );
     };
     child.env("LARP_SHADER_REPLACE", dir);
-    if kind == Kind::Shaders {
-        return Ok(child);
-    }
+    // Shader preparation gets Play's environment too, without Play's files
+    // (key bindings, data folder, the MFG overlay's settings): the pipeline
+    // blobs' warm manifest is keyed by every `LARP_*` variable that may change
+    // a pipeline's description, so the manifest preparation keeps is the one
+    // the game reads (`prepare-shaders` makes the game's own pipelines).
+    let play = kind == Kind::Play;
 
     // A moved game folder can leave a stale, automatically saved path (#311).
     // Only a missing file should fall back. Keep reporting invalid or inaccessible paths.
-    let saved_bindings = !paths.bindings.as_os_str().is_empty()
+    let saved_bindings = play
+        && !paths.bindings.as_os_str().is_empty()
         && paths
             .bindings
             .try_exists()
@@ -417,8 +421,10 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         config::validate_path("bindings", &paths.bindings)
             .context("Key bindings file (Settings -> Keybinds)")?;
     }
-    let data = config::data_dir(&paths.data_dir)?;
-    child.env("LARP_DATA_DIR", data);
+    if play {
+        let data = config::data_dir(&paths.data_dir)?;
+        child.env("LARP_DATA_DIR", data);
+    }
     let dlss_dir = resolve_runtime_dir(root, &paths.game_dir, "dlss", "nvngx_dlss.dll")
         .unwrap_or_else(|| root.join("dlss"));
     let fsr_dir = resolve_runtime_dir(
@@ -440,7 +446,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if let Some(ref dir) = streamline_dir {
         child.env("LARP_STREAMLINE_DIR", dir);
     }
-    let bindings_file = if saved_bindings {
+    let bindings_file = if !play {
+        None
+    } else if saved_bindings {
         Some(paths.bindings.clone())
     } else {
         let candidate = paths.game_dir.join("bindings.ini");
@@ -483,9 +491,16 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if let Some(mult) = xess_fg_mult {
         child.env("LARP_XESS_FG", mult);
     } else if let Some(mfg) =
-        resolve_mfg_unlocker(root, &paths.game_dir, launch, streamline_dir.is_some())?
+        match resolve_mfg_unlocker(root, &paths.game_dir, launch, streamline_dir.is_some()) {
+            Ok(mfg) => mfg,
+            Err(error) if play => return Err(error),
+            // Play reports a bad unlocker path; preparation goes on without it.
+            Err(_) => None,
+        }
     {
         child.env("LARP_MFG_UNLOCKER", mfg);
+    }
+    if play && child.get_envs().any(|(key, value)| key == "LARP_MFG_UNLOCKER" && value.is_some()) {
         // NeoVI already configures the unlocker: keep its first-launch menu closed.
         let ini = root.join(MFG_UI_INI);
         // Only a missing file is an empty one: a file that cannot be read as
@@ -609,6 +624,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     }
     if let Some(cap) = launch.dstorage_cache_gb {
         child.env("LARP_DSTORAGE_CACHE_GB", cap.to_string());
+    }
+    if !play {
+        return Ok(child);
     }
 
     child
@@ -2230,6 +2248,54 @@ mod tests {
             }
             assert!(is_managed_larp_env(key), "{key} is set by prepare_command but not managed");
         }
+    }
+
+    #[test]
+    fn shader_preparation_gets_plays_environment_without_its_files_or_arguments() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        let game = temp.path().join("game");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game.clone(),
+                larp_exe: root.join("neovi.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        config.launch.mip_bias = Some(-0.5);
+        config.launch.gpu_crash_diagnostics = true;
+        config.launch.lazy_pipelines = true;
+        let envs = |kind| -> Vec<(String, String)> {
+            let child = prepare_command(&config, &root, kind).unwrap();
+            let mut envs: Vec<(String, String)> = child
+                .get_envs()
+                .filter_map(|(key, value)| Some((key.to_string_lossy().to_ascii_uppercase(), value?.to_string_lossy().into_owned())))
+                .filter(|(key, _)| key.starts_with("LARP_"))
+                .collect();
+            envs.sort();
+            envs
+        };
+        // Preparation first: Play writes its key bindings beside the game.
+        let shaders = envs(Kind::Shaders);
+        assert!(!game.join("bindings.ini").exists(), "shader preparation wrote key bindings");
+        let play = envs(Kind::Play);
+        // Every variable but the ones naming Play's own files is the same.
+        let without_files = |envs: &[(String, String)]| -> Vec<(String, String)> {
+            envs.iter().filter(|(key, _)| !matches!(key.as_str(), "LARP_DATA_DIR" | "LARP_MNK_BINDINGS")).cloned().collect()
+        };
+        assert_eq!(without_files(&play), shaders);
+        for key in ["LARP_RT", "LARP_MIP_BIAS", "LARP_LAZY_PIPELINES", "LARP_D3D12_DRED", "LARP_SHADER_REPLACE"] {
+            assert!(shaders.iter().any(|(k, _)| k == key), "{key} not given to shader preparation");
+        }
+        assert!(!shaders.iter().any(|(k, _)| k == "LARP_DATA_DIR" || k == "LARP_MNK_BINDINGS"));
+        // Preparation gets no `run` arguments.
+        let child = prepare_command(&config, &root, Kind::Shaders).unwrap();
+        assert_eq!(child.get_args().count(), 0);
     }
 
     #[test]
