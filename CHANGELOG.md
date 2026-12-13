@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.3.0 — Real Offline Pipelines, Shorter Startup Hold & CPU/VRAM Performance Waves
+
+> **Caches:** the shader cache is kept (no translator or cache-format change). Pipeline blobs are kept too, except for pipelines that use a restored or changed `shader-replace` program (Wave P2), which compile once. The warm pipeline manifest is keyed by the pipeline sources, so the first start describes the listed pipelines once and saves a new one. To move the remaining compiles out of the game, run **Prepare Shaders** (Balanced or Full) after updating.
+
+### Prepare Shaders makes the game's own pipelines (`apps/larp`, `larp-gpu`, launcher)
+- Balanced and Full no longer compile stub pipelines (their own root signature and stub stages, whose blobs no run read). When the game's pipeline list from an earlier run is present (`created-pipelines.bin`), preparation makes the listed pipelines through the run's own path: the same translation, root signature, graphics state and blob name. Each one whose blob is already on disk is passed over. **Balanced** covers what the game holds its title for (compute, previously drawn, preload-kept). **Full** covers every listed pipeline and its quad-mask variants. Without a list, the older check runs as before (`LARP_PREPARE_PIPELINES=stub` forces it).
+- Measured on an RTX 3080 against a real cache: all 102,648 listed pipelines were found under the game's own blob names (2 were real gaps and were compiled). A warm Full verify takes about 1 s.
+- The launcher gives Prepare Shaders the same `LARP_*` environment as Play, without Play's files (key bindings, MFG overlay settings), and Prepare reads the game's F10 screen-effect settings. Its translations, blobs and warm manifest are therefore the game's. A manifest of another identity is never replaced by preparation.
+
+### Shorter startup hold (`larp-gpu`)
+- `LARP_STARTUP_HOLD=needed` (the default once 500 or more pipelines have been drawn): at its render phases the title is held only for compute, drawn, bake and cull pipelines and the tiers the startup preload keeps. The rest are made by the in-world workers at below-normal priority, with no banner. A draw that needs one still waits for it; nothing is dropped. `LARP_STARTUP_HOLD=all` restores the old hold.
+- The log names the 24 slowest pipeline makes and splits making time between compute and graphics. Translated DXIL is shed only once the in-world backlog is made, off the title's thread.
+
+### Wave P1: CPU, memory and loader (`larp-loader`, `larp-hle`, `larp-gpu`)
+- Dual-CCD offload, lazy `xmem` commit, render-option defaults, DXIL shedding after warm-up, 16 GB preload policy, `purge=0` and a faster title loader.
+
+### Wave P2: graphics replacements and ray tracing (`larp-gpu`, `shaders/replace`)
+- Restored Zero-GS/11 graphics replacements and fp16 / `Load4` / `RayQuery` shader replacements, RT compaction, barriers and pool, and detile wave batching.
+
+### Wave P3: VRAM (`larp-gpu`, `d3d12ma`)
+- NVIDIA placed render targets (`placedrt`), Wave G2 alias-pool sharing and reuse, D3D12MA compaction, WDDM residency, detile wave batching and VRAM leak trims (memory shadow pin, pager, texture events, command lists).
+
+### Wave P4: CPU frame time, submission and frame pacing (`larp-gpu`)
+- Lock-free title views, SSE2 safe copies, batched fill/close, seqlock object lookups, small finals, O(1) private-object release, a draw shift/buffer cache, thread-local descriptor chunks, an incremental descriptor stage sweep, thread-affine allocators and O(1) thin-list stealing.
+- ReBAR fed heaps, AVX2 changed-run detection, packed copy heaps, background coalesced `sweepfree`, EcoQoS off on frame threads, zero-allocation ready lines and single-resolve send preparation.
+- `LARP_EVEN_PACING` for FSR 3.1 frame generation, an event-based DLSS-FG pacer, a Reflex `Off` fix, DLSS preset validation and Streamline recovery.
+
+### Fixes
+- Prepare Shaders could hang at the end when memory was short (throttled workers never left their wait). It could also lose shader translations it made itself (quad-mask variants) at exit.
+
 ## 0.2.0 - Shader & Pipeline Compilation Speedup
 
 > **One-Time Shader Cache Rebuild:** `v0.2.0` upgrades the on-disk shader cache format to `VSH2` and updates `larp-shader`, so existing `VSH1` shader translations rebuild once on first launch or during `prepare-shaders`. All translator and cache changes are batched into this single release, and the new source-based warm pipeline manifest keying keeps future unrelated rebuilds from invalidating cached pipeline manifests.
