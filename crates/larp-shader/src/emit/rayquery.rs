@@ -68,13 +68,18 @@ pub(super) struct OpenQuery {
 }
 
 /// Validate, trace and sample the same interval in both traversal paths.
-/// Ordered <= maps -0 to +0 and leaves NaNs for ray_valid to reject.
+/// A negative t min (-0 and -inf included) becomes +0; NaNs are left for ray_valid to
+/// reject. Decided on the bits: a float compare on a host that flushes denormals reads a
+/// positive denormal t min as <= 0, where `ray_valid` keeps it (larp #4550).
 pub(super) fn clamp_tmin(s: &mut super::Shader, c: usize, bits: V) -> V {
-    let t = s.m.cast(c, Cast::Bitcast, bits, s.t.f32);
-    let zero = s.m.f32(0);
-    let non_positive = s.m.cmp(c, pred::OLE, t, zero);
+    // Negative and not NaN: 0x8000_0000 <= bits <= 0xff80_0000 (unsigned).
+    let sign = s.m.i32(0x8000_0000);
+    let inf = s.m.i32(0xff80_0000);
+    let from_sign = s.m.cmp(c, pred::IUGE, bits, sign);
+    let to_inf = s.m.cmp(c, pred::IULE, bits, inf);
+    let negative = s.m.bin(c, Bin::And, from_sign, to_inf);
     let zero_bits = s.m.i32(0);
-    s.m.select(c, non_positive, zero_bits, bits)
+    s.m.select(c, negative, zero_bits, bits)
 }
 
 impl<'a> Lower<'a> {
