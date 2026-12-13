@@ -42,7 +42,9 @@ use blake3::hazmat::{
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+mod offline;
 mod prebind;
+pub use offline::{PrepareScope, Prepared, prepare_listed};
 
 /// Startup preload priority tiers for graphics pipelines kept resident in RAM.
 const TIER_NONE: u8 = 0;
@@ -296,6 +298,79 @@ fn preload_allowed_for(tier: u8) -> bool {
     allowed
 }
 
+/// What the title is held for where it builds its render phases
+/// ([`wait_until_all_made`]), `LARP_STARTUP_HOLD`.
+///
+/// The list of earlier runs names every pipeline the title has created,
+/// some 89,000 and their quad mask variants, and a session draws with a few
+/// thousand of them: in one catalog 4,114 of the 88,885 listed had been
+/// drawn in any run, with 698 quad mask variants and the 2,682 compute
+/// pipelines. With every blob refused or new (a driver update, a change of
+/// translation) making all of them held the title 875 s on its loading
+/// screen, in one cold run of 43,194 compiles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartupHold {
+    /// Every queued pipeline, those listed included.
+    All,
+    /// Those it needs at once ([`needed_at_start`]): compute, those drawn in
+    /// earlier runs (with bake and cull, and their quad mask variants), and
+    /// those the startup preload keeps. The others are made by the in-world
+    /// workers after it ([`in_world_worker_cap`]); a draw that asks for one
+    /// not made yet goes ahead of them and waits, as in a warm run.
+    Needed,
+}
+
+/// The fewest pipelines drawn in earlier runs for [`StartupHold::Needed`] to
+/// be the default: below it the list says too little of what a session
+/// draws (a first run has none), and the title is held for all.
+const NEEDED_HOLD_MIN_DRAWN: usize = 500;
+
+fn parse_startup_hold(val: Option<&str>, drawn: usize) -> StartupHold {
+    let default = if drawn >= NEEDED_HOLD_MIN_DRAWN { StartupHold::Needed } else { StartupHold::All };
+    let Some(raw) = val else { return default };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" => default,
+        "all" | "0" | "off" | "false" | "no" => StartupHold::All,
+        "needed" | "drawn" | "1" | "on" | "true" | "yes" => StartupHold::Needed,
+        _ => {
+            tracing::warn!(value = raw, "LARP_STARTUP_HOLD: unrecognized value (expected all or needed); using default");
+            default
+        }
+    }
+}
+
+fn startup_hold() -> StartupHold {
+    static HOLD_FOR: OnceLock<StartupHold> = OnceLock::new();
+    *HOLD_FOR.get_or_init(|| {
+        let drawn = prior_draws().len();
+        let hold = parse_startup_hold(std::env::var("LARP_STARTUP_HOLD").ok().as_deref(), drawn);
+        tracing::info!(?hold, drawn_in_earlier_runs = drawn, "pipelines: what the title is held for at its render phases");
+        hold
+    })
+}
+
+/// Counts `p`, newly queued, in `needed` if the title is held for it
+/// ([`needed_at_start`]).
+fn count_needed(p: &Pending, mode: PreloadNoDepthMode, needed: &AtomicU64) {
+    if needed_at_start(p.computes(), p.preload_tier(), mode) && !p.needed.swap(true, Ordering::Relaxed) {
+        needed.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Takes `p`, finished, out of `needed` if it was counted there.
+fn uncount_needed(p: &Pending, needed: &AtomicU64) {
+    if p.needed.swap(false, Ordering::Relaxed) {
+        needed.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Whether the title is held for this pipeline under [`StartupHold::Needed`]:
+/// compute, a preload tier the startup preload keeps ([`preload_floor_for`]),
+/// or drawn in an earlier run (bake and cull included).
+fn needed_at_start(compute: bool, tier: u8, mode: PreloadNoDepthMode) -> bool {
+    compute || tier == TIER_DRAWN || preload_floor_for(mode, tier).is_some()
+}
+
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
@@ -323,6 +398,9 @@ pub(crate) struct Pending {
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
+    /// Counted in [`NEEDED_WAITING`] since it was queued ([`start`]), until
+    /// it is finished ([`finished`]).
+    needed: AtomicBool,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -392,6 +470,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             base: None,
+            needed: AtomicBool::new(false),
         }
     }
 
@@ -412,6 +491,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             base: Some(base.clone()),
+            needed: AtomicBool::new(false),
         }
     }
 
@@ -450,22 +530,7 @@ impl Pending {
         if self.made.get().is_some() {
             return;
         }
-        let host = || match &self.base {
-            _ if self.shaders.iter().any(|shader| left_out_on_amd(&shader.hash)) => {
-                tracing::info!(pipeline = %self.key, "skipping AMD glass prepass (LARP_AMD_GLASS_PREPASS=1 forces compilation)");
-                None
-            }
-            None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
-            Some(base) => {
-                let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
-                if let Some(p) = &made {
-                    tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
-                    #[cfg(feature = "diagnostics")]
-                    crate::draw::quad_variant_made(p.quad_stage);
-                }
-                made
-            }
-        };
+        let host = || self.host_pipeline();
         // A graphics pipeline nothing has asked for is made only for its
         // blob (released below), so not at all when its blob is there
         // already (`super::blobs::unless_on_disk` or `super::manifest`): at a
@@ -574,6 +639,27 @@ impl Pending {
         }
     }
 
+    /// Its host pipeline, made or created from its blob ([`HostPipeline::new`]):
+    /// a quad mask variant's with its base's graphics state.
+    fn host_pipeline(&self) -> Option<HostPipeline> {
+        match &self.base {
+            _ if self.shaders.iter().any(|shader| left_out_on_amd(&shader.hash)) => {
+                tracing::info!(pipeline = %self.key, "skipping AMD glass prepass (LARP_AMD_GLASS_PREPASS=1 forces compilation)");
+                None
+            }
+            None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
+            Some(base) => {
+                let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
+                if let Some(p) = &made {
+                    tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
+                    #[cfg(feature = "diagnostics")]
+                    crate::draw::quad_variant_made(p.quad_stage);
+                }
+                made
+            }
+        }
+    }
+
     // A translator panic must finish the request just like a driver refusal.
     // The worker and synchronous paths can then retire their normal counters.
     fn make_caught(&self) {
@@ -660,8 +746,7 @@ impl Pending {
     }
 
     /// Its shaders with the title's names for them, from their containers
-    /// (diagnostics).
-    #[cfg(feature = "diagnostics")]
+    /// (diagnostics, and the slowest made: [`note_making`]).
     fn named(&self) -> String {
         let named: Vec<String> = self
             .shaders
@@ -795,8 +880,7 @@ fn forget_described() {
 }
 
 /// The title's name of a shader (`PS_<name>_<hash>_Wrapped`), as its
-/// container holds it (diagnostics).
-#[cfg(feature = "diagnostics")]
+/// container holds it (diagnostics, and the slowest made).
 fn entry_name(container: &[u8]) -> Option<&str> {
     const END: &[u8] = b"_Wrapped";
     let end = container.windows(END.len()).position(|w| w == END)? + END.len();
@@ -894,6 +978,14 @@ const WAIT_BUDGET: Duration = Duration::from_millis(500);
 
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
+
+/// Of [`WAITING`], those the title is held for under
+/// [`StartupHold::Needed`] ([`needed_at_start`]).
+static NEEDED_WAITING: AtomicU64 = AtomicU64::new(0);
+
+/// The title's hold ended with pipelines still queued, which the in-world
+/// workers make after it ([`StartupHold::Needed`]), and since when.
+static RELEASED_EARLY: OnceLock<Instant> = OnceLock::new();
 
 /// Pipelines queued and not made yet (for the frame line).
 pub(crate) fn waiting() -> u64 {
@@ -1341,10 +1433,12 @@ fn claim(p: &Pending) -> bool {
 /// made" line after it never came).
 fn make_here(p: &Pending) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
+    let began = Instant::now();
     p.make_caught();
+    note_making(p, u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX));
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
-    finished();
+    finished(p);
 }
 
 /// Pipelines made by the title's threads that waited for them ([`claim`]).
@@ -1708,33 +1802,128 @@ static AT_PHASES: AtomicBool = AtomicBool::new(false);
 /// list named the batch ([`listed`]) the queue is empty by then, and this
 /// returns at once; in a first run the title stands on its loading screen
 /// until the batch is made, the count at the top ([`progress`]).
+///
+/// Under [`StartupHold::Needed`] it returns once those the title needs at
+/// once are made ([`NEEDED_WAITING`]), and the rest are left to the in-world
+/// workers ([`release_early`]).
 pub fn wait_until_all_made() {
     let began = Instant::now();
     let waiting = WAITING.load(Ordering::Relaxed);
+    let needed = NEEDED_WAITING.load(Ordering::Relaxed);
+    let hold = startup_hold();
     feeder();
     set_worker_phase(&AT_PHASES, true);
     sync_driver_compiler_priority(true);
-    while WAITING.load(Ordering::Relaxed) > 0 {
+    while held_at_phases(
+        hold,
+        LISTED_QUEUED.load(Ordering::Relaxed),
+        WAITING.load(Ordering::Relaxed),
+        NEEDED_WAITING.load(Ordering::Relaxed),
+    ) {
         std::thread::sleep(Duration::from_millis(50));
     }
     set_worker_phase(&AT_PHASES, false);
     sync_driver_compiler_priority(false);
+    let left = WAITING.load(Ordering::Relaxed);
+    if hold == StartupHold::Needed && left > 0 && startup_active() {
+        release_early(left);
+    }
     super::shed_dxil();
+    let [graphics_ns, compute_ns] = [0, 1].map(|i| MAKING_NS_BY_KIND[i].load(Ordering::Relaxed));
     tracing::info!(
+        ?hold,
         queued_at_its_start = waiting,
+        needed_at_its_start = needed,
+        left_to_in_world_workers = left,
         ms = began.elapsed().as_millis() as u64,
-        "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
+        compute_making_s = compute_ns / 1_000_000_000,
+        graphics_making_s = graphics_ns / 1_000_000_000,
+        "pipelines: the title's render phases are built, it was held until the pipelines it waits for were made"
+    );
+    let slowest = SLOWEST.lock().unwrap_or_else(|e| e.into_inner());
+    if !slowest.is_empty() {
+        let named: Vec<String> = slowest.iter().map(|(ms, shaders)| format!("{ms} ms [{shaders}]")).collect();
+        tracing::info!(slowest = %named.join("; "), "pipelines: the slowest made so far");
+    }
+}
+
+/// Whether the title still waits at its render phases: under
+/// [`StartupHold::All`] while anything is queued, under
+/// [`StartupHold::Needed`] while the list is still being queued or a
+/// pipeline it needs is ([`needed_at_start`]).
+fn held_at_phases(hold: StartupHold, listed_queued: bool, waiting: u64, needed: u64) -> bool {
+    match hold {
+        StartupHold::All => waiting > 0,
+        StartupHold::Needed => waiting > 0 && (!listed_queued || needed > 0),
+    }
+}
+
+/// Ends the startup hold with `left` pipelines queued: the workers past the
+/// in-world cap stop taking them ([`next`]), the driver's compiler and the
+/// workers go back below normal priority, and the progress shows no more.
+fn release_early(left: u64) {
+    let _ = RELEASED_EARLY.set(Instant::now());
+    end_startup();
+    sync_driver_compiler_priority(false);
+    tracing::info!(
+        left,
+        made = FINISHED.load(Ordering::Relaxed),
+        skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
+        kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
+        kept_preloaded = KEPT_PRELOADED.load(Ordering::Relaxed),
+        in_world_workers = in_world_worker_cap(),
+        "pipelines: what the title needs at once is made; the rest are made by the in-world workers (LARP_STARTUP_HOLD=all holds it for all)"
     );
 }
 
 /// Pipelines made of those ever queued (by workers and by title threads).
 static FINISHED: AtomicU64 = AtomicU64::new(0);
 
+/// Time spent making pipelines, by workers and title threads: graphics,
+/// compute.
+static MAKING_NS_BY_KIND: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The slowest pipelines made so far, slowest first, in ms with their
+/// shaders: where a cold start's time goes ([`wait_until_all_made`]).
+static SLOWEST: Mutex<Vec<(u64, String)>> = Mutex::new(Vec::new());
+const SLOWEST_KEPT: usize = 24;
+/// Faster than this is never among the slowest worth naming.
+const SLOW_MS: u64 = 500;
+
+/// Times a make of `p` that took `ns`, by kind ([`MAKING_NS_BY_KIND`]) and
+/// among the slowest ([`SLOWEST`]).
+fn note_making(p: &Pending, ns: u64) {
+    MAKING_NS_BY_KIND[usize::from(p.computes())].fetch_add(ns, Ordering::Relaxed);
+    let ms = ns / 1_000_000;
+    if ms < SLOW_MS {
+        return;
+    }
+    let mut slowest = SLOWEST.lock().unwrap_or_else(|e| e.into_inner());
+    if slowest.len() < SLOWEST_KEPT || slowest.last().is_some_and(|&(least, _)| ms > least) {
+        let at = slowest.partition_point(|&(other, _)| other >= ms);
+        slowest.insert(at, (ms, p.named()));
+        slowest.truncate(SLOWEST_KEPT);
+    }
+}
+
 /// One left the queue made.
-fn finished() {
+fn finished(p: &Pending) {
     FINISHED.fetch_add(1, Ordering::Relaxed);
+    uncount_needed(p, &NEEDED_WAITING);
     if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
         say_drained();
+        if let Some(released) = RELEASED_EARLY.get() {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    made = FINISHED.load(Ordering::Relaxed),
+                    skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
+                    s_after_release = released.elapsed().as_secs(),
+                    made_by_title_threads = MADE_HERE.load(Ordering::Relaxed),
+                    "pipelines: those left to the in-world workers are made"
+                );
+            }
+        }
     }
 }
 
@@ -1798,7 +1987,10 @@ fn progress() {
             } else {
                 empty_since = None;
             }
-            let visible = !hide_banner && (hold || (!startup_only && of >= SHOWN_FROM));
+            // The backlog left to the in-world workers is made in play
+            // ([`release_early`]): no bar over the picture for it.
+            let in_play = startup_only || RELEASED_EARLY.get().is_some();
+            let visible = !hide_banner && (hold || (!in_play && of >= SHOWN_FROM));
             if visible && shown != Some((made, of)) {
                 shown = Some((made, of));
                 crate::overlay::show_at_top(progress_panel(made, of));
@@ -2142,6 +2334,8 @@ fn start(p: &Arc<Pending>, priority: u8) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(new) = queue.push(p, priority) {
         if new {
+            // Counted under the queue's lock, before a worker can finish it.
+            count_needed(p, preload_no_depth_mode(), &NEEDED_WAITING);
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
         }
         for work in Work::wake_targets(priority) {
@@ -3005,7 +3199,8 @@ fn worker_makes_with_maker(maker: Option<u32>, p: &Pending, asked: Instant, make
     let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
     WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
     WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
-    finished();
+    note_making(p, ns(began.elapsed()));
+    finished(p);
 }
 
 /// The workers' time since the start, in ns: waiting for a pipeline to
@@ -3058,6 +3253,137 @@ fn say_drained() {
 mod tests {
     use super::*;
 
+    /// Counts what the listed creations of a real catalog would compile
+    /// under each way of cutting them. Reads only a copy of the folder named
+    /// by `LARP_ANALYSE_CATALOG` (`created-*.bin`, `drawn-`/`quad-pipelines.txt`).
+    #[test]
+    #[ignore = "reads a real pipeline catalog named by LARP_ANALYSE_CATALOG"]
+    fn analyse_real_catalog() {
+        use std::collections::BTreeMap;
+        let Ok(dir) = std::env::var("LARP_ANALYSE_CATALOG") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        let lines = |name: &str| -> HashSet<String> {
+            std::fs::read_to_string(dir.join(name))
+                .unwrap_or_default()
+                .lines()
+                .map(|l| l.trim().to_owned())
+                .filter(|l| !l.is_empty())
+                .collect()
+        };
+        let drawn = lines("drawn-pipelines.txt");
+        let quads = lines("quad-pipelines.txt");
+        let mut all: Vec<Arc<Pending>> = Vec::new();
+        let read = super::super::created::read_listed(&dir, |p| {
+            let p = Arc::new(p);
+            all.push(Arc::clone(&p));
+            p
+        })
+        .expect("catalog reads");
+        println!("listed={} without_shader={}", all.len(), read.without_shader);
+        println!("drawn keys={} quad keys={}", drawn.len(), quads.len());
+
+        let kind_of = |p: &Pending| -> String {
+            let mut stages: Vec<&str> = p.shaders.iter().map(|s| s.stage).collect();
+            stages.sort_unstable();
+            stages.join("+")
+        };
+        let tuple_of = |p: &Pending| -> String {
+            p.shaders.iter().map(|s| format!("{}:{}", s.stage, s.hash)).collect::<Vec<_>>().join(",")
+        };
+        let mut by_kind: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+        let mut tiers = [0usize; 4];
+        let mut drawn_listed = 0usize;
+        let mut quad_listed = 0usize;
+        let mut no_dsv_test = 0usize;
+        for p in &all {
+            let e = by_kind.entry(kind_of(p)).or_default();
+            e.0 += 1;
+            if drawn.contains(p.key()) {
+                e.1 += 1;
+                drawn_listed += 1;
+            }
+            if quads.contains(p.key()) {
+                quad_listed += 1;
+            }
+            tiers[p.preload_tier() as usize] += 1;
+            if p.graphics.as_deref().is_some_and(GraphicsState::tests_without_depth_buffer) {
+                no_dsv_test += 1;
+            }
+        }
+        println!("by kind (all, drawn): {by_kind:?}");
+        println!(
+            "tiers none/drawn/no_depth_shadow/no_depth_other = {tiers:?}; listed in drawn={drawn_listed} in quads={quad_listed}; depth or stencil test without a depth buffer={no_dsv_test}"
+        );
+
+        // Unique counts over a subset, keyed by shader tuple and state parts.
+        let unique = |subset: &dyn Fn(&Pending) -> bool, canonical: bool, wipe: &[&str]| -> usize {
+            let mut seen = HashSet::new();
+            for p in all.iter().filter(|p| subset(p)) {
+                let state = p.graphics.as_deref().map_or(String::new(), |g| {
+                    g.analysis_parts(canonical)
+                        .into_iter()
+                        .filter(|(name, _)| !wipe.contains(name))
+                        .map(|(_, v)| v)
+                        .collect::<Vec<_>>()
+                        .join("|")
+                });
+                seen.insert(format!("{}#{state}", tuple_of(p)));
+            }
+            seen.len()
+        };
+        let tuples = |subset: &dyn Fn(&Pending) -> bool| -> usize {
+            all.iter().filter(|p| subset(p)).map(|p| tuple_of(p)).collect::<HashSet<_>>().len()
+        };
+        let containers = |subset: &dyn Fn(&Pending) -> bool| -> usize {
+            all.iter()
+                .filter(|p| subset(p))
+                .flat_map(|p| p.shaders.iter().map(|s| format!("{}:{}", s.stage, s.hash)))
+                .collect::<HashSet<_>>()
+                .len()
+        };
+        let every = |_: &Pending| true;
+        let graphics = |p: &Pending| !p.computes();
+        let in_drawn = |p: &Pending| drawn.contains(p.key());
+        for (label, subset) in [
+            ("all", &every as &dyn Fn(&Pending) -> bool),
+            ("graphics", &graphics),
+            ("drawn", &in_drawn),
+        ] {
+            println!(
+                "[{label}] records={} raw_unique={} canonical_unique={} shader_tuples={} containers={}",
+                all.iter().filter(|p| subset(p)).count(),
+                unique(subset, false, &[]),
+                unique(subset, true, &[]),
+                tuples(subset),
+                containers(subset),
+            );
+        }
+        let base = unique(&graphics, true, &[]);
+        for field in [
+            "blend", "sample_mask", "cull", "fill_winding", "depth_bias", "depth_clip", "raster_other",
+            "depth_test", "stencil", "inputs", "strip_cut", "topology", "targets", "depth_format", "samples",
+        ] {
+            let without = unique(&graphics, true, &[field]);
+            println!("graphics canonical unique without {field:<13}: {without} (-{})", base - without);
+        }
+        let dynamic = unique(&graphics, true, &["depth_bias", "strip_cut"]);
+        println!("graphics canonical unique with depth bias + strip cut dynamic: {dynamic} (-{})", base - dynamic);
+
+        // The shader tuples with the most permutations.
+        let mut groups: HashMap<String, usize> = HashMap::new();
+        for p in all.iter().filter(|p| graphics(p)) {
+            *groups.entry(tuple_of(p)).or_default() += 1;
+        }
+        let mut sizes: Vec<usize> = groups.values().copied().collect();
+        sizes.sort_unstable_by(|a, b| b.cmp(a));
+        let singles = sizes.iter().filter(|&&n| n == 1).count();
+        println!(
+            "graphics tuples={} singletons={singles} largest={:?}",
+            sizes.len(),
+            &sizes[..sizes.len().min(15)]
+        );
+    }
+
     #[test]
     fn amd_pipeline_exceptions_are_narrow_and_overridable() {
         assert_eq!(worker_limits(32, Some(128), None, true), (8, 8));
@@ -3095,6 +3421,96 @@ mod tests {
     }
 
     const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn the_title_is_held_for_what_it_needs_only_with_a_list_of_draws() {
+        use StartupHold::*;
+        // A first run, or a list too short to go by: held for all.
+        assert_eq!(parse_startup_hold(None, 0), All);
+        assert_eq!(parse_startup_hold(None, NEEDED_HOLD_MIN_DRAWN - 1), All);
+        assert_eq!(parse_startup_hold(None, NEEDED_HOLD_MIN_DRAWN), Needed);
+        assert_eq!(parse_startup_hold(Some("  "), 4725), Needed);
+        // The switch wins either way.
+        assert_eq!(parse_startup_hold(Some("all"), 4725), All);
+        assert_eq!(parse_startup_hold(Some(" ALL "), 4725), All);
+        assert_eq!(parse_startup_hold(Some("0"), 4725), All);
+        assert_eq!(parse_startup_hold(Some("needed"), 0), Needed);
+        assert_eq!(parse_startup_hold(Some("drawn"), 0), Needed);
+        assert_eq!(parse_startup_hold(Some("bogus"), 4725), Needed);
+        assert_eq!(parse_startup_hold(Some("bogus"), 0), All);
+    }
+
+    #[test]
+    fn the_title_needs_compute_drawn_and_what_the_preload_keeps() {
+        use PreloadNoDepthMode::*;
+        for mode in [Auto, All, Force, Drawn, Off] {
+            assert!(needed_at_start(true, TIER_NONE, mode), "compute, {mode:?}");
+            assert!(needed_at_start(false, TIER_DRAWN, mode), "drawn, {mode:?}");
+            // Depth-tested world geometry is made after the hold.
+            assert!(!needed_at_start(false, TIER_NONE, mode), "geometry, {mode:?}");
+        }
+        assert!(needed_at_start(false, TIER_NO_DEPTH_SHADOW, Auto));
+        assert!(!needed_at_start(false, TIER_NO_DEPTH_OTHER, Auto));
+        assert!(needed_at_start(false, TIER_NO_DEPTH_OTHER, All));
+        assert!(needed_at_start(false, TIER_NO_DEPTH_OTHER, Force));
+        assert!(!needed_at_start(false, TIER_NO_DEPTH_SHADOW, Drawn));
+        assert!(!needed_at_start(false, TIER_NO_DEPTH_SHADOW, Off));
+    }
+
+    #[test]
+    fn held_at_phases_waits_for_the_list_and_what_is_needed() {
+        use StartupHold::*;
+        // All: while anything is queued.
+        assert!(held_at_phases(All, true, 1, 0));
+        assert!(!held_at_phases(All, true, 0, 0));
+        // Needed: while the list is still being queued, or a needed one is.
+        assert!(held_at_phases(Needed, false, 40_000, 0));
+        assert!(held_at_phases(Needed, true, 40_000, 1));
+        assert!(!held_at_phases(Needed, true, 40_000, 0));
+        // Nothing queued: never held (a warm run).
+        assert!(!held_at_phases(Needed, false, 0, 0));
+    }
+
+    #[test]
+    fn the_slowest_are_kept_slowest_first_and_bounded() {
+        let p = Pending::new(Vec::new(), None);
+        let ms = |n: u64| n * 1_000_000;
+        // Fast makes are only counted by kind.
+        note_making(&p, ms(SLOW_MS - 1));
+        let len = |s: &Mutex<Vec<(u64, String)>>| s.lock().unwrap().len();
+        let before = len(&SLOWEST);
+        // A make far slower than any real one stands first; the list stays bounded.
+        for n in 0..(SLOWEST_KEPT as u64 + 5) {
+            note_making(&p, ms(10_000_000 + n));
+        }
+        let slowest = SLOWEST.lock().unwrap();
+        assert!(before <= SLOWEST_KEPT);
+        assert_eq!(slowest.len(), SLOWEST_KEPT);
+        assert_eq!(slowest[0].0, 10_000_000 + SLOWEST_KEPT as u64 + 4);
+        assert!(slowest.windows(2).all(|w| w[0].0 >= w[1].0));
+    }
+
+    #[test]
+    fn a_needed_pipeline_is_counted_once_from_its_queueing_to_its_finish() {
+        let needed = AtomicU64::new(0);
+        let drawn = Pending::new(Vec::new(), None);
+        drawn.preload_tier.store(TIER_DRAWN, Ordering::Relaxed);
+        let geometry = Pending::new(Vec::new(), None);
+        geometry.preload_tier.store(TIER_NONE, Ordering::Relaxed);
+        count_needed(&drawn, PreloadNoDepthMode::Auto, &needed);
+        count_needed(&geometry, PreloadNoDepthMode::Auto, &needed);
+        assert_eq!(needed.load(Ordering::Relaxed), 1);
+        // Queued again before it was finished: not counted twice.
+        count_needed(&drawn, PreloadNoDepthMode::Auto, &needed);
+        assert_eq!(needed.load(Ordering::Relaxed), 1);
+        uncount_needed(&geometry, &needed);
+        assert_eq!(needed.load(Ordering::Relaxed), 1);
+        uncount_needed(&drawn, &needed);
+        assert_eq!(needed.load(Ordering::Relaxed), 0);
+        // Finished twice (made again after a release): no underflow.
+        uncount_needed(&drawn, &needed);
+        assert_eq!(needed.load(Ordering::Relaxed), 0);
+    }
 
     #[cfg(panic = "unwind")]
     #[test]

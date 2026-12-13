@@ -50,7 +50,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Seek, SeekFrom, Write};
 #[cfg(test)]
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, TryLockError};
 #[cfg(test)]
@@ -70,6 +70,11 @@ const FILE: &str = "created-pipelines.bin";
 const TAG: &[u8; 8] = b"VICPSOS1";
 /// The containers of the listed creations' shaders, each behind its length.
 const SHADERS_FILE: &str = "created-shaders.bin";
+
+/// The list of the title's creations in `dir`.
+pub(crate) fn listed_file(dir: &Path) -> PathBuf {
+    dir.join(FILE)
+}
 const SHADERS_TAG: &[u8; 8] = b"VICPSHD1";
 /// The keys of the pipelines a draw asked a quad mask variant of, a line each.
 const QUADS_FILE: &str = "quad-pipelines.txt";

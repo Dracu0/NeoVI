@@ -25,6 +25,17 @@ pub enum PrepareMode {
 }
 
 impl PrepareMode {
+    /// The title's listed pipelines made for their blobs
+    /// (`larp_gpu::pipeline::prepare_listed`): Balanced those a run holds the
+    /// title for, Full every one.
+    fn listed_scope(self) -> Option<larp_gpu::pipeline::PrepareScope> {
+        match self {
+            Self::Fast => None,
+            Self::Balanced => Some(larp_gpu::pipeline::PrepareScope::Needed),
+            Self::Full => Some(larp_gpu::pipeline::PrepareScope::All),
+        }
+    }
+
     fn wants_pipeline(self, stage: HwStage, drawn: bool) -> bool {
         match self {
             Self::Fast => false,
@@ -395,11 +406,18 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     d3d12x::use_shader_cache(cache_dir.clone());
     d3d12x::set_shader_cache_durable(true);
     d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
-    if !pipelines {
+    // With the title's list of an earlier run, its own pipelines are made
+    // (after the shaders), and the per-shader check with stub stages, whose
+    // blobs no run reads, is not.
+    let listed = mode
+        .listed_scope()
+        .filter(|_| real_pipelines(std::env::var("LARP_PREPARE_PIPELINES").ok().as_deref()))
+        .filter(|_| larp_gpu::pipeline::has_listed_pipelines());
+    if !pipelines || listed.is_some() {
         d3d12x::prepare_host_for_cache();
     }
-    let device =
-        open_host(pipelines, larp_gpu::shader_cache::pipeline_host)?.map(|h| (h, host::stub_ps()));
+    let device = open_host(pipelines && listed.is_none(), larp_gpu::shader_cache::pipeline_host)?
+        .map(|h| (h, host::stub_ps()));
 
     println!("cache_dir    {}", cache_dir.display());
     println!(
@@ -502,12 +520,35 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     })?;
     d3d12x::flush_shader_cache();
 
+    let mut s = stats.into_inner().unwrap();
+    let mut listed_ms = 0;
+    if let Some(scope) = listed {
+        let limit = std::env::var("LARP_PREPARE_PIPELINE_LIMIT").ok().and_then(|v| v.trim().parse().ok());
+        println!("pipelines    preparing the title's listed pipelines ({scope:?})");
+        let _ = std::io::stdout().flush();
+        let report = |done: u64, total: u64| {
+            println!("PROGRESS {done}/{total}");
+            let _ = std::io::stdout().flush();
+        };
+        match larp_gpu::pipeline::prepare_listed(scope, threads, limit, &report) {
+            Some(p) => {
+                println!(
+                    "pipelines    {} of {} listed ({:?}): {} already on disk, {} made, {} from a blob, {} failed, {} left out, {} ms",
+                    p.chosen, p.listed, scope, p.on_disk, p.made, p.loaded, p.failed, p.left_out, p.ms
+                );
+                s.pipelines = (p.on_disk + p.made + p.loaded) as usize;
+                s.failed_pipelines = p.failed as usize;
+                listed_ms = p.ms;
+            }
+            None => println!("pipelines    none prepared (no host device or no readable list)"),
+        }
+    }
+
     if total == 0 {
         println!("prepared     0/0 shaders (no shader containers found)");
         return Ok(());
     }
     let blocked = Duration::from_nanos(blocked_ns.load(Ordering::Relaxed));
-    let s = stats.into_inner().unwrap();
     if s.failed_pipelines != 0 {
         eprintln!(
             "Shader preparation: {} pipeline checks failed. These pipelines may need to compile during play.",
@@ -516,7 +557,7 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     }
     let (hits, misses) = d3d12x::shader_cache_stats();
     println!(
-        "timing       wall_ms={} scan_ms={} dedup_ms={} enqueue_ms={} shader_worker_ms={} pipeline_worker_ms={} workers={threads} mode={mode:?} history_ms={}",
+        "timing       wall_ms={} scan_ms={} dedup_ms={} enqueue_ms={} shader_worker_ms={} pipeline_worker_ms={} listed_pipelines_ms={listed_ms} workers={threads} mode={mode:?} history_ms={}",
         start.elapsed().as_millis(),
         discovery.as_millis(),
         hashing.as_millis(),
@@ -534,6 +575,12 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     Ok(())
 }
 
+/// Whether the title's listed pipelines are made (`LARP_PREPARE_PIPELINES`):
+/// unless it says `stub` (or `0`, `off`), the older check with stub stages.
+fn real_pipelines(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "stub" | "0" | "off" | "false" | "no"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -546,6 +593,24 @@ mod tests {
             s.record_pipeline(result);
         }
         assert_eq!((s.pipelines, s.failed_pipelines, s.skipped), (2, 1, 0));
+    }
+
+    #[test]
+    fn balanced_makes_what_a_run_needs_and_full_every_listed_pipeline() {
+        use larp_gpu::pipeline::PrepareScope;
+        assert_eq!(PrepareMode::Fast.listed_scope(), None);
+        assert_eq!(PrepareMode::Balanced.listed_scope(), Some(PrepareScope::Needed));
+        assert_eq!(PrepareMode::Full.listed_scope(), Some(PrepareScope::All));
+    }
+
+    #[test]
+    fn the_listed_pipelines_are_made_unless_the_stub_check_is_asked() {
+        for value in [None, Some(""), Some("1"), Some("real"), Some("on")] {
+            assert!(real_pipelines(value), "{value:?}");
+        }
+        for value in ["stub", "STUB", "0", "off", " false ", "no"] {
+            assert!(!real_pipelines(Some(value)), "{value}");
+        }
     }
 
     #[test]

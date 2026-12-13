@@ -80,6 +80,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_BG_ECORES",
     "LARP_PIPELINE_BANNER",
     "LARP_IN_WORLD_PIPELINE_WORKERS",
+    "LARP_STARTUP_HOLD",
     "LARP_HITCH_MS",
     "LARP_RR_PREWARM_SR",
     "LARP_RR_FRESH_FRAMES",
@@ -240,6 +241,9 @@ struct Loaded {
     mode: Mode,
     path: PathBuf,
     identity: [u8; IDENTITY],
+    /// The file on disk is another identity's (or unreadable): offline
+    /// preparation leaves it to the run that wrote it ([`flush_unless_foreign`]).
+    foreign: bool,
     state: Mutex<State>,
 }
 
@@ -287,7 +291,8 @@ pub(crate) fn load() {
         }
     };
     let count = entries.len();
-    let loaded = Loaded { mode, path, identity, state: Mutex::new(State { entries, dirty: false }) };
+    let foreign = matches!(found, "another build's, replaced at the next save" | "unreadable");
+    let loaded = Loaded { mode, path, identity, foreign, state: Mutex::new(State { entries, dirty: false }) };
     if MANIFEST.set(loaded).is_err() {
         return;
     }
@@ -405,6 +410,20 @@ pub(crate) fn flush() -> Option<io::Result<usize>> {
     }
 }
 
+/// [`flush`], unless the file on disk is another identity's: offline
+/// preparation (`super::make::prepare_listed`) runs with less of the
+/// launcher's environment than the title, and must not replace the
+/// manifest the title's runs keep. `None` too when nothing was written.
+pub(crate) fn flush_unless_foreign() -> Option<io::Result<usize>> {
+    if MANIFEST.get()?.foreign {
+        tracing::info!(
+            "pipeline warm manifest: the one on disk is another identity's (the title's environment), left as it is"
+        );
+        return None;
+    }
+    flush()
+}
+
 /// The file's entries, if it is a manifest of `identity`.
 fn decode(bytes: &[u8], identity: &[u8; IDENTITY]) -> Option<Entries> {
     if bytes.len() < HEADER || &bytes[..MAGIC.len()] != MAGIC || bytes[MAGIC.len()..HEADER] != identity[..] {
@@ -502,6 +521,7 @@ pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
     ("pipeline/created.rs", include_str!("created.rs")),
     ("pipeline/host.rs", include_str!("host.rs")),
     ("pipeline/make.rs", include_str!("make.rs")),
+    ("pipeline/make/offline.rs", include_str!("make/offline.rs")),
     ("pipeline/make/prebind.rs", include_str!("make/prebind.rs")),
     ("pipeline/manifest.rs", include_str!("manifest.rs")),
     ("pipeline/samplers.rs", include_str!("samplers.rs")),
