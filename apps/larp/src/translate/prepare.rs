@@ -406,6 +406,11 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     d3d12x::use_shader_cache(cache_dir.clone());
     d3d12x::set_shader_cache_durable(true);
     d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
+    // Before the first translation: the screen effects the game's run keeps
+    // change some programs, and so the blobs of their pipelines.
+    if let Some(settings) = settings_file(&cfg, cfg.game_dir.as_deref().or(paths.first().map(PathBuf::as_path))) {
+        larp_hle::settings::ask_screen_effects_from(&settings);
+    }
     // With the title's list of an earlier run, its own pipelines are made
     // (after the shaders), and the per-shader check with stub stages, whose
     // blobs no run reads, is not.
@@ -575,6 +580,15 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     Ok(())
 }
 
+/// The settings file a run of the title in `game_dir` reads (`larp run`: its
+/// data folder's `<title id>/settings.ini`), without making any folder.
+fn settings_file(cfg: &larp_core::Config, game_dir: Option<&Path>) -> Option<PathBuf> {
+    let game_dir = game_dir.filter(|d| d.is_dir())?;
+    let manifest = std::fs::read_to_string(game_dir.join("MicrosoftGame.config")).unwrap_or_default();
+    let title = larp_hle::runtime::Title::from_manifest(&manifest);
+    Some(cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini"))
+}
+
 /// Whether the title's listed pipelines are made (`LARP_PREPARE_PIPELINES`):
 /// unless it says `stub` (or `0`, `off`), the older check with stub stages.
 fn real_pipelines(value: Option<&str>) -> bool {
@@ -601,6 +615,26 @@ mod tests {
         assert_eq!(PrepareMode::Fast.listed_scope(), None);
         assert_eq!(PrepareMode::Balanced.listed_scope(), Some(PrepareScope::Needed));
         assert_eq!(PrepareMode::Full.listed_scope(), Some(PrepareScope::All));
+    }
+
+    #[test]
+    fn the_settings_file_is_the_runs_and_nothing_is_made_for_it() -> std::io::Result<()> {
+        let root = std::env::temp_dir().join(format!("neovi-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let game = root.join("game");
+        std::fs::create_dir_all(&game)?;
+        let cfg = larp_core::Config { game_dir: None, cache_dir: root.join("cache"), data_dir: root.join("data") };
+        // No manifest: title id 0, as `larp run` has it.
+        assert_eq!(settings_file(&cfg, Some(&game)), Some(cfg.data_dir.join("00000000").join("settings.ini")));
+        std::fs::write(
+            game.join("MicrosoftGame.config"),
+            "<Game><TitleId>7952987A</TitleId></Game>",
+        )?;
+        assert_eq!(settings_file(&cfg, Some(&game)), Some(cfg.data_dir.join("7952987A").join("settings.ini")));
+        assert!(!cfg.data_dir.exists(), "no folder is made for the lookup");
+        assert_eq!(settings_file(&cfg, Some(&game.join("missing"))), None);
+        assert_eq!(settings_file(&cfg, None), None);
+        std::fs::remove_dir_all(&root)
     }
 
     #[test]

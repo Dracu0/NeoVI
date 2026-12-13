@@ -255,8 +255,12 @@ pub fn prepare_listed(
                 .spawn_scoped(s, move || {
                     super::super::blobs::waits_for_room();
                     loop {
-                        // Fewer workers while memory is short, as the run's.
+                        // Fewer workers while memory is short, as the run's;
+                        // one waiting for room leaves once the list is done.
                         while worker > 0 && worker >= super::super::compile_slots(threads) {
+                            if next.load(Ordering::Relaxed) >= chosen_ones.len() {
+                                return;
+                            }
                             std::thread::sleep(Duration::from_millis(100));
                         }
                         let Some(p) = chosen_ones.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
@@ -284,8 +288,11 @@ pub fn prepare_listed(
             }
         }
     });
-    // Before the counts: every blob made is on disk.
+    // Before the counts: every blob made is on disk, and every shader
+    // translated meanwhile (quad mask variants, shaders the scan did not
+    // find) is in the shader cache.
     super::super::blobs::end();
+    crate::shader_cache::flush_all();
     match super::super::manifest::flush_unless_foreign() {
         Some(Ok(entries)) => tracing::info!(entries, "pipeline warm manifest: saved for the next start"),
         Some(Err(e)) => tracing::warn!(error = %e, "pipeline warm manifest: not saved"),

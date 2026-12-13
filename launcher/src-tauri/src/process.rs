@@ -403,7 +403,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     };
     child.env("LARP_SHADER_REPLACE", dir);
     // Shader preparation gets Play's environment too, without Play's files
-    // (key bindings, data folder, the MFG overlay's settings): the pipeline
+    // (key bindings, the MFG overlay's settings): the pipeline
     // blobs' warm manifest is keyed by every `LARP_*` variable that may change
     // a pipeline's description, so the manifest preparation keeps is the one
     // the game reads (`prepare-shaders` makes the game's own pipelines).
@@ -421,10 +421,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         config::validate_path("bindings", &paths.bindings)
             .context("Key bindings file (Settings -> Keybinds)")?;
     }
-    if play {
-        let data = config::data_dir(&paths.data_dir)?;
-        child.env("LARP_DATA_DIR", data);
-    }
+    // Preparation reads the game's settings there (its screen effects).
+    let data = config::data_dir(&paths.data_dir)?;
+    child.env("LARP_DATA_DIR", data);
     let dlss_dir = resolve_runtime_dir(root, &paths.game_dir, "dlss", "nvngx_dlss.dll")
         .unwrap_or_else(|| root.join("dlss"));
     let fsr_dir = resolve_runtime_dir(
@@ -2286,13 +2285,13 @@ mod tests {
         let play = envs(Kind::Play);
         // Every variable but the ones naming Play's own files is the same.
         let without_files = |envs: &[(String, String)]| -> Vec<(String, String)> {
-            envs.iter().filter(|(key, _)| !matches!(key.as_str(), "LARP_DATA_DIR" | "LARP_MNK_BINDINGS")).cloned().collect()
+            envs.iter().filter(|(key, _)| key != "LARP_MNK_BINDINGS").cloned().collect()
         };
         assert_eq!(without_files(&play), shaders);
-        for key in ["LARP_RT", "LARP_MIP_BIAS", "LARP_LAZY_PIPELINES", "LARP_D3D12_DRED", "LARP_SHADER_REPLACE"] {
+        for key in ["LARP_RT", "LARP_MIP_BIAS", "LARP_LAZY_PIPELINES", "LARP_D3D12_DRED", "LARP_SHADER_REPLACE", "LARP_DATA_DIR"] {
             assert!(shaders.iter().any(|(k, _)| k == key), "{key} not given to shader preparation");
         }
-        assert!(!shaders.iter().any(|(k, _)| k == "LARP_DATA_DIR" || k == "LARP_MNK_BINDINGS"));
+        assert!(!shaders.iter().any(|(k, _)| k == "LARP_MNK_BINDINGS"));
         // Preparation gets no `run` arguments.
         let child = prepare_command(&config, &root, Kind::Shaders).unwrap();
         assert_eq!(child.get_args().count(), 0);

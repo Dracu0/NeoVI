@@ -536,6 +536,29 @@ pub fn load(path: PathBuf) {
     });
 }
 
+/// Asks the translator for the screen effects the settings file at `path` and
+/// the environment keep, as [`load`] does at a run's start, and nothing else:
+/// the file is only read (a missing one is the defaults). For offline shader
+/// preparation (`prepare-shaders`), whose translations, and so the pipeline
+/// blobs named by them, must be the run's.
+pub fn ask_screen_effects_from(path: &Path) {
+    let text = read_settings(path).ok().flatten().unwrap_or_default();
+    let file = file::File::parse(&text);
+    for def in SETTINGS.iter().filter(|d| matches!(d.target, Target::ScreenEffect(_))) {
+        let wanted = if def.at_launch() {
+            None
+        } else {
+            file.entries()
+                .filter(|e| e.key == def.key)
+                .filter_map(|e| parse(def, e.value))
+                .last()
+                .flatten()
+        };
+        let o = Opt { def, wanted, running: wanted, queued: None, title: None, env: env(def) };
+        ours(def.target, o.written());
+    }
+}
+
 /// The output size this run asks for (the environment's); `None` where the
 /// title keeps its own saved one. Known from [`load`] on.
 pub fn output_size() -> Option<(u32, u32)> {

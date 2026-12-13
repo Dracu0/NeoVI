@@ -1828,7 +1828,16 @@ pub fn wait_until_all_made() {
     if hold == StartupHold::Needed && left > 0 && startup_active() {
         release_early(left);
     }
-    super::shed_dxil();
+    // Not with the in-world workers' backlog still queued: each of its makes
+    // would read its DXIL back from disk. The last of them sheds it
+    // ([`say_drained`]). Off the title's thread: the shed flushes the
+    // shader cache's writes first (up to 2 s).
+    if RELEASED_EARLY.get().is_none() {
+        let spawned = std::thread::Builder::new().name("larp-shed-dxil".into()).spawn(super::shed_dxil);
+        if spawned.is_err() {
+            super::shed_dxil();
+        }
+    }
     let [graphics_ns, compute_ns] = [0, 1].map(|i| MAKING_NS_BY_KIND[i].load(Ordering::Relaxed));
     tracing::info!(
         ?hold,
