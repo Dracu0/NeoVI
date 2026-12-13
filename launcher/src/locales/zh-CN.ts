@@ -1258,5 +1258,7 @@ export default {
   "Report an issue on GitHub": "在 GitHub 上报告问题",
   "Report Bug": "报告错误",
   "GitHub Issues": "GitHub 议题",
-  "Midnight slate & electric cyan": "午夜板岩与电光青",
+  "Midnight indigo & sunset pink": "午夜靛蓝与晚霞粉",
+  "Search logs": "搜索日志",
+  "No matching lines": "没有匹配的行",
 } satisfies Record<string, string>

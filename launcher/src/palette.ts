@@ -39,23 +39,23 @@ export const PALETTE_PRESETS: PalettePreset[] = [
     id: 'neovi',
     backendPreset: 'neovi',
     name: 'NeoVI',
-    tagline: 'Midnight slate & electric cyan',
+    tagline: 'Midnight indigo & sunset pink',
     scheme: 'dark',
     tokens: {
-      bg: '#080b11',
-      'bg-elevated': '#0e131d',
-      surface: '#151c2a',
-      'surface-hover': '#1d2739',
-      border: '#202b3f',
-      'border-strong': '#324360',
-      fg: '#eef4fc',
-      'fg-muted': '#93a4be',
-      'fg-subtle': '#60728d',
-      accent: '#22d3ee',
-      'accent-fg': '#04131a',
-      ok: '#34d399',
-      warn: '#fbbf24',
-      danger: '#fb7185',
+      bg: '#10101b',
+      'bg-elevated': '#191926',
+      surface: '#222234',
+      'surface-hover': '#303047',
+      border: '#303043',
+      'border-strong': '#484962',
+      fg: '#f6f5ff',
+      'fg-muted': '#b6b5cb',
+      'fg-subtle': '#9191ac',
+      accent: '#ff91a9',
+      'accent-fg': '#280e1a',
+      ok: '#65e3bd',
+      warn: '#ffc17f',
+      danger: '#ff7b82',
     },
   },
   {
@@ -277,17 +277,9 @@ export function applyThemeToDocument(theme: Theme): void {
   const root = document.documentElement
   const active = detectActivePreset(theme)
   root.dataset.theme = active
+  root.style.colorScheme = getPreset(active).scheme
   const resolved = resolveEffectiveTokens(theme)
-  for (const { key } of THEME_TOKENS) {
-    const custom = theme.colors[key]
-    if (custom && isValidHex(custom)) {
-      root.style.setProperty('--' + key, normalizeHex(custom))
-    } else if (active === 'ink') {
-      root.style.setProperty('--' + key, resolved[key])
-    } else {
-      root.style.removeProperty('--' + key)
-    }
-  }
+  for (const { key } of THEME_TOKENS) root.style.setProperty('--' + key, resolved[key])
 }
 
 export function formatCssTokensSnippet(theme: Theme): string {

@@ -2,7 +2,7 @@ import { runtimePlan, vendor } from './runtimePlan'
 import { updateFrameMetrics } from './frameMetrics'
 import { renderMods, type ModChange, type ModList } from './mods'
 import { ShaderStats } from './shaderStats'
-import './styles/mods.css'
+import { launcherLayout, settingsLayout, symbols } from './layout'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
@@ -35,7 +35,6 @@ import {
   promptStyleOptions,
   runtimeHighlights,
   segmentedTitleControls,
-  settingsTabs,
   sprintModeOptions,
   upscalingTabFields,
   type LaunchFieldMeta,
@@ -92,15 +91,11 @@ import { esc, navigationIndex, renderChoices, renderSwitch } from './ui'
 import './styles/theme.css'
 import './styles/style.css'
 import './styles/shell.css'
-
-const TABS: { id: Tab; label: string; icon: string }[] = [
-  { id: 'Play', label: 'Play', icon: icons.play },
-  { id: 'Setup', label: 'PC Setup', icon: icons.setup },
-  { id: 'Settings', label: 'Settings', icon: icons.settings },
-  { id: 'Mods', label: 'Mods', icon: icons.mods },
-  { id: 'Runtimes', label: 'Runtimes', icon: icons.runtimes },
-  { id: 'Console', label: 'Console', icon: icons.console },
-]
+import './styles/play.css'
+import './styles/settings.css'
+import './styles/library.css'
+import './styles/mods.css'
+import './styles/palette.css'
 
 const TITLE_CASE: Values = {
   default: 'Auto',
@@ -181,11 +176,13 @@ type NoticeAction = { label: string; action: string; primary?: boolean }
 let notice: { text: string; error: boolean; actions?: NoticeAction[] } | undefined
 let logLines: StoredLogLine[] = []
 let logFilter: LogFilter = 'all'
+let logQuery = ''
 let autoScroll = true
 let search = ''
 let settingsTab: SettingsTab = 'graphics'
 let untestedOpen = false
 let paletteOpen = false
+let paletteOpener: HTMLElement | null = null
 let tokensOpen = false
 let colorSaveTimer: number | undefined
 const copyFeedback = new WeakMap<HTMLButtonElement, { html: string; timer: number }>()
@@ -456,7 +453,7 @@ function setNotice(text?: unknown, error = false, actions?: NoticeAction[]): voi
   if (recovery && notice?.actions?.[0]?.action === primary && notice.text === text) return
   notice = text === undefined || text === '' ? undefined : { text: String(text), error, actions }
   renderNotice()
-  if (recovery) el('notice')?.scrollIntoView({ block: 'nearest' })
+  if (recovery || error) el('notice')?.scrollIntoView({ block: 'nearest' })
 }
 
 function refineFailureNotice({ message: raw, startupError }: ProcessStatus): { text: string; actions: NoticeAction[] } {
@@ -738,6 +735,7 @@ function getPageTitleHtml(): string {
   if (tab !== 'Play') return esc(t(tab))
   if (process?.active && process.kind === 'play') return tx('Playing')
   if (process?.active && process.kind === 'shaders') return esc(t('Prepare Shaders'))
+  if (starting) return tx('Starting…')
   if (!ready) return tx('Set up NeoVI')
   return esc(t('Ready to play'))
 }
@@ -814,7 +812,7 @@ function updatePaletteTrigger(): void {
 }
 
 function updateChrome(): void {
-  for (const btn of document.querySelectorAll<HTMLButtonElement>('.rail-nav [role="tab"][data-tab]')) {
+  for (const btn of document.querySelectorAll<HTMLButtonElement>('.primary-nav [role="tab"][data-tab]')) {
     const selected = btn.dataset.tab === tab
     btn.setAttribute('aria-selected', String(selected))
     btn.tabIndex = selected ? 0 : -1
@@ -876,6 +874,11 @@ function updateChrome(): void {
     }
   }
 
+  const canvas = el('canvas')
+  if (canvas) {
+    canvas.classList.toggle('needs-setup', !ready && !process?.active)
+    canvas.classList.toggle('in-session', !!process?.active)
+  }
   const titleEl = el('topbar-title')
   const metaEl = el('topbar-meta')
   if (titleEl) titleEl.innerHTML = getPageTitleHtml()
@@ -899,7 +902,7 @@ function updateChrome(): void {
     quickLaunch.title = !isRunning && !ready ? t('Finish setup on the Play page first') : ''
   }
 
-  updateHeroButtons()
+  updateHeroLiveReadout()
   updateShaderDrawer()
   updateSyncPill()
   drawUpdateUi()
@@ -1049,11 +1052,6 @@ function renderUpscalerModeSelectHtml(id: string, disabled = false): string {
  * PLAY VIEW (First-Run 2-Step Setup OR Ready Quick-Launch + Quick Graphics)
  * ============================================================================ */
 
-// The Play/Stop button lives in the footer (updateChrome); the Play page only shows live stats.
-function updateHeroButtons(): void {
-  updateHeroLiveReadout()
-}
-
 function updateHeroLiveReadout(): void {
   const box = el('hero-telemetry')
   if (!box) return
@@ -1096,7 +1094,6 @@ function updateShaderDrawer(): void {
   const cCached = el('shader-c-cached')
   const cPipes = el('shader-c-pipelines')
   const cElapsed = el('shader-c-elapsed')
-  const cancelBtn = el<HTMLButtonElement>('shader-cancel')
 
   const label = el('shader-counter-label')
   if (label) label.textContent = t(shaderStats.label)
@@ -1114,10 +1111,10 @@ function updateShaderDrawer(): void {
       msgEl.textContent = backendText(process.message)
     }
   }
-  if (cancelBtn) cancelBtn.disabled = stopping
-
   if (pctEl) pctEl.textContent = pct != null ? `${pct}%` : '…'
   if (track && fill) {
+    if (pct === null) track.removeAttribute('aria-valuenow')
+    else track.setAttribute('aria-valuenow', String(pct))
     track.classList.toggle('indeterminate', !hasDeterminate)
     fill.style.width = pct != null ? `${pct}%` : '34%'
   }
@@ -1146,6 +1143,12 @@ function renderFirstRunSetup(): string {
 
   return `
     <section class="onboarding-card" aria-label="${tx('First-time setup')}">
+      <div class="section-head">
+        <h2 class="section-title">${tx('First-time setup')}</h2>
+        <button type="button" class="link-btn review-pc" id="review-pc" data-tab="Setup">
+          ${icons.setup}<span>${tx('Review PC recommendations')}</span>
+        </button>
+      </div>
       <ol class="setup-steps">
         <li class="setup-step ${step1Done ? 'done' : 'now'}">
           <span class="step-num">${step1Done ? icons.check : '1'}</span>
@@ -1182,9 +1185,7 @@ function renderFirstRunSetup(): string {
             </div>`
           : ''
       }
-      <button type="button" class="link-btn review-pc" id="review-pc" data-tab="Setup">
-        ${icons.setup}<span>${tx('Review PC recommendations')}</span>
-      </button>
+
     </section>`
 }
 
@@ -1272,55 +1273,52 @@ function renderXessBannerOnPlay(): string {
     </div>`
 }
 
+// The two graphics backends have longer localized choices than the numeric
+// presets. Use selects here and the full comparison controls in Settings.
+function backendChoice(key: 'upscaler' | 'frame_generator', disabled = false): string {
+  const values = segmentedTitleControls[key].filter(choice => choice.value !== 'dlss' || isNvidiaGpu())
+  const current = settingValue(key)
+  const label = definitions.get(key)?.label ?? (key === 'upscaler' ? 'Upscaler' : 'Frame generator')
+  return `<div class="select-wrap">
+    <select id="quick-${key}" class="select-native" aria-label="${tx(label)}" data-setting="${key}"${disabled ? ' disabled' : ''}>
+      ${values.map(({ value, label }) => `<option value="${esc(value)}"${current === value ? ' selected' : ''}>${tx(label)}</option>`).join('')}
+    </select>
+    <span class="select-chevron">${icons.chevron}</span>
+  </div>`
+}
+
 function renderQuickGraphicsInner(): string {
   const up = settingValue('upscaler')
   const fg = settingValue('frame_generation')
   const fgOff = fg === 'default' || fg === 'off'
   const gen = settingValue('frame_generator')
+  const modeHint = displayChoice('upscaler_mode') !== settingValue('upscaler_mode') && up !== 'off'
+    ? t('DLAA is unavailable with these settings. Using Quality.') : ''
+  const frameHint = !fgOff && gen === 'xess' && !isIntelGpu()
+    ? t('Intel XeSS runs at 2× on NVIDIA/AMD (3×/4× require Intel Arc).')
+    : !fgOff && gen === 'fsr' ? t('AMD FSR inserts 1 generated frame (2×) on any GPU.') : ''
 
-  const row = (label: string, hint: string, control: string): string => `
-      <div class="quick-item">
-        <div class="quick-copy">
-          <span class="quick-label">${esc(label)}</span>
-          <small class="quick-hint">${esc(hint)}</small>
-        </div>
-        <div class="quick-pair">${control}</div>
-      </div>`
+  const field = (icon: string, label: string, help: string, control: string, note = '') => `
+    <div class="quick-item" role="group" aria-label="${tx(label)}" title="${tx(help)}">
+      <div class="quick-label">${icon}${tx(label)}</div>
+      <div class="quick-pair">${control}</div>
+      ${note ? `<small class="quick-hint">${esc(note)}</small>` : ''}
+    </div>`
 
   return `
     <div class="quick-grid">
-      ${row(
-        t('Console profile'),
-        t('Series S uses less video memory. Series X shows more detail.'),
+      ${field(symbols.controls, 'Console profile', 'Series S uses less video memory. Series X shows more detail.',
         renderSegmentedHtml('option', 'console', config.launch.console, [
-          { value: 'series-s', label: 'Series S' },
-          { value: 'series-x', label: 'Series X' },
-        ]),
-      )}
-      ${row(t('Resolution'), t('Size of the game window.'), renderResolutionSelectHtml('quick-resolution'))}
-      ${row(
-        t('Upscaler'),
-        displayChoice('upscaler_mode') !== settingValue('upscaler_mode') && up !== 'off'
-          ? t('DLAA is unavailable with these settings. Using Quality.')
-          : t('Boosts FPS by rendering fewer pixels.'),
-        renderSegmentedHtml('setting', 'upscaler', up, segmentedTitleControls.upscaler) +
-          renderUpscalerModeSelectHtml('quick-upscaler-mode', up === 'off'),
-      )}
-      ${row(
-        t('Frame generation'),
-        !fgOff && gen === 'xess' && !isIntelGpu()
-          ? t('Intel XeSS runs at 2× on NVIDIA/AMD (3×/4× require Intel Arc).')
-          : !fgOff && gen === 'fsr'
-            ? t('AMD FSR inserts 1 generated frame (2×) on any GPU.')
-            : t('Adds extra frames for smoother motion.'),
+          { value: 'series-s', label: 'Series S' }, { value: 'series-x', label: 'Series X' },
+        ]))}
+      ${field(symbols.display, 'Resolution', 'Size of the game window.', renderResolutionSelectHtml('quick-resolution'))}
+      ${field(symbols.speed, 'FPS cap', 'Highest frame rate the game runs at.',
+        renderSegmentedHtml('setting', 'frame_rate', settingValue('frame_rate'), segmentedTitleControls.frame_rate))}
+      ${field(symbols.expand, 'Upscaler', 'Boosts FPS by rendering fewer pixels.',
+        backendChoice('upscaler') + renderUpscalerModeSelectHtml('quick-upscaler-mode', up === 'off'), modeHint)}
+      ${field(symbols.frames, 'Frame generation', 'Adds extra frames for smoother motion.',
         renderSegmentedHtml('setting', 'frame_generation', fg, frameGenerationOptions()) +
-          renderSegmentedHtml('setting', 'frame_generator', gen, segmentedTitleControls.frame_generator, fgOff),
-      )}
-      ${row(
-        t('FPS cap'),
-        t('Highest frame rate the game runs at.'),
-        renderSegmentedHtml('setting', 'frame_rate', settingValue('frame_rate'), segmentedTitleControls.frame_rate),
-      )}
+        backendChoice('frame_generator', fgOff), frameHint)}
     </div>
     ${renderXessBannerOnPlay()}
     ${renderMfgBannerOnPlay()}`
@@ -1329,6 +1327,7 @@ function renderQuickGraphicsInner(): string {
 function updateQuickGraphics(): void {
   const host = el('quick-graphics-body')
   if (host) replaceContent(host, renderQuickGraphicsInner())
+  updateFactsBar()
   updateChrome()
 }
 
@@ -1348,12 +1347,11 @@ function renderFactsBarInner(): string {
 
   return `
     <span class="fact-item" title="${esc(hardware?.gpu ?? '')}">
-      <span class="dot ok"></span>
-      <span>${esc(gpuLine)}</span>
+      ${symbols.chip}<bdi dir="ltr">${esc(gpuLine)}</bdi>
     </span>
     <button type="button" class="fact-item clickable" id="fact-game" data-jump-settings="game" data-focus-path="gameDir" title="${esc(config.paths.gameDir)}">
       ${icons.folder}
-      <span>${esc(gameName)}</span>
+      <bdi dir="ltr">${esc(gameName)}</bdi>
     </button>
     <button type="button" class="fact-item clickable" id="fact-runtimes" data-tab="Runtimes">
       <span class="dot ${!runtimesChecked ? 'hollow' : rtOk ? 'ok' : 'warn'}"></span>
@@ -1367,14 +1365,6 @@ function updateFactsBar(): void {
 }
 
 function renderPlay(): string {
-  if (!ready) {
-    return `
-      <div class="play-stack">
-        ${renderFirstRunSetup()}
-        <footer class="facts-bar" id="play-facts">${renderFactsBarInner()}</footer>
-      </div>`
-  }
-
   return `
     <div class="play-stack">
       <section class="live-panel" id="hero-telemetry" aria-label="${tx('Live game stats')}" hidden>
@@ -1391,49 +1381,47 @@ function renderPlay(): string {
           <span class="live-stat-val" id="telemetry-elapsed">00:00</span>
         </div>
       </section>
-        <div class="callout" id="shader-result" hidden>
-          <p class="callout-text" id="shader-result-text" role="status"></p>
-          <button type="button" class="btn sm ghost" data-action="dismiss-shader-result">${tx('Dismiss')}</button>
-        </div>
-        <div class="shader-drawer" id="shader-drawer" aria-label="${tx('Shader preparation')}" hidden>
-          <div class="shader-drawer-top">
-            <div class="shader-drawer-title">
-              <span class="dot live"></span>
-              <span>${tx('Preparing Shaders')}</span>
-              <span class="shader-drawer-msg" id="shader-msg">${tx('Starting…')}</span>
-            </div>
-            <div class="shader-drawer-right">
-              <span class="shader-pct" id="shader-pct">…</span>
-              <button type="button" class="btn sm" id="shader-cancel" data-action="stop-process">${tx('Cancel')}</button>
-            </div>
+      <div class="callout" id="shader-result" hidden>
+        <p class="callout-text" id="shader-result-text" role="status"></p>
+        <button type="button" class="btn sm ghost" data-action="dismiss-shader-result">${tx('Dismiss')}</button>
+      </div>
+      <div class="shader-drawer" id="shader-drawer" aria-label="${tx('Shader preparation')}" hidden>
+        <div class="shader-drawer-top">
+          <div class="shader-drawer-title">
+            <span class="dot live"></span>
+            <span>${tx('Preparing Shaders')}</span>
+            <span class="shader-drawer-msg" id="shader-msg">${tx('Starting…')}</span>
           </div>
-          <div class="progress-track indeterminate" id="shader-track" role="progressbar" aria-label="${tx('Shader preparation progress')}">
-            <div class="progress-fill" id="shader-fill"></div>
-          </div>
-          <dl class="shader-counters">
-            <div class="shader-counter"><dt id="shader-counter-label">${tx('Processed')}</dt><dd id="shader-c-translated">—</dd></div>
-            <div class="shader-counter"><dt>${tx('Cached')}</dt><dd id="shader-c-cached">—</dd></div>
-            <div class="shader-counter"><dt>${tx('Pipelines')}</dt><dd id="shader-c-pipelines">—</dd></div>
-            <div class="shader-counter"><dt>${tx('Elapsed')}</dt><dd id="shader-c-elapsed">00:00</dd></div>
-          </dl>
+          <span class="shader-pct" id="shader-pct">…</span>
         </div>
+        <div class="progress-track indeterminate" id="shader-track" role="progressbar" aria-label="${tx('Shader preparation progress')}">
+          <div class="progress-fill" id="shader-fill"></div>
+        </div>
+        <dl class="shader-counters">
+          <div class="shader-counter"><dt id="shader-counter-label">${tx('Processed')}</dt><dd id="shader-c-translated">—</dd></div>
+          <div class="shader-counter"><dt>${tx('Cached')}</dt><dd id="shader-c-cached">—</dd></div>
+          <div class="shader-counter"><dt>${tx('Pipelines')}</dt><dd id="shader-c-pipelines">—</dd></div>
+          <div class="shader-counter"><dt>${tx('Elapsed')}</dt><dd id="shader-c-elapsed">00:00</dd></div>
+        </dl>
+      </div>
 
-      <section class="quick-card" aria-label="${tx('Quick graphics settings')}">
+      ${!ready ? renderFirstRunSetup() : `<section class="quick-card" aria-label="${tx('Quick graphics settings')}">
         <div class="section-head">
           <h2 class="section-title">${tx('Quick settings')}</h2>
+          <span class="sync-pill" id="settings-sync-pill" role="status"></span>
           <button type="button" class="link-btn" data-jump-settings="graphics">
             <span>${tx('All settings')}</span>${icons.arrowRight}
           </button>
         </div>
         <div id="quick-graphics-body">${renderQuickGraphicsInner()}</div>
-      </section>
+      </section>`}
 
       <footer class="facts-bar" id="play-facts">${renderFactsBarInner()}</footer>
     </div>`
 }
 
 /* ============================================================================
- * SETTINGS VIEW (Downhill Revived Style: Clean Tabs, Flat Rows, Auto-Save)
+ * SETTINGS VIEW
  * ============================================================================ */
 
 function renderTitleSettingRow(def: Definition): string {
@@ -2296,7 +2284,7 @@ function drawSettingsTabContent(): void {
   const host = el('settings-content')
   if (!host) return
 
-  // Update underline tabs active state
+  // Keep the selected category and panel linked as settings change.
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-settings-tab]')) {
     const active = btn.dataset.settingsTab === settingsTab
     btn.setAttribute('aria-selected', String(active))
@@ -2489,25 +2477,7 @@ function drawSettingsTabContent(): void {
 }
 
 function renderSettings(): string {
-  return `
-    <div class="settings-shell">
-      <div class="tabs-row">
-        <div class="underline-tabs" role="tablist" aria-label="${tx('Settings categories')}">
-          ${settingsTabs
-            .map(
-              item => `<button type="button" class="underline-tab" role="tab" id="category-${item.id}" aria-controls="settings-content" data-settings-tab="${item.id}" aria-selected="${settingsTab === item.id}">${esc(t(item.label))}</button>`,
-            )
-            .join('')}
-        </div>
-        <div class="settings-header-right">
-          <span class="sync-pill" id="settings-sync-pill" role="status"><span class="dot ok"></span><span>${esc(t('Auto-saved'))}</span></span>
-          <button type="button" class="link-btn quiet" id="reset-tab-btn" data-action="reset-tab">
-            ${icons.revert}<span>${esc(t('Reset tab'))}</span>
-          </button>
-        </div>
-      </div>
-      <div class="settings-content" id="settings-content" role="tabpanel"></div>
-    </div>`
+  return settingsLayout(settingsTab)
 }
 
 function syncSliderInPlace(key: string): void {
@@ -2611,7 +2581,8 @@ function renderRuntimes(): string {
                   <span id="progress-label-${esc(pkg.id)}"></span>
                   <span id="progress-pct-${esc(pkg.id)}"></span>
                 </div>
-                <div class="progress-track indeterminate" id="progress-track-${esc(pkg.id)}">
+                <div class="progress-track indeterminate" id="progress-track-${esc(pkg.id)}"
+                  role="progressbar" aria-labelledby="package-${esc(pkg.id)}">
                   <div class="progress-fill" id="progress-fill-${esc(pkg.id)}"></div>
                 </div>
               </div>
@@ -2625,12 +2596,14 @@ function renderRuntimes(): string {
       <section class="runtimes-header-bar">
         <div class="runtimes-summary">
           <div class="runtimes-summary-top">
-            <span class="card-title">${tx('Recommended for your GPU')}</span>
+            <h2 class="card-title">${icons.runtimes}${tx('Recommended for your GPU')}</h2>
             <span class="readiness-pill">
               <span class="dot ${verifiedCount === recommended.length && recommended.length > 0 ? 'ok' : 'warn'}"></span>
               <span>${tx('{0}/{1} Verified', verifiedCount, recommended.length)}</span>
             </span>
           </div>
+          ${recommended.length ? `<div class="package-meter" aria-hidden="true">${recommended.map(pkg =>
+            `<span data-status="${esc(pkg.status)}" title="${tx(pkg.title)}"></span>`).join('')}</div>` : ''}
           <div class="runtimes-dir">
             <span class="runtimes-dir-text" title="${esc(root || t('Not configured'))}">${esc(root || t('Configure neovi.exe to set runtime directory'))}</span>
             ${root ? `<button type="button" class="btn sm icon-only ghost" data-action="copy-runtime-dir" title="${tx('Copy runtime folder path')}" aria-label="${tx('Copy runtime folder path')}">${icons.copy}</button>` : ''}
@@ -2686,6 +2659,8 @@ function drawRuntimeProgress(): void {
       const pct = hasTotal ? Math.min(100, Math.round((Math.min(update.bytes, update.total!) / update.total!) * 100)) : null
       if (pctEl) pctEl.textContent = pct != null ? `${pct}%` : '…'
       if (track && fill) {
+        if (pct === null) track.removeAttribute('aria-valuenow')
+        else track.setAttribute('aria-valuenow', String(pct))
         track.classList.toggle('indeterminate', !hasTotal)
         fill.style.width = pct != null ? `${pct}%` : '34%'
       }
@@ -2704,9 +2679,11 @@ function drawRuntimeProgress(): void {
  * CONSOLE VIEW
  * ============================================================================ */
 
-function filteredLogs(): StoredLogLine[] {
-  if (logFilter === 'all') return logLines
-  return logLines.filter(line => line.category === logFilter)
+function filteredLogs(lines = logLines): StoredLogLine[] {
+  const query = logQuery.trim().toLowerCase()
+  if (logFilter === 'all' && !query) return lines
+  return lines.filter(line => (logFilter === 'all' || line.category === logFilter) &&
+    (!query || formatPlainLog(line).toLowerCase().includes(query)))
 }
 
 function logFilterCounts(): { all: number; game: number; shaders: number } {
@@ -2768,6 +2745,10 @@ function renderConsole(): string {
           { value: 'game', label: 'Game', count: counts.game },
           { value: 'shaders', label: 'Shaders', count: counts.shaders },
         ])}
+        <div class="search-wrap log-search">
+          <span class="search-icon">${icons.search}</span>
+          <input type="search" class="input" id="log-search" aria-label="${tx('Search logs')}" placeholder="${tx('Search logs')}" value="${esc(logQuery)}" spellcheck="false">
+        </div>
         <div class="console-actions">
           <label class="console-autoscroll">
             ${tx('Auto-scroll')}
@@ -2789,16 +2770,21 @@ function appendConsoleLines(lines: StoredLogLine[], reset = false): void {
   const output = el('log-console')
   if (!output) return
 
-  const matching = logFilter === 'all' ? lines : lines.filter(l => l.category === logFilter)
+  const matching = filteredLogs(lines)
 
   if (reset) {
+    const jump = el('jump-latest')
+    if (jump) jump.hidden = true
     output.replaceChildren()
     if (!matching.length) {
-      output.innerHTML = `<div class="console-empty">${tx('No logs yet. Start the game or prepare shaders.')}</div>`
+      output.innerHTML = `<div class="console-empty">${icons.console}<span>${logLines.length ? tx('No matching lines') : tx('No logs yet. Start the game or prepare shaders.')}</span></div>`
       return
     }
   } else {
-    if (!matching.length) return
+    if (!matching.length) {
+      if (!output.childElementCount) appendConsoleLines([], true)
+      return
+    }
     const empty = output.querySelector('.console-empty')
     if (empty) empty.remove()
   }
@@ -2823,24 +2809,29 @@ function appendConsoleLines(lines: StoredLogLine[], reset = false): void {
  * ============================================================================ */
 
 function setPaletteOpen(next: boolean): void {
+  if (next) paletteOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null
   paletteOpen = next
   const frame = el('app-frame')
   if (frame) frame.inert = next
   const drawer = el('palette-drawer')
   const backdrop = el('drawer-backdrop')
-  const trigger = el('palette-trigger')
   if (drawer) {
+    drawer.inert = !next
     drawer.classList.toggle('open', next)
     drawer.setAttribute('aria-hidden', String(!next))
   }
   if (backdrop) backdrop.classList.toggle('open', next)
-  if (trigger) trigger.setAttribute('aria-expanded', String(next))
+  for (const trigger of document.querySelectorAll('[data-action="open-palette"]')) {
+    trigger.setAttribute('aria-expanded', String(next))
+  }
 
   if (next) {
     drawPaletteDrawer()
     drawer?.querySelector<HTMLElement>('button, input')?.focus()
   } else {
-    trigger?.focus()
+    const opener = paletteOpener?.isConnected ? paletteOpener : el('palette-shortcut')
+    opener?.focus({ preventScroll: true })
+    paletteOpener = null
   }
 }
 
@@ -2973,7 +2964,7 @@ function renderPane(): void {
   const pane = el('pane')
   if (!canvas || !pane) return
 
-  canvas.classList.toggle('is-console', tab === 'Console')
+  canvas.dataset.view = tab
   pane.setAttribute('aria-labelledby', 'tab-' + tab)
 
   switch (tab) {
@@ -3302,7 +3293,6 @@ async function refreshRuntimes(rerender = true): Promise<void> {
       if (tab === 'Runtimes') renderPane()
       else if (tab === 'Play') {
         updateQuickGraphics()
-        updateFactsBar()
       } else if (tab === 'Settings' && (settingsTab === 'upscaling' ||
         (settingsTab === 'keybinds' && config.launch.dsInput === 'sdl'))) {
         drawSettingsTabContent()
@@ -3341,7 +3331,6 @@ async function installRuntimeIds(ids: string[]): Promise<void> {
     if (tab === 'Runtimes') renderPane()
     else if (tab === 'Play') {
       updateQuickGraphics()
-      updateFactsBar()
     } else if (tab === 'Settings') {
       drawSettingsTabContent()
       updateChrome()
@@ -3398,7 +3387,6 @@ async function runRuntimeAction(act: string, id?: string): Promise<void> {
     if (tab === 'Runtimes') renderPane()
     else if (tab === 'Play') {
       updateQuickGraphics()
-      updateFactsBar()
     } else if (tab === 'Settings') {
       drawSettingsTabContent()
       updateChrome()
@@ -3737,7 +3725,7 @@ function renderSaves(): string {
         .join('')
     : `<div class="empty-state">${saveSources === null ? t('Looking for LarpCity saves…') : t('No LarpCity saves found automatically. Pick the LarpCity folder (the one with larp.exe or its data folder).')}</div>`
   return `
-    <section class="runtimes-header-bar">
+    <section class="runtimes-header-bar save-import">
       <div class="runtimes-summary">
         <div class="runtimes-summary-top">
           <h2 class="card-title" id="saves-heading" tabindex="-1">${tx('Coming from LarpCity?')}</h2>
@@ -3757,14 +3745,15 @@ function renderSetup(): string {
   const fixable = setupChecks.filter(isBulkSetupFix)
   const needsAdmin = fixable.some(c => c.admin)
   const list = setupChecks.length
-    ? setupChecks.map(renderSetupRow).join('')
+    ? [...problems, ...setupChecks.filter(check => check.status !== 'bad' && check.status !== 'warn')]
+        .map(renderSetupRow).join('')
     : `<div class="empty-state">${setupLoading ? t('Checking your PC…') : t('Press Recheck to check your PC.')}</div>`
   return `
     <div class="runtimes-stack">
       <section class="runtimes-header-bar">
         <div class="runtimes-summary">
           <div class="runtimes-summary-top">
-            <span class="card-title">${tx('PC Setup')}</span>
+            <h2 class="card-title">${icons.setup}${tx('PC checks')}</h2>
             <span class="readiness-pill">
               <span class="dot ${problems.length ? 'warn' : setupChecks.length ? 'ok' : 'hollow'}"></span>
               <span>${setupLoading ? t('Checking…') : problems.length ? t('{0} to look at', problems.length) : setupChecks.length ? t('Checks complete') : t('Not checked')}</span>
@@ -3865,17 +3854,16 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       else selectTab('Settings')
       el('category-graphics')?.focus()
       break
-    case 'hero-play':
     case 'topbar-launch':
       if (process?.active) await stopProcess()
       else await launchProcess('play')
       break
-    case 'stop-process':
-      await stopProcess()
-      break
     case 'rail-status':
       if (process?.active || process?.failed) selectTab('Console')
-      else selectTab('Play')
+      else {
+        selectTab('Play')
+        el('canvas')?.scrollTo({ top: 0 })
+      }
       break
     case 'open-palette':
       setPaletteOpen(!paletteOpen)
@@ -3963,12 +3951,16 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       if (triggerBtn) flashCopied(triggerBtn, 1400)
       break
     }
-    case 'clear-logs':
+    case 'clear-logs': {
       logLines = []
+      logQuery = ''
+      const query = el<HTMLInputElement>('log-search')
+      if (query) query.value = ''
       updateConsoleFilterCounts()
       appendConsoleLines([], true)
       setNotice()
       break
+    }
     case 'open-cache': {
       if (updateInstalling) return
       const revision = updateRevision
@@ -4056,9 +4048,13 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'previous-versions':
       await showPreviousVersions()
       break
-    case 'check-update':
+    case 'check-update': {
       await checkForUpdates(true)
+      const banner = el('update-banner')
+      const result = banner && !banner.hidden ? banner : el('notice')
+      if (result && !result.hidden) result.scrollIntoView({ block: 'nearest' })
       break
+    }
     case 'install-update':
       await installUpdate()
       break
@@ -4085,9 +4081,11 @@ function setUpdateEditingLocked(locked: boolean): void {
     if (cache) cache.value = cache.title = config.paths.cacheDir
     capturingBind = null
   }
-  for (const region of document.querySelectorAll<HTMLElement>('.rail, .page-head, #pane, .actionbar, #palette-drawer')) {
+  for (const region of document.querySelectorAll<HTMLElement>('.primary-nav, .palette-shortcut, .page-head, #pane, .actionbar')) {
     region.inert = locked
   }
+  const drawer = el('palette-drawer')
+  if (drawer) drawer.inert = locked || !paletteOpen
 }
 
 function updateLocksClose(): boolean {
@@ -4097,7 +4095,7 @@ function updateLocksClose(): boolean {
 function drawUpdateUi(): void {
   const close = document.querySelector<HTMLButtonElement>('[data-action="win-close"]')
   if (close) close.disabled = updateLocksClose()
-  const version = boot?.appVersion || '0.1.0'
+  const version = boot.appVersion
   const railBtn = el<HTMLButtonElement>('rail-update-btn')
   if (railBtn) {
     railBtn.disabled = updateChecking || updateInstalling
@@ -4139,7 +4137,8 @@ function drawUpdateUi(): void {
           ${detail ? `<small>${esc(detail)}</small>` : ''}
         </div>
       </div>
-      <div class="update-banner-track${pct == null ? ' indeterminate' : ''}">
+      <div class="update-banner-track${pct == null ? ' indeterminate' : ''}" role="progressbar"
+        aria-label="${tx('NeoVI update')}"${pct === null ? '' : ` aria-valuenow="${pct}"`}>
         <div class="update-banner-fill" style="width:${pct ?? 35}%"></div>
       </div>`
     return
@@ -4491,6 +4490,9 @@ function wireEvents(): void {
     if (target.dataset.path === 'cacheDir') {
       // Invalidate older checks as soon as typing resumes, before the next blur.
       cacheEdit = { value: target.value }
+    } else if (target.id === 'log-search') {
+      logQuery = target.value
+      appendConsoleLines(logLines, true)
     } else if (target.id === 'setting-search') {
       if (!search.trim()) untestedOpen = !!el<HTMLDetailsElement>('advanced-disclosure')?.open
       search = target.value
@@ -4753,104 +4755,7 @@ async function syncWindowMaxState(): Promise<void> {
 }
 
 function mountShell(): void {
-  const version = boot?.appVersion || '0.1.0'
-  const repo = boot?.repo || 'Dracu0/NeoVI'
-  app.innerHTML = `
-    <div class="app-frame" id="app-frame">
-      <div class="titlebar" data-tauri-drag-region>
-        <div class="titlebar-brand" data-tauri-drag-region aria-label="NeoVI ${tx('by Dracu0')}">
-          <span class="titlebar-mark" data-tauri-drag-region>${icons.brand}</span>
-          <span class="titlebar-wordmark" data-tauri-drag-region>NEO<b>VI</b></span>
-          <span class="titlebar-by" data-tauri-drag-region>${tx('by Dracu0')}</span>
-          <span class="titlebar-repo" data-tauri-drag-region><bdi dir="ltr">${esc(repo)} · v${esc(version)}</bdi></span>
-        </div>
-        <div class="win-controls" role="group" aria-label="${tx('Window controls')}">
-          <button type="button" class="win-btn" data-action="win-min" title="${tx('Minimize')}" aria-label="${tx('Minimize window')}">${icons.winMin}</button>
-          <button type="button" class="win-btn" id="win-max-btn" data-action="win-max" title="${tx('Maximize')}" aria-label="${tx('Maximize window')}">${icons.winMax}</button>
-          <button type="button" class="win-btn close" data-action="win-close" title="${tx('Close')}" aria-label="${tx('Close window')}">${icons.winClose}</button>
-        </div>
-      </div>
-
-      <div class="shell">
-        <aside class="rail" aria-label="${tx('Launcher navigation')}">
-          <nav class="rail-nav" role="tablist" aria-orientation="vertical" aria-label="${tx('Primary views')}">
-            ${TABS.map(
-              item => `
-              <button type="button" class="nav-item" id="tab-${item.id}" role="tab"
-                data-tab="${item.id}" title="${tx(item.label)}" aria-controls="pane" aria-selected="${item.id === tab}">
-                ${item.icon}
-                <span class="nav-label">${tx(item.label)}</span>
-                <span class="nav-meta">
-                  ${item.id === 'Runtimes' ? '<span class="nav-pill" id="nav-badge-runtimes" hidden>0</span>' : ''}
-                  ${item.id === 'Setup' ? '<span class="nav-pill" id="nav-badge-setup" hidden>0</span>' : ''}
-                  ${item.id === 'Console' ? '<span class="dot live" id="nav-dot-console" hidden></span>' : ''}
-                </span>
-              </button>`,
-            ).join('')}
-          </nav>
-          <div class="rail-footer">
-            <div class="rail-links">
-              <button type="button" class="rail-link github" data-action="open-link" data-link="github" title="${tx('Open NeoVI on GitHub')}">
-                <span class="rail-link-icon">${icons.repo}</span>
-                <span class="rail-link-text"><strong>${tx('GitHub')}</strong><small>${tx('NeoVI repository')}</small></span>
-              </button>
-              <button type="button" class="rail-link issues" data-action="open-link" data-link="issues" title="${tx('Report an issue on GitHub')}">
-                <span class="rail-link-icon">${icons.issues}</span>
-                <span class="rail-link-text"><strong>${tx('Report Bug')}</strong><small>${tx('GitHub Issues')}</small></span>
-              </button>
-            </div>
-            <button type="button" class="rail-update-btn" id="rail-update-btn" data-action="check-update" title="${tx('Check for updates on GitHub')}">
-              <span class="rail-update-ver">v${esc(version)}</span>
-              <span class="rail-update-label">${tx('Check updates')}</span>
-            </button>
-          </div>
-        </aside>
-
-        <div class="workspace">
-          <main class="canvas" id="canvas">
-            <div class="canvas-inner">
-              <header class="page-head">
-                <h1 class="page-title" id="topbar-title">${tx('Play')}</h1>
-                <p class="page-meta" id="topbar-meta"></p>
-              </header>
-              <div class="update-banner" id="update-banner" role="region" aria-label="${tx('NeoVI update')}" hidden></div>
-              <div class="notice" id="notice" role="status" hidden></div>
-              <div id="pane" role="tabpanel"></div>
-            </div>
-          </main>
-        </div>
-      </div>
-
-      <footer class="actionbar">
-        <button type="button" class="foot-status" data-action="rail-status" title="${tx('Show details')}">
-          <span class="dot" id="rail-status-dot"></span>
-          <span class="rail-status-text" id="rail-status-text" aria-live="polite">${tx('Initializing…')}</span>
-          <span class="live-chip" id="topbar-live-chip" hidden>
-            <span class="dot live"></span>
-            <span class="live-chip-label" id="topbar-live-label"></span>
-          </span>
-        </button>
-        <button type="button" class="btn text" data-process="shaders" disabled>
-          ${icons.shaders}<span>${tx('Prepare Shaders')}</span>
-        </button>
-        <button type="button" class="btn primary btn-launch" id="topbar-launch" data-action="topbar-launch">
-          ${icons.play}<span>${tx('Play')}</span>
-        </button>
-      </footer>
-    </div>
-
-    <div class="drawer-backdrop" id="drawer-backdrop"></div>
-    <aside class="palette-drawer" id="palette-drawer" role="dialog" aria-modal="true" aria-label="${tx('Palette Studio')}" aria-hidden="true">
-      <div class="drawer-head">
-        <span class="drawer-head-title">${icons.palette}<span>${tx('Palette Studio')}</span></span>
-        <button type="button" class="btn sm icon-only ghost" data-action="close-palette" aria-label="${tx('Close Palette Studio')}">${icons.close}</button>
-      </div>
-      <div class="drawer-body" id="palette-drawer-body"></div>
-      <div class="drawer-foot">
-        <button type="button" class="btn sm" id="palette-reset-btn" data-action="palette-reset">${tx('Reset')}</button>
-        <button type="button" class="btn sm primary" data-action="palette-copy">${icons.copy}<span>${tx('Copy CSS Tokens')}</span></button>
-      </div>
-    </aside>`
+  app.innerHTML = launcherLayout(tab, boot?.appVersion ?? '')
 }
 
 async function changeLanguage(value: string): Promise<void> {
@@ -4877,6 +4782,7 @@ async function main(): Promise<void> {
   boot = await invoke<Bootstrap>('bootstrap')
   config = boot.config
   await setLanguage(config.language, boot.systemLanguage).catch(() => setLanguage('en', null))
+  applyThemeToDocument(config.theme)
   mountShell()
   definitions = new Map(boot.definitions.map(def => [def.key, def]))
 
@@ -4916,7 +4822,11 @@ async function main(): Promise<void> {
       })
       logLines.push(...stamped)
       if (logLines.length > MAX_LOG_LINES) {
-        logLines.splice(0, logLines.length - MAX_LOG_LINES)
+        const expired = logLines.splice(0, logLines.length - MAX_LOG_LINES)
+        if (tab === 'Console') {
+          const output = el('log-console')
+          for (const _ of filteredLogs(expired)) output?.firstElementChild?.remove()
+        }
       }
       updateConsoleFilterCounts()
       if (tab === 'Console') appendConsoleLines(stamped)
@@ -4932,7 +4842,6 @@ async function main(): Promise<void> {
     }),
   ])
 
-  applyThemeToDocument(config.theme)
   wireEvents()
   renderPane()
   void syncWindowMaxState()
@@ -4964,19 +4873,19 @@ async function main(): Promise<void> {
     .then(result => {
       hardware = result
       if (tab === 'Play') {
-        updateFactsBar()
         updateQuickGraphics()
       } else if (tab === 'Settings') {
         drawSettingsTabContent()
       } else if (tab === 'Runtimes') renderPane()
       updateChrome()
-      const meta = el('topbar-meta')
-      if (meta && tab === 'Play') meta.textContent = getTopbarSubtitle()
     })
     .catch(error => setNotice(error, true))
 }
 
 void main().catch(error => {
-  if (!el('notice')) mountShell()
+  if (!el('notice')) {
+    applyThemeToDocument(config?.theme ?? buildThemeForPreset('neovi'))
+    mountShell()
+  }
   setNotice(error, true)
 })

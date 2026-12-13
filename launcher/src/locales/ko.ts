@@ -1273,5 +1273,7 @@ export default {
   "Report an issue on GitHub": "GitHub에 문제 신고",
   "Report Bug": "버그 신고",
   "GitHub Issues": "GitHub 이슈",
-  "Midnight slate & electric cyan": "미드나잇 슬레이트 및 일렉트릭 시안",
+  "Midnight indigo & sunset pink": "한밤의 인디고와 노을빛 핑크",
+  "Search logs": "로그 검색",
+  "No matching lines": "일치하는 줄 없음",
 } satisfies Record<string, string>

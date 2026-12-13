@@ -1057,5 +1057,7 @@ export default {
   "Report an issue on GitHub": "Zgłoś problem na GitHub",
   "Report Bug": "Zgłoś błąd",
   "GitHub Issues": "Zgłoszenia GitHub",
-  "Midnight slate & electric cyan": "Północny łupek i elektryczny cyjan",
+  "Midnight indigo & sunset pink": "Nocne indygo i róż zachodu słońca",
+  "Search logs": "Przeszukaj dzienniki",
+  "No matching lines": "Brak pasujących wierszy",
 } satisfies Record<string, string>

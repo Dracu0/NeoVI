@@ -1,63 +1,37 @@
-.mods-page {
-  display: grid;
-  gap: 16px;
-  min-width: 0;
-  grid-template-columns: minmax(0, 1fr);
-}
-.mods-page .card {
-  min-width: 0;
-  padding: 0;
-}
+.mods-page { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; }
 .mod-head, .mod-row, .mod-folder, .mod-buttons {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
 }
-.mod-head, .mod-folder { flex-wrap: wrap; }
-.mod-head > :first-child, .mod-folder > div { flex: 1 1 200px; min-width: 0; }
-.mod-head {
-  padding: 14px 18px;
-  background: var(--card-head-bg);
-  border-bottom: 1px solid var(--line);
+.mod-head, .mod-buttons { flex-wrap: wrap; }
+.mod-head > :is(div, p), .mod-folder > div { flex: 1 1 200px; min-width: 0; }
+.mod-head > svg, .mod-folder > svg { width: 21px; height: 21px; color: var(--accent); }
+.mod-head p { color: var(--fg-muted); font-size: 13px; margin: 0; }
+.mod-head.card, .mods-page > .mod-head:first-child, .mods-page .card > .mod-head {
+  padding: 14px 20px;
+  background: var(--bg-elevated);
+  border-radius: var(--panel);
 }
-.mod-head p, .mod-folder p { margin: 0; line-height: 1.5; }
-.mod-folder, .mod-row {
-  min-height: 48px;
-  padding: 11px 18px;
-  border-bottom: 1px solid var(--line);
-}
-.mod-row:last-child { border-bottom: 0; }
-.mod-folder {
-  margin: 12px 18px;
-  padding: 10px 14px;
-  background: var(--well);
-  border: 1px solid var(--line);
-  border-radius: var(--r);
-}
-.mod-row {
-  cursor: pointer;
-  transition: background var(--dur) var(--ease);
-}
+.mods-page .card > .mod-head { margin: 0 1px; border-top: 1px solid var(--border); border-start-start-radius: 0; border-start-end-radius: 0; }
+.mods-page .card > .setting-desc { margin: 0 20px 16px; }
+.mod-group { margin: 0 18px 16px; border-radius: 10px; background: var(--well); border: 1px solid var(--line); }
+.mod-folder { padding: 12px 16px; }
+.mod-count { margin-inline-start: 10px; padding: 2px 6px; background: var(--surface); color: var(--fg-muted); font-size: 12px; border-radius: 6px; }
+.mod-row { padding: 6px 16px; border-top: 1px solid var(--line); font-weight: 570; cursor: pointer; }
 .mod-row:has(input:disabled) { cursor: default; }
-.mod-row:has(input:enabled):hover, .mod-row:focus-within {
-  background: color-mix(in srgb, var(--fg) 3%, transparent);
-}
+.mod-row:has(input:enabled):hover .switch-track { box-shadow: 0 0 0 3px var(--ring); }
 .mod-row > span:first-child, .mod-path, .mod-warning { overflow-wrap: anywhere; min-width: 0; }
-.mod-row > .switch, .mod-buttons, .mods-page .btn { flex-shrink: 0; }
-.mod-path, .mod-row small { display: block; margin-block-start: 4px; font-size: 12px; color: var(--fg-muted); }
-.mod-row:first-child { font-size: 14.5px; font-weight: 700; }
-.mod-warning {
-  margin: 10px 18px;
-  padding: 10px 14px;
-  border-radius: var(--r);
-  background: color-mix(in srgb, var(--warn) 10%, transparent);
-  border: 1px solid color-mix(in srgb, var(--warn) 35%, transparent);
-  border-inline-start: 3px solid var(--warn);
-}
-.mod-warning summary { cursor: pointer; }
-.mod-buttons { flex-wrap: wrap; }
-@media (max-width: 580px) {
-  .mod-head, .mod-folder { align-items: flex-start; gap: 8px; }
-  .mod-row, .mod-folder { padding-inline: 12px; }
+.mod-row > .switch, .mods-page .btn { flex-shrink: 0; }
+.mod-path, .mod-row small { display: block; margin-top: 3px; font-size: 12px; color: var(--fg-muted); font-weight: 480; }
+.mod-path { font-family: var(--font-mono); user-select: text; }
+.card > .mod-row { font-size: 17px; font-weight: 710; padding: 14px 20px; border: 0; }
+.mod-warning { padding: 12px 20px; border-radius: 11px; background: color-mix(in srgb, var(--warn) 10%, transparent); }
+.mod-warning summary { color: var(--warn); font-weight: 620; }
+.mod-buttons { justify-content: end; gap: 8px; }
+@media (max-width: 680px) {
+  .mod-group { margin-inline: 12px; }
+  .mod-folder > svg { display: none; }
+  .mod-folder { flex-wrap: wrap; }
 }

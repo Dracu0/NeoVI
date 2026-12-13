@@ -1,0 +1,109 @@
+/* PC checks, save import and runtime packages share a summary and action list. */
+.runtimes-stack { display: grid; grid-template-columns: minmax(0,1fr); gap: 14px; }
+.runtimes-header-bar, .runtimes-summary-top, .runtimes-dir, .runtimes-top-actions, .runtime-title-line,
+.runtime-actions, .verify-badge, .readiness-pill, .runtime-progress-meta {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+.runtimes-header-bar {
+  padding: 18px 20px;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 14px;
+  background: linear-gradient(110deg, var(--tint), transparent 70%), var(--bg-elevated);
+}
+.runtimes-summary { min-width: 0; flex: 1 1 330px; }
+.runtimes-summary-top, .runtimes-top-actions, .runtime-title-line, .runtime-actions { flex-wrap: wrap; }
+.runtimes-dir { margin-top: 4px; }
+.runtimes-dir-text { font: 12px var(--font-mono); color: var(--fg-muted); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; user-select: text; }
+.readiness-pill, .verify-badge { gap: 6px; color: var(--fg-muted); font-weight: 580; font-size: 12px; }
+.package-meter { margin-top: 13px; display: flex; gap: 4px; max-width: 310px; }
+.package-meter span { flex: 1; height: 5px; background: var(--border-strong); border-radius: 2px; }
+.package-meter [data-status="Verified"] { background: var(--ok); }
+.package-meter [data-status="Installed"] { background: var(--warn); }
+.verify-badge[data-status="Verified"], .setup-tag-ok { color: var(--ok); }
+.verify-badge[data-status="Installed"], .setup-tag-warn { color: var(--warn); }
+.setup-tag-bad { color: var(--danger); }
+.setup-row[data-status="bad"] .dot { background: var(--danger); }
+.verify-badge[data-status="Downloading"] { color: var(--accent); }
+.runtime-row {
+  display: grid;
+  grid-template-columns: minmax(0,1fr) fit-content(48%);
+  gap: 12px 24px;
+  align-items: center;
+  padding: 16px 20px;
+}
+.runtime-row + .runtime-row { border-top: 1px solid var(--line); }
+.runtime-info { min-width: 0; }
+.runtime-title { font-size: 14px; font-weight: 660; }
+.runtime-title-line { gap: 6px 9px; }
+.runtime-detail, .runtime-files-note, .setup-flags { color: var(--fg-muted); font-size: 12.5px; line-height: 1.5; margin-top: 4px; }
+.runtime-row .runtime-detail, .runtime-files-note { margin-inline-start: 16px; }
+.runtime-files-note { color: var(--warn); user-select: text; }
+.runtime-tag, .runtime-folder-tag {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  font-size: 11.5px;
+  font-weight: 590;
+  border-radius: 5px;
+  padding: 2px 6px;
+  background: var(--surface);
+}
+.runtime-folder-tag { font-family: var(--font-mono); background: transparent; padding: 0; }
+.runtime-folder-tag, .setup-tag-info { color: var(--fg-subtle); }
+.runtime-actions, .runtimes-top-actions { justify-content: flex-end; gap: 7px; }
+.runtime-actions:empty { display: none; }
+.setup-flags { font-size: 12px; flex-basis: 100%; text-align: end; margin: 0; }
+.runtime-progress-slot { grid-column: 1/-1; }
+.runtime-progress-meta { justify-content: space-between; font-size: 12px; color: var(--fg-muted); margin-bottom: 7px; }
+#runtime-list .adv-section-title {
+  color: var(--fg-muted);
+  font-size: 13px;
+  letter-spacing: 0;
+  background: var(--well);
+  padding: 13px 20px;
+  margin: 0;
+  border-block: 1px solid var(--border);
+}
+.save-import { margin-top: 8px; background: var(--bg-elevated); }
+.save-import .mod-path { display: inline; }
+[data-view="Console"] .canvas-inner { min-height: 100%; }
+[data-view="Console"] #pane { display: flex; flex: 1 0 230px; }
+.console-shell { flex: 1; display: flex; flex-direction: column; overflow: hidden; }
+.console-toolbar, .console-actions, .console-autoscroll { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.console-toolbar { padding: 12px 15px; gap: 14px; border-bottom: 1px solid var(--border); }
+.console-actions { margin-inline-start: auto; }
+.console-autoscroll { font-size: 12.5px; color: var(--fg-muted); margin-inline-end: 6px; }
+.filter-pill-count { font: 11px var(--font-mono); opacity: .8; }
+.log-search { flex: 1 1 145px; }
+.console-surface { flex: 1; min-height: 125px; position: relative; }
+.console-output {
+  position: absolute;
+  inset: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--well);
+  padding: 10px 0;
+  font: 12.5px/1.6 var(--font-mono);
+  user-select: text;
+  outline-offset: -3px;
+  cursor: text;
+}
+.console-empty { height: 100%; display: grid; place-content: center; justify-items: center; gap: 14px; font: 500 14px var(--font-sans); }
+.console-empty svg { width: 36px; height: 36px; color: var(--accent); }
+.log-row { display: grid; grid-template-columns: 8ch 4ch minmax(0,1fr); gap: 14px; padding: 2px 16px; }
+.log-row:hover { background: var(--surface); }
+.log-time { color: var(--fg-subtle); }
+.log-src { color: var(--ok); }
+.log-msg { white-space: pre-wrap; overflow-wrap: anywhere; }
+.log-row[data-source="stderr"] :is(.log-src, .log-msg) { color: var(--danger); }
+.log-row[data-source="system"] .log-src { color: var(--accent); }
+.jump-latest { position: absolute; bottom: 14px; inset-inline-end: 24px; box-shadow: 0 4px 20px #0004; }
+@media (max-width: 900px) {
+  .runtime-row { grid-template-columns: minmax(0,1fr); gap: 8px; }
+  .runtime-actions, .runtimes-top-actions { justify-content: start; }
+  .runtime-actions { padding-inline-start: 16px; }
+  .setup-flags { text-align: start; flex-basis: auto; }
+  .console-actions { flex-basis: 100%; }
+}

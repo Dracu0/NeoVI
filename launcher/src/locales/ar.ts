@@ -1057,5 +1057,7 @@ export default {
   "Report an issue on GitHub": "الإبلاغ عن مشكلة على GitHub",
   "Report Bug": "الإبلاغ عن خطأ",
   "GitHub Issues": "مشكلات GitHub",
-  "Midnight slate & electric cyan": "أردوازي ليلي وسماوي كهربائي",
+  "Midnight indigo & sunset pink": "نيلي ليلي ووردي الغروب",
+  "Search logs": "البحث في السجلات",
+  "No matching lines": "لا توجد أسطر مطابقة",
 } satisfies Record<string, string>

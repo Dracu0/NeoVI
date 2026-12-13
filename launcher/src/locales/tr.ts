@@ -1057,5 +1057,7 @@ export default {
   "Report an issue on GitHub": "GitHub'da sorun bildir",
   "Report Bug": "Hata bildir",
   "GitHub Issues": "GitHub Sorunları",
-  "Midnight slate & electric cyan": "Gece kayrak taşı ve elektrik camgöbeği",
+  "Midnight indigo & sunset pink": "Gece çividi ve gün batımı pembesi",
+  "Search logs": "Günlüklerde ara",
+  "No matching lines": "Eşleşen satır yok",
 } satisfies Record<string, string>

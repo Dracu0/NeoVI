@@ -25,12 +25,18 @@ export type ModChange =
 
 export function renderMods(list: ModList | undefined, extra: string, nativeOff: boolean, busy: boolean) {
   const refresh = `<button class="btn sm" id="mods-refresh" data-action="mods-refresh">${icons.refresh}${esc(t('Refresh'))}</button>`
-  if (!list) return `<div class="mod-head">${refresh}</div>`
-  function folder(kind: string, path: string, title: string) {
-    return `<div class="mod-folder">
-      <div><strong>${esc(title)}</strong><bdi class="mod-path" dir="ltr">${esc(path)}</bdi></div>
-      <button class="btn sm" data-action="mods-open" data-folder="${kind}" id="mods-open-${kind}">${icons.folder}${esc(t('Open folder'))}</button>
-    </div>`
+  if (!list) return `<div class="mod-head card" aria-busy="true">${icons.mods}${refresh}</div>`
+  function folder(kind: string, path: string, title: string, rows: string[]) {
+    return `<section class="mod-group">
+      <header class="mod-folder">
+        ${icons.folder}
+        <div><strong>${esc(title)}</strong><span class="mod-count">${rows.length}</span>
+          <bdi class="mod-path" dir="ltr">${esc(path)}</bdi>
+        </div>
+        <button class="btn sm" data-action="mods-open" data-folder="${kind}" id="mods-open-${kind}">${esc(t('Open folder'))}</button>
+      </header>
+      ${rows.join('')}
+    </section>`
   }
   function row(label: string, change: ModChange, checked: boolean, note = '', locked = false) {
     const key = encodeURIComponent(JSON.stringify(change))
@@ -44,19 +50,19 @@ export function renderMods(list: ModList | undefined, extra: string, nativeOff: 
     const kind = dir.default ? 'default' : 'extra'
     const title = dir.fromEnv ? 'LARP_MODS_DIR' : dir.default ? t('Mods folder') : t('Extra mods folder')
     const files = list.mods.filter(file => file.folder === dir.path)
-    return folder(kind, dir.path, title) + files.map(file => {
+    return folder(kind, dir.path, title, files.map(file => {
       const note = file.conflict ? conflict : file.shadowed ? t('Duplicate name') : disabled ? paused : file.viaViceHook ? 'ViceHook' : ''
       return row(file.name, { kind: 'file', path: file.path }, file.enabled, note, file.conflict)
-    }).join('')
+    }))
   }).join('')
   const vise = list.vise
   function group(kind: 'plugin' | 'script', path: string, files: ModFile[]) {
     const title = kind === 'plugin' ? t('Plugins') : t('Scripts')
     const inactive = !vise?.enabled || (kind === 'script' &&
       !vise.plugins.some(file => file.enabled && file.name.toLowerCase() === 'vise-luau.asi'))
-    return folder(kind + 's', path, title) + files.map(file =>
+    return folder(kind + 's', path, title, files.map(file =>
       row(file.name, { kind, name: file.name }, file.enabled, file.conflict ? conflict : inactive ? paused : '', file.conflict),
-    ).join('')
+    ))
   }
   const visePanel = vise ? `
     <section class="card">
@@ -66,7 +72,7 @@ export function renderMods(list: ModList | undefined, extra: string, nativeOff: 
       ${vise.scripts.length ? `<p class="setting-desc">${esc(t('Scripts require vise-luau.asi.'))} ${vise.watch ? '' : esc(t('Live reload is off.'))}</p>` : ''}
     </section>` : ''
   return `<div class="mods-page">
-    <div class="mod-head"><p class="setting-desc">${esc(t('Only add mods you trust. Copy .dll or .asi files directly into the mods folder.'))}</p>${refresh}</div>
+    <div class="mod-head">${icons.mods}<p>${esc(t('Only add mods you trust. Copy .dll or .asi files directly into the mods folder.'))}</p>${refresh}</div>
     ${busy ? `<p class="callout" role="status">${esc(t('Stop the current operation before changing mods.'))}</p>` : ''}
     ${list.warnings.length ? `<details class="mod-warning"><summary>${esc(t('Check your mod folders.'))}</summary>
       ${list.warnings.map(warning => `<bdi class="mod-path">${esc(warning)}</bdi>`).join('')}</details>` : ''}
