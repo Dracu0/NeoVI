@@ -68,6 +68,8 @@ unsafe extern "C" {
         texture: *mut *mut c_void,
         bytes: *mut u64,
     ) -> HRESULT;
+    fn larp_d3d12ma_set_over_budget(over: i32);
+    fn larp_d3d12ma_trim_empty(heaps: *mut c_void) -> u64;
     #[cfg(test)]
     fn larp_d3d12ma_info_key_equal(a: *const D3D12_RESOURCE_DESC, b: *const D3D12_RESOURCE_DESC) -> i32;
 }
@@ -336,6 +338,26 @@ pub(crate) fn block_usage() -> Option<[u64; 4]> {
         larp_d3d12ma_bytes(allocator.raw, &mut all, &mut taken);
     }
     Some([count, pooled, all, taken])
+}
+
+/// Syncs D3D12MA's over-budget empty-block trim flag and releases empty
+/// retained texture-pool blocks whenever card usage exceeds target.
+pub(crate) fn trim_empty_if_over_target() -> u64 {
+    let over = crate::cardmem::figures().is_some_and(|f| f.used > f.target());
+    // SAFETY: plain atomic integer flag update in `d3d12ma/shim.cpp`.
+    unsafe { larp_d3d12ma_set_over_budget(i32::from(over)) };
+    if !over {
+        return 0;
+    }
+    let Some(allocator) = ALLOCATOR.get().and_then(|a| a.as_ref()) else {
+        return 0;
+    };
+    // SAFETY: the allocator lives for the duration of the process.
+    let freed = unsafe { larp_d3d12ma_trim_empty(allocator.raw) };
+    if freed > 0 {
+        tracing::debug!(freed_mb = freed >> 20, "texheap: trimmed empty blocks while over VRAM target");
+    }
+    freed
 }
 
 #[cfg(test)]

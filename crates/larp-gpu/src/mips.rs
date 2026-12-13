@@ -476,9 +476,17 @@ fn class_of(len: usize) -> Option<(usize, usize)> {
     (class < POOL_CLASSES).then_some((class, cap))
 }
 
-/// Blocks given back, by class (their addresses), and their bytes.
+/// The time (ms) a pooled mip-read buffer sits idle before [`trim_read_pool`]
+/// returns its heap allocation to the OS.
+const READ_POOL_IDLE_MS: u64 = 10_000;
+/// Below this physical RAM headroom (4 GiB) or commit headroom (2 GiB), idle
+/// pooled read buffers are evicted immediately instead of holding up to 128 MiB.
+const READ_POOL_LOW_PHYS: u64 = 4 << 30;
+const READ_POOL_LOW_COMMIT: u64 = 2 << 30;
+
+/// Blocks given back, by class (`(address, returned_ms)`), and their bytes.
 struct Pool {
-    free: [Vec<usize>; POOL_CLASSES],
+    free: [Vec<(usize, u64)>; POOL_CLASSES],
     bytes: usize,
 }
 
@@ -489,29 +497,97 @@ impl Pool {
 
     /// A block of `class` given back before.
     fn take(&mut self, class: usize, cap: usize) -> Option<usize> {
-        let at = self.free.get_mut(class)?.pop()?;
+        let (at, _) = self.free.get_mut(class)?.pop()?;
         self.bytes -= cap;
         Some(at)
     }
 
     /// Keeps the block at `at` of `class` for a later buffer; false (the
     /// caller frees it) when the pool holds [`POOL_BYTES`] already.
-    fn give(&mut self, class: usize, cap: usize, at: usize) -> bool {
+    fn give(&mut self, class: usize, cap: usize, at: usize, now_ms: u64) -> bool {
         if self.bytes + cap > POOL_BYTES {
             return false;
         }
         let Some(free) = self.free.get_mut(class) else { return false };
-        free.push(at);
+        free.push((at, now_ms));
         self.bytes += cap;
         true
+    }
+
+    /// Evicts blocks idle for at least `idle_ms` at `now_ms`, and then trims
+    /// largest classes first down to `max_bytes`. Returns `(addr, cap)` for the
+    /// caller to `dealloc` outside `POOL`.
+    fn trim(&mut self, now_ms: u64, idle_ms: u64, max_bytes: usize) -> Vec<(usize, usize)> {
+        let mut freed = Vec::new();
+        for (class, list) in self.free.iter_mut().enumerate() {
+            if list.is_empty() {
+                continue;
+            }
+            let cap = 1usize << (POOL_MIN_SHIFT as usize + class);
+            list.retain(|&(at, since)| {
+                if now_ms.saturating_sub(since) >= idle_ms {
+                    self.bytes -= cap;
+                    freed.push((at, cap));
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        for (class, list) in self.free.iter_mut().enumerate().rev() {
+            if self.bytes <= max_bytes {
+                break;
+            }
+            let cap = 1usize << (POOL_MIN_SHIFT as usize + class);
+            while self.bytes > max_bytes {
+                let Some((at, _)) = list.pop() else { break };
+                self.bytes -= cap;
+                freed.push((at, cap));
+            }
+        }
+        freed
     }
 }
 
 static POOL: Mutex<Pool> = Mutex::new(Pool::new());
+/// Fast lockless byte count of free blocks currently held in [`POOL`].
+static POOL_HELD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Buffers given a block from the pool, and given one of their own
 /// (diagnostics).
 static POOL_HITS: AtomicU64 = AtomicU64::new(0);
 static POOL_MISSES: AtomicU64 = AtomicU64::new(0);
+
+/// Returns `(idle_ms, max_bytes)` for trimming the read pool under current OS
+/// physical RAM and commit headroom.
+fn read_pool_policy(avail_phys: Option<u64>, avail_commit: Option<u64>) -> (u64, usize) {
+    let low_ram = avail_phys.is_some_and(|b| b < READ_POOL_LOW_PHYS)
+        || avail_commit.is_some_and(|b| b < READ_POOL_LOW_COMMIT);
+    if low_ram { (0, 0) } else { (READ_POOL_IDLE_MS, POOL_BYTES) }
+}
+
+/// Trims idle (or low-RAM-pressured) cached `LARP_MIPS_READ_POOL` buffers,
+/// deallocating outside `POOL`. Intended for periodic `host::sweep()`.
+pub(crate) fn trim_read_pool() {
+    if POOL_HELD.load(Relaxed) == 0 {
+        return;
+    }
+    let now = crate::host::now_ms();
+    let (idle_ms, max_bytes) = read_pool_policy(
+        crate::host::available_physical_ram(),
+        crate::host::available_commit_headroom(),
+    );
+    let freed = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let out = pool.trim(now, idle_ms, max_bytes);
+        POOL_HELD.store(pool.bytes, Relaxed);
+        out
+    };
+    for (at, cap) in freed {
+        let layout = std::alloc::Layout::from_size_align(cap, MEMORY_ALIGN).expect("a class's layout");
+        // SAFETY: block removed exclusively from `POOL`, originally allocated in `for_read` with `layout`.
+        unsafe { std::alloc::dealloc(at as *mut u8, layout) };
+    }
+}
 
 /// Whether read buffers come from the pool ([`Memory`]).
 fn read_pool() -> bool {
@@ -526,7 +602,12 @@ impl Memory {
         if read_pool()
             && let Some((class, cap)) = class_of(len)
         {
-            let reused = POOL.lock().unwrap_or_else(|e| e.into_inner()).take(class, cap);
+            let reused = {
+                let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+                let taken = pool.take(class, cap);
+                POOL_HELD.store(pool.bytes, Relaxed);
+                taken
+            };
             let at = match reused {
                 Some(at) => {
                     POOL_HITS.fetch_add(1, Relaxed);
@@ -584,9 +665,17 @@ impl Drop for Memory {
         // a pooled block goes back for a later buffer.
         if self.pooled
             && let Some((class, cap)) = class_of(self.len)
-            && POOL.lock().unwrap_or_else(|e| e.into_inner()).give(class, cap, self.at as usize)
         {
-            return;
+            let now = crate::host::now_ms();
+            let kept = {
+                let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+                let kept = pool.give(class, cap, self.at as usize, now);
+                POOL_HELD.store(pool.bytes, Relaxed);
+                kept
+            };
+            if kept {
+                return;
+            }
         }
         let layout = std::alloc::Layout::from_size_align(self.cap, MEMORY_ALIGN).expect("a buffer's layout");
         // SAFETY: the block `for_read` or `zeroed` allocated with this layout,
@@ -1351,6 +1440,10 @@ fn made_ahead(hosted: &Arc<Hosted>) {
     }
 }
 
+fn should_hold_back_early(undrained: u64, may_grow: bool) -> bool {
+    undrained >= EARLY_MOST || !may_grow
+}
+
 fn make_early(hosted: Arc<Hosted>) {
     use crate::texevents::MadeEarly;
     if Arc::strong_count(&hosted) <= 1 {
@@ -1358,7 +1451,7 @@ fn make_early(hosted: Arc<Hosted>) {
         hosted.early_dealt_with();
         return;
     }
-    if crate::texevents::early_undrained().0 >= EARLY_MOST {
+    if should_hold_back_early(crate::texevents::early_undrained().0, crate::cardmem::may_grow(crate::texheap::block())) {
         add(EARLY_HELD_BACK, 1);
         hosted.not_given_early();
         return;
@@ -2130,6 +2223,24 @@ pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
 }
 
+/// Drops all kept textures when VRAM use is past target (unless `LARP_KEPT_MIPS_MB`
+/// was explicitly set), without waiting for the next mip submission (`host::sweep()`).
+pub(crate) fn trim_kept_over_target() {
+    if kept_cap().is_some() {
+        return;
+    }
+    let Some(f) = crate::cardmem::figures() else { return };
+    if f.used <= f.target() {
+        return;
+    }
+    if let Ok(mut guard) = MIPS.try_lock()
+        && let Some(m) = guard.as_mut()
+    {
+        m.store.limit = 0;
+        m.store.trim_to_limit(crate::frame::current());
+    }
+}
+
 /// The store's look at the card's memory once per frame (`Host::mips_send`,
 /// larpcity #3035): avoids acquiring the global `MIPS` mutex on every split
 /// submission within the same frame. Check the pools at most once a frame,
@@ -2190,8 +2301,36 @@ const COMPACT_MOST_TEXTURES: usize = 48;
 /// (thousandths of its size).
 const COMPACT_HEAPS: usize = 64;
 const SPARSE_MILLI: u64 = 500;
-/// Relocations refused in a look before it ends (no room in fuller heaps).
-const COMPACT_MOST_REFUSED: u32 = 4;
+/// Relocations refused for one sparse heap before skipping the rest of that
+/// heap so a stuck pool does not starve other pools in the same look (VODKA #971).
+const COMPACT_HEAP_REFUSED: u32 = 2;
+/// Total relocations refused across all pools in a look before it ends (VODKA #971).
+const COMPACT_MOST_REFUSED: u32 = 16;
+
+/// Mirrors `cardmem`'s placement cap thresholds locally so compaction wakes
+/// before title-memory copies spill over PCIe into system RAM (VODKA #1008).
+const COMPACTION_MARGIN: u64 = 256 << 20;
+const PLACEMENT_SHARE_UNDER: u64 = 10 << 30;
+const PLACEMENT_UPSCALER_ROOM: u64 = 512 << 20;
+
+fn upscaler_on() -> bool {
+    crate::rr::ready() || crate::dlssfg::generated_each() > 0
+}
+
+fn placement_cap_for_compaction(budget: u64, upscaler: bool) -> u64 {
+    let cap = budget / 10 * 8;
+    if upscaler && budget < PLACEMENT_SHARE_UNDER {
+        cap.saturating_sub(PLACEMENT_UPSCALER_ROOM)
+    } else {
+        cap
+    }
+}
+
+fn compaction_threshold_for(budget: u64, target: u64, upscaler: bool) -> u64 {
+    target
+        .saturating_sub(COMPACTION_MARGIN)
+        .min(placement_cap_for_compaction(budget, upscaler))
+}
 
 /// Since the start: textures moved and their bytes, kept ones dropped from
 /// sparse heaps, moves refused.
@@ -2239,7 +2378,11 @@ fn check_compaction() {
         std::env::var("LARP_COMPACT_TEXTURES")
             .is_ok_and(|v| v.trim().eq_ignore_ascii_case("always"))
     });
-    let figures = crate::cardmem::figures().map(|f| (f.used, f.target()));
+    let upscaler = upscaler_on();
+    let figures = crate::cardmem::figures().map(|f| {
+        let target = f.target();
+        (f.used, compaction_threshold_for(f.budget, target, upscaler), target)
+    });
     let Some(card_over) = compaction_pressure(figures, always) else { return };
     let Some([_, pooled, all, taken_all]) = crate::texheap::block_usage() else { return };
     let taken = taken_all.saturating_sub(all.saturating_sub(pooled));
@@ -2259,12 +2402,22 @@ fn check_compaction() {
     }
 }
 
-fn compaction_pressure(figures: Option<(u64, u64)>, always: bool) -> Option<bool> {
+fn compaction_pressure(figures: Option<(u64, u64, u64)>, always: bool) -> Option<bool> {
     match figures {
-        Some((used, target)) if always || used > target.saturating_sub(256 << 20) => Some(used > target),
+        Some((used, threshold, target)) if always || used > threshold => Some(used > target),
         _ if always => Some(false),
         _ => None,
     }
+}
+
+/// Records a compaction relocation refusal for `rank`, returning whether the
+/// entire compaction pass should stop (`total >= COMPACT_MOST_REFUSED`).
+fn record_compact_refusal(heap_refused: &mut [u32], rank: usize, total_refused: &mut u32) -> bool {
+    if let Some(slot) = heap_refused.get_mut(rank) {
+        *slot += 1;
+    }
+    *total_refused += 1;
+    *total_refused >= COMPACT_MOST_REFUSED
 }
 
 fn compact(m: &mut Mips, sparse: &[u64]) {
@@ -2320,15 +2473,22 @@ fn compact(m: &mut Mips, sparse: &[u64]) {
         .collect();
     order.sort_by_key(|g| g.rank);
     let (mut moved, mut bytes, mut refused) = (0usize, 0u64, 0u32);
+    let mut heap_refused = vec![0u32; sparse.len()];
     for g in order {
         if moved >= COMPACT_MOST_TEXTURES || bytes >= COMPACT_MOST_BYTES || refused >= COMPACT_MOST_REFUSED {
             break;
         }
+        if heap_refused[g.rank] >= COMPACT_HEAP_REFUSED {
+            continue;
+        }
         let Some(old) = g.hosted.made() else { continue };
         let Some(count) = single_plane_subresources(g.hosted.desc()) else { continue };
         let Some((texture, size)) = crate::texheap::relocate(host, old) else {
-            refused += 1;
+            let stop = record_compact_refusal(&mut heap_refused, g.rank, &mut refused);
             COMPACTED[3].fetch_add(1, Relaxed);
+            if stop {
+                break;
+            }
             continue;
         };
         let new = g.hosted.moved(texture, size);
@@ -3665,17 +3825,92 @@ mod row_tests {
 
 #[cfg(test)]
 mod kept_limit_tests {
-    use super::{GOING_FRAMES, compaction_pressure, kept_limit, kept_limit_now};
+    use super::{
+        COMPACT_HEAP_REFUSED, COMPACT_MOST_REFUSED, COMPACTION_MARGIN, GOING_FRAMES, PLACEMENT_UPSCALER_ROOM,
+        compaction_pressure, compaction_threshold_for, kept_limit, kept_limit_now, placement_cap_for_compaction,
+        record_compact_refusal, should_hold_back_early,
+    };
 
     #[test]
     fn heap_scans_require_pressure_or_an_explicit_override() {
         let target = 7000 << 20;
+        let threshold = target - (256 << 20);
         assert_eq!(compaction_pressure(None, false), None);
         assert_eq!(compaction_pressure(None, true), Some(false));
-        assert_eq!(compaction_pressure(Some((target - (256 << 20), target)), false), None);
-        assert_eq!(compaction_pressure(Some((target - 1, target)), false), Some(false));
-        assert_eq!(compaction_pressure(Some((target + 1, target)), false), Some(true));
-        assert_eq!(compaction_pressure(Some((0, target)), true), Some(false));
+        assert_eq!(compaction_pressure(Some((threshold, threshold, target)), false), None);
+        assert_eq!(compaction_pressure(Some((target - 1, threshold, target)), false), Some(false));
+        assert_eq!(compaction_pressure(Some((target + 1, threshold, target)), false), Some(true));
+        assert_eq!(compaction_pressure(Some((0, threshold, target)), true), Some(false));
+    }
+
+    #[test]
+    fn compaction_wakes_at_placement_cap_on_eight_and_twelve_gb_and_stays_quiet_on_roomy_cards() {
+        const GIB: u64 = 1 << 30;
+        // 8 GB GPU (~7.1 GiB budget): plain placement_cap (~5.68 GiB) and upscaler (~5.18 GiB).
+        let eight_budget = 71 * GIB / 10;
+        let eight_target = eight_budget - eight_budget / 32;
+        let eight_plain = compaction_threshold_for(eight_budget, eight_target, false);
+        let eight_upscaled = compaction_threshold_for(eight_budget, eight_target, true);
+        assert_eq!(eight_plain, placement_cap_for_compaction(eight_budget, false));
+        assert_eq!(eight_upscaled, placement_cap_for_compaction(eight_budget, true));
+        assert_eq!(eight_plain - eight_upscaled, PLACEMENT_UPSCALER_ROOM);
+        assert_eq!(compaction_pressure(Some((eight_plain, eight_plain, eight_target)), false), None);
+        assert_eq!(compaction_pressure(Some((eight_plain + 1, eight_plain, eight_target)), false), Some(false));
+        assert_eq!(compaction_pressure(Some((eight_upscaled + 1, eight_plain, eight_target)), false), None);
+        assert_eq!(compaction_pressure(Some((eight_upscaled + 1, eight_upscaled, eight_target)), false), Some(false));
+
+        // 12 GB GPU (~11.3 GiB budget): placement_cap (~9.04 GiB) closes the ~1.7 GiB dead zone before target - 256 MiB (~10.70 GiB).
+        let twelve_budget = 113 * GIB / 10;
+        let twelve_target = twelve_budget - twelve_budget / 32;
+        let twelve_threshold = compaction_threshold_for(twelve_budget, twelve_target, false);
+        assert_eq!(twelve_threshold, placement_cap_for_compaction(twelve_budget, false));
+        assert!(twelve_target.saturating_sub(COMPACTION_MARGIN) - twelve_threshold > (1500 << 20));
+        assert_eq!(compaction_pressure(Some((twelve_threshold, twelve_threshold, twelve_target)), false), None);
+        assert_eq!(compaction_pressure(Some((twelve_threshold + 1, twelve_threshold, twelve_target)), false), Some(false));
+
+        // Roomy 16 GiB card at 8 GiB used stays quiet unless `always` is set.
+        let sixteen_budget = 16 * GIB;
+        let sixteen_target = sixteen_budget - sixteen_budget / 32;
+        let sixteen_threshold = compaction_threshold_for(sixteen_budget, sixteen_target, false);
+        assert_eq!(compaction_pressure(Some((8 * GIB, sixteen_threshold, sixteen_target)), false), None);
+        assert_eq!(compaction_pressure(Some((8 * GIB, sixteen_threshold, sixteen_target)), true), Some(false));
+
+        // Tiny budget (1 GiB) where target - COMPACTION_MARGIN (~736 MiB) < placement_cap (~819 MiB): tighter margin wins.
+        let tiny_budget = GIB;
+        let tiny_target = tiny_budget - tiny_budget / 32;
+        assert_eq!(
+            compaction_threshold_for(tiny_budget, tiny_target, false),
+            tiny_target.saturating_sub(COMPACTION_MARGIN)
+        );
+    }
+
+    #[test]
+    fn compaction_skips_one_stuck_heap_after_two_refusals_without_aborting_other_pools() {
+        let mut heap_refused = [0u32; 3];
+        let mut total = 0u32;
+        assert!(!record_compact_refusal(&mut heap_refused, 0, &mut total));
+        assert!(!record_compact_refusal(&mut heap_refused, 0, &mut total));
+        assert_eq!(heap_refused[0], COMPACT_HEAP_REFUSED);
+        assert!(total < COMPACT_MOST_REFUSED);
+        for rank in 1..3 {
+            for _ in 0..COMPACT_HEAP_REFUSED {
+                let _ = record_compact_refusal(&mut heap_refused, rank, &mut total);
+            }
+        }
+        assert!(total < COMPACT_MOST_REFUSED);
+        while total + 1 < COMPACT_MOST_REFUSED {
+            assert!(!record_compact_refusal(&mut heap_refused, 2, &mut total));
+        }
+        assert!(record_compact_refusal(&mut heap_refused, 2, &mut total));
+        assert_eq!(total, COMPACT_MOST_REFUSED);
+    }
+
+    #[test]
+    fn make_early_holds_back_when_card_may_not_grow_or_queue_is_full() {
+        assert!(!should_hold_back_early(0, true));
+        assert!(should_hold_back_early(super::EARLY_MOST, true));
+        assert!(should_hold_back_early(0, false));
+        assert!(should_hold_back_early(super::EARLY_MOST, false));
     }
 
     #[test]
@@ -3698,7 +3933,10 @@ mod kept_limit_tests {
 
 #[cfg(test)]
 mod read_pool_tests {
-    use super::{POOL_BYTES, POOL_CLASSES, Pool, class_of};
+    use super::{
+        POOL_BYTES, POOL_CLASSES, Pool, READ_POOL_IDLE_MS, READ_POOL_LOW_COMMIT, READ_POOL_LOW_PHYS, class_of,
+        read_pool_policy,
+    };
 
     #[test]
     fn a_read_takes_the_power_of_two_class_that_holds_it() {
@@ -3714,8 +3952,8 @@ mod read_pool_tests {
     fn blocks_given_back_are_taken_again_by_their_class_up_to_the_cap() {
         let mut pool = Pool::new();
         assert_eq!(pool.take(3, 32 << 10), None);
-        assert!(pool.give(3, 32 << 10, 0x1000));
-        assert!(pool.give(3, 32 << 10, 0x2000));
+        assert!(pool.give(3, 32 << 10, 0x1000, 100));
+        assert!(pool.give(3, 32 << 10, 0x2000, 200));
         assert_eq!(pool.bytes, 64 << 10);
         // Another class has none.
         assert_eq!(pool.take(4, 64 << 10), None);
@@ -3725,10 +3963,34 @@ mod read_pool_tests {
         assert_eq!(pool.bytes, 0);
         // Past the cap, the caller frees the block.
         let big = POOL_BYTES / 2;
-        assert!(pool.give(15, big, 0x10_0000));
-        assert!(pool.give(15, big, 0x20_0000));
-        assert!(!pool.give(0, 4096, 0x3000));
+        assert!(pool.give(15, big, 0x10_0000, 300));
+        assert!(pool.give(15, big, 0x20_0000, 400));
+        assert!(!pool.give(0, 4096, 0x3000, 500));
         assert_eq!(pool.bytes, POOL_BYTES);
+    }
+
+    #[test]
+    fn idle_and_low_ram_policies_trim_cached_read_blocks() {
+        assert_eq!(read_pool_policy(Some(8 << 30), Some(8 << 30)), (READ_POOL_IDLE_MS, POOL_BYTES));
+        assert_eq!(read_pool_policy(None, None), (READ_POOL_IDLE_MS, POOL_BYTES));
+        assert_eq!(read_pool_policy(Some(READ_POOL_LOW_PHYS - 1), Some(8 << 30)), (0, 0));
+        assert_eq!(read_pool_policy(Some(8 << 30), Some(READ_POOL_LOW_COMMIT - 1)), (0, 0));
+
+        let mut pool = Pool::new();
+        assert!(pool.give(3, 32 << 10, 0x1000, 1_000));
+        assert!(pool.give(3, 32 << 10, 0x2000, 10_500));
+        assert!(pool.give(10, 4 << 20, 0x40_0000, 10_800));
+
+        // Only blocks idle >= 10s are evicted under healthy RAM.
+        let freed = pool.trim(1_000 + READ_POOL_IDLE_MS, READ_POOL_IDLE_MS, POOL_BYTES);
+        assert_eq!(freed, vec![(0x1000, 32 << 10)]);
+        assert_eq!(pool.bytes, (32 << 10) + (4 << 20));
+
+        // Low-RAM policy drains everything down to 0 immediately.
+        let (idle_ms, max_bytes) = read_pool_policy(Some(READ_POOL_LOW_PHYS - 1), None);
+        let drained = pool.trim(1_000 + READ_POOL_IDLE_MS, idle_ms, max_bytes);
+        assert_eq!(pool.bytes, 0);
+        assert_eq!(drained.len(), 2);
     }
 
     /// A buffer's bytes outlive the map's reference while a request holds
@@ -3747,5 +4009,186 @@ mod read_pool_tests {
         // SAFETY: as above.
         unsafe { std::ptr::write_bytes(next.at, 0, next.len) };
         assert!(next.cap >= next.len);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod shim_compaction_tests {
+    use std::ffi::c_void;
+    use windows::Win32::Foundation::E_OUTOFMEMORY;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+    use windows::core::{HRESULT, Interface};
+
+    unsafe extern "C" {
+        fn larp_d3d12ma_create(
+            device: *mut c_void,
+            adapter: *mut c_void,
+            block: u64,
+            flags: u32,
+            heaps: *mut *mut c_void,
+        ) -> HRESULT;
+        fn larp_d3d12ma_texture(
+            heaps: *mut c_void,
+            device: *mut c_void,
+            desc: *const D3D12_RESOURCE_DESC,
+            state: i32,
+            grow: i32,
+            texture: *mut *mut c_void,
+            bytes: *mut u64,
+            how: *mut u32,
+            saved: *mut u64,
+        ) -> HRESULT;
+        fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+        fn larp_d3d12ma_where(heaps: *mut c_void, texture: *mut c_void, heap: *mut u64, taken: *mut u64, size: *mut u64);
+        fn larp_d3d12ma_sparse(heaps: *mut c_void, most: u64, sparse: *mut u64, cap: u64, count: *mut u64, free: *mut u64);
+        fn larp_d3d12ma_relocate(
+            heaps: *mut c_void,
+            device: *mut c_void,
+            old: *mut c_void,
+            state: i32,
+            texture: *mut *mut c_void,
+            bytes: *mut u64,
+        ) -> HRESULT;
+        fn larp_d3d12ma_set_over_budget(over: i32);
+        fn larp_d3d12ma_trim_empty(heaps: *mut c_void) -> u64;
+    }
+
+    struct ResetOverBudget;
+    impl Drop for ResetOverBudget {
+        fn drop(&mut self) {
+            // SAFETY: single integer store in shim.cpp.
+            unsafe { larp_d3d12ma_set_over_budget(0) };
+        }
+    }
+
+    #[test]
+    fn shim_consolidates_sparse_heaps_excludes_source_and_trims_empty_blocks() {
+        // SAFETY: WARP device and shim FFI pointers to valid locals; `_reset` resets `g_over_budget`.
+        unsafe {
+            let Ok(adapter) = CreateDXGIFactory1::<IDXGIFactory4>().and_then(|f| f.EnumWarpAdapter::<IDXGIAdapter>()) else {
+                eprintln!("no WARP adapter: skipped");
+                return;
+            };
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).is_err() {
+                eprintln!("no WARP device: skipped");
+                return;
+            }
+            let device = device.expect("device");
+            let mut heaps = std::ptr::null_mut();
+            larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), 32 << 20, 0, &mut heaps)
+                .ok()
+                .expect("allocator");
+
+            let _reset = ResetOverBudget;
+            larp_d3d12ma_set_over_budget(0);
+
+            // 512x512 RGBA8 = 1 MiB -> lands in pool 0 (16 MiB blocks in compact mode).
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 512,
+                Height: 512,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            let place = || -> ID3D12Resource {
+                for _ in 0..8 {
+                    let (mut tex, mut bytes, mut how, mut saved) = (std::ptr::null_mut(), 0, 0, 0);
+                    let hr = larp_d3d12ma_texture(
+                        heaps,
+                        device.as_raw(),
+                        &desc,
+                        D3D12_RESOURCE_STATE_COMMON.0,
+                        1,
+                        &mut tex,
+                        &mut bytes,
+                        &mut how,
+                        &mut saved,
+                    );
+                    if hr == E_OUTOFMEMORY {
+                        std::thread::yield_now();
+                        continue;
+                    }
+                    hr.ok().expect("placed texture");
+                    return ID3D12Resource::from_raw(tex);
+                }
+                panic!("placed texture timed out under fail_growths contention");
+            };
+            let heap_of = |tex: &ID3D12Resource| -> u64 {
+                let (mut h, mut t, mut s) = (0, 0, 0);
+                larp_d3d12ma_where(heaps, tex.as_raw(), &mut h, &mut t, &mut s);
+                h
+            };
+            let block_count = || -> u64 {
+                let (mut count, mut bytes) = (0, 0);
+                larp_d3d12ma_blocks(heaps, &mut count, &mut bytes);
+                count
+            };
+
+            let mut textures = Vec::new();
+            let first_heap = {
+                let t = place();
+                let h = heap_of(&t);
+                assert_ne!(h, 0);
+                textures.push(t);
+                h
+            };
+            let mut second_tex = None;
+            for _ in 0..32 {
+                let t = place();
+                if heap_of(&t) != first_heap {
+                    second_tex = Some(t);
+                    break;
+                }
+                textures.push(t);
+            }
+            let second_tex = second_tex.expect("spilled to second pool block");
+            let second_heap = heap_of(&second_tex);
+            assert_ne!(second_heap, first_heap);
+            assert_eq!(block_count(), 2);
+
+            // Drop most of block A so both block A (~25-37%) and block B (~6%) are < 50% full.
+            let keep = (textures.len() / 3).max(2);
+            textures.truncate(keep);
+
+            let (mut sparse, mut count, mut free) = ([0u64; 8], 0, 0);
+            larp_d3d12ma_sparse(heaps, 500, sparse.as_mut_ptr(), 8, &mut count, &mut free);
+            assert_eq!(count, 1);
+            assert_eq!(sparse[0], second_heap);
+            assert!(free > 0);
+
+            let (mut moved_raw, mut moved_bytes) = (std::ptr::null_mut(), 0);
+            larp_d3d12ma_relocate(
+                heaps,
+                device.as_raw(),
+                second_tex.as_raw(),
+                D3D12_RESOURCE_STATE_COPY_DEST.0,
+                &mut moved_raw,
+                &mut moved_bytes,
+            )
+            .ok()
+            .expect("relocate into denser heap A");
+            let moved = ID3D12Resource::from_raw(moved_raw);
+            assert_eq!(heap_of(&moved), first_heap);
+            assert!(moved_bytes > 0);
+
+            drop(second_tex);
+            let trimmed = larp_d3d12ma_trim_empty(heaps);
+            assert!(trimmed >= 16 << 20);
+            assert_eq!(block_count(), 1);
+
+            // Empty pool swaps immediately on trim_empty or over-budget Piece::Release.
+            larp_d3d12ma_set_over_budget(1);
+            drop(moved);
+            drop(textures);
+            let remaining = larp_d3d12ma_trim_empty(heaps);
+            assert_eq!(block_count(), 0, "freed={remaining}");
+        }
     }
 }

@@ -76,7 +76,13 @@ const SPARE_IDLE_MS: u64 = 5_000;
 /// of 16 MiB of their own a 6 GB card still kept 13 of them with 125-145 MB
 /// free after the world loaded. In 4 MiB heaps: 39 heaps holding 15-38 MB
 /// free, about 90 MB back to the texture streamer, fps unchanged (#5692).
-const FIXED_TILE_HEAP: u64 = 4 << 20;
+pub(crate) const FIXED_TILE_HEAP: u64 = 4 << 20;
+/// Below 4 GiB of free physical RAM (e.g. 16 GB PCs under pressure), drop
+/// empty 128 MiB PC spares (`Upload`, `ReadBack`, `Shared`) down to 0.
+const PC_SPARE_LOW_RAM: u64 = 4 << 30;
+/// Between 4 GiB and 6 GiB of free physical RAM, bound `Upload` burst retain
+/// to 2 spares (256 MiB) instead of `UPLOAD_LIMIT` (1 GiB).
+const PC_SPARE_TIGHT_RAM: u64 = 6 << 30;
 
 /// Where a buffer's memory is and how it is reached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -251,6 +257,34 @@ fn request_growth(device: &ID3D12Device) {
     }
 }
 
+/// Maximum empty spare heaps retained for `kind` under `avail_phys` system RAM
+/// headroom (`None` if unknown). On-card kinds always retain at most 1 spare
+/// (trimmed separately under VRAM target); PC kinds (`Upload`, `ReadBack`,
+/// `Shared`) scale down to `0` when `avail_phys < 4 GiB`.
+fn pc_spare_cap(avail_phys: Option<u64>, kind: Kind, retain_upload: bool) -> usize {
+    if kind.on_card() {
+        return 1;
+    }
+    if avail_phys.is_some_and(|b| b < PC_SPARE_LOW_RAM) {
+        return 0;
+    }
+    if kind == Kind::Upload && retain_upload {
+        if avail_phys.is_some_and(|b| b < PC_SPARE_TIGHT_RAM) {
+            2
+        } else {
+            UPLOAD_LIMIT
+        }
+    } else {
+        1
+    }
+}
+
+/// Whether `put_back` should retain an empty heap given how many `other_empty`
+/// heaps of the same kind are already empty, bounded by `spare_cap`.
+fn should_retain_empty(other_empty: usize, spare_cap: usize) -> bool {
+    other_empty < spare_cap
+}
+
 fn trim_upload(empty: usize, since: Option<u64>, now: u64, pressure: bool) -> bool {
     pressure || (empty > 2 && since.is_some_and(|t| now.saturating_sub(t) >= UPLOAD_IDLE_MS))
 }
@@ -261,8 +295,10 @@ pub(crate) fn second() {
     if !crate::perf_flags::upload_heap_retain() && !crate::perf_flags::heap_grow_one() {
         return;
     }
-    let pressure = crate::host::host().and_then(|h| h.video_memory())
+    let vram_pressure = crate::host::host().and_then(|h| h.video_memory())
         .is_some_and(|[_, _, budget, used]| budget > 0 && used > budget / 4 * 3);
+    let ram_pressure = crate::host::available_physical_ram().is_some_and(|b| b < PC_SPARE_LOW_RAM);
+    let pressure = vram_pressure || ram_pressure;
     PRESSURE.store(pressure, Ordering::Relaxed);
     if !crate::perf_flags::upload_heap_retain() {
         return;
@@ -463,6 +499,8 @@ fn give(kind: Kind, heap: usize, at: u64, len: u64) {
 /// "Heaps go back").
 fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
     let retain = kind == Kind::Upload && crate::perf_flags::upload_heap_retain();
+    let avail_phys = if kind.on_card() { None } else { crate::host::available_physical_ram() };
+    let spare_cap = pc_spare_cap(avail_phys, kind, retain);
     let released = {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
@@ -483,17 +521,17 @@ fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
         if !h.empty() {
             return;
         }
-        if kind == Kind::Card || retain {
-            h.empty_since = Some(crate::host::now_ms());
-        }
-        if retain && pool.heaps.iter().flatten().filter(|h| h.empty()).count() <= UPLOAD_LIMIT {
+        h.empty_since = Some(crate::host::now_ms());
+        let other_empty = pool
+            .heaps
+            .iter()
+            .enumerate()
+            .filter(|&(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty))
+            .count();
+        if should_retain_empty(other_empty, spare_cap) {
             return;
         }
-        if pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty)) {
-            pool.heaps[heap].take()
-        } else {
-            None
-        }
+        pool.heaps[heap].take()
     };
     // Dropped outside the lock: the host's release of the heap.
     release(kind, released);
@@ -511,21 +549,64 @@ fn spare_idle(empty_since: Option<u64>, now: u64) -> bool {
     empty_since.is_some_and(|since| now.saturating_sub(since) >= SPARE_IDLE_MS)
 }
 
-/// Releases a cold, fully empty DEFAULT heap under local memory pressure.
-/// The pool lock covers the age check and removal, so a racing allocation
-/// either gets the heap and clears its age or searches for another one.
+fn should_trim_card_spare(figures: Option<(u64, u64)>) -> bool {
+    figures.is_some_and(|(used, target)| used >= target)
+}
+
+/// Releases cold, fully empty card heaps (`Card` and `CardTilesFixed`) when
+/// VRAM usage reaches `cardmem`'s target on any GPU capacity (not gated on
+/// `< 10 GiB`). All released heaps are dropped outside `POOLS`.
 pub(crate) fn trim_idle_card_spare() {
-    if !crate::cardmem::tight_budget() || !crate::cardmem::figures().is_some_and(|f| f.used >= f.target()) {
+    if !should_trim_card_spare(crate::cardmem::figures().map(|f| (f.used, f.target()))) {
         return;
     }
     let now = crate::host::now_ms();
-    let released = {
+    let released: [(Kind, Option<Heap>); 2] = {
         let mut pools = pools();
-        pools[Kind::Card as usize].heaps.iter_mut()
-            .find(|h| h.as_ref().is_some_and(|h| spare_idle(h.empty_since, now)))
-            .and_then(Option::take)
+        [Kind::Card, Kind::CardTilesFixed].map(|kind| {
+            let heap = pools[kind as usize]
+                .heaps
+                .iter_mut()
+                .find(|h| h.as_ref().is_some_and(|h| spare_idle(h.empty_since, now)))
+                .and_then(Option::take);
+            (kind, heap)
+        })
     };
-    release(Kind::Card, released);
+    for (kind, heap) in released {
+        release(kind, heap);
+    }
+}
+
+/// Trims empty 128 MiB PC spares (`Upload`, `ReadBack`, `Shared`) down to `0`
+/// when available physical RAM falls below 4 GiB, protecting 16 GB PCs from
+/// paging/OOM. Released heaps drop strictly outside `POOLS`.
+pub(crate) fn trim_low_ram_spares() {
+    let avail_phys = crate::host::available_physical_ram();
+    if avail_phys.is_none_or(|b| b >= PC_SPARE_LOW_RAM) {
+        return;
+    }
+    let retain_upload = crate::perf_flags::upload_heap_retain();
+    let mut released = Vec::new();
+    {
+        let mut pools = pools();
+        for kind in [Kind::Upload, Kind::ReadBack, Kind::Shared] {
+            let cap = pc_spare_cap(avail_phys, kind, retain_upload);
+            let pool = &mut pools[kind as usize];
+            let mut empty_kept = 0usize;
+            for slot in &mut pool.heaps {
+                if slot.as_ref().is_some_and(Heap::empty) {
+                    if empty_kept < cap {
+                        empty_kept += 1;
+                    } else if let Some(h) = slot.take() {
+                        released.push((kind, h));
+                    }
+                }
+            }
+        }
+    }
+    for (kind, heap) in released {
+        release(kind, Some(heap));
+    }
 }
 
 #[cfg(test)]
@@ -590,11 +671,51 @@ mod tests {
         assert!(FIXED_TILE_HEAP >= 4 * (1 << 20));
         assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::RayTracing, 1 << 20), Kind::CardTilesFixed);
         assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::RayTracing, 64 << 10), Kind::CardTilesFixed);
-        // Geometry's chunks keep the card's buffer heaps (they are not fixed upstream either),
-        // and so does anything larger than a fixed heap.
-        assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::Geometry, 4 << 20), Kind::Card);
+        // Geometry's <= 4 MiB chunks also route to fixed 4 MiB heaps (VODKA #971);
+        // larger allocations stay in `Kind::Card`.
+        assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::Geometry, 4 << 20), Kind::CardTilesFixed);
+        assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::Geometry, 8 << 20), Kind::Card);
         assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::RayTracing, 8 << 20), Kind::Card);
         assert_eq!(fixed_kind(Kind::Upload, crate::hostmem::Pool::RayTracing, 1 << 20), Kind::Upload);
+    }
+
+    #[test]
+    fn card_spare_trim_applies_at_target_regardless_of_vram_tier() {
+        assert!(!should_trim_card_spare(None));
+        // 12 GiB GPU (~11 GiB target): under target stays kept; at or over target trims even though budget >= 10 GiB.
+        let target_12gb = 11 << 30;
+        assert!(!should_trim_card_spare(Some((target_12gb - 1, target_12gb))));
+        assert!(should_trim_card_spare(Some((target_12gb, target_12gb))));
+        assert!(should_trim_card_spare(Some((target_12gb + (128 << 20), target_12gb))));
+    }
+
+    #[test]
+    fn pc_spares_scale_to_zero_under_four_gib_physical_ram() {
+        let healthy = Some(8 << 30);
+        assert_eq!(pc_spare_cap(healthy, Kind::Upload, true), UPLOAD_LIMIT);
+        assert_eq!(pc_spare_cap(healthy, Kind::Upload, false), 1);
+        assert_eq!(pc_spare_cap(healthy, Kind::ReadBack, true), 1);
+        assert_eq!(pc_spare_cap(healthy, Kind::Shared, true), 1);
+
+        // Tight physical RAM (4..6 GiB): bounds Upload burst retain while keeping 1 ReadBack/Shared spare.
+        let tight = Some(PC_SPARE_LOW_RAM);
+        assert_eq!(pc_spare_cap(tight, Kind::Upload, true), 2);
+        assert_eq!(pc_spare_cap(tight, Kind::ReadBack, true), 1);
+        assert_eq!(pc_spare_cap(tight, Kind::Shared, true), 1);
+
+        // Low physical RAM (< 4 GiB): all PC 128 MiB spares scale down to 0.
+        let low = Some(PC_SPARE_LOW_RAM - 1);
+        assert_eq!(pc_spare_cap(low, Kind::Upload, true), 0);
+        assert_eq!(pc_spare_cap(low, Kind::Upload, false), 0);
+        assert_eq!(pc_spare_cap(low, Kind::ReadBack, false), 0);
+        assert_eq!(pc_spare_cap(low, Kind::Shared, false), 0);
+        assert!(!should_retain_empty(0, pc_spare_cap(low, Kind::ReadBack, false)));
+
+        // Card pools stay unaffected by host physical RAM pressure.
+        assert_eq!(pc_spare_cap(low, Kind::Card, false), 1);
+        assert_eq!(pc_spare_cap(low, Kind::CardTilesFixed, false), 1);
+        assert!(should_retain_empty(0, pc_spare_cap(low, Kind::Card, false)));
+        assert!(!should_retain_empty(1, pc_spare_cap(low, Kind::Card, false)));
     }
 
     #[test]
@@ -684,7 +805,7 @@ pub(crate) fn buffer(
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
     let len = size.max(1).next_multiple_of(STEP);
-    if len > MOST {
+    if len > MOST || len > heap_size_of(kind) {
         return None;
     }
     let (heap, number, at) = take(device, kind, len)?;
@@ -798,11 +919,14 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
 
 /// The kind a chunk of `len` bytes for `pool` asked of `kind` is taken from: the card's
 /// chunks of ray tracing (the structures' and positions' pool's, `crate::sparse`, which never
-/// move) go to heaps of their own of [`FIXED_TILE_HEAP`] (LarpCity #5692, `15e0c686`); the
-/// rest as asked.
+/// move) and 4 MiB streamed `Geometry` chunks go to heaps of their own of [`FIXED_TILE_HEAP`]
+/// (LarpCity #5692, VODKA #971); the rest as asked.
 fn fixed_kind(kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Kind {
     match kind {
-        Kind::Card if matches!(pool, crate::hostmem::Pool::RayTracing) && len <= FIXED_TILE_HEAP => {
+        Kind::Card
+            if matches!(pool, crate::hostmem::Pool::RayTracing | crate::hostmem::Pool::Geometry)
+                && len <= FIXED_TILE_HEAP =>
+        {
             Kind::CardTilesFixed
         }
         kind => kind,

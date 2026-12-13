@@ -1299,6 +1299,9 @@ pub(crate) struct HostTexture {
     /// in, which holds the views' reads and the copies out of it). None
     /// for a title texture's host copy.
     rest: Option<u32>,
+    /// Whether this texture lies in the alias pool's heap (`crate::poolheap`),
+    /// where its memory may overlap other members.
+    pooled: bool,
 }
 
 /// The layouts of a host texture's subresources ([`HostTexture::layouts`]):
@@ -1700,7 +1703,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         Backing::Address(at) if !r.host.placed.load(Relaxed) => at as usize,
         _ => 0,
     };
-    let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at, None) else {
+    let Some((texture, casts, pooled)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at, None) else {
         r.host.refused.store(true, Relaxed);
         return None;
     };
@@ -1729,6 +1732,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         );
     }
     let mut host = HostTexture::new(texture, layout);
+    host.pooled = pooled;
     host.filled = fills(&r.desc);
     if !casts.is_empty() {
         use crate::formatviews::{N, add};
@@ -2030,6 +2034,7 @@ impl HostTexture {
             casts: Box::default(),
             cast_viewed: std::sync::atomic::AtomicBool::new(false),
             rest: None,
+            pooled: false,
         }
     }
 
@@ -2057,6 +2062,13 @@ impl HostTexture {
     /// ([`HostTexture::rest`]).
     pub(crate) fn rest(&self) -> Option<u32> {
         self.rest
+    }
+
+    /// Whether it lies in the alias pool's heap, where its memory may be
+    /// other members' too.
+    #[allow(dead_code)]
+    pub(crate) fn pooled(&self) -> bool {
+        self.pooled
     }
 
     /// The layout each of its subresources has after the lists submitted
@@ -2384,7 +2396,7 @@ fn host_texture(
     title: Option<&[u32]>,
     at: usize,
     placed_bytes: Option<&mut u64>,
-) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>)> {
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>, bool)> {
     // (The description it is made with: [`host_desc`].)
     use windows::Win32::Graphics::Direct3D12::*;
     if desc.dimension == BUFFER {
@@ -2440,7 +2452,7 @@ fn host_texture(
         if let Some(out) = placed_bytes {
             *out = bytes;
         }
-        return Some((texture, Box::default()));
+        return Some((texture, Box::default(), false));
     };
     let device = host.device10()?;
     let mut casts = crate::formatviews::casts_for(d.format, d.flags, d.sample_count, title);
@@ -2465,6 +2477,9 @@ fn host_texture(
         SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
     };
     let pooled = std::cell::Cell::new(false);
+    // One placed in a heap of its own instead of committed
+    // (`crate::placedrt`): that heap.
+    let own_heap: std::cell::Cell<Option<ID3D12Heap>> = std::cell::Cell::new(None);
     let in_pool = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
     // A read-only texture (no target, depth or unordered flag) is created
     // not resident and handed to the paging queue, the host queues waiting
@@ -2543,6 +2558,16 @@ fn host_texture(
                 }
             }
         }
+        if crate::placedrt::enabled() && crate::placedrt::eligible(&plain) {
+            let _zone = larp_tracy::zone!("host texture: placed in a heap of its own");
+            let clear = clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast());
+            if let Some(p) =
+                crate::placedrt::make(host, device, &plain, &desc1, state, clear, casts)
+            {
+                own_heap.set(Some(p.heap));
+                return Ok(Some(p.texture));
+            }
+        }
         let _zone = larp_tracy::zone!("host texture: CreateCommittedResource3");
         // SAFETY: a description of the host's layout, a clear value of the
         // same (format, then color or depth and stencil), the formats as
@@ -2597,11 +2622,16 @@ fn host_texture(
         Ok(Some(t)) => {
             // (One placed in the alias pool's heap is counted with the heap.)
             if !pooled.get() {
-                crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
+                // (One placed in a heap of its own: the heap is its memory,
+                // freed with it.)
+                match own_heap.take() {
+                    Some(h) => crate::hostmem::heap(crate::hostmem::Pool::Textures, &h),
+                    None => crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t),
+                }
             }
             name(&t, !casts.is_empty());
             crate::host::note_texture(what, &t);
-            Some((t, casts.into_boxed_slice()))
+            Some((t, casts.into_boxed_slice(), pooled.get()))
         }
         made => {
             tracing::warn!(error = ?made.err(), desc = ?d, layout = state, "no host texture");
@@ -2721,6 +2751,27 @@ fn new_resource(
     })
 }
 
+/// Releases a dropped `Resource`'s host side in strict order:
+/// 1. `pool_gone` (`poolheap::gone`) while `descriptor::pool_view_keys` can still see live views;
+/// 2. `forget_descriptors` (`descriptor::forget`) so staged views retire before the host resource ref drops (`#4810` / `#4831`);
+/// 3. `take_made` + `retire_made` (`self.host.made.take()` + `host::retire`).
+fn release_host_resources<T>(
+    this: usize,
+    pool_at: Option<usize>,
+    pool_gone: impl FnOnce(usize, usize),
+    forget_descriptors: impl FnOnce(usize),
+    take_made: impl FnOnce() -> Option<T>,
+    retire_made: impl FnOnce(T),
+) {
+    if let Some(at) = pool_at {
+        pool_gone(this, at);
+    }
+    forget_descriptors(this);
+    if let Some(made) = take_made() {
+        retire_made(made);
+    }
+}
+
 impl Drop for Resource {
     fn drop(&mut self) {
         // Out of the table of textures first: whoever looks at the ones in
@@ -2753,46 +2804,47 @@ impl Drop for Resource {
                 }
             }
         }
-        let made = self.host.made.take();
-        #[cfg(feature = "diagnostics")]
-        if made
-            .as_ref()
-            .is_some_and(|(h, _)| std::sync::Arc::strong_count(h) > 1)
-        {
-            // Before lists held their textures, this freed a texture that
-            // lists not yet run still named (a GPU page fault). (A staged
-            // view of the texture not yet let go holds it too,
-            // `crate::descriptor::stage`'s `Kept::texture`.)
-            static OUTLIVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let n = OUTLIVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            if n.is_power_of_two() {
-                tracing::debug!(
-                    n,
-                    desc = ?self.desc,
-                    "a title texture was released while a list not yet reset, or a staged view not yet let go, \
-                     holds its host copy"
-                );
-            }
-        }
-        // A running submission may still read the host copy (and a depth
-        // texture's colour twin).
-        if let Some((host, twin)) = made {
-            crate::host::retire(host);
-            if let Some(twin) = twin {
-                crate::host::retire(twin);
-            }
-        }
-        if let Backing::Address(at) = self.backing {
-            crate::poolheap::gone(std::ptr::from_ref::<Resource>(self) as usize, at as usize);
-        }
-        crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
-        crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
-        crate::copyback::buffers::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        let this = std::ptr::from_ref::<Resource>(self) as usize;
+        let pool_at = match self.backing {
+            Backing::Address(at) => Some(at as usize),
+            _ => None,
+        };
+        let made = &mut self.host.made;
+        release_host_resources(
+            this,
+            pool_at,
+            crate::poolheap::gone,
+            crate::descriptor::forget,
+            || made.take(),
+            |made| {
+                #[cfg(feature = "diagnostics")]
+                if std::sync::Arc::strong_count(&made.0) > 1 {
+                    // Before lists held their textures, this freed a texture that
+                    // lists not yet run still named (a GPU page fault).
+                    static OUTLIVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    let n = OUTLIVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    if n.is_power_of_two() {
+                        tracing::debug!(
+                            n,
+                            desc = ?self.desc,
+                            "a title texture was released while a list not yet reset holds its host copy \
+                             (a staged view is retired at the release now, issue #4810)"
+                        );
+                    }
+                }
+                // A running submission may still read the host copy (and a depth
+                // texture's colour twin).
+                let (host, twin) = made;
+                crate::host::retire(host);
+                if let Some(twin) = twin {
+                    crate::host::retire(twin);
+                }
+            },
+        );
+        crate::texture::forget(this);
+        crate::copyback::buffers::forget(this);
         if self.desc.dimension == BUFFER {
-            crate::shadow::unregister(
-                std::ptr::from_ref::<Resource>(self) as usize,
-                self.data() as u64,
-            );
+            crate::shadow::unregister(this, self.data() as u64);
         }
         // The title's last Release of an object at a loaded handle: the
         // object names the handle no longer (its host copy, the handle's
@@ -3293,7 +3345,7 @@ pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<(windows::Win32::G
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     let mut bytes = 0;
-    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0, Some(&mut bytes)).map(|(t, _)| (t, bytes))
+    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0, Some(&mut bytes)).map(|(t, _, _)| (t, bytes))
 }
 
 /// Textures the title placed in its own memory and views without a
@@ -4269,5 +4321,124 @@ mod resource_desc1_tests {
             );
             assert!(placed_out.is_null());
         }
+    }
+}
+
+#[cfg(test)]
+mod release_order_tests {
+    use std::cell::RefCell;
+    use std::sync::Arc;
+
+    use super::*;
+
+    #[test]
+    fn release_host_resources_orders_pool_gone_before_descriptor_forget_before_made_take() {
+        let events: RefCell<Vec<&'static str>> = RefCell::new(Vec::new());
+        let view_keys_alive = std::cell::Cell::new(true);
+        let staged_holder = Arc::new(42u32);
+        let mut made: Option<Arc<u32>> = Some(Arc::clone(&staged_holder));
+        let staged_slot = RefCell::new(Some(staged_holder));
+
+        release_host_resources(
+            0x1234,
+            Some(0x5678),
+            |this, at| {
+                assert_eq!((this, at), (0x1234, 0x5678));
+                // `poolheap::gone` calls `descriptor::pool_view_keys(this)` which
+                // requires descriptor views for `this` to still be registered.
+                assert!(view_keys_alive.get());
+                events.borrow_mut().push("pool_gone");
+            },
+            |this| {
+                assert_eq!(this, 0x1234);
+                view_keys_alive.set(false);
+                // `#4810`/`#4831`: staged views retire here so their Arc drops
+                // before `self.host.made.take()` inspects strong count / retires.
+                let _ = staged_slot.borrow_mut().take();
+                events.borrow_mut().push("descriptor_forget");
+            },
+            || {
+                assert!(!view_keys_alive.get());
+                assert!(staged_slot.borrow().is_none());
+                events.borrow_mut().push("made_take");
+                made.take()
+            },
+            |m| {
+                assert_eq!(Arc::strong_count(&m), 1);
+                events.borrow_mut().push("retire_made");
+            },
+        );
+
+        assert_eq!(
+            *events.borrow(),
+            vec![
+                "pool_gone",
+                "descriptor_forget",
+                "made_take",
+                "retire_made"
+            ]
+        );
+    }
+
+    #[test]
+    fn release_host_resources_skips_pool_gone_for_non_address_backing() {
+        let events: RefCell<Vec<&'static str>> = RefCell::new(Vec::new());
+        let mut made: Option<u32> = None;
+
+        release_host_resources(
+            0x9999,
+            None,
+            |_, _| panic!("pool_gone must not run for non-address backing"),
+            |_| events.borrow_mut().push("descriptor_forget"),
+            || {
+                events.borrow_mut().push("made_take");
+                made.take()
+            },
+            |_| panic!("retire_made must not run when made is None"),
+        );
+
+        assert_eq!(*events.borrow(), vec!["descriptor_forget", "made_take"]);
+    }
+
+    #[test]
+    fn resource_drop_cleans_up_address_texture_tables_without_d3d12_device() {
+        let desc = ResourceDesc {
+            dimension: 3, // TEXTURE2D
+            alignment: 0,
+            width: 64,
+            height: 64,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 28, // DXGI_FORMAT_R8G8B8A8_UNORM
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 1, // ALLOW_RENDER_TARGET
+        };
+        let desc1 = ResourceDesc1::from_desc(desc);
+        let backing = vec![0u8; 64 * 1024];
+        let address = backing.as_ptr() as u64;
+        let mut out = std::ptr::null();
+
+        assert_eq!(
+            create_at_address(
+                std::ptr::null(),
+                address,
+                &desc1,
+                0,
+                std::ptr::null(),
+                &RESOURCE_IIDS[0],
+                &mut out,
+            ),
+            S_OK
+        );
+        assert!(!out.is_null());
+        let ptr = out as usize;
+        assert!(textures().contains(&ptr));
+        assert_eq!(TARGETS_AT.lock().unwrap().get(&address).copied(), Some(ptr));
+
+        assert_eq!(resource_release(out), 0);
+        assert!(!textures().contains(&ptr));
+        assert!(!TARGETS_AT.lock().unwrap().contains_key(&address));
     }
 }

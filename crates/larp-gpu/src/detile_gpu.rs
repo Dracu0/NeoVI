@@ -263,6 +263,7 @@ fn parameters(layout: &Layout, mip: u32, row_pitch: u32) -> Option<[u32; 24]> {
 /// The caller must provide an open graphics command list and keep `prepared`'s
 /// resources alive until the GPU finishes executing the submission.
 // SAFETY: caller supplies an open list and keeps prepared resources alive through execution.
+#[allow(dead_code)]
 pub(crate) unsafe fn record(list: &ID3D12GraphicsCommandList, prepared: &Prepared) {
     let Some(pass) = pass() else { return };
     // SAFETY: the caller owns an open list and live resources.

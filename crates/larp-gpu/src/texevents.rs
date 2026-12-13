@@ -94,7 +94,7 @@
 //! decided again there ([`upload_then`]).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -1312,6 +1312,10 @@ struct Queue {
     /// A thread (or the arena thread, [`make_ahead`]) is making an arena:
     /// a cut short of room waits for it rather than making one of its own.
     making: bool,
+    /// Monotonic `now_ms()` when an upload was last cut or a spare arena was
+    /// stored, so [`trim_spares`] drops idle spare arenas after [`SPARE_IDLE_MS`].
+    last_cut_ms: u64,
+    last_spare_ms: u64,
 }
 // SAFETY: D3D12 objects are free-threaded; the arena's mapping is written
 // only by the thread that cut the piece.
@@ -1386,6 +1390,13 @@ static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
 /// Spare arenas kept at most ([`Queue::spares`]): each holds 32 MiB of a
 /// heap of upload memory.
 const SPARES: usize = 2;
+/// How long unused [`SPARES`] stay pooled when free physical RAM is healthy.
+const SPARE_IDLE_MS: u64 = 5_000;
+/// Below this much free physical RAM, drop pooled [`SPARES`] immediately and
+/// pause speculative background spare creation.
+const SPARE_LOW_RAM_BYTES: u64 = 4 << 30;
+static SPARE_COUNT: AtomicUsize = AtomicUsize::new(0);
+static LOW_RAM_SPARES: AtomicBool = AtomicBool::new(false);
 /// How long a cut short of room waits for another thread's arena before it
 /// makes one itself (a creation that never ends must not stop the uploads).
 const ARENA_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
@@ -1422,14 +1433,63 @@ fn ahead(used: Option<u64>, spares: usize, making: bool) -> bool {
     used.is_some_and(|used| spares > 0 || used > ARENA / 4)
 }
 
+fn is_low_ram(avail_phys: Option<u64>) -> bool {
+    avail_phys.is_some_and(|bytes| bytes < SPARE_LOW_RAM_BYTES)
+}
+
+fn should_trim_spares(
+    spares_len: usize,
+    last_activity_ms: u64,
+    now_ms: u64,
+    avail_phys: Option<u64>,
+) -> bool {
+    spares_len > 0
+        && (is_low_ram(avail_phys) || now_ms.saturating_sub(last_activity_ms) >= SPARE_IDLE_MS)
+}
+
+fn drain_spares_if_due<T>(
+    spares: &mut Vec<T>,
+    last_activity_ms: u64,
+    now_ms: u64,
+    avail_phys: Option<u64>,
+) -> Vec<T> {
+    if should_trim_spares(spares.len(), last_activity_ms, now_ms, avail_phys) {
+        std::mem::take(spares)
+    } else {
+        Vec::new()
+    }
+}
+
+fn should_make_ahead(
+    low_ram: bool,
+    ahead_enabled: bool,
+    used: Option<u64>,
+    spares: usize,
+    making: bool,
+) -> bool {
+    !low_ram && ahead_enabled && ahead(used, spares, making)
+}
+
 impl Queue {
     fn make_ahead(&mut self) -> bool {
-        let go = crate::perf_flags::upload_arena_ahead()
-            && ahead(self.arena.as_ref().map(|a| a.used), self.spares.len(), self.making);
+        let go = should_make_ahead(
+            LOW_RAM_SPARES.load(Relaxed),
+            crate::perf_flags::upload_arena_ahead(),
+            self.arena.as_ref().map(|a| a.used),
+            self.spares.len(),
+            self.making,
+        );
         if go {
             self.making = true;
         }
         go
+    }
+
+    /// Pops a spare arena from [`Self::spares`] and updates [`SPARE_COUNT`].
+    fn pop_spare(&mut self) -> Option<Arena> {
+        let spare = self.spares.pop()?;
+        SPARE_COUNT.store(self.spares.len(), Relaxed);
+        Some(spare)
     }
 
     /// An arena made ([`make_upload`]) kept as a spare; one past
@@ -1437,11 +1497,56 @@ impl Queue {
     fn keep_spare(&mut self, arena: Arena) -> Option<Arena> {
         if self.spares.len() < SPARES {
             self.spares.push(arena);
+            self.last_spare_ms = crate::host::now_ms();
+            SPARE_COUNT.store(self.spares.len(), Relaxed);
             None
         } else {
             Some(arena)
         }
     }
+
+    fn take_trimmable_spares(&mut self, now_ms: u64, avail_phys: Option<u64>) -> Vec<Arena> {
+        let last = self.last_cut_ms.max(self.last_spare_ms);
+        let drained = drain_spares_if_due(&mut self.spares, last, now_ms, avail_phys);
+        if !drained.is_empty() {
+            SPARE_COUNT.store(self.spares.len(), Relaxed);
+        }
+        drained
+    }
+}
+
+/// Trims idle or low-RAM 64 MiB texture-upload `SPARES` arenas outside
+/// [`QUEUE`]. Called from `host::sweep()`.
+pub(crate) fn trim_spares() {
+    let spare_count = SPARE_COUNT.load(Relaxed);
+    if spare_count == 0 && !LOW_RAM_SPARES.load(Relaxed) {
+        return;
+    }
+    let avail_phys = crate::host::available_physical_ram();
+    let low_ram = is_low_ram(avail_phys);
+    LOW_RAM_SPARES.store(low_ram, Relaxed);
+    if spare_count == 0 {
+        return;
+    }
+    let now_ms = crate::host::now_ms();
+    let dropped = {
+        let Ok(mut g) = QUEUE.try_lock() else {
+            return;
+        };
+        let Some(q) = g.as_mut() else {
+            return;
+        };
+        q.take_trimmable_spares(now_ms, avail_phys)
+    };
+    if !dropped.is_empty() {
+        tracing::debug!(
+            arenas = dropped.len(),
+            mb = (dropped.len() as u64 * ARENA) >> 20,
+            low_ram,
+            "texture events: released idle/low-RAM upload spare arenas"
+        );
+    }
+    drop(dropped);
 }
 
 /// Woken when an arena being made ([`Queue::making`]) is there or failed.
@@ -1465,6 +1570,7 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
         }
         match q.cut(len, None) {
             Ok((cut, _)) => {
+                q.last_cut_ms = crate::host::now_ms();
                 let ahead = shared && q.make_ahead();
                 let r = then(q, cut);
                 drop(g);
@@ -1482,7 +1588,7 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
                 waiting.get_or_insert_with(std::time::Instant::now).elapsed() >= ARENA_WAIT,
             ) {
                 Short::Spare => {
-                    let spare = q.spares.pop().expect("a spare arena");
+                    let spare = q.pop_spare().expect("a spare arena");
                     gone.extend(q.arena.replace(spare));
                 }
                 Short::Wait => {
@@ -1526,6 +1632,7 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
         return None;
     }
     let (cut, spare) = q.cut(len, Some(made)).ok()?;
+    q.last_cut_ms = crate::host::now_ms();
     let r = then(q, cut);
     drop(g);
     drop(spare);
@@ -5822,7 +5929,10 @@ mod filled_tests {
 
 #[cfg(test)]
 mod arena_tests {
-    use super::{ARENA, SPARES, Short, ahead, short};
+    use super::{
+        ARENA, SPARES, SPARE_IDLE_MS, SPARE_LOW_RAM_BYTES, Short, ahead, drain_spares_if_due,
+        short, should_make_ahead,
+    };
 
     #[test]
     fn dedicated_uploads_bypass_an_in_progress_arena() {
@@ -5858,5 +5968,41 @@ mod arena_tests {
         assert!(!ahead(Some(ARENA), SPARES, false), "spares full");
         assert!(!ahead(Some(ARENA), 0, true), "one is being made");
         assert!(!ahead(Some(0), SPARES - 1, true), "one is being made");
+    }
+
+    #[test]
+    fn spare_trim_drains_when_idle_or_low_ram_and_keeps_active_healthy_spares() {
+        let healthy = Some(SPARE_LOW_RAM_BYTES);
+        let low = Some(SPARE_LOW_RAM_BYTES - 1);
+
+        // Active streaming with healthy RAM retains both spares.
+        let mut spares = vec![1u32, 2];
+        assert!(drain_spares_if_due(&mut spares, 1_000, 1_000 + SPARE_IDLE_MS - 1, healthy).is_empty());
+        assert_eq!(spares, [1, 2]);
+        assert!(drain_spares_if_due(&mut spares, 1_000, 900, None).is_empty());
+        assert_eq!(spares, [1, 2]);
+
+        // Idle past SPARE_IDLE_MS drains both spares even with healthy or unknown RAM.
+        let drained = drain_spares_if_due(&mut spares, 1_000, 1_000 + SPARE_IDLE_MS, healthy);
+        assert_eq!(drained, [1, 2]);
+        assert!(spares.is_empty());
+
+        // Under < 4 GiB available physical RAM, spares drain immediately regardless of idle time.
+        let mut active_spares = vec![10u32, 20];
+        let drained_low = drain_spares_if_due(&mut active_spares, 5_000, 5_000, low);
+        assert_eq!(drained_low, [10, 20]);
+        assert!(active_spares.is_empty());
+
+        // Empty spares never report drained items.
+        assert!(drain_spares_if_due(&mut active_spares, 0, 10_000, low).is_empty());
+    }
+
+    #[test]
+    fn low_ram_pauses_speculative_make_ahead_until_recovered() {
+        assert!(should_make_ahead(false, true, Some(ARENA / 4 + 512), 0, false));
+        assert!(!should_make_ahead(true, true, Some(ARENA / 4 + 512), 0, false));
+        assert!(!should_make_ahead(true, true, Some(0), SPARES - 1, false));
+        assert!(should_make_ahead(false, true, Some(0), SPARES - 1, false));
+        assert!(!should_make_ahead(false, false, Some(ARENA / 4 + 512), 0, false));
     }
 }

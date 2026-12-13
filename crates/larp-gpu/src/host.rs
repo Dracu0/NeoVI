@@ -653,8 +653,9 @@ pub(crate) fn available_commit_headroom() -> Option<u64> {
 /// Optional card mirrors only. Adapted from dazacode's VODKA #919
 /// (LarpCity #1162, Kelvaroq 0091/0099). Opt in with a positive MiB
 /// count. A system-only mirror can itself need a CPU snapshot on writes.
+/// Defaults to 768 MiB (`larp-amd #1162`); `LARP_HOST_RAM_FLOOR_MB=0` disables it.
 fn host_ram_floor_mb(value: Option<&str>) -> u64 {
-    value.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0).min(1 << 26)
+    value.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(768).min(1 << 26)
 }
 
 static SHADOW_RAM_LOW: AtomicBool = AtomicBool::new(false);
@@ -697,9 +698,10 @@ mod host_ram_tests {
 
     #[test]
     fn floor_is_opt_in_and_bounded() {
-        for value in [None, Some(""), Some("bad"), Some("-1"), Some(" 0 ")] {
-            assert_eq!(host_ram_floor_mb(value), 0);
+        for value in [None, Some(""), Some("bad"), Some("-1")] {
+            assert_eq!(host_ram_floor_mb(value), 768);
         }
+        assert_eq!(host_ram_floor_mb(Some(" 0 ")), 0);
         assert_eq!(host_ram_floor_mb(Some(" 768 ")), 768);
         assert_eq!(host_ram_floor_mb(Some("999999999")), 1 << 26);
     }
@@ -783,8 +785,15 @@ fn sweep() {
     }
     crate::pipeline::save_lists_soon();
     crate::drivercache::start();
+    crate::memory::let_go_idle();
     crate::shadow::let_go_idle();
     crate::heaps::trim_idle_card_spare();
+    crate::heaps::trim_low_ram_spares();
+    crate::mips::trim_read_pool();
+    crate::mips::trim_kept_over_target();
+    let _ = crate::texheap::trim_empty_if_over_target();
+    crate::pager::trim_arena_keep();
+    crate::texevents::trim_spares();
     trim_spare(now);
     crate::allocators::trim_idle();
     let finished = finished();
@@ -2247,6 +2256,9 @@ fn create(usage: HostUse) -> windows::core::Result<Host> {
         tracing::info!("host device: D3D12 device made");
         // Before anything else has a static sampler (larpcity/larp #1858 + #3431).
         crate::pipeline::samplers::prime(&device);
+        if !matches!(usage, HostUse::ShaderPreparation) {
+            crate::cardmem::reserve_video_memory(&device);
+        }
         Ok(Host {
             device,
             queues: [queue, compute],
@@ -3825,17 +3837,21 @@ ByteAddressBuffer entries : register(t0);
 ByteAddressBuffer src : register(t1);
 RWByteAddressBuffer dst : register(u0);
 
-[numthreads(64, 1, 1)]
+[numthreads(128, 1, 1)]
 void main(uint3 gid : SV_GroupID, uint gtid : SV_GroupIndex) {
     uint idx = base_entry + gid.x;
     if (idx >= entry_count) return;
     uint3 e = entries.Load3(idx * 16);
     uint src_off = e.x;
     uint dst_off = e.y;
-    uint len_dw  = e.z;
-    for (uint i = gtid; i < len_dw; i += 64) {
-        uint off = i << 2;
-        dst.Store(dst_off + off, src.Load(src_off + off));
+    uint len_bytes = e.z << 2;
+    uint end16 = len_bytes & ~15u;
+    for (uint j = gtid * 16; j < end16; j += 2048) {
+        dst.Store4(dst_off + j, src.Load4(src_off + j));
+    }
+    uint tail = end16 + gtid * 4;
+    if (tail < len_bytes) {
+        dst.Store(dst_off + tail, src.Load(src_off + tail));
     }
 }
 "#;
@@ -8642,6 +8658,7 @@ impl Host {
                         list.ResourceBarrier(barriers);
                         barriers.clear();
                     }
+                    let mut detile_wave = crate::detile_gpu::begin_wave();
                     for rop in wave_ops.drain(..) {
                         match rop {
                             ResolvedOp::Upload { op_idx, into } => {
@@ -8663,27 +8680,10 @@ impl Host {
                             }
                             ResolvedOp::GpuUpload { op_idx, into } => {
                                 if let Op::GpuUpload { prepared, subresource, .. } = &ops[op_idx] {
-                                    // SAFETY: the list is open and buffers/gpu_holds retain
-                                    // prepared resources through submission.
-                                    crate::detile_gpu::record(&list, prepared);
-                                    let to = D3D12_TEXTURE_COPY_LOCATION {
-                                        pResource: std::mem::transmute_copy(&seen[into].texture),
-                                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: *subresource },
-                                    };
-                                    let from = D3D12_TEXTURE_COPY_LOCATION {
-                                        pResource: std::mem::transmute_copy(&prepared.output),
-                                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: prepared.footprint },
-                                    };
-                                    list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-                                    // The arena can hold another mip in this list or a
-                                    // later submission; each segment starts in common.
-                                    list.ResourceBarrier(&[transition(
-                                        &prepared.output,
-                                        D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                        D3D12_RESOURCE_STATE_COMMON,
-                                    )]);
+                                    // SAFETY: the list is open, `seen[into].texture` is already in
+                                    // `COPY_DEST`, and buffers/gpu_holds retain prepared resources
+                                    // through submission.
+                                    detile_wave.push(&list, prepared, &seen[into].texture, *subresource);
                                 }
                             }
                             ResolvedOp::Copy { op_idx, from: f, into: i } => {
@@ -8705,6 +8705,7 @@ impl Host {
                             }
                         }
                     }
+                    crate::detile_gpu::finish_wave(&list, detile_wave);
                 };
                 for rop in resolved {
                     match rop {
@@ -12350,6 +12351,15 @@ impl HostList {
             // in the common state again.
             (c.1, c.2) = (0, false);
         }
+        if dirty & DIRTY_CARD_FILLS != 0 {
+            self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if dirty & DIRTY_CARD_DECLARED != 0 {
+            self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if dirty & DIRTY_CARD_CLOSED != 0 {
+            self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         if dirty & DIRTY_NOTES != 0 {
             self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
@@ -13389,6 +13399,25 @@ impl HostList {
     pub(crate) fn scratch_kept(&self) -> u64 {
         let scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         scratch.chunks.iter().map(|c| c.1).sum()
+    }
+
+    /// Total GPU-retained bytes kept by this list while idle (scratch chunks +
+    /// card constants + indirect args + card budget, `VODKA #961`).
+    pub(crate) fn retained_vram_bytes(&self) -> u64 {
+        let has_card_constants = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        let indirect_args_cap = self
+            .indirect_args
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|(_, cap)| *cap);
+        let has_card_budget = self.card_budget.get().is_some_and(Option::is_some);
+        crate::list::retained_vram_bytes_sum(
+            self.scratch_kept(),
+            has_card_constants,
+            indirect_args_cap,
+            has_card_budget,
+        )
     }
 
     /// The host address of the list's indirect-work budget, zeroed at each
@@ -15297,6 +15326,7 @@ impl Meter {
         crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb);
         crate::hostmem::second();
         crate::heaps::second();
+        crate::placedrt::second();
         crate::heapfeed::line(frames);
         crate::shadow::object_direct_line(frames);
         copy_line(frames);

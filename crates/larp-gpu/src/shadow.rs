@@ -2441,7 +2441,9 @@ impl Shadow {
             let (heap, offset, placed) = crate::ownedslab::place(size)?;
             let buffer = host()?
                 .owned_title_buffer(size, Some((&heap, offset)))
-                .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
+                .filter(|buffer| {
+                    crate::poolheap::hold(buffer, &heap) && crate::ownedslab::hold(buffer, &placed)
+                })?;
             slab = Some(placed);
             Some(buffer)
         });

@@ -342,7 +342,7 @@ impl Detached {
 }
 
 /// A host list that has run and waits to be used again, and the bytes of
-/// upload memory it keeps.
+/// device-local VRAM / scratch memory it retains (`HostList::retained_vram_bytes`).
 struct IdleItem<H>(H, u64);
 type Idle = IdleItem<crate::host::HostList>;
 
@@ -366,8 +366,9 @@ static IDLE: std::sync::Mutex<([Vec<Idle>; 2], u64)> =
 // Insertion still checks both limits with IDLE locked.
 static IDLE_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The most host lists kept idle, and the most upload memory they may keep
-/// between them (a list keeps no scratch chunks over a reset). The count is
+/// The most host lists kept idle, and the most retained VRAM / scratch memory
+/// they may keep between them (`card_constants`, `indirect_args`, `card_budget`,
+/// and any held scratch chunks). The count is
 /// above what a frame's flights hold at once, not a budget: a list dropped
 /// here is made again at the next need, with its prelude's list and its
 /// budget and argument buffers, and on Microsoft's runtime each
@@ -377,6 +378,24 @@ static IDLE_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// running packets 8% of the time; under vkd3d-proton they are pieces of
 /// larger allocations and 7 lists a frame were made).
 const IDLE_MOST: (usize, u64) = (1024, 256 << 20);
+
+/// Sums the device-local VRAM bytes retained by an idle `HostList` across
+/// resets (`card_constants` 1 MiB, `indirect_args` buffer capacity, `card_budget`
+/// 64 KiB, plus any scratch chunks still kept), so [`IDLE`] bounds actual VRAM.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn retained_vram_bytes_sum(
+    scratch_kept: u64,
+    has_card_constants: bool,
+    indirect_args_cap: Option<u64>,
+    has_card_budget: bool,
+) -> u64 {
+    const CARD_CONSTANTS_BYTES: u64 = 1 << 20;
+    const CARD_BUDGET_BYTES: u64 = 64 << 10;
+    scratch_kept
+        .saturating_add(if has_card_constants { CARD_CONSTANTS_BYTES } else { 0 })
+        .saturating_add(indirect_args_cap.unwrap_or(0))
+        .saturating_add(if has_card_budget { CARD_BUDGET_BYTES } else { 0 })
+}
 
 /// Keep enough cleared draw states for the observed ~100-list gameplay load,
 /// without inheriting the much larger host-list retention ceiling.
@@ -467,7 +486,7 @@ fn push_idle_batch<H>(
         let mut idle = idle_mutex.lock().unwrap_or_else(|e| e.into_inner());
         let mut kept = idle.0[0].len() + idle.0[1].len();
         for (item, pool, bytes) in to_idle {
-            if kept < most.0 && idle.1 + bytes <= most.1 {
+            if kept < most.0 && idle.1.checked_add(bytes).is_some_and(|total| total <= most.1) {
                 idle.0[pool].push(IdleItem(item, bytes));
                 idle.1 += bytes;
                 kept += 1;
@@ -556,7 +575,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // As the title's reset does: what the list kept for its commands
         // goes; and its allocators' leases.
         host.release();
-        let bytes = host.scratch_kept();
+        let bytes = host.retained_vram_bytes();
         let pool = usize::from(host.compute);
         to_idle.push((host, pool, bytes));
     }
@@ -3470,8 +3489,8 @@ mod recycle_tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::{
-        IdleItem, ListState, ResettableState, This, pop_idle, pop_spare_state, push_idle_batch,
-        push_spare_states,
+        IDLE_MOST, IdleItem, ListState, ResettableState, This, pop_idle, pop_spare_state,
+        push_idle_batch, push_spare_states, retained_vram_bytes_sum,
     };
 
     #[derive(Default)]
@@ -3589,5 +3608,47 @@ mod recycle_tests {
         assert_eq!(pop_idle(&idle, &full, most.0, true), Some(2));
         assert_eq!(pop_idle(&idle, &full, most.0, false), None);
         assert_eq!(idle.lock().unwrap().1, 0);
+    }
+
+    #[test]
+    fn retained_vram_bytes_sum_accounts_for_constants_indirect_and_budget() {
+        const MIB: u64 = 1 << 20;
+        const KIB64: u64 = 64 << 10;
+
+        assert_eq!(retained_vram_bytes_sum(0, false, None, false), 0);
+        assert_eq!(retained_vram_bytes_sum(0, true, None, false), MIB);
+        assert_eq!(retained_vram_bytes_sum(0, false, Some(2 * MIB), false), 2 * MIB);
+        assert_eq!(retained_vram_bytes_sum(0, false, None, true), KIB64);
+        assert_eq!(
+            retained_vram_bytes_sum(128 << 10, true, Some(KIB64), true),
+            (128 << 10) + MIB + KIB64 + KIB64
+        );
+    }
+
+    #[test]
+    fn idle_pool_vram_cap_bounds_retained_lists_below_256_mib() {
+        let idle: Mutex<([Vec<IdleItem<usize>>; 2], u64)> =
+            Mutex::new(([Vec::new(), Vec::new()], 0));
+        let full = AtomicBool::new(false);
+
+        // Each typical list retains 1 MiB card_constants + 64 KiB indirect_args + 64 KiB card_budget.
+        let per_list = retained_vram_bytes_sum(0, true, Some(64 << 10), true);
+        assert_eq!(per_list, (1 << 20) + (128 << 10));
+
+        let batch: Vec<_> = (0..IDLE_MOST.0)
+            .map(|i| (i, i % 2, per_list))
+            .collect();
+        let over = push_idle_batch(batch, &idle, &full, IDLE_MOST);
+
+        let expected_kept = (IDLE_MOST.1 / per_list) as usize;
+        assert_eq!(expected_kept, 227);
+        assert_eq!(over, IDLE_MOST.0 - expected_kept);
+        // Count cap (1024) is not reached so zero-VRAM lists can still pool.
+        assert!(!full.load(Ordering::Acquire));
+
+        let guard = idle.lock().unwrap();
+        assert_eq!(guard.0[0].len() + guard.0[1].len(), expected_kept);
+        assert_eq!(guard.1, expected_kept as u64 * per_list);
+        assert!(guard.1 <= IDLE_MOST.1);
     }
 }

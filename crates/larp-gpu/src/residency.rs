@@ -1,10 +1,22 @@
-//! Asynchronous paging for committed, read-only textures.
-//! Adapted from iPixzl/larp, a0267cf.
+//! Video-memory residency management:
+//! 1. Asynchronous paging for committed, read-only textures (adapted from iPixzl/larp, a0267cf).
+//! 2. Tiered WDDM residency priorities (`ID3D12Device1::SetResidencyPriority`,
+//!    #1450 / #4650 / #3764).
+//!
+//! By default every D3D12 heap and committed resource receives
+//! `D3D12_RESIDENCY_PRIORITY_NORMAL`. Tiered priorities are enabled by default
+//! only on adapters reporting at least 7 GiB of dedicated VRAM (#3764), keeping
+//! <= 6 GiB GPUs on WDDM defaults unless `LARP_RESIDENCY_PRIORITY=1` is set
+//! (or `LARP_RESIDENCY_BY_CARD=0` disables the card-size guard).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL};
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
+};
 use windows::core::Interface;
 
 // Committed read-only textures can be created before paging completes.
@@ -232,4 +244,498 @@ fn wait_for(fence: &ID3D12Fence, value: u64) {
 /// enqueues refused, views that waited, queue waits.
 pub(crate) fn async_counts() -> [u64; 4] {
     ASYNC_COUNTS.each_ref().map(|c| c.load(Ordering::Relaxed))
+}
+
+// ============================================================================
+// Tiered WDDM residency priorities (ID3D12Device1::SetResidencyPriority)
+// ============================================================================
+
+/// Midpoint between `D3D12_RESIDENCY_PRIORITY_NORMAL` (`0x7800_0000`) and
+/// `D3D12_RESIDENCY_PRIORITY_HIGH` (`0xA001_0000`).
+const PRIORITY_ELEVATED: D3D12_RESIDENCY_PRIORITY = D3D12_RESIDENCY_PRIORITY(0x9000_0000_u32 as i32);
+
+/// Minimum dedicated VRAM (7 GiB) before tiered residency priorities engage
+/// automatically (#3764): 6 GiB adapters can regress if hot render targets are
+/// pinned above streamed textures and staging allocations.
+const MIN_DEFAULT_DEDICATED_VRAM_BYTES: u64 = 7 * 1024 * 1024 * 1024;
+
+/// Residency tier for a committed resource or `ID3D12Heap`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum Priority {
+    /// Render targets, depth-stencil buffers, frame-gen/sharpening surfaces,
+    /// alias-pool heaps, and card-local buffer heaps (`D3D12_RESIDENCY_PRIORITY_HIGH`).
+    Critical,
+    /// Shader-writable UAV textures, card UAV buffers, and CPU-visible VRAM
+    /// buffers (strictly above WDDM `NORMAL`, below `Critical`).
+    Elevated,
+    /// System-memory upload, read-back, and shared staging allocations
+    /// (`D3D12_RESIDENCY_PRIORITY_LOW`).
+    Low,
+}
+
+impl Priority {
+    #[inline]
+    pub(crate) const fn raw(self) -> D3D12_RESIDENCY_PRIORITY {
+        match self {
+            Self::Critical => D3D12_RESIDENCY_PRIORITY_HIGH,
+            Self::Elevated => PRIORITY_ELEVATED,
+            Self::Low => D3D12_RESIDENCY_PRIORITY_LOW,
+        }
+    }
+
+    #[inline]
+    const fn bucket(self) -> usize {
+        match self {
+            Self::Critical => 0,
+            Self::Elevated => 1,
+            Self::Low => 2,
+        }
+    }
+}
+
+/// Applied residency priority calls by tier (`[Critical, Elevated, Low]`) plus failures.
+static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Cleared once if the runtime reports `ID3D12Device1` / `SetResidencyPriority` unsupported.
+static SUPPORTED: AtomicBool = AtomicBool::new(true);
+
+/// Parses an env override where unset or blank means `None` (fall back to policy),
+/// explicit off words (`0`/`off`/`false`/`no`) return `Some(false)`, and `1`/`on`/`true`/`yes`
+/// (or unrecognized non-empty values, with a warning) return `Some(true)`.
+fn flag_setting(name: &str, value: Option<&std::ffi::OsStr>) -> Option<bool> {
+    let raw = value?;
+    let lossy = raw.to_string_lossy();
+    let trimmed = lossy.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if matches!(trimmed.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes") {
+        Some(true)
+    } else if matches!(trimmed.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") {
+        Some(false)
+    } else {
+        tracing::warn!("{name}: {raw:?} is not a switch word, read as on; use 1 or 0");
+        Some(true)
+    }
+}
+
+#[inline]
+fn by_card_guard() -> bool {
+    static BY_CARD: OnceLock<bool> = OnceLock::new();
+    *BY_CARD.get_or_init(|| {
+        flag_setting("LARP_RESIDENCY_BY_CARD", std::env::var_os("LARP_RESIDENCY_BY_CARD").as_deref())
+            .unwrap_or(true)
+    })
+}
+
+#[inline]
+const fn default_enabled_for_dedicated_vram(dedicated_vram_bytes: u64) -> bool {
+    dedicated_vram_bytes >= MIN_DEFAULT_DEDICATED_VRAM_BYTES
+}
+
+#[inline]
+fn enabled_for_dedicated_vram(
+    dedicated_vram_bytes: u64,
+    priority_override: Option<bool>,
+    by_card: bool,
+) -> bool {
+    match priority_override {
+        Some(forced) => forced,
+        None if !by_card => true,
+        None => default_enabled_for_dedicated_vram(dedicated_vram_bytes),
+    }
+}
+
+fn adapter_dedicated_vram(device: &ID3D12Device) -> Option<u64> {
+    // SAFETY: `GetAdapterLuid` is a plain getter on a live `ID3D12Device`.
+    let luid = unsafe { device.GetAdapterLuid() };
+    // SAFETY: plain DXGI queries for the adapter backing `device`.
+    let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }.ok()?;
+    let adapter: IDXGIAdapter1 = unsafe { factory.EnumAdapterByLuid(luid) }.ok()?;
+    let desc = unsafe { adapter.GetDesc1() }.ok()?;
+    Some(desc.DedicatedVideoMemory as u64)
+}
+
+fn cached_dedicated_vram(device: Option<&ID3D12Device>) -> Option<u64> {
+    static VRAM: OnceLock<u64> = OnceLock::new();
+    if let Some(&bytes) = VRAM.get() {
+        return Some(bytes);
+    }
+    let dev = device?;
+    let bytes = adapter_dedicated_vram(dev)?;
+    Some(*VRAM.get_or_init(|| bytes))
+}
+
+fn enabled_for(device: Option<&ID3D12Device>) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if let Some(&on) = ON.get() {
+        return on;
+    }
+
+    let priority_override =
+        flag_setting("LARP_RESIDENCY_PRIORITY", std::env::var_os("LARP_RESIDENCY_PRIORITY").as_deref());
+    let by_card = by_card_guard();
+
+    // Without an explicit env override or `LARP_RESIDENCY_BY_CARD=0`, wait until we
+    // have a device (or cached VRAM figure) before locking in the decision so early
+    // calls do not permanently cache `false`.
+    let vram = cached_dedicated_vram(device);
+    let Some(dedicated_vram_bytes) = vram else {
+        return match priority_override {
+            Some(forced) => *ON.get_or_init(|| {
+                tracing::info!(
+                    on = forced,
+                    override_setting = ?priority_override,
+                    by_card,
+                    "residency: WDDM tiered residency priorities (LARP_RESIDENCY_PRIORITY)"
+                );
+                forced
+            }),
+            None if !by_card => *ON.get_or_init(|| {
+                tracing::info!(
+                    on = true,
+                    by_card,
+                    "residency: WDDM tiered residency priorities enabled (LARP_RESIDENCY_BY_CARD=0)"
+                );
+                true
+            }),
+            None => false,
+        };
+    };
+
+    let on = enabled_for_dedicated_vram(dedicated_vram_bytes, priority_override, by_card);
+    *ON.get_or_init(|| {
+        tracing::info!(
+            on,
+            dedicated_vram_mib = dedicated_vram_bytes / (1024 * 1024),
+            by_card,
+            override_setting = ?priority_override,
+            "residency: WDDM tiered residency priorities (LARP_RESIDENCY_PRIORITY)"
+        );
+        on
+    })
+}
+
+/// Whether WDDM residency priority tagging is active (default on at 7 GiB+
+/// reported dedicated VRAM when `LARP_RESIDENCY_BY_CARD` is unset/`1`;
+/// override with `LARP_RESIDENCY_PRIORITY=1|0`).
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn enabled() -> bool {
+    enabled_for(None)
+}
+
+/// Whether the shared alias pool's heaps (`crate::poolheap`) are tagged
+/// [`Priority::Critical`] (`LARP_RESIDENCY_ALIAS_POOL`, default on when
+/// tiered residency is active; `0` turns it off).
+pub(crate) fn alias_pool_for(device: &ID3D12Device) -> bool {
+    static ALIAS_SWITCH: OnceLock<bool> = OnceLock::new();
+    let switch_on = *ALIAS_SWITCH.get_or_init(|| {
+        let on = flag_setting(
+            "LARP_RESIDENCY_ALIAS_POOL",
+            std::env::var_os("LARP_RESIDENCY_ALIAS_POOL").as_deref(),
+        )
+        .unwrap_or(true);
+        tracing::info!(
+            on,
+            "residency: the shared alias pool's heaps at render-target priority (LARP_RESIDENCY_ALIAS_POOL)"
+        );
+        on
+    });
+    enabled_for(Some(device)) && switch_on
+}
+
+/// Variant of [`alias_pool_for`] checking the already-resolved residency state.
+#[allow(dead_code)]
+pub(crate) fn alias_pool() -> bool {
+    static ALIAS_SWITCH: OnceLock<bool> = OnceLock::new();
+    let switch_on = *ALIAS_SWITCH.get_or_init(|| {
+        flag_setting(
+            "LARP_RESIDENCY_ALIAS_POOL",
+            std::env::var_os("LARP_RESIDENCY_ALIAS_POOL").as_deref(),
+        )
+        .unwrap_or(true)
+    });
+    enabled() && switch_on
+}
+
+/// Classifies a committed texture's `D3D12_RESOURCE_FLAGS` bitmask into a
+/// residency tier, or `None` to leave read-only/streamed textures at WDDM's
+/// default `NORMAL` priority.
+///
+/// Bit definitions match `D3D12_RESOURCE_FLAGS`:
+/// `0x1` = `ALLOW_RENDER_TARGET`, `0x2` = `ALLOW_DEPTH_STENCIL`,
+/// `0x4` = `ALLOW_UNORDERED_ACCESS`.
+#[inline]
+#[allow(dead_code)]
+pub(crate) const fn for_texture_flags(flags: u32) -> Option<Priority> {
+    const ALLOW_RENDER_TARGET: u32 = 1;
+    const ALLOW_DEPTH_STENCIL: u32 = 2;
+    const ALLOW_UNORDERED_ACCESS: u32 = 4;
+    if flags & (ALLOW_RENDER_TARGET | ALLOW_DEPTH_STENCIL) != 0 {
+        Some(Priority::Critical)
+    } else if flags & ALLOW_UNORDERED_ACCESS != 0 {
+        Some(Priority::Elevated)
+    } else {
+        None
+    }
+}
+
+/// Sets the WDDM residency priority of a **committed** `ID3D12Resource`.
+///
+/// Must not be called on placed resources (call [`set_heap`] on their owning
+/// `ID3D12Heap` instead).
+#[allow(dead_code)]
+pub(crate) fn set_resource(device: &ID3D12Device, resource: &ID3D12Resource, priority: Priority) {
+    if !enabled_for(Some(device)) || !SUPPORTED.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Ok(pageable) = resource.cast::<ID3D12Pageable>() {
+        set_pageable(device, &pageable, priority);
+    }
+}
+
+/// Sets the WDDM residency priority of an `ID3D12Heap` (covering all resources
+/// placed inside it).
+pub(crate) fn set_heap(device: &ID3D12Device, heap: &ID3D12Heap, priority: Priority) {
+    if !enabled_for(Some(device)) || !SUPPORTED.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Ok(pageable) = heap.cast::<ID3D12Pageable>() {
+        set_pageable(device, &pageable, priority);
+    }
+}
+
+fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Priority) {
+    let Ok(device1) = device.cast::<ID3D12Device1>() else {
+        if SUPPORTED.swap(false, Ordering::Relaxed) {
+            tracing::info!("residency: ID3D12Device1 unavailable; leaving default residency priorities");
+        }
+        return;
+    };
+    let objects = [Some(pageable.clone())];
+    let priorities = [priority.raw()];
+    // SAFETY: `objects` and `priorities` are valid 1-element arrays backed by a live pageable.
+    let result = unsafe { device1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
+    match result {
+        Ok(()) => {
+            COUNTS[priority.bucket()].fetch_add(1, Ordering::Relaxed);
+        }
+        Err(e) if e.code() == E_NOTIMPL || e.code() == E_NOINTERFACE => {
+            if SUPPORTED.swap(false, Ordering::Relaxed) {
+                tracing::info!(error = %e, "residency: SetResidencyPriority unsupported; leaving default priorities");
+            }
+        }
+        Err(e) => {
+            COUNTS[3].fetch_add(1, Ordering::Relaxed);
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                tracing::debug!(error = %e, ?priority, "residency: SetResidencyPriority failed (said once)");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn counts() -> [u64; 4] {
+    [
+        COUNTS[0].load(Ordering::Relaxed),
+        COUNTS[1].load(Ordering::Relaxed),
+        COUNTS[2].load(Ordering::Relaxed),
+        COUNTS[3].load(Ordering::Relaxed),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_FLAG_NONE,
+        D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_UPLOAD,
+        D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESIDENCY_PRIORITY_LOW,
+        D3D12_RESIDENCY_PRIORITY_MAXIMUM, D3D12_RESIDENCY_PRIORITY_MINIMUM,
+        D3D12_RESIDENCY_PRIORITY_NORMAL, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON,
+        D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12CreateDevice,
+        ID3D12Device, ID3D12Heap, ID3D12Resource,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
+    use super::{
+        Priority, counts, enabled_for_dedicated_vram, flag_setting, for_texture_flags, set_heap,
+        set_resource,
+    };
+
+    #[test]
+    fn env_flag_parses_explicit_overrides() {
+        assert_eq!(flag_setting("LARP_RESIDENCY_PRIORITY", None), None);
+        assert_eq!(flag_setting("LARP_RESIDENCY_PRIORITY", Some(OsStr::new(""))), None);
+        assert_eq!(flag_setting("LARP_RESIDENCY_PRIORITY", Some(OsStr::new("   "))), None);
+        assert_eq!(flag_setting("LARP_RESIDENCY_PRIORITY", Some(OsStr::new("1"))), Some(true));
+        assert_eq!(flag_setting("LARP_RESIDENCY_PRIORITY", Some(OsStr::new("on"))), Some(true));
+        assert_eq!(flag_setting("LARP_RESIDENCY_PRIORITY", Some(OsStr::new("true"))), Some(true));
+        assert_eq!(flag_setting("LARP_RESIDENCY_PRIORITY", Some(OsStr::new("Yes"))), Some(true));
+        for off in [
+            "0", "off", "OFF", "false", "FALSE", "no", "NO", " 0 ", "off\r\n", "\tfalse ",
+        ] {
+            assert_eq!(
+                flag_setting("LARP_RESIDENCY_PRIORITY", Some(OsStr::new(off))),
+                Some(false),
+                "{off:?} should disable residency priorities"
+            );
+        }
+    }
+
+    #[test]
+    fn low_vram_guard_disables_under_7_gib_unless_forced_or_by_card_off() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        const MIB: u64 = 1024 * 1024;
+        // Default (`LARP_RESIDENCY_BY_CARD` unset / 1): < 7 GiB disabled, >= 7 GiB enabled.
+        assert!(!enabled_for_dedicated_vram(0, None, true));
+        assert!(!enabled_for_dedicated_vram(6 * GIB, None, true));
+        assert!(!enabled_for_dedicated_vram(7 * GIB - 1, None, true));
+        assert!(enabled_for_dedicated_vram(7 * GIB, None, true));
+        assert!(enabled_for_dedicated_vram(7_956 * MIB, None, true));
+        assert!(enabled_for_dedicated_vram(8 * GIB, None, true));
+        assert!(enabled_for_dedicated_vram(12 * GIB, None, true));
+        // Explicit `LARP_RESIDENCY_PRIORITY` overrides always win.
+        assert!(enabled_for_dedicated_vram(6 * GIB, Some(true), true));
+        assert!(!enabled_for_dedicated_vram(12 * GIB, Some(false), true));
+        // `LARP_RESIDENCY_BY_CARD=0` lifts the < 7 GiB guard unless `LARP_RESIDENCY_PRIORITY=0`.
+        assert!(enabled_for_dedicated_vram(6 * GIB, None, false));
+        assert!(enabled_for_dedicated_vram(0, None, false));
+        assert!(!enabled_for_dedicated_vram(6 * GIB, Some(false), false));
+    }
+
+    #[test]
+    fn alias_pool_switch_is_on_unless_turned_off() {
+        assert!(flag_setting("LARP_RESIDENCY_ALIAS_POOL", None).unwrap_or(true));
+        for on in ["", "   ", "1", "on", "ON", "true", "Yes", " 1 ", "on\r\n"] {
+            assert!(
+                flag_setting("LARP_RESIDENCY_ALIAS_POOL", Some(OsStr::new(on))).unwrap_or(true),
+                "{on:?} should keep the alias pool's priority"
+            );
+        }
+        for off in ["0", "off", "OFF", "false", "no", " 0 ", "0\r\n"] {
+            assert!(
+                !flag_setting("LARP_RESIDENCY_ALIAS_POOL", Some(OsStr::new(off))).unwrap_or(true),
+                "{off:?} should leave the alias pool's priority alone"
+            );
+        }
+    }
+
+    #[test]
+    fn priority_ordering_stays_within_d3d12_guaranteed_range() {
+        let min = D3D12_RESIDENCY_PRIORITY_MINIMUM.0 as u32;
+        let low = Priority::Low.raw().0 as u32;
+        let normal = D3D12_RESIDENCY_PRIORITY_NORMAL.0 as u32;
+        let elevated = Priority::Elevated.raw().0 as u32;
+        let critical = Priority::Critical.raw().0 as u32;
+        let max = D3D12_RESIDENCY_PRIORITY_MAXIMUM.0 as u32;
+
+        assert_eq!(low, D3D12_RESIDENCY_PRIORITY_LOW.0 as u32);
+        assert_eq!(critical, D3D12_RESIDENCY_PRIORITY_HIGH.0 as u32);
+        assert!(min < low);
+        assert!(low < normal);
+        assert!(normal < elevated);
+        assert!(elevated < critical);
+        assert!(critical < max);
+    }
+
+    #[test]
+    fn texture_flags_classify_targets_uavs_and_read_only_textures() {
+        // Plain read-only / streamed texture -> untouched WDDM NORMAL.
+        assert_eq!(for_texture_flags(0), None);
+        // Deny-shader-resource (0x8) without RT/DS/UAV -> untouched NORMAL.
+        assert_eq!(for_texture_flags(0x8), None);
+        // Render target, depth-stencil, or combined with UAV -> Critical.
+        assert_eq!(for_texture_flags(0x1), Some(Priority::Critical));
+        assert_eq!(for_texture_flags(0x2), Some(Priority::Critical));
+        assert_eq!(for_texture_flags(0x1 | 0x4), Some(Priority::Critical));
+        assert_eq!(for_texture_flags(0x2 | 0x4), Some(Priority::Critical));
+        // Compute UAV-only texture -> Elevated.
+        assert_eq!(for_texture_flags(0x4), Some(Priority::Elevated));
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn set_residency_priority_succeeds_for_all_tiers_on_hardware() {
+        // SAFETY: this ignored hardware test is run in isolation; force the
+        // opt-in so it still exercises SetResidencyPriority on low-VRAM hosts.
+        unsafe { std::env::set_var("LARP_RESIDENCY_PRIORITY", "1") };
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation on the default adapter.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }
+            .expect("D3D12CreateDevice failed");
+        let device = device.expect("D3D12 device missing");
+
+        let before = counts();
+
+        // 1. Committed DEFAULT UAV buffer -> Elevated.
+        let default_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let uav_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 65536,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut uav_buf: Option<ID3D12Resource> = None;
+        // SAFETY: plain committed buffer creation.
+        unsafe {
+            device.CreateCommittedResource(
+                &default_heap,
+                D3D12_HEAP_FLAG_NONE,
+                &uav_desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut uav_buf,
+            )
+        }
+        .expect("CreateCommittedResource (default) failed");
+        set_resource(&device, uav_buf.as_ref().unwrap(), Priority::Elevated);
+
+        // 2. Committed UPLOAD buffer -> Low.
+        let upload_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+        let upload_desc = D3D12_RESOURCE_DESC { Flags: Default::default(), ..uav_desc };
+        let mut upload_buf: Option<ID3D12Resource> = None;
+        // SAFETY: plain committed upload buffer creation.
+        unsafe {
+            device.CreateCommittedResource(
+                &upload_heap,
+                D3D12_HEAP_FLAG_NONE,
+                &upload_desc,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                None,
+                &mut upload_buf,
+            )
+        }
+        .expect("CreateCommittedResource (upload) failed");
+        set_resource(&device, upload_buf.as_ref().unwrap(), Priority::Low);
+
+        // 3. Card ID3D12Heap -> Critical.
+        let heap_desc = D3D12_HEAP_DESC {
+            SizeInBytes: 65536,
+            Properties: default_heap,
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut card_heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain heap creation.
+        unsafe { device.CreateHeap(&heap_desc, &mut card_heap) }.expect("CreateHeap failed");
+        set_heap(&device, card_heap.as_ref().unwrap(), Priority::Critical);
+
+        let after = counts();
+        assert_eq!(after[0] - before[0], 1, "Critical heap priority should succeed");
+        assert_eq!(after[1] - before[1], 1, "Elevated resource priority should succeed");
+        assert_eq!(after[2] - before[2], 1, "Low resource priority should succeed");
+        assert_eq!(after[3] - before[3], 0, "no SetResidencyPriority errors expected");
+    }
 }

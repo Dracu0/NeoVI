@@ -90,7 +90,7 @@
 //! loudly ([`breach`]).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{self, Relaxed}};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::{self, Relaxed}};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -290,6 +290,7 @@ pub fn open(base: usize, len: usize) {
     ARENA[0].store(base, Relaxed);
     ARENA[1].store(pages as usize * PAGE, Relaxed);
     *state() = Some(State::new(base, pages));
+    KEPT_PAGES.store(0, Relaxed);
     lower_categories();
     elastic_arm(pages as u64 * PAGE as u64);
     tracing::debug!(
@@ -471,6 +472,43 @@ impl Buddy {
         }
         self.free[order].insert(at);
     }
+
+    /// Removes a single free `page` from whichever buddy block holds it,
+    /// returning sibling ranges to `free`.
+    fn take_page(&mut self, page: u32) -> bool {
+        for order in 0..=MAX_ORDER {
+            let block = page & !((1u32 << order) - 1);
+            if self.free[order].remove(&block) {
+                let mut cur = block;
+                let mut k = order;
+                while k > 0 {
+                    k -= 1;
+                    let half = 1u32 << k;
+                    if page < cur + half {
+                        self.free[k].insert(cur + half);
+                    } else {
+                        self.free[k].insert(cur);
+                        cur += half;
+                    }
+                }
+                debug_assert_eq!(cur, page);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns a contiguous range of `count` pages starting at `at` back to the
+    /// buddy allocator as maximal aligned blocks.
+    fn give_range(&mut self, mut at: u32, mut count: u32) {
+        while count > 0 {
+            let order = (at.trailing_zeros().min(count.ilog2()) as usize).min(MAX_ORDER);
+            self.give(at, order);
+            let step = 1u32 << order;
+            at += step;
+            count -= step;
+        }
+    }
 }
 
 /// The order of the block for `bytes`: the power of two of pages that holds
@@ -501,31 +539,127 @@ struct State {
     /// What is handed out, by the allocator's own count: blocks of chunks
     /// (their chunks' bytes rounded to 64 KiB), small pages (64 KiB each).
     counted: u64,
-    /// Pages kept committed after being given back (`LARP_ARENA_KEEP`, default 256 MB):
-    /// one bit per arena page, plus the total kept page count.
+    /// Pages kept committed after being given back (`LARP_ARENA_KEEP`, default
+    /// 64 MB on `<= 20 GiB` RAM PCs and 256 MB on `>= 24 GiB` RAM PCs): one bit
+    /// per arena page, plus the total kept page count.
     kept_bits: Vec<u64>,
     kept: u32,
 }
 
+const LOW_RAM_KEEP_GIB: u64 = 20;
+const DEFAULT_KEEP_MB: u64 = 256;
+const LOW_RAM_KEEP_MB: u64 = 64;
+const TRIM_AVAIL_PHYS_BELOW: u64 = 4 << 30;
+
+/// Global count of kept pages in `STATE`, for a lock-free fast path in
+/// [`trim_arena_keep`].
+static KEPT_PAGES: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(windows)]
+fn total_ram_gib() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: zeroed `MEMORYSTATUSEX` with `dwLength` initialized to its size.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: `m` is a valid initialized `MEMORYSTATUSEX`.
+    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0 && m.ullTotalPhys > 0).then_some(m.ullTotalPhys >> 30)
+}
+
+#[cfg(not(windows))]
+fn total_ram_gib() -> Option<u64> {
+    None
+}
+
+fn default_keep_mb(ram_gib: Option<u64>) -> u64 {
+    match ram_gib {
+        Some(gb) if gb <= LOW_RAM_KEEP_GIB => LOW_RAM_KEEP_MB,
+        _ => DEFAULT_KEEP_MB,
+    }
+}
+
+fn keep_mb_from(env_val: Option<&str>, ram_gib: Option<u64>) -> u64 {
+    env_val
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or_else(|| default_keep_mb(ram_gib))
+}
+
+fn should_trim_arena_keep(avail_phys: Option<u64>) -> bool {
+    avail_phys.is_some_and(|bytes| bytes < TRIM_AVAIL_PHYS_BELOW)
+}
+
 /// Up to this many arena pages given back stay committed instead of being
 /// decommitted (`VirtualFree`) and re-committed on the next allocation.
-/// Default 256 MB; set `LARP_ARENA_KEEP=0` to disable.
+/// Defaults to 64 MB on `<= 20 GiB` (16 GB class) RAM PCs and 256 MB on
+/// `>= 24 GiB` RAM PCs; set `LARP_ARENA_KEEP` explicitly to override (`0`
+/// disables).
 fn keep_pages() -> u32 {
     static PAGES: OnceLock<u32> = OnceLock::new();
     *PAGES.get_or_init(|| {
-        let mb: u64 = std::env::var("LARP_ARENA_KEEP")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(256);
+        let env_val = std::env::var("LARP_ARENA_KEEP").ok();
+        let ram_gib = total_ram_gib();
+        let mb = keep_mb_from(env_val.as_deref(), ram_gib);
         let pages = (mb.min(1 << 20) << 20) / PAGE as u64;
         if pages > 0 {
             tracing::info!(
                 mb,
+                ram_gib = ?ram_gib,
                 "streamed memory: up to {mb} MB of returned arena pages stay committed (set LARP_ARENA_KEEP=0 to disable)"
             );
         }
         pages as u32
     })
+}
+
+/// Decommits kept committed arena pages outside [`STATE`] when available
+/// physical RAM drops below 4 GiB. Called from `host::sweep()`.
+pub(crate) fn trim_arena_keep() {
+    if KEPT_PAGES.load(Relaxed) == 0 {
+        return;
+    }
+    trim_arena_keep_with(crate::host::available_physical_ram());
+}
+
+fn trim_arena_keep_with(avail_phys: Option<u64>) {
+    if !should_trim_arena_keep(avail_phys) {
+        return;
+    }
+    let (base, runs) = {
+        let mut g = state();
+        let Some(st) = g.as_mut() else {
+            KEPT_PAGES.store(0, Relaxed);
+            return;
+        };
+        let runs = st.take_kept_runs();
+        KEPT_PAGES.store(st.kept, Relaxed);
+        (st.base, runs)
+    };
+    if runs.is_empty() {
+        return;
+    }
+    let mut results = Vec::with_capacity(runs.len());
+    let mut freed_pages = 0u32;
+    for (page, count) in runs {
+        let ok = State::try_decommit_at(base, page, count);
+        if ok {
+            freed_pages += count;
+        }
+        results.push((page, count, ok));
+    }
+    {
+        let mut g = state();
+        if let Some(st) = g.as_mut()
+            && st.base == base
+        {
+            st.return_trimmed_runs(results);
+            KEPT_PAGES.store(st.kept, Relaxed);
+        }
+    }
+    if freed_pages > 0 {
+        tracing::debug!(
+            mb = (u64::from(freed_pages) * PAGE as u64) >> 20,
+            "streamed memory: decommitted kept arena pages under RAM pressure"
+        );
+    }
 }
 
 /// Settles resting blocks in place, keeping the vector's allocation for later waits.
@@ -576,7 +710,7 @@ impl State {
         pages: u32,
     ) {
         let limit = keep_pages();
-        if limit > 0 && *kept + pages <= limit {
+        if limit > 0 && kept.checked_add(pages).is_some_and(|total| total <= limit) {
             for p in page..page + pages {
                 let (w, b) = ((p / 64) as usize, p % 64);
                 if let Some(word) = kept_bits.get_mut(w)
@@ -589,6 +723,52 @@ impl State {
             return;
         }
         Self::decommit_at(base, page, pages);
+    }
+
+    /// Claims all kept pages from `buddy` and clears `kept_bits` so they can
+    /// be decommitted outside [`STATE`] without racing [`State::commit`].
+    fn take_kept_runs(&mut self) -> Vec<(u32, u32)> {
+        if self.kept == 0 {
+            return Vec::new();
+        }
+        let mut runs: Vec<(u32, u32)> = Vec::new();
+        for (word_idx, word) in self.kept_bits.iter_mut().enumerate() {
+            let mut bits = std::mem::take(word);
+            while bits != 0 {
+                let bit = bits.trailing_zeros();
+                bits &= bits - 1;
+                let page = (word_idx as u32) * 64 + bit;
+                self.kept = self.kept.saturating_sub(1);
+                if self.buddy.take_page(page) {
+                    match runs.last_mut() {
+                        Some((start, count)) if *start + *count == page => *count += 1,
+                        _ => runs.push((page, 1)),
+                    }
+                }
+            }
+        }
+        debug_assert_eq!(self.kept, 0);
+        self.kept = 0;
+        runs
+    }
+
+    /// Returns runs claimed by [`Self::take_kept_runs`] back to `buddy`,
+    /// re-marking `kept_bits` if `VirtualFree` failed on a run.
+    fn return_trimmed_runs(&mut self, runs: Vec<(u32, u32, bool)>) {
+        for (page, count, decommitted) in runs {
+            if !decommitted {
+                for p in page..page + count {
+                    let (w, b) = ((p / 64) as usize, p % 64);
+                    if let Some(word) = self.kept_bits.get_mut(w)
+                        && *word & (1 << b) == 0
+                    {
+                        *word |= 1 << b;
+                        self.kept += 1;
+                    }
+                }
+            }
+            self.buddy.give_range(page, count);
+        }
     }
 
     fn all_kept(&self, page: u32, pages: u32) -> bool {
@@ -707,12 +887,16 @@ impl State {
     }
 
     fn decommit_at(base: usize, page: u32, pages: u32) {
+        let _ = Self::try_decommit_at(base, page, pages);
+    }
+
+    fn try_decommit_at(base: usize, page: u32, pages: u32) -> bool {
         use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
         let _zone = larp_tracy::zone_fine!("streamed: arena pages decommitted");
         let started = std::time::Instant::now();
         let (at, len) = (base + page as usize * PAGE, pages as usize * PAGE);
         // SAFETY: pages of the arena's reservation that nothing is handed
-        // out in and no storage read writes (`give`, `settle`).
+        // out in and no storage read writes (`give`, `settle`, `trim_arena_keep`).
         let done = unsafe { VirtualFree(at as *mut _, len, MEM_DECOMMIT) } != 0;
         add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
         if !done {
@@ -722,10 +906,11 @@ impl State {
                 error = std::io::Error::last_os_error().to_string(),
                 "streamed memory: the host refused to decommit pages of the arena; they stay committed"
             );
-            return;
+            return false;
         }
         add(DECOMMITS, 1);
         COMMITTED.fetch_sub(len as u64, Relaxed);
+        true
     }
 
     /// A block that holds `bytes`, handed out as `kind`: it counts `bytes`
@@ -1163,6 +1348,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     };
     // SAFETY: the caller's map, with the title's lock held.
     let result = unsafe { alloc_map_locked_inner(&t, st, map) };
+    KEPT_PAGES.store(st.kept, Relaxed);
     drop(g);
     drop(t);
     match result {
@@ -1328,6 +1514,7 @@ pub unsafe fn free_map(map: *mut u8) {
         }
     }
     let freed_budget = t.used() < used_before;
+    KEPT_PAGES.store(st.kept, Relaxed);
     drop(g);
     drop(t);
     notify_freed(freed_budget, freed_slots);
@@ -2029,6 +2216,7 @@ mod tests {
         fn drop(&mut self) {
             use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
             *state() = None;
+            KEPT_PAGES.store(0, Relaxed);
             ARENA[0].store(0, Relaxed);
             ARENA[1].store(0, Relaxed);
             RESERVED.store(0, Relaxed);
@@ -2279,5 +2467,126 @@ mod tests {
         assert_eq!(TEST_USED.load(Relaxed), 0);
         assert_all_waiters_zero();
         assert_eq!(BREACHES.load(Relaxed), breaches_before);
+    }
+
+    #[test]
+    fn arena_keep_scales_by_system_ram_and_honors_explicit_env() {
+        assert_eq!(keep_mb_from(None, Some(15)), 64);
+        assert_eq!(keep_mb_from(None, Some(16)), 64);
+        assert_eq!(keep_mb_from(None, Some(20)), 64);
+        assert_eq!(keep_mb_from(None, Some(23)), 256);
+        assert_eq!(keep_mb_from(None, Some(24)), 256);
+        assert_eq!(keep_mb_from(None, Some(32)), 256);
+        assert_eq!(keep_mb_from(None, None), 256);
+
+        assert_eq!(keep_mb_from(Some("0"), Some(32)), 0);
+        assert_eq!(keep_mb_from(Some("0"), Some(16)), 0);
+        assert_eq!(keep_mb_from(Some(" 512 "), Some(16)), 512);
+        assert_eq!(keep_mb_from(Some(" 128 "), Some(32)), 128);
+        assert_eq!(keep_mb_from(Some("invalid"), Some(16)), 64);
+        assert_eq!(keep_mb_from(Some(""), Some(32)), 256);
+    }
+
+    #[test]
+    fn trim_arena_keep_gates_on_4_gib_avail_phys() {
+        assert!(should_trim_arena_keep(Some(0)));
+        assert!(should_trim_arena_keep(Some((4 << 30) - 1)));
+        assert!(!should_trim_arena_keep(Some(4 << 30)));
+        assert!(!should_trim_arena_keep(Some(8 << 30)));
+        assert!(!should_trim_arena_keep(None));
+    }
+
+    #[test]
+    fn trim_arena_keep_releases_kept_pages_outside_state_lock_and_coalesces_buddy() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _arena = TestArena::open(8, (8 * PAGE) as u64);
+
+        let mut map_a = single_virtual_map((2 * PAGE) as u64);
+        let mut map_b = single_virtual_map((2 * PAGE) as u64);
+        assert!(unsafe { alloc_map(map_a.as_mut_ptr()) });
+        assert!(unsafe { alloc_map(map_b.as_mut_ptr()) });
+        let page_a = (map_dest(&map_a) - _arena.base) as u32 / PAGE as u32;
+        let page_b = (map_dest(&map_b) - _arena.base) as u32 / PAGE as u32;
+
+        unsafe {
+            free_map(map_a.as_mut_ptr());
+            free_map(map_b.as_mut_ptr());
+        }
+
+        // Pages stay kept (not decommitted) when LARP_ARENA_KEEP > 0, and high-RAM trim does nothing.
+        if keep_pages() >= 4 {
+            assert_eq!(KEPT_PAGES.load(Relaxed), 4);
+            assert!(state().as_ref().unwrap().all_kept(page_a, 2));
+            assert!(state().as_ref().unwrap().all_kept(page_b, 2));
+
+            trim_arena_keep_with(Some(4 << 30));
+            assert_eq!(KEPT_PAGES.load(Relaxed), 4);
+            assert!(state().as_ref().unwrap().all_kept(page_a, 2));
+
+            // Under < 4 GiB free RAM, kept pages are claimed, decommitted outside lock, and returned.
+            trim_arena_keep_with(Some((4 << 30) - 1));
+            assert_eq!(KEPT_PAGES.load(Relaxed), 0);
+            let guard = state();
+            let st = guard.as_ref().unwrap();
+            assert_eq!(st.kept, 0);
+            assert!(st.kept_bits.iter().all(|&w| w == 0));
+        }
+
+        // Verify an 8-page contiguous block still coalesced cleanly after trim.
+        let mut map_full = single_virtual_map((8 * PAGE) as u64);
+        assert!(unsafe { alloc_map(map_full.as_mut_ptr()) });
+        unsafe { free_map(map_full.as_mut_ptr()) };
+        assert_eq!(TEST_USED.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn state_take_kept_runs_claims_from_buddy_and_returns_cleanly() {
+        with_map_pool((8 * PAGE) as u64, 8, |t, st| {
+            let addr0 = st.block((2 * PAGE) as u64, Kind::Cpu).unwrap();
+            let addr1 = st.block((2 * PAGE) as u64, Kind::Gpu).unwrap();
+            assert_eq!(addr0, st.address(0));
+            assert_eq!(addr1, st.address(2));
+
+            assert!(st.unblock(addr0, (2 * PAGE) as u64, Kind::Cpu, "test").is_some());
+            assert!(st.unblock(addr1, (2 * PAGE) as u64, Kind::Gpu, "test").is_some());
+            // Ensure pages 0..4 are committed and marked kept even if LARP_ARENA_KEEP=0 in runner env.
+            if !st.all_kept(0, 4) {
+                assert!(st.commit(0, 4));
+                for p in 0..4u32 {
+                    let (w, b) = ((p / 64) as usize, p % 64);
+                    if st.kept_bits[w] & (1 << b) == 0 {
+                        st.kept_bits[w] |= 1 << b;
+                        st.kept += 1;
+                    }
+                }
+            }
+            assert_eq!(st.kept, 4);
+
+            let runs = st.take_kept_runs();
+            assert_eq!(st.kept, 0);
+            assert!(st.kept_bits.iter().all(|&w| w == 0));
+            assert_eq!(runs, vec![(0, 4)]);
+
+            // While pages 0..4 are outside buddy for off-lock decommit, an 8-page block cannot overlap them.
+            assert_eq!(st.buddy.take(3), None);
+            // A 4-page block uses pages 4..8, leaving 0..4 untouched.
+            assert_eq!(st.buddy.take(2), Some(4));
+            st.buddy.give(4, 2);
+
+            let results: Vec<_> = runs
+                .into_iter()
+                .map(|(page, count)| {
+                    let ok = State::try_decommit_at(st.base, page, count);
+                    assert!(ok);
+                    (page, count, ok)
+                })
+                .collect();
+            st.return_trimmed_runs(results);
+
+            // All 8 pages coalesce back into one order-3 buddy block.
+            assert_eq!(st.buddy.take(3), Some(0));
+            st.buddy.give(0, 3);
+            let _ = t;
+        });
     }
 }

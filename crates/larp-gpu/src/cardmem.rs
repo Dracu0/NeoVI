@@ -42,9 +42,18 @@
 //! What was given up is counted in every build and said with the account's
 //! line ([`line`]).
 
-use std::sync::Mutex;
+use std::ffi::OsStr;
+use std::sync::{LazyLock, Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
+
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_FEATURE_ARCHITECTURE1, D3D12_FEATURE_DATA_ARCHITECTURE1, ID3D12Device,
+};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+    DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3, IDXGIFactory4,
+};
 
 use crate::hostmem::Pool;
 
@@ -183,6 +192,7 @@ fn look() -> (Option<Figures>, u64) {
 fn advise(fresh: Option<Figures>) {
     if let Some(f) = fresh {
         advisor::looked(f.system, f.used);
+        reserve_video_memory_with_figures(f.system, f.target());
     }
 }
 
@@ -574,10 +584,19 @@ fn placement_cap(budget: u64, upscaler: bool) -> u64 {
     if upscaler && budget < SHARE_UNDER { cap.saturating_sub(UPSCALER_ROOM) } else { cap }
 }
 
-/// Whether Ray Reconstruction or frame generation is on, so takes card
-/// memory of its own ([`placement_cap`]).
+/// Whether Ray Reconstruction or frame generation (DLSS FG, FSR FG, or XeSS FG)
+/// is active and takes card memory of its own ([`placement_cap`]).
 fn upscaler_on() -> bool {
-    crate::rr::ready() || crate::dlssfg::generated_each() > 0
+    upscaler_active(
+        crate::rr::ready(),
+        crate::dlssfg::generated_each() > 0 || crate::dlssfg::running().is_some(),
+        crate::xefg::presents(),
+    )
+}
+
+#[inline]
+const fn upscaler_active(rr_ready: bool, dlss_or_fsr_fg: bool, xefg_presents: bool) -> bool {
+    rr_ready || dlss_or_fsr_fg || xefg_presents
 }
 
 fn placement_room() -> u64 {
@@ -596,43 +615,410 @@ fn placement_room() -> u64 {
     room
 }
 
+/// Cached DXGI / D3D12 architecture facts for the active GPU adapter.
+struct AdapterInfo {
+    adapter: Option<IDXGIAdapter3>,
+    discrete_nvidia: bool,
+    uma: bool,
+}
+
+// SAFETY: DXGI adapters are free-threaded.
+unsafe impl Send for AdapterInfo {}
+// SAFETY: DXGI adapters are free-threaded.
+unsafe impl Sync for AdapterInfo {}
+
+#[inline]
+const fn is_discrete_nvidia_desc(vendor_id: u32, dedicated_vram: u64, uma: bool) -> bool {
+    vendor_id == 0x10de && dedicated_vram > 0 && !uma
+}
+
+fn query_adapter_info(device: &ID3D12Device) -> AdapterInfo {
+    let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
+    // SAFETY: plain feature query on a live `ID3D12Device`.
+    let uma = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_ARCHITECTURE1,
+            (&raw mut arch).cast(),
+            size_of_val(&arch) as u32,
+        )
+    }
+    .is_ok()
+        && arch.UMA.as_bool();
+
+    // SAFETY: `GetAdapterLuid`, `CreateDXGIFactory2`, `EnumAdapterByLuid`, and `GetDesc1`
+    // are plain queries on live COM objects.
+    let adapter = unsafe {
+        CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
+            .ok()
+    };
+    let discrete_nvidia = adapter
+        .as_ref()
+        // SAFETY: plain descriptor query on a live `IDXGIAdapter3`.
+        .and_then(|a| unsafe { a.GetDesc1() }.ok())
+        .is_some_and(|d| is_discrete_nvidia_desc(d.VendorId, d.DedicatedVideoMemory as u64, uma));
+
+    AdapterInfo { adapter, discrete_nvidia, uma }
+}
+
+fn adapter_info(device: &ID3D12Device) -> &'static AdapterInfo {
+    static ADAPTER: OnceLock<AdapterInfo> = OnceLock::new();
+    ADAPTER.get_or_init(|| query_adapter_info(device))
+}
+
+/// `LARP_ALIAS_SHARE` policy: opt-in (`Off` by default until Focus-view/water
+/// verification completes; `need` applies `#6272` auto-sharing rules; `all`/`1`/`on`
+/// forces sharing for every pooled placement).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AliasShareMode {
+    Off,
+    Need,
+    All,
+}
+
+fn parse_alias_share(value: Option<&OsStr>) -> AliasShareMode {
+    match larp_core::switch::word_in(
+        "LARP_ALIAS_SHARE",
+        value,
+        &["need", "all", "1", "true", "on", "yes", "0", "false", "off", "no"],
+    ) {
+        Some("need") => AliasShareMode::Need,
+        Some("all" | "1" | "true" | "on" | "yes") => AliasShareMode::All,
+        _ => AliasShareMode::Off,
+    }
+}
+
+fn share_mode() -> (AliasShareMode, bool) {
+    static ASKED: LazyLock<(AliasShareMode, bool)> = LazyLock::new(|| {
+        let raw = std::env::var_os("LARP_ALIAS_SHARE");
+        let explicit = raw.as_deref().is_some_and(|v| !v.to_string_lossy().trim().is_empty());
+        (parse_alias_share(raw.as_deref()), explicit)
+    });
+    *ASKED
+}
+
+/// What decided [`share_pool`], for the log line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShareSource {
+    /// Unset/default opt-in off.
+    OptInOff,
+    /// `LARP_ALIAS_SHARE`.
+    Override,
+    /// The host is UMA.
+    Uma,
+    /// The card's budget against the threshold, both in bytes.
+    Budget { budget: u64, threshold: u64 },
+}
+
+impl ShareSource {
+    fn why(self) -> &'static str {
+        match self {
+            ShareSource::OptInOff | ShareSource::Override => "LARP_ALIAS_SHARE",
+            ShareSource::Uma => "the card's memory is the system's",
+            ShareSource::Budget { threshold: SHARE_UNDER_WINE, .. } => "the card's budget is under 16 GB",
+            ShareSource::Budget { .. } => "the card's budget is under 10 GB",
+        }
+    }
+}
+
+/// [`share_pool`]'s answer and what decided it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ShareDecision {
+    share: bool,
+    source: ShareSource,
+}
+
+fn share_decision(
+    mode: AliasShareMode,
+    explicit: bool,
+    uma: bool,
+    budget: Option<u64>,
+    wine: bool,
+) -> Option<ShareDecision> {
+    match mode {
+        AliasShareMode::Off => Some(ShareDecision {
+            share: false,
+            source: if explicit { ShareSource::Override } else { ShareSource::OptInOff },
+        }),
+        AliasShareMode::All => Some(ShareDecision { share: true, source: ShareSource::Override }),
+        AliasShareMode::Need => {
+            if uma {
+                return Some(ShareDecision { share: true, source: ShareSource::Uma });
+            }
+            let budget = budget?;
+            let threshold = share_under(wine);
+            Some(ShareDecision {
+                share: budget < threshold,
+                source: ShareSource::Budget { budget, threshold },
+            })
+        }
+    }
+}
+
+/// Set by the first placement of the pool that shares by its need ([`share_pool_of`]).
+static BY_NEED: OnceLock<&'static str> = OnceLock::new();
+
+fn shares_by_need(by_need: bool, budget: u64, own: u64) -> Option<&'static str> {
+    (by_need && budget < SHARE_BY_NEED_UNDER && u128::from(own) * 100 > u128::from(budget) * u128::from(SHARE_OVER))
+        .then_some("memory of their own each would take too much of the card's budget")
+}
+
+/// Why the pool shares by the card policy (`LARP_ALIAS_SHARE`), if it does.
+fn by_card() -> Option<&'static str> {
+    static DECIDED: OnceLock<Option<&'static str>> = OnceLock::new();
+    if let Some(&why) = DECIDED.get() {
+        return why;
+    }
+    let (mode, explicit) = share_mode();
+    let host = if mode == AliasShareMode::Need {
+        // Under `need`, wait until `Host` exists before checking UMA/budget so
+        // pre-host callers do not permanently cache `None` or re-enter `HOST`.
+        Some(crate::host::host()?)
+    } else {
+        None
+    };
+    let uma = mode == AliasShareMode::Need && host.is_some_and(|h| adapter_info(&h.device).uma);
+    let budget = if mode == AliasShareMode::Need && !uma {
+        figures().map(|f| f.budget)
+    } else {
+        None
+    };
+    let decision = share_decision(mode, explicit, uma, budget, crate::host::on_wine())?;
+    *DECIDED.get_or_init(|| {
+        match decision.source {
+            ShareSource::OptInOff => tracing::info!(
+                "alias pool: host memory sharing off by default (opt-in via LARP_ALIAS_SHARE=need or 1)"
+            ),
+            ShareSource::Override => tracing::info!(
+                "alias pool: host memory sharing {} (LARP_ALIAS_SHARE set)",
+                if decision.share { "on" } else { "off" }
+            ),
+            ShareSource::Uma => tracing::info!(
+                "alias pool: host memory sharing on (UMA host, LARP_ALIAS_SHARE=need); LARP_ALIAS_SHARE=0 turns it off"
+            ),
+            ShareSource::Budget { budget, threshold } => tracing::info!(
+                "alias pool: host memory sharing {} (LARP_ALIAS_SHARE=need, card budget {} MB, threshold {} MB, wine {}){}",
+                if decision.share { "on" } else { "off" },
+                budget >> 20,
+                threshold >> 20,
+                crate::host::on_wine(),
+                if !decision.share && shares_by_need(may_share_by_need(), budget, u64::MAX).is_some() {
+                    format!("; a pool whose members would take over {SHARE_OVER}% of that budget still shares")
+                } else {
+                    String::new()
+                }
+            ),
+        }
+        decision.share.then(|| decision.source.why())
+    })
+}
+
 /// Whether the host copies of the title's alias pool share memory as the
-/// title's resources share pages (`crate::poolheap`): on a card whose
-/// budget is under [`SHARE_UNDER`]. Sharing saves memory and nothing else,
-/// so a card with room keeps a host copy of its own for each resource.
-/// `LARP_ALIAS_SHARE=1` or `0` says it for the run, whatever the card.
+/// title's resources share pages (`crate::poolheap`): off by default until
+/// opted in via `LARP_ALIAS_SHARE=need|all|1|on`.
 pub(crate) fn share_pool() -> bool {
-    static ASKED: std::sync::LazyLock<Option<bool>> =
-        std::sync::LazyLock::new(|| match std::env::var("LARP_ALIAS_SHARE").as_deref() {
-            Ok("1") => Some(true),
-            Ok("0") => Some(false),
-            _ => None,
-        });
-    // By the first figures there are, and then for the run: the budget
-    // moves while the title runs, and a pool laid out is not taken apart.
-    static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
-        Some(&share) => share,
-        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER)),
+    share_pool_why().is_some()
+}
+
+/// As [`share_pool`], with the reason.
+pub(crate) fn share_pool_why() -> Option<&'static str> {
+    by_card().or_else(|| BY_NEED.get().copied())
+}
+
+/// Whether [`share_pool`] may still become true by what a placement of the
+/// pool needs ([`share_pool_of`]): only under `LARP_ALIAS_SHARE=need` on a
+/// discrete NVIDIA adapter on Windows once budget figures exist.
+pub(crate) fn may_share_by_need() -> bool {
+    share_mode().0 == AliasShareMode::Need
+        && figures().is_some()
+        && !crate::host::on_wine()
+        && crate::host::host().is_some_and(|h| adapter_info(&h.device).discrete_nvidia)
+}
+
+/// Whether the members of a placement of the pool share memory, whose host
+/// copies come to `own` bytes with memory of their own each: the reason, if
+/// they do. Once one shares, every later one does.
+pub(crate) fn share_pool_of(own: u64, budget: Option<u64>) -> Option<&'static str> {
+    share_pool_why().or_else(|| {
+        let why = shares_by_need(may_share_by_need(), budget?, own)?;
+        Some(*BY_NEED.get_or_init(|| why))
     })
 }
 
 /// Whether the card's budget is under [`SHARE_UNDER`] (e.g. 8 GB GPUs),
 /// independent of `LARP_ALIAS_SHARE`: used to pick smaller streamed-texture
 /// pool blocks to curb heap slack and WDDM paging near the VRAM budget.
+#[allow(dead_code)]
 pub(crate) fn tight_budget() -> bool {
-    static TIGHT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static TIGHT: OnceLock<bool> = OnceLock::new();
     match TIGHT.get() {
         Some(&tight) => tight,
         None => figures().is_some_and(|f| *TIGHT.get_or_init(|| f.budget < SHARE_UNDER)),
     }
 }
 
-/// The budget under which the alias pool's host copies share memory
-/// ([`share_pool`]): as a Series S, with a host copy each, the layer held
-/// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
-/// size: a card of 10 GB has about 9.)
+/// The budget under which the alias pool's host copies share memory under
+/// `LARP_ALIAS_SHARE=need` on native Windows: as a Series S, with a host copy
+/// each, the layer held 9.4 to 9.7 GB on the card.
 const SHARE_UNDER: u64 = 10 << 30;
+/// Budget threshold under Wine for `LARP_ALIAS_SHARE=need`.
+const SHARE_UNDER_WINE: u64 = 16 << 30;
+/// Percentage of budget past which a placement shares under `LARP_ALIAS_SHARE=need`.
+const SHARE_OVER: u64 = 25;
+/// Above this budget, `shares_by_need` stops triggering (`20-24 GiB` cards).
+const SHARE_BY_NEED_UNDER: u64 = 16 << 30;
+
+const fn share_under(wine: bool) -> u64 {
+    if wine { SHARE_UNDER_WINE } else { SHARE_UNDER }
+}
+
+// ============================================================================
+// Video-memory reservation with DXGI (`LARP_CARD_RESERVE`, from larpcity-neo 0002)
+// ============================================================================
+
+/// What `LARP_CARD_RESERVE` asks for (`0`/unset = `Off`, `1`/`on` = `Target`,
+/// `<N>` / `<N>mb` (`N > 1`) = `Bytes(N << 20)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reserve {
+    Off,
+    Target,
+    Bytes(u64),
+}
+
+fn parse_reserve(value: Option<&OsStr>) -> Reserve {
+    let Some(raw) = value else {
+        return Reserve::Off;
+    };
+    let lossy = raw.to_string_lossy();
+    let trimmed = lossy.trim();
+    if trimmed.is_empty()
+        || matches!(trimmed.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    {
+        return Reserve::Off;
+    }
+    if matches!(trimmed.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes") {
+        return Reserve::Target;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let digits = lower
+        .strip_suffix("mib")
+        .or_else(|| lower.strip_suffix("mb"))
+        .or_else(|| lower.strip_suffix('m'))
+        .unwrap_or(&lower)
+        .trim();
+    if let Ok(mb) = digits.parse::<u64>() {
+        if mb > 1 {
+            return Reserve::Bytes(mb.checked_shl(20).unwrap_or(u64::MAX));
+        }
+        return Reserve::Off;
+    }
+    tracing::warn!("LARP_CARD_RESERVE: {raw:?} is invalid; expected 1, 0, or a number of MiB > 1");
+    Reserve::Off
+}
+
+fn reserve_mode() -> Reserve {
+    static ASKED: OnceLock<Reserve> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let asked = parse_reserve(std::env::var_os("LARP_CARD_RESERVE").as_deref());
+        tracing::info!(
+            on = asked != Reserve::Off,
+            ?asked,
+            "card memory: OS video-memory reservation policy (LARP_CARD_RESERVE)"
+        );
+        asked
+    })
+}
+
+#[inline]
+fn reserve_bytes(asked: Reserve, target: u64, available: u64) -> u64 {
+    match asked {
+        Reserve::Off => 0,
+        Reserve::Target => target.min(available),
+        Reserve::Bytes(b) => b.min(available),
+    }
+}
+
+#[inline]
+const fn sets_again(budget_at_last: u64, budget: u64) -> bool {
+    budget_at_last == 0 || budget_at_last.abs_diff(budget) >= (256 << 20)
+}
+
+/// System budget when the DXGI video-memory reservation was last applied; `0` = never.
+static RESERVED_AT: AtomicU64 = AtomicU64::new(0);
+
+fn apply_reservation(
+    adapter: &IDXGIAdapter3,
+    mode: Reserve,
+    system_budget: u64,
+    target: u64,
+    before: &DXGI_QUERY_VIDEO_MEMORY_INFO,
+) {
+    RESERVED_AT.store(system_budget.max(1), Relaxed);
+    let available = before.AvailableForReservation.max(before.CurrentReservation);
+    let bytes = reserve_bytes(mode, target, available);
+    // SAFETY: plain DXGI call on a live `IDXGIAdapter3` for local segment group 0.
+    let res = unsafe { adapter.SetVideoMemoryReservation(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, bytes) };
+    let mut after = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+    // SAFETY: plain DXGI query on a live adapter.
+    let _ = unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut after) };
+    match res {
+        Ok(()) => tracing::info!(
+            asked_mb = bytes >> 20,
+            reserved_mb = after.CurrentReservation >> 20,
+            budget_mb = system_budget >> 20,
+            "card memory: SetVideoMemoryReservation applied"
+        ),
+        Err(error) => tracing::warn!(
+            %error,
+            asked_mb = bytes >> 20,
+            budget_mb = system_budget >> 20,
+            "card memory: SetVideoMemoryReservation failed"
+        ),
+    }
+}
+
+/// Sets `IDXGIAdapter3::SetVideoMemoryReservation` for `device` when
+/// `LARP_CARD_RESERVE` is enabled (`1`/MiB), safe to call right after adapter
+/// and device creation.
+#[allow(dead_code)]
+pub(crate) fn reserve_video_memory(device: &ID3D12Device) {
+    let mode = reserve_mode();
+    if mode == Reserve::Off {
+        return;
+    }
+    let Some(adapter) = adapter_info(device).adapter.as_ref() else {
+        return;
+    };
+    let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+    // SAFETY: plain DXGI query on a live adapter.
+    if unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }.is_err() {
+        return;
+    }
+    if !sets_again(RESERVED_AT.load(Relaxed), info.Budget) {
+        return;
+    }
+    let target = Figures { budget: info.Budget, system: info.Budget, used: info.CurrentUsage }.target();
+    apply_reservation(adapter, mode, info.Budget, target, &info);
+}
+
+fn reserve_video_memory_with_figures(system_budget: u64, target: u64) {
+    let mode = reserve_mode();
+    if mode == Reserve::Off || !sets_again(RESERVED_AT.load(Relaxed), system_budget) {
+        return;
+    }
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let Some(adapter) = adapter_info(&host.device).adapter.as_ref() else {
+        return;
+    };
+    let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+    // SAFETY: plain DXGI query on a live adapter.
+    if unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }.is_err() {
+        return;
+    }
+    apply_reservation(adapter, mode, system_budget, target, &info);
+}
 
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;
@@ -844,5 +1230,93 @@ mod tests {
             run(&mut p, CALM, LOWER_FRAMES << MOST_BOUNCES);
         }
         assert!(p.bounces <= MOST_BOUNCES);
+    }
+
+    #[test]
+    fn upscaler_active_covers_rr_dlss_fsr_fg_and_xefg() {
+        assert!(!upscaler_active(false, false, false));
+        assert!(upscaler_active(true, false, false));
+        assert!(upscaler_active(false, true, false));
+        assert!(upscaler_active(false, false, true));
+
+        let budget_8g = 8 << 30;
+        assert_eq!(placement_cap(budget_8g, true), (budget_8g / 10 * 8) - UPSCALER_ROOM);
+        assert_eq!(placement_cap(budget_8g, false), budget_8g / 10 * 8);
+    }
+
+    #[test]
+    fn alias_share_is_opt_in_by_default_and_parses_need_and_all() {
+        assert_eq!(parse_alias_share(None), AliasShareMode::Off);
+        for off in ["", "   ", "0", "off", "OFF", "false", "no", "invalid"] {
+            assert_eq!(parse_alias_share(Some(OsStr::new(off))), AliasShareMode::Off, "{off:?}");
+        }
+        for need in ["need", "NEED", " need "] {
+            assert_eq!(parse_alias_share(Some(OsStr::new(need))), AliasShareMode::Need, "{need:?}");
+        }
+        for all in ["all", "ALL", "1", "on", "ON", "true", "Yes", " 1 "] {
+            assert_eq!(parse_alias_share(Some(OsStr::new(all))), AliasShareMode::All, "{all:?}");
+        }
+    }
+
+    #[test]
+    fn alias_share_decisions_obey_opt_in_and_need_rules() {
+        const GIB: u64 = 1 << 30;
+        // Opt-in default (Off) never shares even on UMA / <10 GiB / Wine.
+        assert!(!share_decision(AliasShareMode::Off, false, true, Some(6 * GIB), false).unwrap().share);
+        assert!(!share_decision(AliasShareMode::Off, true, true, Some(6 * GIB), true).unwrap().share);
+
+        // Forced All shares regardless of card budget.
+        assert!(share_decision(AliasShareMode::All, true, false, Some(24 * GIB), false).unwrap().share);
+
+        // `need`: UMA shares.
+        let uma = share_decision(AliasShareMode::Need, true, true, None, false).unwrap();
+        assert!(uma.share);
+        assert_eq!(uma.source, ShareSource::Uma);
+
+        // `need`: < 10 GiB native and < 16 GiB Wine share by budget.
+        assert!(share_decision(AliasShareMode::Need, true, false, Some(9 * GIB), false).unwrap().share);
+        assert!(!share_decision(AliasShareMode::Need, true, false, Some(11 * GIB), false).unwrap().share);
+        assert!(share_decision(AliasShareMode::Need, true, false, Some(14 * GIB), true).unwrap().share);
+        assert!(!share_decision(AliasShareMode::Need, true, false, Some(16 * GIB), true).unwrap().share);
+
+        // `need` size threshold (`shares_by_need`): discrete NVIDIA < 16 GiB & > 25% of budget.
+        let b11 = 11 * GIB;
+        assert!(shares_by_need(true, b11, b11 / 4 + (1 << 20)).is_some());
+        assert!(shares_by_need(true, b11, b11 / 4).is_none());
+        assert!(shares_by_need(false, b11, b11).is_none());
+        assert!(shares_by_need(true, 20 * GIB, 8 * GIB).is_none());
+    }
+
+    #[test]
+    fn discrete_nvidia_guard_rejects_non_nvidia_zero_vram_and_uma() {
+        assert!(is_discrete_nvidia_desc(0x10de, 8 << 30, false));
+        assert!(!is_discrete_nvidia_desc(0x10de, 8 << 30, true));
+        assert!(!is_discrete_nvidia_desc(0x10de, 0, false));
+        assert!(!is_discrete_nvidia_desc(0x1002, 8 << 30, false));
+        assert!(!is_discrete_nvidia_desc(0x8086, 8 << 30, false));
+    }
+
+    #[test]
+    fn card_reserve_parses_modes_bounds_and_256mb_reapply_step() {
+        assert_eq!(parse_reserve(None), Reserve::Off);
+        assert_eq!(parse_reserve(Some(OsStr::new(""))), Reserve::Off);
+        assert_eq!(parse_reserve(Some(OsStr::new("0"))), Reserve::Off);
+        assert_eq!(parse_reserve(Some(OsStr::new("off"))), Reserve::Off);
+        assert_eq!(parse_reserve(Some(OsStr::new("1mb"))), Reserve::Off);
+        assert_eq!(parse_reserve(Some(OsStr::new("1"))), Reserve::Target);
+        assert_eq!(parse_reserve(Some(OsStr::new("on"))), Reserve::Target);
+        assert_eq!(parse_reserve(Some(OsStr::new("8192"))), Reserve::Bytes(8192 << 20));
+        assert_eq!(parse_reserve(Some(OsStr::new("4096 MB"))), Reserve::Bytes(4096 << 20));
+        assert_eq!(parse_reserve(Some(OsStr::new("2048mib"))), Reserve::Bytes(2048 << 20));
+
+        assert_eq!(reserve_bytes(Reserve::Off, 6 << 30, 8 << 30), 0);
+        assert_eq!(reserve_bytes(Reserve::Target, 6 << 30, 5 << 30), 5 << 30);
+        assert_eq!(reserve_bytes(Reserve::Bytes(4 << 30), 6 << 30, 8 << 30), 4 << 30);
+        assert_eq!(reserve_bytes(Reserve::Bytes(9 << 30), 6 << 30, 8 << 30), 8 << 30);
+
+        assert!(sets_again(0, 8 << 30));
+        assert!(!sets_again(8 << 30, (8 << 30) - (128 << 20)));
+        assert!(sets_again(8 << 30, (8 << 30) - (256 << 20)));
+        assert!(sets_again(8 << 30, (8 << 30) + (256 << 20)));
     }
 }
