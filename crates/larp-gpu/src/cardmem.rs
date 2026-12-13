@@ -165,21 +165,35 @@ static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, 
 /// look that gave them; the system is asked at the first call of a frame
 /// (and after [`HELD`] where none begins). `None`: the system reports none.
 fn look() -> (Option<Figures>, u64) {
-    let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    refresh_look(&mut l);
-    (l.figures, l.heaps)
+    let (fresh, seen) = {
+        let mut l = LOOK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fresh = refresh_look(&mut l);
+        (fresh, (l.figures, l.heaps))
+    };
+    advise(fresh);
+    seen
 }
 
-fn refresh_look(l: &mut Look) {
-    let frame = crate::frame::current();
-    if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
-        return;
-    }
-    l.figures = fresh_figures();
-    if let Some(f) = l.figures {
-        // A line for the player when the system's budget falls (`LARP_BUDGET_ADVISOR`).
+/// A line for the player when the system's budget falls
+/// (`LARP_BUDGET_ADVISOR`), from figures [`refresh_look`] just took. Called
+/// after [`LOOK`] is let go: the line is written to the log, and no lock
+/// waits on that.
+fn advise(fresh: Option<Figures>) {
+    if let Some(f) = fresh {
         advisor::looked(f.system, f.used);
     }
+}
+
+/// Takes the figures again where this frame's are missing or old. Returns
+/// them when they were taken now, for [`advise`].
+fn refresh_look(l: &mut Look) -> Option<Figures> {
+    let frame = crate::frame::current();
+    if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
+        return None;
+    }
+    l.figures = fresh_figures();
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     l.placed = 0;
     (l.frame, l.at) = (frame, Some(Instant::now()));
@@ -187,6 +201,7 @@ fn refresh_look(l: &mut Look) {
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
+    l.figures
 }
 
 /// Sample after a large allocation without resetting this frame's placement accounting.
@@ -518,14 +533,23 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
-    let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    refresh_look(&mut look);
-    let Some(f) = look.figures else { return true };
-    if bytes > placement_room_since(f, look.placed, upscaler_on()) {
-        return false;
-    }
-    look.placed += bytes;
-    true
+    let (fresh, may) = {
+        let mut look = LOOK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fresh = refresh_look(&mut look);
+        let may = match look.figures {
+            None => true,
+            Some(f) if bytes > placement_room_since(f, look.placed, upscaler_on()) => false,
+            Some(_) => {
+                look.placed += bytes;
+                true
+            }
+        };
+        (fresh, may)
+    };
+    advise(fresh);
+    may
 }
 
 fn placement_room_since(f: Figures, placed: u64, upscaler: bool) -> u64 {
@@ -557,9 +581,19 @@ fn upscaler_on() -> bool {
 }
 
 fn placement_room() -> u64 {
-    let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    refresh_look(&mut look);
-    look.figures.map_or(0, |f| placement_room_since(f, look.placed, upscaler_on()))
+    let (fresh, room) = {
+        let mut look = LOOK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fresh = refresh_look(&mut look);
+        (
+            fresh,
+            look.figures
+                .map_or(0, |f| placement_room_since(f, look.placed, upscaler_on())),
+        )
+    };
+    advise(fresh);
+    room
 }
 
 /// Whether the host copies of the title's alias pool share memory as the

@@ -37,11 +37,13 @@ static OVER_SAID: AtomicU64 = AtomicU64::new(0);
 /// Whether a budget of `budget` is said: it is [`FIRST`] under `start` and
 /// [`STEP`] under the last one said (`said_at`; 0: none said yet).
 fn says(start: u64, said_at: u64, budget: u64) -> bool {
-    budget + FIRST <= start && (said_at == 0 || budget + STEP <= said_at)
+    let under = |by: u64, of: u64| budget.checked_add(by).is_some_and(|b| b <= of);
+    under(FIRST, start) && (said_at == 0 || under(STEP, said_at))
 }
 
-/// A fresh look at the card's memory (`super::refresh_look`): the system's
-/// budget and the use, in bytes.
+/// A fresh look at the card's memory (`super::advise`, outside the look's
+/// lock): the system's budget and the use, in bytes. Threads may look at
+/// once: a fall is said by the one that moves [`SAID_AT`].
 pub(super) fn looked(system_budget: u64, used: u64) {
     if system_budget == 0 || !on() {
         return;
@@ -52,8 +54,11 @@ pub(super) fn looked(system_budget: u64, used: u64) {
     };
     let peak = PEAK.fetch_max(used, Relaxed).max(used);
     let said_at = SAID_AT.load(Relaxed);
-    if says(start, said_at, system_budget) {
-        SAID_AT.store(system_budget, Relaxed);
+    if says(start, said_at, system_budget)
+        && SAID_AT
+            .compare_exchange(said_at, system_budget, Relaxed, Relaxed)
+            .is_ok()
+    {
         tracing::info!(
             "card memory advisor: Windows lowered this game's share of the graphics card's memory from {} MB at the \
              start to {} MB; it uses {} MB now, {} MB at most so far. Other programs are using the card: closing \
@@ -91,5 +96,8 @@ mod tests {
         // A budget that rose again is not said, and neither is the same fall twice.
         assert!(!says(mb(11_264), mb(10_500), mb(10_900)));
         assert!(!says(mb(11_264), mb(10_500), mb(10_500)));
+        // Figures at the top of the range do not wrap into a fall.
+        assert!(!says(u64::MAX, 0, u64::MAX));
+        assert!(!says(u64::MAX, u64::MAX, u64::MAX - 1));
     }
 }
