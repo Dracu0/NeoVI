@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.6 — Whiskey Runtime Merge
+
+> **Caches:** no translator or cache-format change: the shader cache of 0.3.5 is kept.
+>
+> **Scope:** this is the part of Whiskey 0.1.1 (nerofrizzy/Whiskey, GPL-3.0-or-later, built on VODKA v0.7.0) that merges with NeoVI's own changes. Whiskey's shader codegen, root-binding planner, `draw.rs` bundling and barrier coalescing were not taken: they rest on a different shader-cache and pipeline design (see `docs/audits/whiskey-analysis.md`).
+
+### From Whiskey 0.1.1 (`larp-gpu`, `larp-hle`, `apps/larp`)
+- Texture event and streaming changes (`texevents`, `texevents/versions`), staging, pager and streamed tweaks, thin command list changes, primitive/rect handling, shadow and descriptor changes, capture and pass recording.
+- `LARP_DISABLE_ECOQOS` (placement thread).
+- In the tree but not wired to a caller yet: `cache_space`, PIX/Nsight markers, host queue helpers.
+
 ## 0.3.5 — Wave S Shader Fixes, DirectStorage Hardening & fast-bcpack
 
 > **One-time rebuilds (this release replaces the unreleased 0.3.0 notes on caches):**

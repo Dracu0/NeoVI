@@ -68,8 +68,37 @@ mod on {
     #[derive(Clone, Copy)]
     struct Heap {
         cpu: usize,
+        shadow: usize,
         step: usize,
         ends: [u32; 3],
+    }
+
+    impl Heap {
+        // Writers build views in the CPU mirror and immediately publish to
+        // the corresponding visible slot. A list always uses visible handles.
+        // Keep one logical record for that pair, including direct null writes.
+        fn visible(&self, at: usize) -> Option<usize> {
+            if self.shadow == 0 || self.step == 0 {
+                return None;
+            }
+            let delta = at.checked_sub(self.shadow)?;
+            if delta % self.step != 0 || delta / self.step >= self.ends[2] as usize {
+                return None;
+            }
+            self.cpu.checked_add(delta)
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn shadow_handle_is_exact_and_bounded() {
+        let h = Heap { cpu: 0x1000, shadow: 0x4000, step: 32, ends: [1, 2, 3] };
+        assert_eq!(h.visible(0x4000), Some(0x1000));
+        assert_eq!(h.visible(0x4040), Some(0x1040));
+        for absent in [0x1040, 0x3fe0, 0x4001, 0x4060] {
+            assert_eq!(h.visible(absent), None);
+        }
+        assert_eq!(Heap { shadow: 0, ..h }.visible(32), None);
     }
 
     #[derive(Default)]
@@ -105,7 +134,7 @@ mod on {
     /// the ends of its title slots, single slots and staged views.
     /// The heap starts null: what the record has of handles in its range
     /// (a heap made before in the same memory) is dropped.
-    pub(crate) fn heap(cpu: usize, step: u32, ends: [u32; 3]) {
+    pub(crate) fn heap(cpu: usize, shadow: usize, step: u32, ends: [u32; 3]) {
         let mut guard = record();
         let r = guard.get_or_insert_with(Default::default);
         let range = cpu..cpu + step as usize * ends[2] as usize;
@@ -119,8 +148,10 @@ mod on {
         });
         stale.retain(|at, _| !range.contains(at));
         STALE.store(stale.len(), Relaxed);
-        heaps.retain(|h| !range.contains(&h.cpu));
-        heaps.push(Heap { cpu, step: step as usize, ends });
+        let heap = Heap { cpu, shadow, step: step as usize, ends };
+        heaps.retain(|h| !range.contains(&h.cpu) && heap.visible(h.shadow).is_none()
+            && heap.visible(h.cpu).is_none() && !range.contains(&h.shadow));
+        heaps.push(heap);
     }
 
     /// Where the descriptor at `at` is.
@@ -149,6 +180,7 @@ mod on {
         let first = {
             let mut guard = record();
             let r = guard.get_or_insert_with(Default::default);
+            let at = r.heaps.iter().rev().find_map(|h| h.visible(at)).unwrap_or(at);
             if r.stale.remove(&at).is_some() {
                 STALE.store(r.stale.len(), Relaxed);
                 N[N_REWRITTEN].fetch_add(1, Relaxed);

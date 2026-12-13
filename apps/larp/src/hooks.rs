@@ -1164,7 +1164,9 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
 /// so the zones of the card's time are grouped by the phase whose work
 /// they are. Call before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    if !larp_tracy::ON {
+    // Also with the card's time summed (`LARP_CARD_TIMES`), which reports
+    // it by phase.
+    if !larp_tracy::ON && !std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0") {
         return;
     }
     const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";

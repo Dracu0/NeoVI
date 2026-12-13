@@ -165,7 +165,10 @@ fn make_pass_for(device: &ID3D12Device) -> windows::core::Result<Pass> {
 /// here is an internal FXC `cs_5_1` helper, not a title pipeline).
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::enabled_by_default("LARP_GPU_DETILE"))
+    *ON.get_or_init(|| {
+        crate::explicit_bool_env("LARP_GPU_DETILE")
+            .unwrap_or_else(|| !crate::rebar_fast_path().cpu_detile)
+    })
 }
 
 /// The source upload and scratch output must live until the mip send finishes.

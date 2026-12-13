@@ -541,8 +541,9 @@ fn trace_us() -> u64 {
 }
 
 
-/// Lists of ours no recording uses.
-static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// Lists of ours no recording uses, split by host command list type:
+/// `[0]` direct, `[1]` compute (`kind == 2`).
+static BACKS: [Mutex<Vec<usize>>; 2] = [Mutex::new(Vec::new()), Mutex::new(Vec::new())];
 
 /// A title list's calls, handed over in chunks, and the list of ours they
 /// are made on.
@@ -893,8 +894,9 @@ impl Drop for Recording {
                 super::close(inner.back as This);
             }
             const BACKS_MOST: usize = 256;
+            let pool = usize::from(compute_for(self.kind));
             let keep = {
-                let mut backs = held(&BACKS);
+                let mut backs = held(&BACKS[pool]);
                 (backs.len() < BACKS_MOST).then(|| backs.push(inner.back)).is_some()
             };
             if !keep {
@@ -917,7 +919,7 @@ impl Drop for Recording {
 fn back_list(kind: u32) -> This {
     let compute = compute_for(kind);
     let kept = {
-        let mut backs = held(&BACKS);
+        let mut backs = held(&BACKS[usize::from(compute)]);
         let at = backs.iter().rposition(|&back| {
             // SAFETY: a list of ours nobody uses.
             let host = unsafe { &(*(back as *const List)).host };
@@ -960,9 +962,9 @@ fn start() {
         std::env::var("LARP_THIN_PRIORITY").ok().as_deref().map(str::trim),
         Some("0" | "normal" | "off" | "NORMAL" | "OFF")
     );
-    let fast_cores = matches!(
+    let fast_cores = !matches!(
         std::env::var("LARP_THIN_CORES").ok().as_deref().map(str::trim),
-        Some("1" | "fast" | "pcores" | "FAST" | "PCORES")
+        Some("0" | "all" | "off" | "ALL" | "OFF")
     );
     for i in 0..n {
         let worker = move || {
@@ -973,6 +975,7 @@ fn start() {
             }
             if boost_prio {
                 crate::host::disable_thread_power_throttling();
+                #[cfg(windows)]
                 // SAFETY: plain call on our own translator thread.
                 unsafe {
                     use windows::Win32::System::Threading::{

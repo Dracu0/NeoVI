@@ -101,6 +101,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::descriptor::View;
 
+pub(crate) mod versions;
+
 const BUFFER: u32 = 1;
 /// The most upload bytes that wait for a submission; past it an event's
 /// bytes are read and detiled at the drain instead.
@@ -435,6 +437,7 @@ const MIP_HANDLE: usize = 3;
 /// ms of a 20 ms stretch of the title's serial thread where many views
 /// were written (a kernel trace).
 pub(crate) struct Hosted {
+    version: Mutex<Option<Arc<versions::Version>>>,
     /// The host's description of it.
     desc: D3D12_RESOURCE_DESC,
     /// The title's description it is made from ([`Shape`]'s).
@@ -674,6 +677,8 @@ impl Hosted {
 
     fn described(desc: D3D12_RESOURCE_DESC, title: [u32; 14], kind: usize) -> Hosted {
         Hosted {
+
+            version: Mutex::default(),
             desc,
             title,
             made: OnceLock::new(),
@@ -734,6 +739,7 @@ impl Hosted {
         let made = OnceLock::new();
         let _ = made.set(Some((texture, bytes)));
         Arc::new(Hosted {
+            version: Mutex::default(),
             desc: self.desc,
             title: self.title,
             made,
@@ -1132,7 +1138,7 @@ enum Bytes {
     Reading,
     /// In upload memory (the buffer and the offset in it; none: they could
     /// not be detiled, no copy), with the bytes counted against [`BOUND`].
-    Read(Option<(ID3D12Resource, u64)>, u64),
+    Read(Option<versions::Prepared>, u64),
     /// Their memory was released first: no copy, only the move to the
     /// shader-read state.
     Dropped,
@@ -1216,14 +1222,15 @@ fn read_late(late: &Late, by_drain: bool) {
     };
     let mut hash = None;
     let reader = if by_drain { Reader::Drain } else { Reader::Thread };
-    let (detiled, _missing) = with_runs(late.address, late.shape.size, &late.shape.runs, reader, |tiled| {
+    let (prepared, _missing) = with_runs(late.address, late.shape.size, &late.shape.runs, reader, |tiled| {
         if check_on() {
             hash = Some(hash_runs(tiled, &late.shape.runs));
         }
-        crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts)
+        versions::Prepared::new(late, (buffer, offset, at), tiled)
     });
     let counted = if by_drain { 0 } else { f.total };
-    if !settle(Bytes::Read(detiled.then_some((buffer, offset)), counted)) {
+    let detiled = prepared.is_some();
+    if !settle(Bytes::Read(prepared, counted)) {
         // Released while it was read: the bytes may be anything.
         add(READ_RELEASED, 1);
         return;
@@ -1264,8 +1271,16 @@ fn read_late(late: &Late, by_drain: bool) {
 /// Hands `late` to the texture thread, started at the first one. Without
 /// the thread the drain reads it.
 fn send_late(late: &Arc<Late>) {
-    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
-    let thread = THREAD.get_or_init(|| {
+    // Overlap already-announced, independent texture preparation with
+    // the previous frame. Keep one FIFO per shard and the existing shared
+    // byte limit, cancellation protocol and ordered submission drain.
+    type Worker = Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>;
+    static THREADS: [OnceLock<Worker>; 2] = [const { OnceLock::new() }; 2];
+    static AHEAD: OnceLock<bool> = OnceLock::new();
+    let shard = if *AHEAD.get_or_init(|| std::env::var("LARP_TEXTURE_AHEAD").is_ok_and(|v| v == "1")) {
+        ((late.address >> 16) ^ (late.address >> 21) ^ (late.address >> 12)) as usize & 1
+    } else { 0 };
+    let thread = THREADS[shard].get_or_init(|| {
         let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
         let work = move || {
             crate::host::frame_thread();
@@ -1273,7 +1288,7 @@ fn send_late(late: &Arc<Late>) {
                 read_late(&late, false);
             }
         };
-        match std::thread::Builder::new().name("larp-textures".into()).spawn(work) {
+        match std::thread::Builder::new().name(format!("larp-textures-{shard}")).spawn(work) {
             Ok(_) => Some(Mutex::new(send)),
             Err(e) => {
                 tracing::warn!("texture events: no texture thread, the drains read the textures' bytes: {e}");
@@ -1295,6 +1310,8 @@ struct Arena {
 #[derive(Default)]
 struct Queue {
     uploads: Vec<Pending>,
+    // Append-only until the drain. Index repeated addresses independently.
+    by_upload: std::collections::BTreeSet<(u64, usize)>,
     /// Title slots the events wrote, to make at the drain.
     mirrors: Vec<u64>,
     /// Title slots showing a texture whose levels with bytes changed, made
@@ -1317,6 +1334,27 @@ struct Queue {
     last_cut_ms: u64,
     last_spare_ms: u64,
 }
+impl Queue {
+    fn enqueue(&mut self, upload: Pending) {
+        if crate::cut_batch() {
+            self.by_upload.insert((upload.late.address, self.uploads.len()));
+        }
+        self.uploads.push(upload);
+    }
+}
+
+fn in_release(index: &std::collections::BTreeSet<(u64, usize)>, start: u64, end: u64)
+    -> impl Iterator<Item = usize> + '_
+{
+    index.range((start, 0)..(end, 0)).map(|&(_, i)| i)
+}
+
+#[test]
+fn release_range_includes_every_version_but_excludes_end() {
+    let index = std::collections::BTreeSet::from([(8, 0), (9, 1), (8, 2), (12, 3)]);
+    assert_eq!(in_release(&index, 8, 12).collect::<Vec<_>>(), [0, 2, 1]);
+}
+
 // SAFETY: D3D12 objects are free-threaded; the arena's mapping is written
 // only by the thread that cut the piece.
 unsafe impl Send for Queue {}
@@ -1902,7 +1940,7 @@ fn filled_watch() {
             FILLED[2].fetch_add(1, Relaxed);
             hosted.queued.fetch_add(1, Relaxed);
             let late = Late::new(hosted.clone(), shape.clone(), address);
-            with_queue(|q| q.uploads.push(Pending { late: late.clone(), frame }));
+            with_queue(|q| q.enqueue(Pending { late: late.clone(), frame }));
             send_late(&late);
         });
     }
@@ -2109,7 +2147,7 @@ pub(crate) fn placed(view: &View) {
         // Under the registry's lock: the queue's order is the registry's.
         hosted.queued.fetch_add(1, Relaxed);
         let late = Late::new(hosted, shape, address);
-        with_queue(|q| q.uploads.push(Pending { late: late.clone(), frame }));
+        with_queue(|q| q.enqueue(Pending { late: late.clone(), frame }));
         let _zone = larp_tracy::zone!("texture events: the placement handed to the reader");
         send_late(&late);
     });
@@ -3396,16 +3434,23 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
             // Before the memory goes: a read of it that has not ended is
             // thrown away (`read_late`), and none starts.
             let mut freed = 0;
-            for p in q.uploads.iter().filter(|p| (start..end).contains(&p.late.address)) {
+            let mut cancel = |p: &Pending| {
                 let mut state = p.late.state();
                 match std::mem::replace(&mut *state, Bytes::Dropped) {
-                    Bytes::Dropped => continue,
+                    Bytes::Dropped => return,
                     Bytes::Read(_, bytes) => freed += bytes,
                     Bytes::Waiting | Bytes::Reading => {}
                 }
                 drop(state);
                 p.late.settled.notify_all();
                 add(DROPPED, 1);
+            };
+            if crate::cut_batch() {
+                for i in in_release(&q.by_upload, start, end) {
+                    cancel(&q.uploads[i]);
+                }
+            } else {
+                q.uploads.iter().filter(|p| (start..end).contains(&p.late.address)).for_each(cancel);
             }
             q.bytes = q.bytes.saturating_sub(freed);
             q.unbind.extend(unbind);
@@ -3443,7 +3488,7 @@ pub(crate) fn ours(at: usize, len: usize) {
                     );
                     e.hosted.queued.fetch_add(1, Relaxed);
                     // (Read at the drain, after the write.)
-                    q.uploads.push(Pending {
+                    q.enqueue(Pending {
                         late: Late::new(e.hosted.clone(), e.shape.clone(), a),
                         frame: crate::frame::current(),
                     });
@@ -4326,7 +4371,20 @@ static OBJECT_UPLOADS: Mutex<Vec<ObjectUpload>> = Mutex::new(Vec::new());
 /// texture from the layouts the lists submitted so far left it in and
 /// back).
 pub(crate) fn take_objects() -> Vec<ObjectUpload> {
-    std::mem::take(&mut *lock(&OBJECT_UPLOADS))
+    let mut uploads = std::mem::take(&mut *lock(&OBJECT_UPLOADS));
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if uploads.len() > 1 && *ON.get_or_init(|| crate::optimization("LARP_OBJECT_DEDUP")) {
+        // There is no consumer between these full-subresource copies.
+        // Restrict to adjacent writes to the same host (potential aliases).
+        for run in uploads.chunk_by_mut(|a, b| Arc::ptr_eq(&a.host, &b.host)) {
+            let mut seen = std::collections::BTreeSet::new();
+            for upload in run.iter_mut().rev() {
+                retain_object_copies(&mut upload.copies, &mut seen);
+            }
+        }
+        uploads.retain(|upload| !upload.copies.is_empty());
+    }
+    uploads
 }
 
 /// An upload a drain records.
@@ -4334,7 +4392,7 @@ pub(crate) struct Upload {
     pub(crate) hosted: Arc<Hosted>,
     /// The upload memory and the offset of its bytes, with the shape that
     /// lays them out; none: no copy.
-    from: Option<(ID3D12Resource, u64, Arc<Shape>)>,
+    from: Option<(ID3D12Resource, u64, Arc<Shape>, usize)>,
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Upload {}
@@ -4343,18 +4401,19 @@ impl Upload {
     /// The upload memory it copies from, to hold until its submission
     /// finished.
     pub(crate) fn buffer(&self) -> Option<ID3D12Resource> {
-        self.from.as_ref().map(|(buffer, _, _)| buffer.clone())
+        self.from.as_ref().map(|(buffer, _, _, _)| buffer.clone())
     }
 
     /// The upload buffer, and per subresource of the host texture the
     /// footprint of its bytes in it.
     pub(crate) fn copies(&self) -> Option<(&ID3D12Resource, impl Iterator<Item = (u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> + '_)> {
-        let (buffer, offset, shape) = self.from.as_ref()?;
+        let (buffer, offset, shape, prefix) = self.from.as_ref()?;
         let f = shape.footprints.get()?.as_ref()?;
         let copies = f
             .parts
             .iter()
             .zip(&f.subresources)
+            .filter(move |(p, _)| *prefix == 0 || shape.layout.bytes_from(p.mip) > *prefix as u64)
             .map(move |(p, &sub)| {
                 let mut footprint = p.footprint;
                 footprint.Offset += offset;
@@ -4447,6 +4506,7 @@ pub(crate) fn take() -> Option<Drained> {
                 return Ok(None);
             }
             q.bytes = 0;
+            q.by_upload.clear();
             Ok(Some((
                 std::mem::take(&mut q.uploads),
                 std::mem::take(&mut q.mirrors),
@@ -4457,8 +4517,23 @@ pub(crate) fn take() -> Option<Drained> {
         match taken {
             Ok(taken) => break taken?,
             Err(unread) => {
+                let began = crate::cut_trace().then(std::time::Instant::now);
+                // Do useful pending detiles first while the texture thread
+                // finishes its current read. The final pass still waits for
+                // every outstanding read before taking the queue.
+                if crate::cut_batch() && unread.len() > 1 {
+                    for late in &unread {
+                        if matches!(*late.state(), Bytes::Waiting) {
+                            read_late(late, true);
+                        }
+                    }
+                }
                 for late in &unread {
                     read_late(late, true);
+                }
+                if let Some(at) = began && at.elapsed().as_millis() >= 2 {
+                    tracing::info!(frame = crate::frame::current(), uploads = unread.len(),
+                        us = at.elapsed().as_micros() as u64, "transition texture drain");
                 }
             }
         }
@@ -4478,13 +4553,21 @@ pub(crate) fn take() -> Option<Drained> {
         #[cfg(feature = "diagnostics")]
         waited(now.saturating_sub(p.frame), late.hosted.ready());
         let from = match std::mem::replace(&mut *late.state(), Bytes::Dropped) {
-            Bytes::Read(Some((buffer, offset)), _) => Some((buffer, offset, late.shape.clone())),
+            Bytes::Read(Some(prepared), _) => {
+                // A proved hit needs neither a copy nor either transition.
+                // Slot remakes, releases and level accounting still run.
+                let Some(((buffer, offset, _), prefix)) = prepared.submit(&late) else { continue };
+                Some((buffer, offset, late.shape.clone(), prefix))
+            }
             _ => None,
         };
-        if let Some((_, _, shape)) = &from
+        if let Some((_, _, shape, prefix)) = &from
             && let Some(Some(f)) = shape.footprints.get()
         {
-            add(COPIES, f.parts.len() as u64);
+            let n = if *prefix == 0 { f.parts.len() } else {
+                f.parts.iter().filter(|p| shape.layout.bytes_from(p.mip) > *prefix as u64).count()
+            };
+            add(COPIES, n as u64);
         }
         uploads.push(Upload { hosted: late.hosted.clone(), from });
     }
@@ -5925,6 +6008,27 @@ mod filled_tests {
         // Past the host texture's levels: as before.
         assert_eq!(shown_from_levels(2, 12, 12), 2);
     }
+}
+
+fn retain_object_copies(
+    copies: &mut Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+    seen: &mut std::collections::BTreeSet<(u32, i32, u32, u32, u32)>,
+) {
+    copies.retain(|(sub, row)| {
+        let f = row.Footprint;
+        seen.insert((*sub, f.Format.0, f.Width, f.Height, f.Depth))
+    });
+}
+
+#[test]
+fn object_copies_keep_distinct_subresources() {
+    let mut seen = std::collections::BTreeSet::new();
+    let row = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+    let mut earlier = vec![(0, row), (1, row)];
+    retain_object_copies(&mut vec![(1, row)], &mut seen);
+    retain_object_copies(&mut earlier, &mut seen);
+    assert_eq!(earlier.len(), 1);
+    assert_eq!(earlier[0].0, 0);
 }
 
 #[cfg(test)]

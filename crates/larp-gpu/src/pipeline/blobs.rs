@@ -800,7 +800,7 @@ pub(super) fn pipeline(
             began.elapsed().as_secs_f64() * 1e3
         )
     });
-    if DIR.get().is_none() {
+    if DIR.get().is_none_or(|dir| !crate::cache_space::admit(dir, 0)) {
         return Ok(pso);
     }
     let asked = Instant::now();
@@ -1242,6 +1242,9 @@ fn send(job: Job) -> bool {
 
 /// Writes to a unique temporary path beside the entry, then renames it when whole.
 fn write(dir: &Path, index: &DiskIndex, name: &str, blob: &[u8], replace: bool) {
+    if !crate::cache_space::admit(dir, blob.len().saturating_add(HEADER)) {
+        return;
+    }
     let _zone = larp_tracy::zone!("pipeline blob: write");
     let path = path_of(dir, name);
     let key = parse_hex(name);

@@ -147,6 +147,7 @@ pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {
     note_windows(windows);
     #[cfg(feature = "diagnostics")]
     TOLD[0].fetch_add(1, Relaxed);
+    let began = crate::cut_trace().then(std::time::Instant::now);
     let chunks = placement_chunks(chunks);
     // In window A, where the title's memory is.
     let given = crate::mips::placed_pages(&chunks);
@@ -157,6 +158,10 @@ pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {
         crate::finals::make(Class::Streamed, start, end, title, "a placement");
     }
     give_up(&given);
+    if let Some(at) = began && at.elapsed().as_millis() >= 2 {
+        tracing::info!(frame = crate::frame::current(), chunks = chunks.len(),
+            us = at.elapsed().as_micros() as u64, "transition streamed placement");
+    }
 }
 
 /// The content of `pages` (title memory, committed; sorted, apart) goes back

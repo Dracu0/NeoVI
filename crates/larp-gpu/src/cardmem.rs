@@ -508,6 +508,11 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
 
 /// The streaming pressure's level now, for the menu and the panel.
 /// (LarpCity PR #5691.)
+/// Whether the card is under streaming pressure now (Whiskey's under_pressure, taken from NeoVI's level).
+pub(crate) fn under_pressure() -> bool {
+    pressure_level() > 0
+}
+
 pub fn pressure_level() -> u32 {
     PRESSURE_LEVEL.load(Relaxed) as u32
 }

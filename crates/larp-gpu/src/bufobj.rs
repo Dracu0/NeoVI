@@ -76,10 +76,8 @@ pub(crate) mod rings;
 pub(crate) fn direct_wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("LARP_OBJECT_DIRECT").is_ok_and(|v| {
-            let v = v.trim();
-            v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
-        })
+        crate::explicit_bool_env("LARP_OBJECT_DIRECT")
+            .unwrap_or_else(|| crate::rebar_fast_path().object_direct)
     })
 }
 

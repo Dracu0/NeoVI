@@ -443,8 +443,47 @@ enum Side {
 /// the host refused.
 static BOUND_THREADS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// Binds `thread` to [`bound_to`]'s processors, if any.
+/// `THREAD_POWER_THROTTLING_STATE` (Windows 11 `SetThreadInformation` class 3).
+#[repr(C)]
+struct ThreadPowerThrottlingState {
+    version: u32,
+    control_mask: u32,
+    state_mask: u32,
+}
+
+fn disable_ecoqos_enabled_from(val: Option<&str>) -> bool {
+    !val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn disable_ecoqos_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| disable_ecoqos_enabled_from(std::env::var("LARP_DISABLE_ECOQOS").ok().as_deref()))
+}
+
+/// Clears Windows 11 EcoQoS execution-speed throttling on a performance-critical
+/// title or frame thread so hybrid Thread Director never parks it in low-power states.
+fn disable_thread_ecoqos(thread: *mut c_void) {
+    if !disable_ecoqos_enabled() {
+        return;
+    }
+    const THREAD_POWER_THROTTLING: u32 = 3;
+    let state = ThreadPowerThrottlingState { version: 1, control_mask: 1, state_mask: 0 };
+    let set_info = host!(
+        "kernel32.dll",
+        "SetThreadInformation": extern "system" fn(*mut c_void, u32, *const c_void, u32) -> i32
+    );
+    let _ = set_info(
+        thread,
+        THREAD_POWER_THROTTLING,
+        (&raw const state).cast(),
+        std::mem::size_of::<ThreadPowerThrottlingState>() as u32,
+    );
+}
+
+/// Binds `thread` to [`bound_to`]'s processors, if any, and disables EcoQoS
+/// throttling (`LARP_DISABLE_ECOQOS`, default on).
 fn bind(thread: *mut c_void, side: Side) {
+    disable_thread_ecoqos(thread);
     let Some(mask) = bound_to() else { return };
     let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
     if set(thread, mask) == 0 {
@@ -1000,5 +1039,14 @@ mod tests {
         assert!(one_domain(None));
         assert!(one_domain(Some(true)));
         assert!(!one_domain(Some(false)));
+    }
+
+    #[test]
+    fn ecoqos_struct_layout_and_switch_parse() {
+        assert_eq!(std::mem::size_of::<super::ThreadPowerThrottlingState>(), 12);
+        assert!(super::disable_ecoqos_enabled_from(None));
+        assert!(super::disable_ecoqos_enabled_from(Some("1")));
+        assert!(!super::disable_ecoqos_enabled_from(Some("0")));
+        assert!(!super::disable_ecoqos_enabled_from(Some("off")));
     }
 }

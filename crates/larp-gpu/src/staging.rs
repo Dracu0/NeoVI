@@ -99,6 +99,7 @@ impl<B> Staging<B> {
     /// Keeps the current arena ready for the next cut. The caller drops the
     /// returned buffers outside its lock.
     pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<B> {
+        let keep = if crate::cardmem::under_pressure() { 0 } else { MAX_IDLE_ARENAS };
         let mut idle = 0usize;
         let mut released = Vec::new();
         for (i, slot) in self.arenas.iter_mut().enumerate() {
@@ -109,7 +110,7 @@ impl<B> Staging<B> {
                 continue;
             };
             if arena.usage.reusable(finished) {
-                if arena.usage.expired(finished, now) || idle >= MAX_IDLE_ARENAS {
+                if arena.usage.expired(finished, now) || idle >= keep {
                     released.push(slot.take().unwrap().buffer);
                 } else {
                     idle += 1;
@@ -146,6 +147,20 @@ impl Staging {
         let piece = len.max(1).next_multiple_of(16);
         if !self.has_room(piece) {
             let finished = crate::host::finished();
+            // The last cut in an older arena may have left a usable
+            // suffix. Append only to virgin bytes. Never rewind the arena
+            // while a queued or in-flight copy can still read the prefix.
+            static TAILS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *TAILS.get_or_init(|| crate::optimization("LARP_UPLOAD_TAILS"))
+                && let Some((i, _)) = self.arenas.iter().enumerate().filter_map(|(i, slot)| {
+                    let a = slot.as_ref()?;
+                    if a.usage.reusable(finished) { return None; }
+                    Some((i, ARENA.checked_sub(a.used)?.checked_sub(piece)?))
+                }).min_by_key(|&(_, slack)| slack)
+            {
+                self.current = Some(i);
+                return Ok(self.cut_current(piece));
+            }
             let free = self
                 .arenas
                 .iter()

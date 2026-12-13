@@ -101,6 +101,52 @@ pub(crate) fn async_compute() -> bool {
     })
 }
 
+/// What a switch that is on unless turned off reads as: off for `0`,
+/// `off`, `false` and `no` (any case, spaces around ignored).
+fn switch_on(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// `LARP_ASYNC_DEP_SCHED` (default on; `0`, `off`, `false` or `no` turns it
+/// off): the compute queue's lists go behind the layer's sends to the
+/// graphics queue and no further.
+///
+/// A compute submission waits for the graphics queue's fence value
+/// signalled behind the last sends (`crate::host::Host::sends_signal`).
+/// Where the sends ride in a graphics submission's own
+/// `ExecuteCommandLists` (`LARP_COALESCE_SENDS`, the default), the first
+/// signal behind them was the submission's first mark, or its fence: every
+/// compute submission after it stood behind the whole graphics flight, the
+/// title's lists included, which it shares nothing with, and the graphics
+/// submission that then waits for that compute flight (the title's fences,
+/// or its own sends) stood idle while it ran alone. With the switch the
+/// sends go to the queue as a group of their own with a signal behind them
+/// ([`sends_boundary`]), as they do with `LARP_COALESCE_SENDS=0`, and the
+/// compute queue waits for that signal: one more `ExecuteCommandLists` and
+/// `Signal` for such a submission, and only once the title has used its
+/// compute queues (a title that never does is sent as before).
+pub(crate) fn dep_sched() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = switch_on(std::env::var("LARP_ASYNC_DEP_SCHED").ok().as_deref());
+        if !on {
+            tracing::info!("host queues: compute lists wait for a graphics submission's first mark where its sends ride with it (LARP_ASYNC_DEP_SCHED=0)");
+        }
+        on
+    })
+}
+
+/// Where a graphics submission whose `prelude` first lists are the layer's
+/// sends, of `lists` in all, is cut so that a signal stands right behind
+/// the sends: the place in the lists of a group's end, or `None` where no
+/// cut is wanted (`wanted`: the sends were marked for the compute queue,
+/// the title has used its compute queues and [`dep_sched`] is on) or none
+/// is needed (no sends, or nothing behind them: the submission's own
+/// signal is the one behind them).
+pub(crate) fn sends_boundary(wanted: bool, prelude: usize, lists: usize) -> Option<usize> {
+    (wanted && prelude > 0 && prelude < lists).then_some(prelude)
+}
+
 /// The D3D12 command queue type for host queue [`COMPUTE`].
 pub(crate) fn compute_type() -> D3D12_COMMAND_LIST_TYPE {
     if async_compute() {
@@ -487,4 +533,31 @@ pub(crate) fn line(frames: f64) {
         u[GRAPHICS][2],
         u[COMPUTE][2],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_switch_is_on_unless_turned_off() {
+        for on in [None, Some(""), Some("1"), Some("on"), Some("yes"), Some("2")] {
+            assert!(switch_on(on), "{on:?}");
+        }
+        for off in ["0", "off", "OFF", "false", "False", "no", " 0 "] {
+            assert!(!switch_on(Some(off)), "{off:?}");
+        }
+    }
+
+    #[test]
+    fn the_sends_are_cut_off_only_where_lists_follow_them() {
+        // Three sends ahead of four title lists: a signal behind the third.
+        assert_eq!(sends_boundary(true, 3, 7), Some(3));
+        // Not asked for (the switch off, no compute queue in use, or the
+        // sends not marked).
+        assert_eq!(sends_boundary(false, 3, 7), None);
+        // No sends; nothing but sends (the submission's signal is theirs).
+        assert_eq!(sends_boundary(true, 0, 4), None);
+        assert_eq!(sends_boundary(true, 3, 3), None);
+    }
 }

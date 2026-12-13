@@ -1328,7 +1328,12 @@ fn backoff_refusal_with(kind: RefusalKind, backoff: Duration) {
 }
 
 fn backoff_refusal(kind: RefusalKind) {
+    let began = crate::cut_trace().then(std::time::Instant::now);
     backoff_refusal_with(kind, REFUSAL_BACKOFF);
+    if let Some(at) = began && at.elapsed().as_millis() >= 1 {
+        tracing::info!(frame = crate::frame::current(), reason = kind.spin_index(),
+            us = at.elapsed().as_micros() as u64, "transition pager backoff");
+    }
 }
 
 /// In place of `xmem_pager_alloc_resource_map(cmds, map)`: every chunk of

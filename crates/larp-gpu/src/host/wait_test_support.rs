@@ -84,7 +84,7 @@ fn sparse_unmap_waits_for_pending_copies() {
 
     let ordered = host.tiles_after_copies();
     host.tiles_send(false, |graphics| {
-        let waited = host.copy_waited.lock().unwrap()[crate::queues::GRAPHICS];
+        let waited = host.copy_waited.lock().unwrap().covered[crate::queues::GRAPHICS];
         assert_eq!(waited == pending, ordered, "new mapping copy policy");
         unsafe { graphics.Signal(&progress, 1) }.unwrap()
     });
@@ -95,7 +95,7 @@ fn sparse_unmap_waits_for_pending_copies() {
 
     host.tiles_send(true, |graphics| {
         assert_eq!(
-            host.copy_waited.lock().unwrap()[crate::queues::GRAPHICS],
+            host.copy_waited.lock().unwrap().covered[crate::queues::GRAPHICS],
             pending,
             "the unmap reached the graphics queue before the copy wait"
         );

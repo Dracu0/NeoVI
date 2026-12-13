@@ -86,6 +86,8 @@ struct Config {
     consts: u32,
     ring: u64,
     flash: bool,
+    /// File edge trigger. No steady-state texture copies in this mode.
+    shot: Option<PathBuf>,
     /// x, y, w, h in fractions of each texture.
     crop: Option<[f32; 4]>,
     /// Depth textures are copied too.
@@ -142,6 +144,7 @@ fn read_config() -> Option<Config> {
         copies: var("LARP_RECORD_COPIES", 64u32),
         consts: var("LARP_RECORD_CONSTANTS", 512u32),
         ring: mb("LARP_RECORD_RING_MB", 2048),
+        shot: std::env::var_os("LARP_RECORD_SHOT").filter(|p| !p.is_empty()).map(PathBuf::from),
         flash: std::env::var_os("LARP_RECORD_FLASH").is_some_and(|v| v == "1"),
         crop,
         depth: var("LARP_RECORD_DEPTH", 1u32) != 0,
@@ -185,7 +188,38 @@ fn read_config() -> Option<Config> {
     Some(c)
 }
 
-/// Whether the recorder is on (`LARP_RECORD` names a program).
+/// A rising edge schedules one entire recording window. Wait two more
+/// presents before draining to include lists submitted after that window.
+/// The marker is never modified. Remove and recreate it for another shot.
+#[derive(Default)]
+struct Shot {
+    high: bool,
+    target: Option<u64>,
+}
+
+impl Shot {
+    fn tick(&mut self, frame: u64, high: bool) -> Option<u64> {
+        if high && !self.high && self.target.is_none() {
+            self.target = frame.checked_add(2);
+        }
+        self.high = high;
+        if self.target.is_some_and(|at| frame.saturating_sub(at) >= 2) {
+            return self.target.take();
+        }
+        None
+    }
+}
+
+static SHOT_FRAME: AtomicU64 = AtomicU64::new(0);
+
+/// Whether this window is active. The normal flash and F8 paths are
+/// unchanged when no one-shot marker is configured.
+pub(crate) fn recording_window() -> bool {
+    config().is_some_and(|c| c.shot.is_none() || c.flash || TOGGLE.load(Relaxed)
+        || SHOT_FRAME.load(Relaxed) == crate::queue::presented() + 1)
+}
+
+/// Keep submission tracking enabled while a shot is arming or draining.
 pub fn on() -> bool {
     config().is_some()
 }
@@ -691,6 +725,11 @@ pub(crate) fn before(
             }
             for (i, &t) in targets.iter().enumerate().filter(|(_, t)| **t != 0) {
                 if let Some(tex) = crate::resource::host_copy_made(t as This) {
+                    // Blending and partial draws also depend on the target's
+                    // previous contents. Copy them before the draw for a shot.
+                    if c.shot.is_some() && !named_twice(&inputs, &tex) {
+                        inputs.push((tex.clone(), format!("target {i}"), t));
+                    }
                     outputs.push((tex, format!("target {i}"), t));
                 }
             }
@@ -725,7 +764,7 @@ pub(crate) fn before(
 /// written by none of them: a clear between two of them is the write the
 /// copies cannot show, and its line places it.
 pub(crate) fn clear(list: &HostList, resource: usize, what: impl FnOnce() -> String) {
-    if config().is_none() {
+    if !recording_window() {
         return;
     }
     let list_id = list.id();
@@ -851,7 +890,10 @@ fn texture(
             if asset && let Some(s) = a.assets.get(&(resource, host)) {
                 return Some((s.clone(), true));
             }
-            if role == "in" && let Some(s) = a.inputs.get(&host) {
+            // An unwatched command may have modified this input between
+            // watched executions. A one-shot record wants the bytes at
+            // the actual draw/dispatch, not the first read this frame.
+            if c.shot.is_none() && role == "in" && let Some(s) = a.inputs.get(&host) {
                 return Some((s.clone(), false));
             }
             None
@@ -1184,6 +1226,18 @@ pub(crate) fn presented(frame: u64) {
             toggle_off(frame, "F8");
         } else {
             toggle_on(c, frame);
+        }
+    }
+    if let Some(marker) = &c.shot {
+        static SHOT: OnceLock<Mutex<Shot>> = OnceLock::new();
+        let named = {
+            let mut state = lock(SHOT.get_or_init(Mutex::default));
+            let named = state.tick(frame, marker.is_file());
+            SHOT_FRAME.store(state.target.unwrap_or(0), Relaxed);
+            named
+        };
+        if let Some(at) = named {
+            trigger(frame, format!("requested pass snapshot at frame {at}"), at);
         }
     }
     let flash = if c.flash { flash_poll() } else { None };
@@ -2078,4 +2132,20 @@ pub(crate) fn line(frames: f64) {
         (QUEUED.load(Relaxed) + waiting) as f64 / f64::from(1 << 20),
         f(at::LOST),
     );
+}
+
+#[test]
+fn marker_schedules_once_and_includes_late_submissions() {
+    let mut shot = Shot::default();
+    assert_eq!(shot.tick(100, true), None);
+    assert_eq!(shot.target, Some(102));
+    assert_eq!(shot.tick(101, true), None);
+    assert_eq!(shot.tick(102, true), None);
+    assert_eq!(shot.tick(103, true), None);
+    assert_eq!(shot.tick(104, true), Some(102));
+    assert_eq!(shot.tick(105, true), None);
+    assert_eq!(shot.target, None);
+    assert_eq!(shot.tick(106, false), None);
+    assert_eq!(shot.tick(107, true), None);
+    assert_eq!(shot.tick(112, false), Some(109));
 }

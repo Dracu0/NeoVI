@@ -5328,6 +5328,22 @@ pub(crate) fn heap_table_zeros() -> Option<u64> {
     .map(|z| z.1)
 }
 
+/// A 64 KiB upload buffer permanently in `D3D12_RESOURCE_STATE_GENERIC_READ`
+/// (zeroed once), usable as a `COPY_SOURCE` to zero-pad truncated promoted SRV
+/// views on the card without any resource-state transition.
+pub(crate) fn zeros_copy_source() -> Option<&'static ID3D12Resource> {
+    static ZEROS_SRC: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
+    ZEROS_SRC
+        .get_or_init(|| {
+            let (buffer, data) = host()?.upload_buffer(crate::hostmem::Pool::Copies, NULL_PAGE)?;
+            // SAFETY: mapped for `NULL_PAGE` bytes on an upload heap.
+            unsafe { std::ptr::write_bytes(data, 0, NULL_PAGE as usize) };
+            crate::host::name(&buffer, || "zeros copy source for padded root SRVs".into());
+            Some(buffer)
+        })
+        .as_ref()
+}
+
 /// Diagnostics: asks in the first 64 KiB outside any buffer, by where in
 /// our code they were made (`std::panic::Location` of the caller of
 /// `find`; s1's backtraces had no symbols): the first of each

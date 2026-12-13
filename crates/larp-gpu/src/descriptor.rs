@@ -1373,7 +1373,7 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     let stripe = stripe(handle);
     #[cfg(feature = "diagnostics")]
     let mut again = false;
-    let mut spins = 0;
+    let mut spins = 0u32;
     loop {
         let before = stripe.load(Ordering::Acquire);
         if before & STRIPE_WRITERS == 0 {
@@ -1397,7 +1397,7 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
             wait_for_writer(stripe, before);
             spins = 0;
         }
-        spins += 1;
+        spins = spins.saturating_add(1);
         #[cfg(feature = "diagnostics")]
         {
             again = true;
@@ -1661,6 +1661,33 @@ pub(crate) fn view(handle: u64) -> Option<View> {
         return None;
     }
     view_at(i, generation)
+}
+
+/// Fast path for reading a constant buffer view `(address, size)` at `handle`:
+/// decodes inline `CONSTANT` records with zero locking, falling back to `VIEWS`
+/// only for oversized/unaligned constant views stored as kind 0.
+#[inline]
+pub(crate) fn constant_view(handle: u64) -> Option<(u64, u32)> {
+    if handle == 0 {
+        return None;
+    }
+    let [tag, i, generation] = read_record::<3>(handle);
+    if tag != VIEW_TAG {
+        return None;
+    }
+    match generation >> KIND_SHIFT {
+        CONSTANT => {
+            let payload = payload(i, generation);
+            let code = (payload >> CONSTANT_ADDRESS_BITS) as u32;
+            let size = if code >> 14 == 0 { code } else { (code & 0x3fff) << 8 };
+            Some((payload & ((1 << CONSTANT_ADDRESS_BITS) - 1), size))
+        }
+        0 => match view_at(i, generation) {
+            Some(View::Constant(address, size)) => Some((address, size)),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// The address in the record words `i` and `generation`, if they name a

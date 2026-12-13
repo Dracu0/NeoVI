@@ -497,11 +497,21 @@ pub(crate) fn note_target(resource: crate::object::This) {
 pub(crate) fn dump_targets(frame: u64) {
     let targets = std::mem::take(&mut *TARGETS.lock().unwrap_or_else(|e| e.into_inner()));
     let Some(host) = crate::host::host() else { return };
+    // Keep diagnostic readbacks bounded. All screen-resolution passes
+    // remain visible, but unrelated streaming images and cube maps stay
+    // on the GPU. The normal capture path is unchanged.
+    let screen = std::env::var("LARP_CAPTURE_UHD_TARGETS")
+        .is_ok_and(|v| matches!(v.as_str(), "1" | "on"));
     for (i, (resource, copy)) in targets.iter().enumerate() {
         let texture = &copy.texture;
         // SAFETY: a live resource.
         let d = unsafe { texture.GetDesc() };
         if d.SampleDesc.Count > 1 || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+            continue;
+        }
+        if screen && !matches!((d.Width, d.Height),
+            (3840, 2160) | (3840, 2176) | (1920, 1080) | (1920, 1088) | (960, 540) | (960, 544))
+        {
             continue;
         }
         dump_one(host, copy, frame, i, *resource as crate::object::This, &d);
