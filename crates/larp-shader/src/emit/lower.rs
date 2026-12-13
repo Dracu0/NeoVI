@@ -66,6 +66,17 @@ fn round_rpi(s: &mut Shader, c: usize, a: V) -> V {
     s.m.select(c, up, next, down)
 }
 
+/// Whether the plain product of `a` and `b` is the legacy one (`0 * x` is +0 whatever the
+/// sign of either zero) for finite factors: it is when neither factor can be zero (a
+/// normal constant), and when neither can be negative, as a zero factor then gives +0. A
+/// factor of any other sign gives -0 for `-3 * 0`, where the console's product is +0
+/// (larp `236f4d10`).
+fn plain_product_is_legacy(m: &Module, a: V, b: V) -> bool {
+    let never_zero = |x: V| m.float_k(x).is_some_and(|k| k.is_normal());
+    (never_zero(a) && never_zero(b))
+        || (m.is_provably_sign_clear_f32(a, 3) && m.is_provably_sign_clear_f32(b, 3))
+}
+
 fn legacy_product(m: &mut Module, block: usize, a: V, b: V, fast: bool) -> V {
     let product = m.bin(block, Bin::Mul, a, b);
     if fast {
@@ -124,6 +135,32 @@ fn host_float_bits_gating_and_legacy_mul_shortcut() {
     assert_eq!(r_norm, V::Inst(4));
     assert_eq!(r_sub, V::Inst(9));
     assert_eq!(r_dyn, V::Inst(14));
+}
+
+#[cfg(test)]
+#[test]
+fn the_plain_product_stands_for_the_legacy_one_only_where_no_zero_can_turn_negative() {
+    let mut m = Module::default();
+    let b = m.new_block();
+    let f32t = m.float();
+    let ptr = m.global("x", f32t, 3);
+    let dynamic = m.load(b, ptr);
+    let other = m.load(b, ptr);
+    let two = m.f32(2.0f32.to_bits());
+    let minus_two = m.f32((-2.0f32).to_bits());
+    let zero = m.f32(0);
+    let square = m.bin(b, Bin::Mul, dynamic, dynamic);
+    let magnitude = m.bin(b, Bin::Mul, square, two);
+    // Two normal constants, whatever their signs: no zero.
+    assert!(plain_product_is_legacy(&m, two, minus_two));
+    // Nothing is known of the sign of a loaded value, so `-3 * 0` would be -0.
+    assert!(!plain_product_is_legacy(&m, dynamic, other));
+    assert!(!plain_product_is_legacy(&m, dynamic, two));
+    assert!(!plain_product_is_legacy(&m, dynamic, minus_two));
+    // Factors that cannot be negative never give -0.
+    assert!(plain_product_is_legacy(&m, square, zero));
+    assert!(plain_product_is_legacy(&m, square, magnitude));
+    assert!(!plain_product_is_legacy(&m, square, minus_two));
 }
 
 #[cfg(test)]
@@ -6674,7 +6711,8 @@ impl<'a> Lower<'a> {
         let fast = super::shader_opt() & super::FAST_MUL_LEGACY != 0
             && !self.has_class_check
             && !self.s.m.may_be_non_finite(a, 3)
-            && !self.s.m.may_be_non_finite(b, 3);
+            && !self.s.m.may_be_non_finite(b, 3)
+            && plain_product_is_legacy(&self.s.m, a, b);
         legacy_product(&mut self.s.m, c, a, b, fast)
     }
 
