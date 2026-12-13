@@ -516,10 +516,25 @@ pub(crate) fn passed_over() -> bool {
     WARMING.get().1
 }
 
+/// Offline preparation (`super::make::prepare_listed`) wants only blobs on
+/// disk: a compute pipeline with its blob there is passed over too.
+static PREPARING: AtomicBool = AtomicBool::new(false);
+
+/// This process prepares pipelines offline, for their blobs alone
+/// ([`PREPARING`]).
+pub(crate) fn preparing() {
+    PREPARING.store(true, Release);
+}
+
 /// Record the name once for the manifest and check the cache when warming.
-/// A compute pipeline always needs its host object and never uses the manifest.
+/// A compute pipeline always needs its host object in a run (offline
+/// preparation excepted, [`PREPARING`]) and never uses the manifest.
 fn pass_over_if_on_disk(kind: &str, name: &str) -> bool {
     if kind == "compute" {
+        if PREPARING.load(Acquire) && WARMING.get().0 && on_disk(name) {
+            WARMING.set((true, true));
+            return true;
+        }
         return false;
     }
     LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));

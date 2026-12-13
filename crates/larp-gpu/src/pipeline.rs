@@ -1254,6 +1254,13 @@ pub fn drawn_shaders_to_prepare() -> std::collections::HashSet<String> {
 }
 
 pub(crate) use make::set_glass_safe_device;
+pub use make::{PrepareScope, Prepared, prepare_listed};
+
+/// Whether the title's pipeline list of an earlier run is beside the
+/// blobs (`created-pipelines.bin`), for [`prepare_listed`] to make.
+pub fn has_listed_pipelines() -> bool {
+    blobs::dir().is_some_and(|dir| created::listed_file(dir).is_file())
+}
 
 /// Whether to omit the glass prepass for this program hash (16 hex digits)
 /// under the same AMD driver policy used during live pipeline creation.
