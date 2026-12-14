@@ -111,6 +111,11 @@ pub struct LaunchOptions {
     pub ds_lightbar: String,
     pub ds_haptics: bool,
     pub dstorage_cache_gb: Option<u64>,
+    pub dstorage_staging_mb: Option<u32>,
+    pub hdr_max_nits: Option<u32>,
+    pub keep_display_on: bool,
+    pub ui_plane: bool,
+    pub wait_spin_us: Option<u16>,
     pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
 }
@@ -150,6 +155,11 @@ impl Default for LaunchOptions {
             ds_lightbar: "dynamic".into(),
             ds_haptics: true,
             dstorage_cache_gb: None,
+            dstorage_staging_mb: None,
+            hdr_max_nits: None,
+            keep_display_on: true,
+            ui_plane: true,
+            wait_spin_us: None,
             use_mfg_unlocker: true,
             mfg_unlocker: PathBuf::new(),
         }
@@ -407,6 +417,22 @@ impl Config {
                 .dstorage_cache_gb
                 .is_none_or(|amount| amount <= (u64::MAX >> 30)),
             "DirectStorage cache cap is too large"
+        );
+        ensure!(
+            options
+                .dstorage_staging_mb
+                .is_none_or(|amount| (16..=1024).contains(&amount)),
+            "DirectStorage staging buffer must be between 16 and 1024 MB"
+        );
+        ensure!(
+            options
+                .hdr_max_nits
+                .is_none_or(|nits| (200..=10_000).contains(&nits)),
+            "HDR peak brightness must be between 200 and 10000 nits"
+        );
+        ensure!(
+            options.wait_spin_us.is_none_or(|us| us <= 200),
+            "Wait spin window must be between 0 and 200 µs"
         );
         ensure!(
             matches!(
@@ -712,6 +738,26 @@ mod tests {
     fn config_round_trips_paths_launch_and_palette() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::initial(dir.path());
+        config.launch.dstorage_cache_gb = Some(4);
+        config.launch.dstorage_staging_mb = Some(128);
+        config.launch.hdr_max_nits = Some(1000);
+        config.launch.keep_display_on = false;
+        config.launch.ui_plane = false;
+        config.launch.wait_spin_us = Some(50);
+        config.validate().unwrap();
+        let saved = serde_json::to_value(&config).unwrap();
+        assert_eq!(serde_json::from_value::<Config>(saved).unwrap(), config);
+
+        config.launch.dstorage_staging_mb = Some(8);
+        assert!(config.validate().is_err());
+        config.launch.dstorage_staging_mb = None;
+        config.launch.hdr_max_nits = Some(100);
+        assert!(config.validate().is_err());
+        config.launch.hdr_max_nits = None;
+        config.launch.wait_spin_us = Some(250);
+        assert!(config.validate().is_err());
+        config.launch.wait_spin_us = None;
+
         config.launch.resolution = "2560x1440".into();
         config.launch.card_budget = Some(6144);
         config.theme.preset = "paper".into();

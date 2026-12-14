@@ -24,7 +24,7 @@
 .category-tools { margin-top: 15px; padding: 16px 12px; border-top: 1px solid var(--border); gap: 14px; justify-items: start; }
 .category-tools .sync-pill { overflow-wrap: anywhere; }
 .settings-content { display: flex; flex-direction: column; min-width: 0; gap: 18px; }
-.adv-section-title, .adv-group-title { margin: 3px 0 10px 2px; font-size: 16px; }
+.adv-section-title, .adv-group-title { margin-block: 3px 10px; margin-inline: 2px 0; font-size: 16px; }
 .adv-group-title { color: var(--fg-muted); font-size: 13px; font-weight: 620; padding: 12px 17px; margin: 0; background: var(--card-head-bg); }
 .adv-search-row { display: flex; align-items: center; gap: 10px; }
 .adv-search-row .search-wrap { flex: 1; }
@@ -77,8 +77,10 @@ details[open] > summary .chevron { transform: rotate(180deg); }
 .path-state-inline { font-size: 12px; font-weight: 550; color: var(--fg-muted); }
 .path-state-inline.warn { color: var(--warn); }
 .path-state-inline.ok { color: var(--ok); }
-.num-wrap { width: 118px; }
-.num-wrap.has-unit input { padding-inline-end: 40px; }
+.num-wrap { width: 134px; }
+.num-wrap.has-unit input { padding-inline-end: 48px; appearance: textfield; }
+.num-wrap.has-unit input::-webkit-inner-spin-button,
+.num-wrap.has-unit input::-webkit-outer-spin-button { appearance: none; margin: 0; }
 .num-unit { font-size: 12px; }
 .slider-control, .kb-sens-control { width: clamp(220px, 25vw, 360px); max-width: 100%; gap: 12px; }
 .slider-input { flex: 1; min-width: 40px; appearance: none; background: transparent; height: 28px; margin: 0; }
@@ -97,7 +99,7 @@ details[open] > summary .chevron { transform: rotate(180deg); }
   border-radius: 50%;
   box-shadow: 0 1px 5px #0003;
 }
-.slider-readout { text-align: end; min-width: 55px; font-size: 13px; font-weight: 640; }
+.slider-readout { text-align: end; min-width: 84px; white-space: nowrap; font-variant-numeric: tabular-nums; font-size: 13px; font-weight: 640; }
 .slider-readout.is-default { color: var(--fg-muted); }
 .kb-sens-control .num { width: 105px; }
 .kb-toolbar-path { display: block; font: 12.5px var(--font-mono); overflow-wrap: anywhere; user-select: text; }

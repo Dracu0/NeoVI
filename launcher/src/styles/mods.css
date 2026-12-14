@@ -14,7 +14,7 @@
   background: var(--bg-elevated);
   border-radius: var(--panel);
 }
-.mods-page .card > .mod-head { margin: 0 1px; border-top: 1px solid var(--border); border-start-start-radius: 0; border-start-end-radius: 0; }
+.mods-page .card > .mod-head { margin: 0; border-top: 1px solid var(--border); border-start-start-radius: 0; border-start-end-radius: 0; }
 .mods-page .card > .setting-desc { margin: 0 20px 16px; }
 .mod-group { margin: 0 18px 16px; border-radius: 10px; background: var(--well); border: 1px solid var(--line); }
 .mod-folder { padding: 12px 16px; }

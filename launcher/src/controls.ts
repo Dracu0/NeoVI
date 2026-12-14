@@ -168,13 +168,13 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'allowTearing',
     label: 'Allow tearing',
-    description: 'Reduces input delay. Turn off if you see horizontal lines.',
+    description: 'Reduces input delay when VSync is off. Turn off if you see horizontal tearing.',
     control: 'toggle',
   },
   {
     key: 'vsync',
     label: 'VSync',
-    description: 'Prevents screen tearing but can add input delay.',
+    description: 'Prevents screen tearing but can add input delay. Overrides Allow tearing.',
     control: 'toggle',
   },
   {
@@ -245,7 +245,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'subrenderWorkers',
     label: 'Rendering threads',
-    description: 'CPU threads used for rendering. Choose 5 to 8.',
+    description: 'CPU threads used for rendering (5–8). 5 keeps hardware async compute active; higher values favor recording on more cores.',
     control: 'select',
     choices: pairChoices('5', '6', '7', '8'),
   },
@@ -259,7 +259,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'dlssInt8',
     label: 'DLSS INT8 Acceleration (RTX 20/30)',
-    description: 'Speeds up DLSS on RTX 20 and 30 series cards. Replaces the frame generation unlocker when active.',
+    description: 'Speeds up DLSS on RTX 20 and 30 series cards. Skips MFG-Unlocker when active.',
     control: 'select',
     choices: [
       ['off', 'Off (Stock FP16)'],
@@ -274,7 +274,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'mipBias',
     label: 'Texture Mip Bias',
-    description: 'Lower values sharpen textures but may cause shimmer.',
+    description: 'Negative values sharpen textures (e.g. -0.5); positive blur. Leave blank for Off.',
     control: 'decimal',
     placeholder: 'Off',
   },
@@ -306,9 +306,51 @@ export const launchFields: LaunchFieldMeta[] = [
     unit: 'MiB',
   },
   {
+    key: 'hdrMaxNits',
+    label: 'HDR Peak Brightness',
+    description: 'Overrides display peak luminance when HDR10 is on. Leave blank for Auto.',
+    control: 'integer',
+    min: 200,
+    max: 10000,
+    placeholder: 'Auto',
+    unit: 'nits',
+  },
+  {
+    key: 'keepDisplayOn',
+    label: 'Keep Display Awake',
+    description: 'Prevents your monitor from sleeping while playing.',
+    control: 'toggle',
+  },
+  {
+    key: 'uiPlane',
+    label: 'Separate 4K UI Plane',
+    description: 'Keeps HUD and menus off the 3D frame at 4K for cleaner upscaling and frame generation.',
+    control: 'toggle',
+  },
+  {
+    key: 'waitSpinUs',
+    label: 'Wait Spin Window',
+    description: 'Short CPU spin before sleeping on waits. Lower jitter, higher CPU use. Blank or 0 disables it.',
+    control: 'integer',
+    min: 0,
+    max: 200,
+    placeholder: '0',
+    unit: 'µs',
+  },
+  {
+    key: 'dstorageStagingMb',
+    label: 'DirectStorage Staging Buffer',
+    description: 'Memory reserved for asset decoding bursts. Leave blank for Auto.',
+    control: 'integer',
+    min: 16,
+    max: 1024,
+    placeholder: 'Auto',
+    unit: 'MB',
+  },
+  {
     key: 'dstorageCacheGb',
     label: 'DirectStorage Cache Cap',
-    description: 'Disk space for recently loaded game data.',
+    description: 'Disk cap for decoded game data. 0 stops storing new entries. Leave blank for 256 GB.',
     control: 'integer',
     min: 0,
     placeholder: '256',
@@ -412,8 +454,8 @@ export const keybindGroups: KeybindGroupMeta[] = [
   {
     title: 'Combat & Actions',
     actions: [
-      { key: 'RT', label: 'Fire / Attack', pad: 'RT', description: 'Fire or increase throttle. Hold O for 50% in detected trigger minigames. Elsewhere (including single-axis throttle or missed prompts), also hold RightStickMouse (default Alt). With O held, use top-row 9/0 for less/more pressure. Release digits to maintain pressure, O to reset. Bound keys keep their actions.' },
-      { key: 'LT', label: 'Aim / Brake', pad: 'LT', description: 'Aim or brake. Hold U for 50% in detected trigger minigames. Elsewhere (including single-axis throttle or missed prompts), also hold RightStickMouse (default Alt). With U held, use top-row 7/8 for less/more pressure. Release digits to maintain pressure, U to reset. Bound keys keep their actions.' },
+      { key: 'RT', label: 'Fire / Attack', pad: 'RT', description: 'Fire or throttle. Hold O for 50% in trigger minigames (9/0 adjusts pressure; release O to reset). Outside detected prompts, also hold RightStickMouse (Alt).' },
+      { key: 'LT', label: 'Aim / Brake', pad: 'LT', description: 'Aim or brake. Hold U for 50% in trigger minigames (7/8 adjusts pressure; release U to reset). Outside detected prompts, also hold RightStickMouse (Alt).' },
       { key: 'A', label: 'Run / Sprint / Confirm', pad: 'A', description: 'Shift sprints. Enter confirms menus.' },
       { key: 'B', label: 'Reload / Cancel / Melee', pad: 'B', description: 'Reload weapon, melee, or go back in menus.' },
       { key: 'X', label: 'Jump / Climb / Boat Jump', pad: 'X', description: 'Jump, climb, boat jump, or Cinematic Auto Drive.' },
@@ -453,6 +495,7 @@ export const graphicsTabFields: string[] = [
   'console',
   'display_mode',
   'hdr',
+  'hdrMaxNits',
   'resolution',
   'ultrawide',
   'allowTearing',
@@ -493,10 +536,13 @@ export const upscalingTabFields: string[] = [
   'frame_generator',
   'useMfgUnlocker',
   'reflex',
+  'frame_warp',
+  'neural_rendering',
+  'neural_rendering_scale',
 ]
 
 /** Game & everyday paths tab (launch preference + core user directories). */
-export const gameTabLaunchFields: string[] = ['gameLanguage', 'autoMinimize', 'skipIntro', 'weatherFix']
+export const gameTabLaunchFields: string[] = ['gameLanguage', 'autoMinimize', 'keepDisplayOn', 'skipIntro', 'weatherFix']
 export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings']
 
 /** Advanced tuning fields moved cleanly out of everyday tabs. */
@@ -508,12 +554,15 @@ export const advancedEngineFields: string[] = [
   'prepareMode',
   'lazyPipelines',
   'gpuCrashDiagnostics',
+  'uiPlane',
+  'waitSpinUs',
   'subrenderWorkers',
   'mipBias',
   'streamBudget',
   'cardBudget',
   'keptMipsMb',
   'dstorageCacheGb',
+  'dstorageStagingMb',
   'scaling_mode',
   'taa',
   'motion_blur_limit',
@@ -529,31 +578,35 @@ export const friendlyDescriptions: Record<string, string> = {
   hdr: 'Turn on HDR in Windows first. Restart the game to apply.',
   resolution: 'Higher resolutions look sharper and use more video memory.',
   frame_rate: 'Limits FPS for steadier motion.',
-  upscaler: 'Boosts FPS by rendering fewer pixels.',
-  upscaler_mode: 'Choose Quality for detail, Performance for speed or DLAA for native resolution.',
-  ray_reconstruction: 'Uses DLSS to reduce noise in reflections and lighting.',
+  upscaler: 'Replaces the game’s built-in upscaler (TAAU) with DLSS, FSR or XeSS to boost FPS.',
+  upscaler_mode: 'Higher modes look sharper; lower modes boost FPS. Native / DLAA runs at full output resolution.',
+  ray_reconstruction: 'Uses DLSS to denoise ray-traced lighting and reflections. RTX only; requires nvngx_dlssd.dll.',
+  neural_rendering: 'Experimental DLSS 5 lighting and detail. Needs an active upscaler and its runtime package. Uses more GPU and VRAM.',
+  neural_rendering_scale: 'Lower resolution reduces GPU cost and fine detail.',
   upscaler_sharpening: 'Adjusts edge sharpness after upscaling.',
-  upscaler_sharpener: 'RCAS reduces halos. CAS brings out fine detail.',
-  frame_generation: 'Adds extra frames for smoother motion.',
-  frame_generator: 'DLSS needs an RTX card. FSR works on most GPUs.',
+  upscaler_sharpener: 'RCAS reduces halos; CAS boosts fine detail. Used with DLSS (FSR and XeSS use their own).',
+  frame_generation: 'Adds extra frames for smoother motion. Requires DLSS, FSR or XeSS upscaling.',
+  frame_generator: 'DLSS needs an RTX card. FSR is 2× on most GPUs. XeSS is 2× on NVIDIA/AMD and up to 4× on Intel Arc.',
   reflex: 'Reduces the delay between input and what you see.',
+  frame_warp: 'Warps each HUDless 3D frame to your latest aim before display. RTX only; place nvngx_latewarp.dll in dlss\\ or streamline\\.',
   texture_detail: 'Lower this if you run out of video memory.',
+  first_person_fov: 'Base horizontal FOV at 16:9. Saved for when first-person mode is active (F7 toggles it).',
   motion_blur: 'Blurs movement to make it look smoother.',
-  depth_of_field: 'Blurs objects outside the focus area.',
-  vignette: 'Darkens the corners of the screen.',
-  aim_vignette: 'Darkens corners when aiming or driving fast.',
-  dark_edges: 'Turn back on if you see blocky edges.',
-  heat_haze: 'Adds a shimmer above hot surfaces.',
+  depth_of_field: 'Blurs objects outside the focus area. Restart to apply.',
+  vignette: 'Darkens the corners of the screen. Restart to apply.',
+  aim_vignette: 'Darkens corners when aiming or driving fast. Restart to apply.',
+  dark_edges: 'Darkens the screen edges. Experimental (restart to apply): turn back on if blocky artifacts appear.',
+  heat_haze: 'Adds a shimmer above hot surfaces. Restart to apply.',
   draw_scale: 'Lower this to show fewer distant objects and improve FPS.',
   crowd_density: 'Fewer pedestrians can improve FPS in busy areas.',
   traffic_density: 'Fewer vehicles can improve FPS in busy areas.',
   panel_scale: 'Size of the F9 performance overlay. Smaller covers less of the HUD.',
   gamma: 'Adjusts brightness in shadows and midtones.',
-  scaling_mode: 'Sets the render resolution when upscaling is off.',
+  scaling_mode: 'Sets render resolution when Upscaler is set to Game Default (TAAU).',
   taa: 'Smooths jagged edges over several frames.',
   motion_blur_limit: 'Limits how far moving objects blur.',
   motion_blur_scale: 'Adjusts the strength of motion blur.',
-  sync_interval: 'How many screen refreshes each frame stays visible.',
+  sync_interval: 'Display refreshes per frame. Only applies while the frame-rate cap is 0.',
 }
 
 export interface SegmentedOption {
@@ -564,12 +617,14 @@ export interface SegmentedOption {
   title?: string
 }
 
-// These two settings already present "default" and "off" as one position.
+// These five settings already present "default" and "off" as one position.
 // Keep their distinct write values. Other off/on definitions also expose Auto.
 export const titleSwitchOff: Partial<Record<string, string>> = {
   hdr: 'default',
   first_person: 'off',
   ray_reconstruction: 'off',
+  frame_warp: 'off',
+  neural_rendering: 'off',
 }
 
 export const automaticSwitchOptions: SegmentedOption[] = [
@@ -600,6 +655,11 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
   upscaler_sharpener: [
     { value: 'default', label: 'RCAS', matches: ['default', 'rcas'] },
     { value: 'cas', label: 'CAS' },
+  ],
+  neural_rendering_scale: [
+    { value: 'default', label: 'Auto (100%)', matches: ['default', '100%'] },
+    { value: '75%', label: '75%' },
+    { value: '50%', label: '50%' },
   ],
   frame_generation: [
     { value: 'default', label: 'Off', matches: ['default', 'off'] },
@@ -646,8 +706,12 @@ export function advancedGroup({ key }: Definition): string {
     return 'Lighting & Global Illumination'
   }
   if (/(water|mirror|reflection|ssro)/.test(key)) return 'Water & Reflections'
-  if (key.startsWith('vehicle_') || key.startsWith('ped_')) return 'World, Vehicles & Peds'
   if (/(lod|texture|tex_|mip|cull|imposter)/.test(key) && !key.startsWith('weapon_')) return 'LOD & Streaming'
+  if (
+    ['desired_fps', 'graphics_quality_preset', 'sharpen_intensity', 'async_compute_enabled', 'transfer_queues_enabled', 'map_msaa', 'vrs_enabled'].includes(key)
+  ) {
+    return 'Rendering & Queues'
+  }
   return 'World, Vehicles & Peds'
 }
 
@@ -656,6 +720,7 @@ export const advancedGroups = [
   'Lighting & Global Illumination',
   'Water & Reflections',
   'LOD & Streaming',
+  'Rendering & Queues',
   'World, Vehicles & Peds',
 ]
 
@@ -664,6 +729,8 @@ export const runtimeHighlights: Record<string, string> = {
   sdl: 'Window & Input',
   dlss: 'RTX Upscaling',
   'dlss-rr': 'RTX Ray Reconstruction',
+  'dlss-nr': 'RTX 50 Neural Rendering',
+  'dlss-nr-compat': 'RTX 20/30/40 Neural Rendering',
   'dlss-int8': 'RTX 20/30 INT8 Acceleration',
   fsr: 'Universal FSR',
   xess: 'Intel XeSS SR + FG',

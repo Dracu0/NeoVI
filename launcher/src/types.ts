@@ -67,6 +67,11 @@ export interface LaunchOptions {
   dsLightbar: string
   dsHaptics: boolean
   dstorageCacheGb: number | null
+  dstorageStagingMb: number | null
+  hdrMaxNits: number | null
+  keepDisplayOn: boolean
+  uiPlane: boolean
+  waitSpinUs: number | null
   useMfgUnlocker: boolean
   mfgUnlocker: string
 }

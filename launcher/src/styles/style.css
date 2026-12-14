@@ -121,6 +121,7 @@ html[dir="rtl"] .console-empty {
 }
 .card-title svg { width: 19px; height: 19px; color: var(--accent); }
 .empty-state, .console-empty { color: var(--fg-muted); padding: 32px 20px; text-align: center; }
+.empty-action { margin-top: 10px; }
 .dot, .mod-dot {
   display: inline-block;
   flex: none;

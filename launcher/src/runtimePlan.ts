@@ -13,11 +13,18 @@ export function vendor(gpu?: Hardware): 'nvidia' | 'amd' | 'intel' | 'unknown' {
   return 'unknown'
 }
 
+export function rtxSeries(gpu?: Hardware): 50 | 40 | 30 | 20 | null {
+  if (vendor(gpu) !== 'nvidia') return null
+  const match = /(?:^|\s)GeForce\s+RTX\s+([2-5])0[1-9]\d(?:\s*(?:Ti|D|SUPER))?(?:\s|$)/i.exec(gpu?.gpu ?? '')
+  return match ? (Number(match[1]) * 10 as 50 | 40 | 30 | 20) : null
+}
+
 interface Selection {
   upscaler: string
   generator: string
   generation: string
   rr: string
+  neuralRendering?: string
   int8: boolean
   unlocker: boolean
 }
@@ -36,11 +43,16 @@ export function runtimePlan(packages: Package[], gpu: Hardware | undefined, sele
     if (selected.rr === 'on') wanted.add('dlss-rr')
     if (selected.int8) wanted.add('dlss-int8')
   }
+  if (selected.neuralRendering === 'on' && up !== 'off') {
+    const series = rtxSeries(gpu)
+    if (series === 50) wanted.add('dlss-nr')
+    else if (series === 20 || series === 30 || series === 40) wanted.add('dlss-nr-compat')
+  }
   if (!['default', 'off'].includes(selected.generation)) {
     wanted.add(fg)
     if (fg === 'dlss') {
       wanted.add('streamline')
-      if (selected.unlocker) wanted.add('mfg')
+      if (selected.unlocker && rtxSeries(gpu) !== 50) wanted.add('mfg')
     }
   }
   const recommended = packages.filter(pkg => wanted.has(pkg.id))

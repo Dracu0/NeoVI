@@ -329,6 +329,11 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_MIP_BIAS",
     "LARP_KEPT_MIPS_MB",
     "LARP_DSTORAGE_CACHE_GB",
+    "LARP_DSTORAGE_STAGING_MB",
+    "LARP_HDR_MAX_NITS",
+    "LARP_KEEP_DISPLAY_ON",
+    "LARP_UI_PLANE",
+    "LARP_WAIT_SPIN_US",
 ];
 
 /// A `LARP_*` variable (its name in upper case) the launcher owns: cleared before each launch
@@ -623,6 +628,21 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     }
     if let Some(cap) = launch.dstorage_cache_gb {
         child.env("LARP_DSTORAGE_CACHE_GB", cap.to_string());
+    }
+    if let Some(mb) = launch.dstorage_staging_mb {
+        child.env("LARP_DSTORAGE_STAGING_MB", mb.to_string());
+    }
+    if let Some(nits) = launch.hdr_max_nits {
+        child.env("LARP_HDR_MAX_NITS", nits.to_string());
+    }
+    if !launch.keep_display_on {
+        child.env("LARP_KEEP_DISPLAY_ON", "0");
+    }
+    if !launch.ui_plane {
+        child.env("LARP_UI_PLANE", "0");
+    }
+    if let Some(us) = launch.wait_spin_us.filter(|&us| us > 0) {
+        child.env("LARP_WAIT_SPIN_US", us.to_string());
     }
     if !play {
         return Ok(child);
@@ -2221,6 +2241,11 @@ mod tests {
         launch.mip_bias = Some(-0.5);
         launch.kept_mips_mb = Some(1024);
         launch.dstorage_cache_gb = Some(4);
+        launch.dstorage_staging_mb = Some(128);
+        launch.hdr_max_nits = Some(1000);
+        launch.keep_display_on = false;
+        launch.ui_plane = false;
+        launch.wait_spin_us = Some(50);
         launch.gpu_crash_diagnostics = true;
         let child = prepare_command(&config, &root, Kind::Play).unwrap();
         let set: Vec<String> = child
@@ -2235,6 +2260,11 @@ mod tests {
             "LARP_MIP_BIAS",
             "LARP_KEPT_MIPS_MB",
             "LARP_DSTORAGE_CACHE_GB",
+            "LARP_DSTORAGE_STAGING_MB",
+            "LARP_HDR_MAX_NITS",
+            "LARP_KEEP_DISPLAY_ON",
+            "LARP_UI_PLANE",
+            "LARP_WAIT_SPIN_US",
             "LARP_D3D12_DRED",
             "LARP_DUALSENSE",
             "LARP_DS_SDL",

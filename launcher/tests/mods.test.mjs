@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { registerHooks } from 'node:module'
 import test from 'node:test'
 import { LAUNCHER_LANGUAGES, setLanguage, t } from '../src/i18n.ts'
-import { runtimePlan, vendor } from '../src/runtimePlan.ts'
+import { rtxSeries, runtimePlan, vendor } from '../src/runtimePlan.ts'
 
 registerHooks({
   resolve(specifier, context, next) {
@@ -57,17 +57,26 @@ test('busy state prevents changes but leaves browsing and refresh available', ()
   assert.match(renderMods({ ...list, vise: null, mods: [] }, '', false, false), /No native mods found/)
 })
 
-const packages = ['agility', 'sdl', 'dlss', 'dlss-int8', 'dlss-rr', 'streamline', 'mfg', 'fsr', 'xess']
+const packages = ['agility', 'sdl', 'dlss', 'dlss-int8', 'dlss-rr', 'dlss-nr', 'dlss-nr-compat', 'streamline', 'mfg', 'fsr', 'xess']
   .map(id => ({ id, status: 'Verified' }))
-const settings = { upscaler: 'default', generator: 'default', generation: 'off', int8: false, rr: 'off', unlocker: false }
+const settings = { upscaler: 'default', generator: 'default', generation: 'off', int8: false, rr: 'off', neuralRendering: 'off', unlocker: false }
 test('only recommend packages needed by the selected GPU and features', () => {
-  const plan = (vendorId, overrides) => runtimePlan(packages, { vendorId }, { ...settings, ...overrides }).recommended.map(p => p.id)
+  const plan = (vendorId, overrides, gpu) => runtimePlan(packages, { vendorId, gpu }, { ...settings, ...overrides }).recommended.map(p => p.id)
   assert.deepEqual(plan(0x1002), ['agility', 'sdl', 'fsr'])
   assert.deepEqual(plan(0x1002, { upscaler: 'dlss', generator: 'dlss', generation: '2x', unlocker: true }), ['agility', 'sdl', 'fsr'])
   assert.deepEqual(plan(0x8086, { upscaler: 'xess' }), ['agility', 'sdl', 'xess'])
   assert.deepEqual(plan(0x10de, { upscaler: 'off' }), ['agility', 'sdl'])
   assert.deepEqual(plan(0x10de, { rr: 'on', int8: true, generation: '3x', unlocker: true }),
     ['agility', 'sdl', 'dlss', 'dlss-int8', 'dlss-rr', 'streamline', 'mfg'])
+  assert.deepEqual(plan(0x10de, { neuralRendering: 'on' }, 'NVIDIA GeForce RTX 5090'), ['agility', 'sdl', 'dlss', 'dlss-nr'])
+  assert.deepEqual(plan(0x10de, { neuralRendering: 'on' }, 'NVIDIA GeForce RTX 4090 D'), ['agility', 'sdl', 'dlss', 'dlss-nr-compat'])
+  assert.deepEqual(plan(0x10de, { neuralRendering: 'on' }, 'NVIDIA GeForce RTX 3070 Laptop GPU'), ['agility', 'sdl', 'dlss', 'dlss-nr-compat'])
+  assert.deepEqual(plan(0x10de, { neuralRendering: 'on', upscaler: 'off' }, 'NVIDIA GeForce RTX 5090'), ['agility', 'sdl'])
+  assert.deepEqual(plan(0x1002, { neuralRendering: 'on' }, 'AMD Radeon RX 7900 XTX'), ['agility', 'sdl', 'fsr'])
+  assert.equal(rtxSeries({ vendorId: 0x10de, gpu: 'NVIDIA GeForce GTX 1660' }), null)
+  assert.equal(rtxSeries({ vendorId: 0x10de, gpu: 'NVIDIA RTX A6000' }), null)
+  assert.equal(rtxSeries({ vendorId: 0x10de, gpu: 'NVIDIA GeForce RTX 2060 SUPER' }), 20)
+  assert.equal(rtxSeries({ vendorId: 0x10de, gpu: 'NVIDIA GeForce RTX 5070 Ti' }), 50)
   assert.equal(vendor({ vendorId: 0x1002, gpu: 'NVIDIA' }), 'amd')
   assert.equal(vendor({ gpu: 'Intel Arc' }), 'intel')
   assert.equal(vendor(), 'unknown')

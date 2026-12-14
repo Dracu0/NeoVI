@@ -713,7 +713,7 @@ pub fn install(app: &AppHandle, root: &Path, id: Option<&str>) -> Result<()> {
         .https_only(true)
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(900))
-        .user_agent("LARP Launcher/0.1")
+        .user_agent("NeoVI Launcher")
         .build()?;
     if let Some(id) = id {
         let package = lookup(id)?;
