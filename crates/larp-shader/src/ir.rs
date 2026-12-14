@@ -208,22 +208,22 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
             offset: machine.offset,
             what: "unknown opcode",
         })?;
-        let (mut fields, computed) = match cached.get_mut(n).and_then(Option::take) {
+        let (fields, computed) = match cached.get_mut(n).and_then(Option::take) {
             Some(pair) => pair,
             None => {
-                let fields = machine.fields(wave64);
+                let mut fields = machine.fields(wave64);
+                // A move to or from a scalar parked in a VGPR lane (`unspill`): its register
+                // codes may be ones the machine word cannot hold.
+                if let Ok(k) = parked.binary_search_by_key(&n, |m| m.0)
+                    && let Fields::Sop { dst: Some(Operand::Scalar { code: to, .. }), src, .. } = &mut fields
+                    && let Some(Operand::Scalar { code: from, .. }) = src.first_mut()
+                {
+                    (*to, *from) = (parked[k].1, parked[k].2);
+                }
                 let eff = effects(&machine, &fields, name, lanes, vgprs)?;
                 (fields, eff)
             }
         };
-        // A move to or from a scalar parked in a VGPR lane (`unspill`): its register
-        // codes may be ones the machine word cannot hold.
-        if let Ok(k) = parked.binary_search_by_key(&n, |m| m.0)
-            && let Fields::Sop { dst: Some(Operand::Scalar { code: to, .. }), src, .. } = &mut fields
-            && let Some(Operand::Scalar { code: from, .. }) = src.first_mut()
-        {
-            (*to, *from) = (parked[k].1, parked[k].2);
-        }
         let fallthrough = || block_at(next.ok_or(isa(machine.offset, "falls off the code"))?);
         let ends = flow != Flow::Next || next.is_none_or(|n| leaders.binary_search(&n).is_ok());
         if ends {

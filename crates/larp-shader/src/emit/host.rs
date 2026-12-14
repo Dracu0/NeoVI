@@ -405,12 +405,10 @@ impl Host {
             }
         }
         for (param_idx, range_idx) in table_params {
-            // SAFETY: `table_params` only records `DESCRIPTOR_TABLE` entries, and
+            // `table_params` only records `DESCRIPTOR_TABLE` entries, and
             // `table_ranges` is never mutated again before `desc` finishes being used.
-            unsafe {
-                params[param_idx].Anonymous.DescriptorTable.pDescriptorRanges =
-                    &table_ranges[range_idx];
-            }
+            params[param_idx].Anonymous.DescriptorTable.pDescriptorRanges =
+                &table_ranges[range_idx];
         }
         let mut samplers = Vec::new();
         for &(s, vis) in stages {

@@ -2589,7 +2589,7 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
                     },
                     _ => None,
                 };
-                for m in mask {
+                if let Some(m) = mask {
                     *changed |= firsts.insert(m);
                 }
                 Wave::Plain

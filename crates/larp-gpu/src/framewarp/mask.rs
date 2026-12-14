@@ -149,7 +149,15 @@ fn depth_interval(from_clip: &[f32; 16], cutoff_m: f32) -> Option<(f32, f32)> {
         return None;
     }
     // Pull the overflow-side endpoint inward if rounding pushed `d * m23 + m33`
-    // to infinity so finite depths that overflow `view.w` are never accepted.
+    // to infinity, and tighten the `w_min`-side endpoint against exact f32 math
+    // so every depth strictly inside `(lo, hi)` agrees with the full formula.
+    let holds_f32 = |d: f32| {
+        let w = d * m23 + m33;
+        w.abs() > 1e-7 && {
+            let dist = -m32 / w;
+            dist.is_finite() && dist > 0.0 && dist < cutoff_m
+        }
+    };
     if m23 > 0.0 {
         if !(hi * m23 + m33).is_finite() {
             hi = next_down_f32(hi);
@@ -157,10 +165,28 @@ fn depth_interval(from_clip: &[f32; 16], cutoff_m: f32) -> Option<(f32, f32)> {
                 return None;
             }
         }
-    } else if !(lo * m23 + m33).is_finite() {
-        lo = next_up_f32(lo);
+        for _ in 0..4 {
+            let next = next_up_f32(lo);
+            if next < hi && !holds_f32(next) {
+                lo = next;
+            } else {
+                break;
+            }
+        }
+    } else {
         if !(lo * m23 + m33).is_finite() {
-            return None;
+            lo = next_up_f32(lo);
+            if !(lo * m23 + m33).is_finite() {
+                return None;
+            }
+        }
+        for _ in 0..4 {
+            let prev = next_down_f32(hi);
+            if prev > lo && !holds_f32(prev) {
+                hi = prev;
+            } else {
+                break;
+            }
         }
     }
     (lo.is_finite() && hi.is_finite() && lo < hi).then_some((lo, hi))

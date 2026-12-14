@@ -304,6 +304,7 @@ impl Field {
     }
 
     /// Only tag a field when this returns true. Invalid input records no commands.
+    #[cfg(test)]
     pub(crate) fn record(
         &self,
         list: &ID3D12GraphicsCommandList,

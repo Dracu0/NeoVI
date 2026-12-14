@@ -17,38 +17,55 @@ fn scalar_bits(build: impl FnOnce(&mut super::Shader, usize) -> super::V) -> u32
     let result = build(&mut shader, c);
     shader.m.terminate(c, super::Term::Ret);
     let mut values = Vec::<u32>::new();
+    let mut is_int = Vec::<bool>::new();
     let mut constants = 0;
     dxil_records(&shader.m.write(), |block, code, ops| {
         let read = |i: usize| values[values.len() - ops[i] as usize];
+        let is_i = |i: usize| is_int[is_int.len() - ops[i] as usize];
         let f = |i| f32::from_bits(read(i));
-        let bits = match (block, code) {
+        let (bits, int_out) = match (block, code) {
             (11, 4) => {
                 let n = (ops[0] >> 1) as u32;
-                if ops[0] & 1 == 0 { n } else { n.wrapping_neg() }
+                (if ops[0] & 1 == 0 { n } else { n.wrapping_neg() }, true)
             }
-            (11, 6) => ops[0] as u32,
+            (11, 6) => (ops[0] as u32, false),
             (12, 1) => {
                 constants = values.len();
                 return;
             }
-            (12, 2) if ops[2] == super::Bin::Sub as u64 => (f(0) - f(1)).to_bits(),
-            (12, 2) if ops[2] == super::Bin::Add as u64 => (f(0) + f(1)).to_bits(),
-            (12, 2) if ops[2] == super::Bin::And as u64 => read(0) & read(1),
-            (12, 3) if ops[2] == super::Cast::Bitcast as u64 => read(0),
-            (12, 28) if ops[2] == u64::from(super::pred::OLE) => u32::from(f(0) <= f(1)),
-            (12, 28) if ops[2] == u64::from(super::pred::OGE) => u32::from(f(0) >= f(1)),
-            (12, 28) if ops[2] == u64::from(super::pred::NE) => u32::from(read(0) != read(1)),
-            (12, 28) if ops[2] == u64::from(super::pred::EQ) => u32::from(read(0) == read(1)),
-            (12, 28) if ops[2] == u64::from(super::pred::IUGE) => u32::from(read(0) >= read(1)),
-            (12, 28) if ops[2] == u64::from(super::pred::IULE) => u32::from(read(0) <= read(1)),
-            (12, 2) if ops[2] == super::Bin::And as u64 => read(0) & read(1),
-            (12, 29) => read(usize::from(read(2) == 0)),
-            (12, 34) if read(4) == 27 => f(5).floor().to_bits(),
+            (12, 2) if ops[2] == super::Bin::Sub as u64 => {
+                if is_i(0) {
+                    (read(0).wrapping_sub(read(1)), true)
+                } else {
+                    ((f(0) - f(1)).to_bits(), false)
+                }
+            }
+            (12, 2) if ops[2] == super::Bin::Add as u64 => {
+                if is_i(0) {
+                    (read(0).wrapping_add(read(1)), true)
+                } else {
+                    ((f(0) + f(1)).to_bits(), false)
+                }
+            }
+            (12, 2) if ops[2] == super::Bin::And as u64 => (read(0) & read(1), true),
+            (12, 3) if ops[2] == super::Cast::Bitcast as u64 => (read(0), !is_i(0)),
+            (12, 28) if ops[2] == u64::from(super::pred::OLE) => (u32::from(f(0) <= f(1)), true),
+            (12, 28) if ops[2] == u64::from(super::pred::OGE) => (u32::from(f(0) >= f(1)), true),
+            (12, 28) if ops[2] == u64::from(super::pred::NE) => (u32::from(read(0) != read(1)), true),
+            (12, 28) if ops[2] == u64::from(super::pred::EQ) => (u32::from(read(0) == read(1)), true),
+            (12, 28) if ops[2] == u64::from(super::pred::IUGE) => (u32::from(read(0) >= read(1)), true),
+            (12, 28) if ops[2] == u64::from(super::pred::IULE) => (u32::from(read(0) <= read(1)), true),
+            (12, 29) => {
+                let pick = usize::from(read(2) == 0);
+                (read(pick), is_i(pick))
+            }
+            (12, 34) if read(4) == 27 => (f(5).floor().to_bits(), false),
             (12, 10) => return,
             (12, _) => panic!("unexpected scalar instruction {code}: {ops:?}"),
             _ => return,
         };
         values.push(bits);
+        is_int.push(int_out);
     });
     match result {
         super::V::Inst(i) => values[constants + i as usize],

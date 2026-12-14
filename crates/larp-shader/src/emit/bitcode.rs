@@ -350,10 +350,6 @@ pub(crate) struct Module {
     /// `LARP_WAVE_UNIFORM_OPT` as this module takes it, and whether the
     /// host is NVIDIA's for it (`None`: as the process says).
     wave_uniform: Option<(bool, bool)>,
-    /// Legacy products made in their exact form (`0 x anything = 0`) only
-    /// because the program holds a float class check somewhere: the select
-    /// of each (`opt`'s `relax_class_products`).
-    class_products: Vec<u32>,
     /// The values the program's float class checks test
     /// ([`Self::note_class_input`]): a check on the bits is integer code, which
     /// [`Self::strict_fp_insts`] does not see.

@@ -16468,10 +16468,8 @@ impl Host {
             let want_capture = crate::capture::wanted(frame);
             let (direct_warped, direct_box) = if sl_warped.is_none() && !xefg && crate::framewarp::active() {
                 crate::dlssfg::take_for_framewarp().and_then(|fw_in| {
-                    let mut work = crate::framewarp::WarpWork {
-                        allow_direct_crop: !(want_capture && (!drawn || crate::capture::scene_only())),
-                        ..Default::default()
-                    };
+                    let mut work = crate::framewarp::WarpWork::default();
+                    work.allow_direct_crop = !(want_capture && (!drawn || crate::capture::scene_only()));
                     let target = crate::framewarp::record_warp(
                         self,
                         list,
