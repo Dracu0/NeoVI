@@ -295,10 +295,44 @@ $retiredShaders = foreach ($entry in $retiredBlock.Split(',')) {
     }
     $Matches[1]
 }
-$latestInclude = Get-ChildItem -LiteralPath (Join-Path $repo 'shaders') -File -Recurse |
+$shadersRoot = Join-Path $repo 'shaders'
+$latestInclude = Get-ChildItem -LiteralPath $shadersRoot -File -Recurse |
     Where-Object Extension -In '.hlsli', '.h' |
     Sort-Object LastWriteTimeUtc -Descending |
     Select-Object -First 1
+$latestIncludeUtc = if ($latestInclude) { $latestInclude.LastWriteTimeUtc } else { $null }
+$includeTimeCache = @{}
+function Get-TransitiveIncludeUtc([string]$FilePath, [System.Collections.Generic.HashSet[string]]$Visiting) {
+    if ($includeTimeCache.ContainsKey($FilePath)) { return $includeTimeCache[$FilePath] }
+    if (-not $Visiting.Add($FilePath)) { return (Get-Item -LiteralPath $FilePath).LastWriteTimeUtc }
+    $newest = $null
+    try {
+        $parent = Split-Path -Parent $FilePath
+        foreach ($line in [IO.File]::ReadLines($FilePath)) {
+            $trimmed = $line.TrimStart()
+            if (-not $trimmed.StartsWith('#include', [StringComparison]::Ordinal)) { continue }
+            $rest = $trimmed.Substring(8).TrimStart()
+            if (-not $rest.StartsWith('"', [StringComparison]::Ordinal)) { return $latestIncludeUtc }
+            $end = $rest.IndexOf('"', 1)
+            if ($end -lt 1) { return $latestIncludeUtc }
+            $rel = $rest.Substring(1, $end - 1)
+            $candidate = Join-Path $parent $rel
+            if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+                $candidate = Join-Path $shadersRoot $rel
+                if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) { return $latestIncludeUtc }
+            }
+            $resolved = (Get-Item -LiteralPath $candidate).FullName
+            $t = (Get-Item -LiteralPath $resolved).LastWriteTimeUtc
+            if ($null -eq $newest -or $t -gt $newest) { $newest = $t }
+            $nested = Get-TransitiveIncludeUtc $resolved $Visiting
+            if ($null -ne $nested -and ($null -eq $newest -or $nested -gt $newest)) { $newest = $nested }
+        }
+        $includeTimeCache[$FilePath] = $newest
+        return $newest
+    } finally {
+        [void]$Visiting.Remove($FilePath)
+    }
+}
 $sources = @(Get-ChildItem -LiteralPath $shaderSource -File |
     Where-Object Extension -In '.hlsl', '.views', '.interface', '.cbvs', '.srvs', '.tsrvs', '.tuavs' |
     Where-Object {
@@ -312,8 +346,10 @@ function Get-ShaderOutput([IO.FileInfo]$source, [string]$name) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing shader output '$path'." }
     $output = Get-Item -LiteralPath $path
     if ($source.Extension -eq '.hlsl') {
+        $visiting = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+        $includeUtc = Get-TransitiveIncludeUtc $source.FullName $visiting
         if ($output.Length -lt 32 -or $output.LastWriteTimeUtc -lt $source.LastWriteTimeUtc -or
-            ($latestInclude -and $output.LastWriteTimeUtc -lt $latestInclude.LastWriteTimeUtc)) {
+            ($null -ne $includeUtc -and $output.LastWriteTimeUtc -lt $includeUtc)) {
             throw "Shader output '$path' is incomplete or stale. Rebuild before packaging."
         }
     } elseif ((Get-FileHash -LiteralPath $path).Hash -ne (Get-FileHash -LiteralPath $source.FullName).Hash) {

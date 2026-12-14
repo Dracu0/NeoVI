@@ -23,6 +23,7 @@
 //! wrote into that folder is therefore followed by one more run of the
 //! script, which writes nothing.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
@@ -68,7 +69,8 @@ fn modified(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
-/// The newest include under `dir`, by modification time.
+/// The newest include under `dir`, by modification time (fallback when a shader
+/// has an unresolved or dynamic `#include`).
 fn newest_include(dir: &Path, newest: &mut Option<SystemTime>) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = entry.path();
@@ -78,6 +80,61 @@ fn newest_include(dir: &Path, newest: &mut Option<SystemTime>) {
             *newest = (*newest).max(modified(&path));
         }
     }
+}
+
+/// Computes the newest modification time across all files transitively
+/// `#include`d by `file`. Falls back conservatively to `fallback_all` if any
+/// file cannot be read or any `#include` directive cannot be resolved locally.
+fn transitive_include_mtime(
+    file: &Path,
+    shaders_root: &Path,
+    fallback_all: Option<SystemTime>,
+    cache: &mut HashMap<PathBuf, Option<SystemTime>>,
+    visiting: &mut HashSet<PathBuf>,
+) -> Option<SystemTime> {
+    if let Some(&cached) = cache.get(file) {
+        return cached;
+    }
+    let key = file.to_path_buf();
+    if !visiting.insert(key.clone()) {
+        return modified(file);
+    }
+    let result = (|| {
+        let text = match std::fs::read_to_string(file) {
+            Ok(t) => t,
+            Err(_) => return fallback_all,
+        };
+        let parent = file.parent().unwrap_or(shaders_root);
+        let mut newest: Option<SystemTime> = None;
+        for line in text.lines() {
+            let trimmed = line.trim_start();
+            let Some(rest) = trimmed.strip_prefix("#include") else {
+                continue;
+            };
+            let rest = rest.trim_start();
+            let Some(after_quote) = rest.strip_prefix('"') else {
+                return fallback_all;
+            };
+            let Some(end) = after_quote.find('"') else {
+                return fallback_all;
+            };
+            let rel = &after_quote[..end];
+            let candidate = parent.join(rel);
+            let target = if candidate.is_file() {
+                candidate
+            } else {
+                let alt = shaders_root.join(rel);
+                if alt.is_file() { alt } else { return fallback_all }
+            };
+            newest = newest.max(modified(&target));
+            let nested = transitive_include_mtime(&target, shaders_root, fallback_all, cache, visiting);
+            newest = newest.max(nested);
+        }
+        newest
+    })();
+    visiting.remove(&key);
+    cache.insert(key, result);
+    result
 }
 
 fn dxc() -> PathBuf {
@@ -186,7 +243,10 @@ fn replacements() {
     let shaders = repo.join("shaders");
     let sources = shaders.join("replace");
     println!("cargo:rerun-if-env-changed=NEOVI_BUILD_TARGET");
+    println!("cargo:rerun-if-env-changed=CARGO_TARGET_DIR");
     let target = std::env::var_os("NEOVI_BUILD_TARGET")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()))
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .unwrap_or_else(|| repo.join("target"));
@@ -206,8 +266,12 @@ fn replacements() {
         .open(target.join("shader-replace.lock"))
         .expect("open shader replacement build lock");
     guard.lock().expect("lock shader replacement outputs");
-    let mut include = modified(&manifest.join("build.rs"));
-    newest_include(&shaders, &mut include);
+    let build_script_mtime = modified(&manifest.join("build.rs"))
+        .max(modified(&manifest.join("build_support/shader_output.rs")));
+    let mut all_includes = build_script_mtime;
+    newest_include(&shaders, &mut all_includes);
+    let mut include_cache: HashMap<PathBuf, Option<SystemTime>> = HashMap::new();
+    let mut visiting: HashSet<PathBuf> = HashSet::new();
     let mut jobs = Vec::new();
     let mut failed: Vec<String> = Vec::new();
     let mut built = Vec::new();
@@ -239,7 +303,14 @@ fn replacements() {
             }
             continue;
         }
-        let fresh = |to: &Path| modified(to).is_some_and(|made| Some(made) >= from && Some(made) >= include);
+        let deps = build_script_mtime.max(transitive_include_mtime(
+            path,
+            &shaders,
+            all_includes,
+            &mut include_cache,
+            &mut visiting,
+        ));
+        let fresh = |to: &Path| modified(to).is_some_and(|made| Some(made) >= from && Some(made) >= deps);
         if !fresh(&to) {
             jobs.push((path.as_path(), to, profile, "-O3"));
         }

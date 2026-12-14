@@ -276,19 +276,22 @@ pub(crate) struct RebarProfile {
     pub cpu_detile: bool,
 }
 
+fn rebar_env_enabled(env: Option<&str>) -> bool {
+    env.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "on" | "true" | "yes" | "auto"
+        )
+    })
+}
+
 fn resolve_rebar_profile(
     env: Option<&str>,
     gpu_upload_heaps: bool,
     logical_cpus: usize,
     late_submit: bool,
 ) -> RebarProfile {
-    let enabled = env.is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "on" | "true" | "yes" | "auto"
-        )
-    });
-    if !enabled {
+    if !rebar_env_enabled(env) {
         return RebarProfile {
             active: false,
             heap_direct: false,
@@ -310,6 +313,15 @@ pub(crate) fn rebar_fast_path() -> RebarProfile {
     static PROFILE: std::sync::OnceLock<RebarProfile> = std::sync::OnceLock::new();
     *PROFILE.get_or_init(|| {
         let raw = std::env::var("LARP_REBAR_FAST_PATH").ok();
+        if !rebar_env_enabled(raw.as_deref()) {
+            return RebarProfile {
+                active: false,
+                heap_direct: false,
+                object_direct: false,
+                submit_ahead: false,
+                cpu_detile: false,
+            };
+        }
         let upload_heaps = host::host().is_some_and(|h| h.card_mapped_supported());
         let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
         let late = host::late();

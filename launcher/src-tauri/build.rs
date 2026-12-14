@@ -32,6 +32,7 @@ fn emit_shipped_shaders() {
     names.dedup();
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let out_file = out_dir.join("shipped_shaders.rs");
     let mut code = String::from("pub(crate) const SHIPPED_SHADERS: &[&str] = &[\n");
     for name in &names {
         code.push_str(&format!("    {name:?},\n"));
@@ -44,7 +45,9 @@ fn emit_shipped_shaders() {
         }
     }
     code.push_str("];\n");
-    fs::write(out_dir.join("shipped_shaders.rs"), code).unwrap();
+    if fs::read_to_string(&out_file).ok().as_deref() != Some(code.as_str()) {
+        fs::write(&out_file, code).unwrap();
+    }
 }
 
 fn main() {

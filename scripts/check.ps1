@@ -68,39 +68,43 @@ if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { throw 'Version alignment check fai
 
 $prevRustcWrapper = [Environment]::GetEnvironmentVariable('RUSTC_WRAPPER', 'Process')
 $prevCargoBuildWrapper = [Environment]::GetEnvironmentVariable('CARGO_BUILD_RUSTC_WRAPPER', 'Process')
+$prevCargoIncremental = [Environment]::GetEnvironmentVariable('CARGO_INCREMENTAL', 'Process')
 
 Push-Location -LiteralPath $repo
 try {
     $env:CARGO_TARGET_DIR = $workspace.Target
     $env:NEOVI_BUILD_TARGET = $workspace.Target
     $cargoPrefix = @()
+    $sccacheActive = $false
     if ($NoSccache) {
         Set-ProcessEnvironmentVariable 'RUSTC_WRAPPER' $null
         Set-ProcessEnvironmentVariable 'CARGO_BUILD_RUSTC_WRAPPER' $null
         # TOML single-quoted empty string survives Windows PowerShell 5.1 argument quoting.
         $cargoPrefix = @('--config', "build.rustc-wrapper=''")
-    } elseif (-not $env:RUSTC_WRAPPER -and -not $env:CARGO_BUILD_RUSTC_WRAPPER) {
+    } elseif ($env:RUSTC_WRAPPER -or $env:CARGO_BUILD_RUSTC_WRAPPER) {
+        $activeWrapper = if ($env:RUSTC_WRAPPER) { $env:RUSTC_WRAPPER } else { $env:CARGO_BUILD_RUSTC_WRAPPER }
+        $sccacheActive = ($activeWrapper -match '(?i)sccache')
+    } else {
         $sccache = Find-Sccache
         if ($sccache) {
             Set-ProcessEnvironmentVariable 'RUSTC_WRAPPER' $sccache
+            $sccacheActive = $true
             Write-Host "Using sccache wrapper: $sccache"
         }
     }
+    if ($sccacheActive -and -not $prevCargoIncremental) {
+        # sccache skips incremental rustc invocations; disable incremental during full check runs so lib crates hit the cache.
+        Set-ProcessEnvironmentVariable 'CARGO_INCREMENTAL' '0'
+    }
 
     if ($Scope -ne 'Launcher') {
-        $runtimeCrates = @(
-            '-p', 'larp-core', '-p', 'larp-loader', '-p', 'larp-pipeline', '-p', 'larp-formats',
-            '-p', 'larp-deflate', '-p', 'larp-opus',
-            '-p', 'larp-gpu', '-p', 'larp-shader', '-p', 'larp-hle', '-p', 'larp-game', '-p', 'larp-ultrawide'
-        )
+        # Run the full workspace in one unified Cargo invocation so shared proc-macro/syn
+        # feature graphs (e.g. clap_derive via `larp` + `thiserror` across `crates/*`)
+        # are resolved once instead of recompiling the workspace twice.
         if ($useNextest) {
-            # Workspace crates and apps contain no doc-tests (only ```text documentation blocks),
-            # and library checks already scope to --lib.
-            Invoke-Check $cargo ($cargoPrefix + @('nextest', 'run', '--locked', '--no-tests=pass', '--lib') + $runtimeCrates)
-            Invoke-Check $cargo ($cargoPrefix + @('nextest', 'run', '--locked', '--no-tests=pass', '-p', 'larp'))
+            Invoke-Check $cargo ($cargoPrefix + @('nextest', 'run', '--locked', '--no-tests=pass', '--workspace', '--lib', '--bins', '--tests'))
         } else {
-            Invoke-Check $cargo ($cargoPrefix + @('test', '--locked', '--lib') + $runtimeCrates)
-            Invoke-Check $cargo ($cargoPrefix + @('test', '--locked', '-p', 'larp'))
+            Invoke-Check $cargo ($cargoPrefix + @('test', '--locked', '--workspace', '--lib', '--bins', '--tests'))
         }
     }
 
@@ -144,5 +148,6 @@ try {
     Set-ProcessEnvironmentVariable 'NEOVI_BUILD_TARGET' $prevBuildTarget
     Set-ProcessEnvironmentVariable 'RUSTC_WRAPPER' $prevRustcWrapper
     Set-ProcessEnvironmentVariable 'CARGO_BUILD_RUSTC_WRAPPER' $prevCargoBuildWrapper
+    Set-ProcessEnvironmentVariable 'CARGO_INCREMENTAL' $prevCargoIncremental
 }
 Write-Host "$Scope checks passed."

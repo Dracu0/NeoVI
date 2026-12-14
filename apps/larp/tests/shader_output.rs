@@ -28,6 +28,16 @@ fn staging_refreshes_its_own_files_but_preserves_custom_packs() {
     fs::remove_dir_all(root).unwrap();
 }
 
+fn compiled_replacements_dir(repo: &Path) -> std::path::PathBuf {
+    std::env::var_os("NEOVI_BUILD_TARGET")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()))
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| repo.join("target"))
+        .join("shader-replace")
+}
+
 #[test]
 fn cargo_binary_finds_compiled_replacements_without_an_override() {
     let exe = Path::new(env!("CARGO_BIN_EXE_neovi"));
@@ -45,11 +55,7 @@ fn cargo_binary_finds_compiled_replacements_without_an_override() {
     );
 
     let repo = root.ancestors().nth(2).unwrap();
-    let compiled = std::env::var_os("NEOVI_BUILD_TARGET")
-        .map(std::path::PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .unwrap_or_else(|| repo.join("target"))
-        .join("shader-replace");
+    let compiled = compiled_replacements_dir(repo);
     let bin = exe.parent().unwrap();
     let staged = bin.join("shader-replace");
     if !staged.join(".neovi-build").is_dir() {
@@ -72,7 +78,8 @@ fn cargo_binary_finds_compiled_replacements_without_an_override() {
 #[test]
 fn incomplete_promoted_replacement_falls_back_to_translation() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let source = root.join("../../target/shader-replace");
+    let repo = root.ancestors().nth(2).unwrap();
+    let source = compiled_replacements_dir(repo);
     let dir = std::env::temp_dir().join(format!("neovi-promotions-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let name = "2dc364df5d3278b8.compute.dxil";
