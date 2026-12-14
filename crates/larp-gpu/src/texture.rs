@@ -134,9 +134,29 @@ fn direct_copy_compatible(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> b
 
 enum AliasPlan {
     /// Direct GPU-to-GPU `CopyResource(to, from)` (same dimensions & typeless family).
-    Direct,
+    Direct {
+        written: D3D12_RESOURCE_DESC,
+        read: D3D12_RESOURCE_DESC,
+    },
     /// Staged copy through a device-local buffer for cross-family format casts.
-    Through(Through),
+    Through {
+        written: D3D12_RESOURCE_DESC,
+        read: D3D12_RESOURCE_DESC,
+        through: Through,
+    },
+}
+
+fn desc_matches(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
+    a.Dimension == b.Dimension
+        && a.Width == b.Width
+        && a.Height == b.Height
+        && a.DepthOrArraySize == b.DepthOrArraySize
+        && a.MipLevels == b.MipLevels
+        && a.Format == b.Format
+        && a.SampleDesc.Count == b.SampleDesc.Count
+        && a.SampleDesc.Quality == b.SampleDesc.Quality
+        && a.Layout == b.Layout
+        && a.Flags == b.Flags
 }
 
 /// The buffer a texture the host writes is copied through into the texture
@@ -186,11 +206,20 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     let plan = {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
         let map = map.get_or_insert_with(HashMap::new);
-        match map.get(&(placed as usize)) {
-            Some(plan) => plan.clone(),
+        // SAFETY: live textures.
+        let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
+        let cached = map.get(&(placed as usize)).and_then(|plan| match plan.as_ref() {
+            AliasPlan::Direct { written, read }
+            | AliasPlan::Through { written, read, .. }
+                if desc_matches(written, &of_from) && desc_matches(read, &of_to) =>
+            {
+                Some(plan.clone())
+            }
+            _ => None,
+        });
+        match cached {
+            Some(plan) => plan,
             None => {
-                // SAFETY: live textures.
-                let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
                 if alias_direct_enabled() && direct_copy_compatible(&of_from, &of_to) {
                     tracing::debug!(
                         view = ?placed,
@@ -201,7 +230,10 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                         read_as = of_to.Format.0,
                         "alias copies: using direct CopyResource (LARP_ALIAS_DIRECT)"
                     );
-                    let plan = Arc::new(AliasPlan::Direct);
+                    let plan = Arc::new(AliasPlan::Direct {
+                        written: of_from,
+                        read: of_to,
+                    });
                     map.insert(placed as usize, plan.clone());
                     plan
                 } else {
@@ -247,11 +279,17 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                     }
                     let alike = rows[0].iter().zip(&rows[1]).all(|(a, b)| {
                         let (fa, fb) = (a.Footprint, b.Footprint);
-                        a.Offset == b.Offset
+                        fa.RowPitch != u32::MAX
+                            && fb.RowPitch != u32::MAX
+                            && a.Offset == b.Offset
                             && (fa.Width, fa.Height, fa.Depth, fa.RowPitch)
                                 == (fb.Width, fb.Height, fb.Depth, fb.RowPitch)
                     });
-                    if bytes[0] == 0 || bytes[0] != bytes[1] || !alike {
+                    if bytes[0] == 0
+                        || bytes[0] == u64::MAX
+                        || bytes[0] != bytes[1]
+                        || !alike
+                    {
                         return false;
                     }
                     let Some(buffer) = host.uav_buffer(crate::hostmem::Pool::Textures, bytes[0]) else {
@@ -274,10 +312,14 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                         "alias copies: a view placed in the memory of a texture the host writes, in another format, is read from that texture by a copy on the host"
                     );
                     let [of_written, of_read] = rows;
-                    let plan = Arc::new(AliasPlan::Through(Through {
-                        buffer,
-                        parts: of_written.into_iter().zip(of_read).collect(),
-                    }));
+                    let plan = Arc::new(AliasPlan::Through {
+                        written: of_from,
+                        read: of_to,
+                        through: Through {
+                            buffer,
+                            parts: of_written.into_iter().zip(of_read).collect(),
+                        },
+                    });
                     map.insert(placed as usize, plan.clone());
                     plan
                 }
@@ -297,7 +339,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     }
     crate::list::uses(list, placed, COPY_DEST);
     let through = match plan.as_ref() {
-        AliasPlan::Direct => {
+        AliasPlan::Direct { .. } => {
             ALIAS_DIRECT_HITS.fetch_add(1, Ordering::Relaxed);
             crate::formatviews::add(crate::formatviews::N::Copies, 1);
             #[cfg(feature = "diagnostics")]
@@ -308,7 +350,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             unsafe { list.list.CopyResource(to, from) };
             return true;
         }
-        AliasPlan::Through(through) => {
+        AliasPlan::Through { through, .. } => {
             ALIAS_STAGED_HITS.fetch_add(1, Ordering::Relaxed);
             through
         }

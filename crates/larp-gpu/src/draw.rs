@@ -6209,6 +6209,11 @@ impl State {
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list.Dispatch(x, y, z) },
         }
+        // LarpCity #5243: order `CS_DistanceWindowEmissivesCulling` UAV visibility
+        // output before subsequent indirect/vertex/pixel reads.
+        if p.stages.first().is_some_and(|s| s.shader.hash == "a1f6cdf8874960a9") {
+            crate::barriers::record_global_full(list);
+        }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -9878,6 +9883,12 @@ impl State {
             return false;
         };
         let rects = u64::from(count / 3);
+        if rects == 0 {
+            return true;
+        }
+        let Some(end_vert) = u64::from(first).checked_add(u64::from(count)) else {
+            return false;
+        };
         for slot in 0..32 {
             let (start, end) = p.input_ranges[slot as usize];
             if start == end {
@@ -9885,59 +9896,76 @@ impl State {
             }
             let v = self.vertex[slot as usize];
             let stride = u64::from(v.stride);
-            let from = v.address + u64::from(first) * stride;
+            let Some(first_bytes) = u64::from(first).checked_mul(stride) else {
+                return false;
+            };
+            let Some(from) = v.address.checked_add(first_bytes) else {
+                return false;
+            };
+            let Some(end_bytes) = end_vert.checked_mul(stride) else {
+                return false;
+            };
+            let Some(src_bytes) = rects.checked_mul(3).and_then(|n| n.checked_mul(stride)) else {
+                return false;
+            };
+            let Some(dst_bytes) = rects.checked_mul(6).and_then(|n| n.checked_mul(stride)) else {
+                return false;
+            };
             if v.address == 0
                 || stride == 0
-                || u64::from(first + count) * stride > u64::from(v.size)
-                || crate::shadow::find(from, rects * 3 * stride).is_none()
+                || end_bytes > u64::from(v.size)
+                || dst_bytes > u64::from(u32::MAX)
+                || crate::shadow::find(from, src_bytes).is_none()
             {
                 once!(slot, "rectangles: vertices outside their buffer, not drawn");
                 return false;
             }
+            let (Ok(src_len), Ok(dst_len)) = (usize::try_from(src_bytes), usize::try_from(dst_bytes)) else {
+                return false;
+            };
             // Vertices in memory the GPU owns: title memory there holds
             // nothing (said once, counted).
-            if crate::regions::touches_owned(from as usize, (rects * 3 * stride) as usize) {
-                crate::regions::refused(crate::regions::Refused::Rects, from as usize, (rects * 3 * stride) as usize);
+            if crate::regions::touches_owned(from as usize, src_len) {
+                crate::regions::refused(crate::regions::Refused::Rects, from as usize, src_len);
                 return false;
             }
-            let Some((gpu, to)) = list.scratch(rects * 6 * stride) else {
+            let Some((gpu, to)) = list.scratch(dst_bytes) else {
                 return false;
             };
             // A piece's address is not memory: its system copy is read
-            // (`crate::pieces`).
-            let address = from;
-            let from = crate::pieces::readable(from, rects * 3 * stride, crate::pieces::Reader::Rects);
+            // (`crate::pieces`) synchronized with `PieceRead` (LarpCity #6285).
+            let (from, piece) = crate::pieces::readable_piece(from, src_bytes, crate::pieces::Reader::Rects);
             // No live piece behind a piece's address: nothing to read.
             if crate::pieces::holds(from, 1) {
                 once!(slot, "rectangles: vertices at a piece's address with no piece, not drawn");
                 return false;
             }
-            // A piece's system copy lies in the streaming allocator's arena,
-            // whose blocks' pages are decommitted at their release
-            // (`crate::pager`), which nothing orders with the submission
-            // that reads them.
-            let system_copy = from != address;
             let (from, to, stride) = (from as usize, to as usize, stride as usize);
-            let n = rects as usize;
             let inputs = p.inputs.clone();
-            list.defer_host_read(from as *const u8, n * 3 * stride, move || {
+            list.defer_host_read(from as *const u8, src_len, move || {
                 let elements = inputs[usize::from(start)..usize::from(end)].iter().map(|e| (e.offset, e.format));
-                // The vertices are read in place, at submission: no change
-                // of mapping under the read (see
-                // `crate::watch::title_memory_reading`).
-                let _mapped = crate::watch::title_memory_reading(from, n * 3 * stride);
+                // Wait for mapping changes before taking the pieces lock.
+                let _mapped = crate::watch::title_memory_reading(from, src_len);
                 // SAFETY: the scratch memory is the list's.
-                let dst = unsafe { std::slice::from_raw_parts_mut(to as *mut u8, n * 6 * stride) };
-                if system_copy {
-                    // A piece's system copy may be gone by now: copied with
-                    // a read that fails instead of faulting. Gone, the
-                    // vertices are zeros: every vertex the same, triangles
-                    // of no area, nothing drawn (but by a vertex shader
-                    // that places vertices by `SV_VertexID`).
-                    let mut src = vec![0u8; n * 3 * stride];
-                    if crate::safecopy::copy_known(from as *const u8, src.as_mut_ptr(), src.len()) {
-                        crate::primitive::expand_rects(&src, dst, stride, elements);
-                    } else {
+                let dst = unsafe { std::slice::from_raw_parts_mut(to as *mut u8, dst_len) };
+                if let Some(piece) = piece {
+                    // Reuse snapshot buffer per submit thread and hold pieces lock only
+                    // across the bounds check + safe copy (#6285).
+                    thread_local! {
+                        static SNAPSHOT: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+                    }
+                    let copied = SNAPSHOT.with_borrow_mut(|src| {
+                        if src.len() < src_len {
+                            piece.with_source(from, src_len, || Some(()))?;
+                            src.resize(src_len, 0);
+                        }
+                        piece.with_source(from, src_len, || {
+                            crate::safecopy::copy_known(from as *const u8, src.as_mut_ptr(), src_len).then_some(())
+                        })?;
+                        crate::primitive::expand_rects(&src[..src_len], dst, stride, elements);
+                        Some(())
+                    });
+                    if copied.is_none() {
                         dst.fill(0);
                         crate::pieces::rects_gone();
                     }
@@ -9945,12 +9973,12 @@ impl State {
                 }
                 // SAFETY: the vertices lie in a title buffer (checked when
                 // recorded).
-                let src = unsafe { std::slice::from_raw_parts(from as *const u8, n * 3 * stride) };
+                let src = unsafe { std::slice::from_raw_parts(from as *const u8, src_len) };
                 crate::primitive::expand_rects(src, dst, stride, elements);
             });
             let view = D3D12_VERTEX_BUFFER_VIEW {
                 BufferLocation: gpu,
-                SizeInBytes: (rects * 6 * stride as u64) as u32,
+                SizeInBytes: dst_bytes as u32,
                 StrideInBytes: v.stride,
             };
             // SAFETY: an open list; the view names live scratch memory.

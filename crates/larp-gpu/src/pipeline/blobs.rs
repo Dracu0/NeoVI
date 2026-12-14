@@ -123,12 +123,16 @@ fn vkd3d_host() -> Option<&'static str> {
         };
         // SAFETY: a live pipeline; the header is copied out before the blob is let go.
         let header = unsafe { pso.GetCachedBlob() }.ok().and_then(|blob| {
-            // SAFETY: the blob's own bytes, alive until it is released.
-            let bytes =
-                unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) };
+            let ptr = unsafe { blob.GetBufferPointer() }.cast::<u8>();
+            let len = unsafe { blob.GetBufferSize() };
+            if ptr.is_null() || len < 48 || len > isize::MAX as usize {
+                return None;
+            }
+            // SAFETY: non-null, bounded slice alive until `blob` drops.
+            let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
             // Version, vendor, device (12 bytes), a checksum of the
             // contents (4), then build, interface key and UUID (32).
-            (bytes.len() >= 48).then(|| [&bytes[..12], &bytes[16..48]].concat())
+            Some([&bytes[..12], &bytes[16..48]].concat())
         });
         let Some(header) = header else {
             tracing::warn!("pipeline blobs: no cached blob of our own pipeline to read the host from, the entries are in `blobs`");
@@ -863,8 +867,13 @@ pub(super) fn pipeline(
     let getting = larp_tracy::zone!("pipeline blob: get from the host");
     // SAFETY: a live pipeline; the blob is copied out before it is let go.
     let blob = unsafe { pso.GetCachedBlob() }.map(|blob| {
-        // SAFETY: the blob's own bytes, alive until it is released.
-        let bytes = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) };
+        let ptr = unsafe { blob.GetBufferPointer() }.cast::<u8>();
+        let len = unsafe { blob.GetBufferSize() };
+        if ptr.is_null() || len == 0 || len > isize::MAX as usize {
+            return Arc::<[u8]>::from(&[][..]);
+        }
+        // SAFETY: non-null, bounded slice alive until `blob` drops.
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
         Arc::<[u8]>::from(bytes)
     });
     drop(getting);

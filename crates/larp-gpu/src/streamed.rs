@@ -48,7 +48,7 @@
 //! `LARP_STREAMED_FINAL_CHECK=1` checks the title's statement
 //! (`crate::finals`).
 
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use smallvec::SmallVec;
 
@@ -86,22 +86,41 @@ impl Windows {
     }
 }
 
-/// The windows last told ([`placed`], [`released`]): our own writes into
-/// window A are found in the registry through them.
+/// The windows last told ([`placed`], [`released`]) behind a tear-free
+/// sequence lock so readers never observe mismatched `(cpu, size, gpu)`.
+static WINDOWS_SEQ: AtomicU64 = AtomicU64::new(0);
 static WINDOWS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
 
 fn windows() -> Option<Windows> {
-    let w = Windows { cpu: WINDOWS[0].load(Relaxed), size: WINDOWS[1].load(Relaxed), gpu: WINDOWS[2].load(Relaxed) };
-    (w.size != 0).then_some(w)
+    loop {
+        let s1 = WINDOWS_SEQ.load(Ordering::Acquire);
+        if s1 & 1 != 0 {
+            std::hint::spin_loop();
+            continue;
+        }
+        let w = Windows {
+            cpu: WINDOWS[0].load(Ordering::Relaxed),
+            size: WINDOWS[1].load(Ordering::Relaxed),
+            gpu: WINDOWS[2].load(Ordering::Relaxed),
+        };
+        std::sync::atomic::fence(Ordering::Acquire);
+        if WINDOWS_SEQ.load(Ordering::Relaxed) == s1 {
+            return (w.size != 0).then_some(w);
+        }
+    }
 }
 
 fn note_windows(w: Windows) {
-    if WINDOWS[1].load(Relaxed) == w.size && WINDOWS[0].load(Relaxed) == w.cpu && WINDOWS[2].load(Relaxed) == w.gpu {
+    if WINDOWS[1].load(Ordering::Relaxed) == w.size && WINDOWS[0].load(Ordering::Relaxed) == w.cpu && WINDOWS[2].load(Ordering::Relaxed) == w.gpu {
         return;
     }
-    WINDOWS[0].store(w.cpu, Relaxed);
-    WINDOWS[2].store(w.gpu, Relaxed);
-    WINDOWS[1].store(w.size, Relaxed);
+    let s = WINDOWS_SEQ.load(Ordering::Relaxed);
+    WINDOWS_SEQ.store(s.wrapping_add(1), Ordering::Relaxed);
+    std::sync::atomic::fence(Ordering::Release);
+    WINDOWS[0].store(w.cpu, Ordering::Relaxed);
+    WINDOWS[1].store(w.size, Ordering::Relaxed);
+    WINDOWS[2].store(w.gpu, Ordering::Relaxed);
+    WINDOWS_SEQ.store(s.wrapping_add(2), Ordering::Release);
     tracing::debug!(
         cpu = format_args!("{:#x}", w.cpu),
         gpu = format_args!("{:#x}", w.gpu),

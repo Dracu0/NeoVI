@@ -123,7 +123,7 @@ fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::
 /// (`Allocator::block`), or the default before the first texture.
 /// (`crate::mips` `compact` sizes the stranded space by it.)
 pub(crate) fn block() -> u64 {
-    ALLOCATOR.get().and_then(|a| a.as_ref()).map_or(BLOCK, |a| a.block)
+    ALLOCATOR.get().map_or(BLOCK, |a| a.block)
 }
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
@@ -137,45 +137,47 @@ unsafe impl Send for Allocator {}
 // SAFETY: as above.
 unsafe impl Sync for Allocator {}
 
-static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
+static ALLOCATOR: OnceLock<Allocator> = OnceLock::new();
+static ALLOCATOR_INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     if let Some(a) = ALLOCATOR.get() {
-        return a.as_ref();
+        return Some(a);
     }
-    // Query budget before entering `OnceLock::get_or_init` to avoid any re-entrancy
+    // Query budget before entering initialization to avoid any re-entrancy
     // through `cardmem::look() -> texheap::bytes()`.
     let override_mb = std::env::var("LARP_TEX_BLOCK_MB").ok();
     let block = select_block_size(override_mb.as_deref(), crate::cardmem::figures());
-    ALLOCATOR
-        .get_or_init(|| {
-            // SAFETY: plain queries and object creation; the allocator
-            // holds the device and the adapter it is given.
-            let made = unsafe {
-                (|| -> windows::core::Result<Allocator> {
-                    let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
-                        .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
-                    let mut allocator = std::ptr::null_mut();
-                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, allocator_flags(), &mut allocator).ok()?;
-                    Ok(Allocator { raw: allocator, block })
-                })()
-            };
-            match made {
-                Ok(allocator) => {
-                    tracing::info!(
-                        "placed textures: host textures cut from D3D12 Memory Allocator's size-segregated pools \
-                         (top block {} MiB)",
-                        block >> 20
-                    );
-                    Some(allocator)
-                }
-                Err(e) => {
-                    tracing::error!(error = %e, "placed textures: no allocator for their host textures: none is made");
-                    None
-                }
-            }
-        })
-        .as_ref()
+    let _guard = ALLOCATOR_INIT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(a) = ALLOCATOR.get() {
+        return Some(a);
+    }
+    // SAFETY: plain queries and object creation; the allocator holds the device
+    // and adapter it is given. Transient failures are not latched (LarpCity #4950).
+    let made = unsafe {
+        (|| -> windows::core::Result<Allocator> {
+            let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
+                .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
+            let mut allocator = std::ptr::null_mut();
+            larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, allocator_flags(), &mut allocator).ok()?;
+            Ok(Allocator { raw: allocator, block })
+        })()
+    };
+    match made {
+        Ok(allocator) => {
+            tracing::info!(
+                "placed textures: host textures cut from D3D12 Memory Allocator's size-segregated pools \
+                 (top block {} MiB)",
+                block >> 20
+            );
+            let _ = ALLOCATOR.set(allocator);
+            ALLOCATOR.get()
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "placed textures: no allocator for their host textures: will retry");
+            None
+        }
+    }
 }
 
 /// A host texture of `desc` (the host's layout) in `state`, placed in a
@@ -240,7 +242,7 @@ pub(crate) fn texture(
 /// textures go lowers the second figure and, as a rule, not the card's
 /// memory in use.
 pub(crate) fn bytes() -> Option<[u64; 2]> {
-    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let allocator = ALLOCATOR.get()?;
     let (mut heaps, mut taken) = (0u64, 0u64);
     // SAFETY: the allocator is live for the run; the out pointers are ours.
     unsafe { larp_d3d12ma_bytes(allocator.raw, &mut heaps, &mut taken) };
@@ -251,7 +253,7 @@ pub(crate) fn bytes() -> Option<[u64; 2]> {
 /// texture with a heap of its own, or one not placed here.
 /// (LarpCity PR #5691: heap compaction.)
 pub(crate) fn heap_of(texture: &ID3D12Resource) -> Option<u64> {
-    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let allocator = ALLOCATOR.get()?;
     let (mut heap, mut taken, mut size) = (0u64, 0u64, 0u64);
     // SAFETY: the allocator is live for the run, the texture is the caller's
     // live reference; the out pointers are ours.
@@ -264,7 +266,7 @@ pub(crate) fn heap_of(texture: &ID3D12Resource) -> Option<u64> {
 /// (at most `cap`), and the free bytes of the other heaps of those pools.
 /// (LarpCity PR #5691: heap compaction.)
 pub(crate) fn sparse(most_milli: u64, cap: usize) -> Option<(Vec<u64>, u64)> {
-    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let allocator = ALLOCATOR.get()?;
     let mut heaps = vec![0u64; cap];
     let (mut count, mut free) = (0u64, 0u64);
     // SAFETY: the allocator is live for the run; `heaps` has room for `cap`
@@ -282,7 +284,7 @@ pub(crate) fn sparse(most_milli: u64, cap: usize) -> Option<(Vec<u64>, u64)> {
 /// (LarpCity PR #5691: heap compaction.)
 pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option<(ID3D12Resource, u64)> {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_DEST;
-    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let allocator = ALLOCATOR.get()?;
     let mut texture = std::ptr::null_mut();
     let mut bytes = 0u64;
     // SAFETY: the allocator, the device and `old` are live; the out pointers
@@ -330,7 +332,7 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
 
 /// Same pass, including allocated bytes for compaction.
 pub(crate) fn block_usage() -> Option<[u64; 4]> {
-    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let allocator = ALLOCATOR.get()?;
     let (mut count, mut pooled, mut all, mut taken) = (0u64, 0u64, 0u64, 0u64);
     // SAFETY: the allocator is live for the run; the out pointers are ours.
     unsafe {
@@ -349,7 +351,7 @@ pub(crate) fn trim_empty_if_over_target() -> u64 {
     if !over {
         return 0;
     }
-    let Some(allocator) = ALLOCATOR.get().and_then(|a| a.as_ref()) else {
+    let Some(allocator) = ALLOCATOR.get() else {
         return 0;
     };
     // SAFETY: the allocator lives for the duration of the process.

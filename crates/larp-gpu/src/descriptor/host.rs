@@ -5006,6 +5006,15 @@ fn null_uav_desc(dimension: Option<u32>) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
                 ..Default::default()
             };
         }
+        Some(D3D12_UAV_DIMENSION_BUFFER) => {
+            desc.Format = DXGI_FORMAT_R32_TYPELESS;
+            desc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+            desc.Anonymous.Buffer = D3D12_BUFFER_UAV {
+                NumElements: 1,
+                Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                ..Default::default()
+            };
+        }
         _ => {}
     }
     desc

@@ -2068,9 +2068,23 @@ pub(super) fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSe
                         && v.sdwa.is_none()
                         && !name.starts_with("v_mbcnt")
                         && !name.starts_with("v_cmpx")
+                        && !name.starts_with("v_div_fmas")
                         && !name.contains("lane") =>
                 {
-                    v.src.clone()
+                    let reads_dst = matches!(
+                        name,
+                        "v_fmac_f32"
+                            | "v_mac_f32"
+                            | "v_fmac_f16"
+                            | "v_mac_f16"
+                            | "v_swap_b32"
+                            | "v_swap_b16"
+                    ) || name.starts_with("v_dot");
+                    let mut ops = v.src.clone();
+                    if reads_dst && let Some(dst) = v.dst {
+                        ops.push(dst);
+                    }
+                    ops
                 }
                 _ => continue,
             };
@@ -2085,9 +2099,13 @@ pub(super) fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSe
                     !read.is_empty() && read.iter().all(|x| same.contains(x))
                 }
                 // a scalar is one value; a lane mask is not, unless a compare of such values made it
-                Operand::Scalar { code, .. } if code != NULL => {
-                    inst.read(Reg::S(code)).is_none_or(|x| !is_mask(x) || same.contains(&x))
+                Operand::Scalar { code, dwords } if code != NULL => {
+                    (code..code.saturating_add(dwords)).all(|c| {
+                        inst.read(Reg::S(c)).is_none_or(|x| !is_mask(x) || same.contains(&x))
+                    })
                 }
+                // VCCZ/EXECZ/SCC/LDS_DIRECT and interpolation attributes are not lane-uniform.
+                Operand::Const(251..=254) | Operand::Attr { .. } => false,
                 _ => true,
             });
             if alike {
@@ -3720,6 +3738,7 @@ impl<'a> Lower<'a> {
                 implicit_derivatives(n)
                     || n.starts_with("ds_swizzle")
                     || n.contains("permute")
+                    || n.starts_with("v_permlane")
                     || n.starts_with("v_mbcnt")
                     || matches!(n, "v_readlane_b32" | "v_writelane_b32")
                     || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
@@ -5405,12 +5424,22 @@ impl<'a> Lower<'a> {
         }
         // One element per interpolation mode (the console's own, if its
         // signature declares one): DXIL allows two.
-        let bary = |e: &SigElement| e.kind == 28;
+        let bary = |e: &SigElement| e.kind == 28 && e.comp == 9;
+        // Two-pass lookup (VODKA #563 adapted): match exact mode first so
+        // pre-declared `[interp=2 (usage=0), interp=3 (usage=0)]` inputs do
+        // not collapse onto element 0 and duplicate `interp=3`; fall back to
+        // untyped (`interp == 0`) or unused (`usage == 0`) only when absent.
         let id = match self
             .s
             .inputs
             .iter()
-            .position(|e| bary(e) && (e.interp == mode || e.usage == 0))
+            .position(|e| bary(e) && e.interp == mode)
+            .or_else(|| {
+                self.s
+                    .inputs
+                    .iter()
+                    .position(|e| bary(e) && (e.interp == 0 || e.usage == 0))
+            })
         {
             Some(id) => id,
             None => {
@@ -6306,16 +6335,10 @@ impl<'a> Lower<'a> {
     }
 
     /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) or to nearest even.
-    /// Keeps VODKA's 1-op `FAST_FP` `legacyF32ToF16` fast path when `fast_fp()` is on;
-    /// otherwise uses [`Self::f16_short`] (19-24 ops, bit-exact) when `LARP_F16_NATIVE`
-    /// is live (default), or [`Self::f16_emulated`] (43 ops) when `LARP_F16_NATIVE=0`.
+    /// Uses [`Self::f16_short`] (bit-exact RTNE/RTZ/NaN-preserving) when
+    /// `LARP_F16_NATIVE` is live (default), or [`Self::f16_emulated`] when `0`
+    /// (OWN-2: `FAST_FP` no longer bypasses `f16native` with RTZ `legacyF32ToF16`).
     fn f16_bits(&mut self, f: V, rtz: bool, kind: &str, exact: bool) -> V {
-        let c = self.cur;
-        if self.fast_fp() {
-            return self
-                .s
-                .op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f]);
-        }
         use super::f16native::{F16Native, f16_native};
         let mode = f16_native();
         if mode == F16Native::Off {
@@ -6811,33 +6834,22 @@ impl<'a> Lower<'a> {
         if self.same_fsrc(inst, 0, 1) {
             return self.s.m.bin(c, Bin::Mul, a, a);
         }
-        let fast_mul = super::shader_opt() & super::FAST_MUL_LEGACY != 0;
-        let a_non_fin = self.s.m.may_be_non_finite(a, 3);
-        let b_non_fin = self.s.m.may_be_non_finite(b, 3);
-        let host = fast_mul && !a_non_fin && !b_non_fin;
-        let fast = host && !self.has_class_check;
-        if fast {
+        let a_nz = self.s.m.float_k(a).is_some_and(|k| k.is_normal());
+        let b_nz = self.s.m.float_k(b).is_some_and(|k| k.is_normal());
+        if a_nz && b_nz {
             return self.s.m.bin(c, Bin::Mul, a, b);
         }
-        // When exactly one factor is finite (cannot be ±Inf/NaN) and there are
-        // no float class checks, `finite * ±0.0` is already `±0.0`, so only
-        // `finite == 0.0` can collide with a non-finite partner (`0 * Inf`).
-        if fast_mul && !self.has_class_check && (a_non_fin != b_non_fin) {
-            let finite_op = if !a_non_fin { a } else { b };
+        // LarpCity 236f4d10: a finite factor of unknown sign still yields `-0.0`
+        // for `-3.0 * 0.0` on NVIDIA where console legacy multiply gives `+0.0`.
+        // Drop a factor's zero compare only when it is a normal non-zero constant.
+        if a_nz || b_nz {
+            let asked = if a_nz { b } else { a };
             let product = self.s.m.bin(c, Bin::Mul, a, b);
-            if self.s.m.float_k(finite_op).is_some_and(|k| k.is_finite() && k != 0.0) {
-                return product;
-            }
             let zero = self.s.m.f32(0);
-            let z = self.s.m.cmp(c, pred::OEQ, finite_op, zero);
+            let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
             return self.s.m.select(c, z, zero, product);
         }
-        let product = legacy_product(&mut self.s.m, c, a, b, fast);
-        // A class check somewhere keeps the exact form here; the clean-up
-        // takes the host multiply where no check reads the product.
-        if host && !fast && super::shader_opt() & super::CLASS_CONE_MUL != 0 {
-            self.s.m.note_class_product(product);
-        }
+        let product = legacy_product(&mut self.s.m, c, a, b, false);
         product
     }
 
@@ -13354,11 +13366,14 @@ impl<'a> Lower<'a> {
             }
         }
         if let Some((rows, banks)) = masks {
-            // Row (16 lanes) and bank (4 lanes of a row) write masks.
+            // Row (16 lanes, 0..3 across the 64-lane console wave) and bank
+            // (4 lanes of a row) write masks. Must use `console_lane()` so
+            // lanes 32..63 on wave32 test row_mask bits 2..3 instead of 0..1 (#2096).
+            let clane = self.console_lane();
             let (four, two, three) = (k(self, 4), k(self, 2), k(self, 3));
-            let ri = self.s.m.bin(c, Bin::LShr, lane, four);
+            let ri = self.s.m.bin(c, Bin::LShr, clane, four);
             let ri = self.s.m.bin(c, Bin::And, ri, three);
-            let bi = self.s.m.bin(c, Bin::LShr, lane, two);
+            let bi = self.s.m.bin(c, Bin::LShr, clane, two);
             let bi = self.s.m.bin(c, Bin::And, bi, three);
             let (rm, bm) = (k(self, u32::from(rows)), k(self, u32::from(banks)));
             let rb = self.s.m.bin(c, Bin::LShr, rm, ri);
@@ -14546,10 +14561,20 @@ impl<'a> Lower<'a> {
         (lo, hi)
     }
 
-    /// Source `k` of a 16-bit operation in the low 16 bits (the rest 0):
-    /// op_sel (or an SDWA word select) picks the high half; inline float
+    /// Source `k` of a 16-bit float operation in the low 16 bits (the rest
+    /// 0): op_sel (or an SDWA word select) picks the high half; inline float
     /// constants are f16 values here.
     fn half_src(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        self.half_of(inst, k, false)
+    }
+
+    /// [`Self::half_src`] of a 16-bit integer operation: an inline float
+    /// constant is the f32's bits (LLVM `getInlineEncodingV216`, larpcity #4916).
+    fn half_int_src(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        self.half_of(inst, k, true)
+    }
+
+    fn half_of(&mut self, inst: &Inst, k: usize, int: bool) -> Result<V, Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
@@ -14565,6 +14590,7 @@ impl<'a> Lower<'a> {
         }
         let x = match self.src0 {
             Some(x) if k == 0 => x,
+            _ if int => self.operand(inst, &op)?,
             _ => self.f16_operand(inst, &op)?,
         };
         let c = self.cur;
@@ -14798,7 +14824,7 @@ impl<'a> Lower<'a> {
         if float1.contains(&name) {
             let r = match name {
                 "v_cvt_f16_u16" | "v_cvt_f16_i16" => {
-                    let mut x = self.half_src(inst, 0)?;
+                    let mut x = self.half_int_src(inst, 0)?;
                     let op = if name == "v_cvt_f16_i16" {
                         let k16 = self.s.m.i32(16);
                         let t = self.s.m.bin(c, Bin::Shl, x, k16);
@@ -14875,7 +14901,7 @@ impl<'a> Lower<'a> {
             return Err("modifiers on a 16-bit integer operation");
         }
         let r = {
-            let (mut a, mut b) = (self.half_src(inst, 0)?, self.half_src(inst, 1)?);
+            let (mut a, mut b) = (self.half_int_src(inst, 0)?, self.half_int_src(inst, 1)?);
             let k16 = self.s.m.i32(16);
             let sext = |l: &mut Self, x: V| {
                 let t = l.s.m.bin(c, Bin::Shl, x, k16);
@@ -15611,7 +15637,7 @@ impl<'a> Lower<'a> {
             }
             "u32" | "i32" | "u16" | "i16" => {
                 let (a, b) = if ty.ends_with("16") {
-                    let (mut a, mut b) = (self.half_src(inst, 0)?, self.half_src(inst, 1)?);
+                    let (mut a, mut b) = (self.half_int_src(inst, 0)?, self.half_int_src(inst, 1)?);
                     if ty == "i16" {
                         let k16 = self.s.m.i32(16);
                         for x in [&mut a, &mut b] {

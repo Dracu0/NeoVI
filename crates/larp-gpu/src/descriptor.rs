@@ -67,7 +67,7 @@ pub(crate) struct Heap {
     /// Shader-visible view and sampler heaps get a host heap with the same
     /// descriptor order when a draw first uses them (decision 0007, step
     /// 3); slots written before wait in `pending`.
-    host: std::sync::OnceLock<Option<Arc<host::HostHeap>>>,
+    host: std::sync::OnceLock<Arc<host::HostHeap>>,
     pending: std::sync::Mutex<Vec<u32>>,
 }
 
@@ -87,31 +87,31 @@ impl Heap {
     /// costs over 100 MB of commit, which its boot needs for its page pool.
     pub(crate) fn host(&self) -> Option<&host::HostHeap> {
         if let Some(h) = self.host.get() {
-            return h.as_deref();
+            return Some(h);
         }
         if self.desc.flags & SHADER_VISIBLE == 0 || !matches!(self.desc.kind, VIEWS_KIND | SAMPLERS)
         {
             return None;
         }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        // A recorder can take the fast path as soon as the OnceLock is
-        // initialized. Publish only after replaying the queued writes.
-        self.host
-            .get_or_init(|| {
-                let step = u64::from(increment(self.desc.kind)?);
-                let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
-                for i in pending.drain(..) {
-                    h.mirror(i, self.start + u64::from(i) * step, false);
-                }
-                let h = Arc::new(h);
-                if !self.samplers() {
-                    let mut heaps = VIEW_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
-                    heaps.retain(|(_, heap)| heap.strong_count() != 0);
-                    heaps.push((self.start, Arc::downgrade(&h)));
-                }
-                Some(h)
-            })
-            .as_deref()
+        if let Some(h) = self.host.get() {
+            return Some(h);
+        }
+        // Retry on transient failure instead of latching None forever (LarpCity #4942).
+        // Publish only after replaying queued writes so readers see a complete heap.
+        let step = u64::from(increment(self.desc.kind)?);
+        let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
+        for i in pending.drain(..) {
+            h.mirror(i, self.start + u64::from(i) * step, false);
+        }
+        let h = Arc::new(h);
+        if !self.samplers() {
+            let mut heaps = VIEW_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+            heaps.retain(|(_, heap)| heap.strong_count() != 0);
+            heaps.push((self.start, Arc::downgrade(&h)));
+        }
+        let _ = self.host.set(h);
+        self.host.get().map(Arc::as_ref)
     }
 
     /// The handle of descriptor `index` of this heap.
@@ -213,9 +213,7 @@ fn with_host_or_pending(handle: u64, f: impl FnOnce(&host::HostHeap, u32)) {
     // waited were replayed, [`Heap::host`]): nothing waits, and the lock
     // over the waiting writes is not taken.
     if let Some(host) = heap.host.get() {
-        if let Some(host) = host {
-            f(host, index);
-        }
+        f(host, index);
         return;
     }
     let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -223,9 +221,7 @@ fn with_host_or_pending(handle: u64, f: impl FnOnce(&host::HostHeap, u32)) {
         None => pending.push(index),
         Some(host) => {
             drop(pending);
-            if let Some(host) = host {
-                f(host, index);
-            }
+            f(host, index);
         }
     }
 }
@@ -270,7 +266,7 @@ pub fn view_slot_freeing(handle: u64) {
 /// notification to the drain while a GPU submission can still name it.
 pub fn view_slot_freed(handle: u64) {
     if let Some((heap, index)) = shader_slot(handle)
-        && let Some(Some(host)) = heap.host.get()
+        && let Some(host) = heap.host.get()
     {
         let held = host.amd && crate::slotfree::active();
         host.buffer_slot_freed(index, held);
@@ -292,7 +288,7 @@ pub fn view_slot_freed(handle: u64) {
 /// even a deferred view with no kept resource can have metadata in t255.
 pub(crate) fn view_slot_returning(handle: u64) {
     if let Some((heap, index)) = shader_slot(handle)
-        && let Some(Some(host)) = heap.host.get()
+        && let Some(host) = heap.host.get()
         && (host.amd || host.keeps(index))
     {
         mirror_now(handle);
@@ -333,8 +329,8 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
         return false;
     };
     match heap.host.get() {
-        Some(Some(host)) => host.unmake_shown(index, handle, texture),
-        _ => false,
+        Some(host) => host.unmake_shown(index, handle, texture),
+        None => false,
     }
 }
 
@@ -344,7 +340,7 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     if heaps.iter().any(|&(_, _, h)| h == heap)
         // SAFETY: registered heaps are live (removed when dropped).
-        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+        && let Some(host) = unsafe { &*(heap as *const Heap) }.host.get()
     {
         host.release(first, n);
     }
@@ -356,7 +352,7 @@ impl Drop for Heap {
         shader_heaps_change(|heaps| heaps.retain(|&(_, _, h)| h != at));
         // Both caches are keyed by the HostHeap's address, which a later
         // Box<Heap> may reuse. Drop them before this heap's fields go.
-        if let Some(Some(host)) = self.host.get() {
+        if let Some(host) = self.host.get() {
             crate::draw::forget_heap(host);
             crate::memory::forget_heap(host);
         }
@@ -1211,7 +1207,7 @@ pub(crate) fn make_waiting() {
                 Some(View::Shader(r, _) | View::Unordered(r, _, _)) => r == resource,
                 _ => false,
             };
-            if same && let Some(Some(host)) = heap.host.get() {
+            if same && let Some(host) = heap.host.get() {
                 host.mirror(index, handle, true);
             }
         }
@@ -1853,18 +1849,15 @@ fn apart_from_makings<R>(handle: u64, f: impl FnOnce() -> R) -> R {
         return f();
     };
     if let Some(host) = heap.host.get() {
-        return match host {
-            Some(host) => host.apart(index, f),
-            None => f(),
-        };
+        return host.apart(index, f);
     }
     let pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
     match heap.host.get() {
-        Some(Some(host)) => {
+        Some(host) => {
             drop(pending);
             host.apart(index, f)
         }
-        _ => f(),
+        None => f(),
     }
 }
 

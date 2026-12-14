@@ -2744,13 +2744,13 @@ impl Landing {
 /// A loaded handle's upload memory, kept until its upload is on the queue.
 struct Unsent {
     /// Keeps the memory mapped.
-    _buffer: ID3D12Resource,
+    buffer: ID3D12Resource,
     /// The mapping's start: the footprints' offsets are from there.
     base: *const u8,
     copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
 }
-// SAFETY: the mapping of a live upload buffer the card only reads; it is
-// read under the handles' lock.
+// SAFETY: detiling finishes before publication. The upload allocation is
+// dedicated or cut from an append-only arena, and the card only reads it.
 unsafe impl Send for Unsent {}
 
 thread_local! {
@@ -2987,7 +2987,7 @@ fn loaded_detile(texture: usize, shape: &Arc<Shape>, hosted: &Arc<Hosted>, bytes
     }
     let readback = if let Some(Op::Upload { buffer, copies, .. }) = &d.upload {
         made_ahead(hosted);
-        let upload = Unsent { _buffer: buffer.clone(), base: d.base, copies: copies.clone() };
+        let upload = Unsent { buffer: buffer.clone(), base: d.base, copies: copies.clone() };
         Readback::from_upload(upload, copies, hosted.desc())
     } else {
         Readback::Unavailable
@@ -3258,7 +3258,7 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
 fn read_level(handle: u64, level: u32, detail: bool) -> Result<CpuImage, String> {
     let _zone = larp_tracy::zone!("mips: a loaded level's image");
     enum Got {
-        Image(CpuImage),
+        Upload(ID3D12Resource, *const u8, Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>, Plan),
         Card(Arc<Hosted>, Plan),
         Wait(Arc<Landing>),
     }
@@ -3287,7 +3287,9 @@ fn read_level(handle: u64, level: u32, detail: bool) -> Result<CpuImage, String>
         });
         match l.readback.for_parts(&plan.parts).map_err(missing)? {
             Readback::Upload(u, _) => {
-                // Each piece where the detiling put it.
+                // Each piece where the detiling put it. Copy footprints and
+                // clone the upload buffer so `tight()` runs outside `with_mips`
+                // (larpcity/larp#4448; upload arenas are append-only).
                 let mut at = Vec::with_capacity(plan.parts.len());
                 for &(sub, _) in &plan.parts {
                     let Some(&(_, f)) = u.copies.iter().find(|c| c.0 == sub) else {
@@ -3295,11 +3297,7 @@ fn read_level(handle: u64, level: u32, detail: bool) -> Result<CpuImage, String>
                     };
                     at.push((sub, f));
                 }
-                // SAFETY: the upload memory's mapping holds each footprint
-                // (the buffer is kept under the lock held here).
-                let bytes = unsafe { tight(u.base, &at, plan.rows, plan.row_bytes) };
-                add(IMAGES_UPLOAD, 1);
-                Ok(Got::Image(plan.image(bytes)))
+                Ok(Got::Upload(u.buffer.clone(), u.base, at, plan))
             }
             // The replacement has identical footprints. The source is the
             // one whose copy is already on the graphics queue.
@@ -3311,7 +3309,15 @@ fn read_level(handle: u64, level: u32, detail: bool) -> Result<CpuImage, String>
     });
     let (hosted, plan) = loop {
         match look()? {
-            Got::Image(image) => return Ok(image),
+            Got::Upload(buffer, base, at, plan) => {
+                // SAFETY: cloned `buffer` keeps the mapping alive even if the
+                // handle is sent or released; `at` names an immutable cut of an
+                // append-only upload arena (or dedicated upload buffer).
+                let bytes = unsafe { tight(base, &at, plan.rows, plan.row_bytes) };
+                drop(buffer);
+                add(IMAGES_UPLOAD, 1);
+                return Ok(plan.image(bytes));
+            }
             Got::Card(hosted, plan) => break (hosted, plan),
             Got::Wait(landing) => {
                 let began = std::time::Instant::now();

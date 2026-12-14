@@ -783,11 +783,15 @@ fn sweep() {
     }
     crate::pipeline::save_lists_soon();
     crate::drivercache::start();
+    crate::memory::let_go_idle();
     crate::shadow::let_go_idle();
     crate::heaps::trim_idle_card_spare();
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
+    crate::texheap::trim_empty_if_over_target();
+    crate::texevents::trim_spares();
+    crate::allocators::trim_idle();
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -1069,14 +1073,15 @@ pub(crate) fn shown_after_let_go(texture: &ID3D12Resource, slot: u32, by: &str) 
 /// if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
     let Some(object) = sweepfree::capture(object) else { return };
-    let started = started();
-    if started > finished() {
+    let started_now = started();
+    if started_now > finished() {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-        // The last flight can finish between the first check and the lock.
-        // Its bury pass either sees this entry or already published FINISHED.
-        if started > finished() {
+        // Re-read `started` under the lock so a concurrent flight that starts
+        // between the outer check and lock acquisition cannot be dropped early.
+        let started_now = started();
+        if started_now > finished() {
             RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-            retired.push((started, Retired(Box::new(object))));
+            retired.push((started_now, Retired(Box::new(object))));
             return;
         }
     }
@@ -1767,6 +1772,7 @@ fn hitch_threshold_us() -> u64 {
 /// threads (pipeline compiles, writers, watchers, the window) do not call
 /// it.
 pub(crate) fn frame_thread() {
+    disable_thread_power_throttling();
     if let Some(start) = ON_FRAME_THREAD.get() {
         start();
     }
@@ -2394,6 +2400,9 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
         tracing::info!("host device: D3D12 device made");
         // Before anything else has a static sampler (larpcity/larp #1858 + #3431).
         crate::pipeline::samplers::prime(&device);
+        if !matches!(usage, HostUse::ShaderPreparation) {
+            crate::cardmem::reserve_video_memory(&device);
+        }
         Ok(Host {
             device,
             queues: [queue, compute],
@@ -4054,7 +4063,7 @@ ByteAddressBuffer entries : register(t0);
 ByteAddressBuffer src : register(t1);
 RWByteAddressBuffer dst : register(u0);
 
-[numthreads(64, 1, 1)]
+[numthreads(128, 1, 1)]
 void main(uint3 gid : SV_GroupID, uint gtid : SV_GroupIndex) {
     uint idx = base_entry + gid.x;
     if (idx >= entry_count) return;
@@ -4062,9 +4071,21 @@ void main(uint3 gid : SV_GroupID, uint gtid : SV_GroupIndex) {
     uint src_off = e.x;
     uint dst_off = e.y;
     uint len_dw  = e.z;
-    for (uint i = gtid; i < len_dw; i += 64) {
-        uint off = i << 2;
-        dst.Store(dst_off + off, src.Load(src_off + off));
+    if (((src_off | dst_off) & 15u) == 0u) {
+        uint len_bytes = len_dw << 2;
+        uint end16 = len_bytes & ~15u;
+        for (uint j = gtid * 16u; j < end16; j += 2048u) {
+            dst.Store4(dst_off + j, src.Load4(src_off + j));
+        }
+        uint tail = end16 + gtid * 4u;
+        if (tail < len_bytes) {
+            dst.Store(dst_off + tail, src.Load(src_off + tail));
+        }
+    } else {
+        for (uint i = gtid; i < len_dw; i += 128u) {
+            uint off = i << 2;
+            dst.Store(dst_off + off, src.Load(src_off + off));
+        }
     }
 }
 "#;
@@ -7176,6 +7197,40 @@ struct RelayFetch {
 /// anything a caller of [`Host::settle`] may hold: resetting the landed
 /// lists is left to [`lander`], looking at what queues hold to
 /// [`late_helper`].
+impl Line {
+    /// Moves all ready leading entries into `items` and records their
+    /// bottom-of-pipe writes in `self.in_hand`, reusing both buffers'
+    /// capacities (VODKA #678). Returns `Err((queue, fence))` if the front
+    /// entry is an unfinished flight.
+    fn take_ready(&mut self, completed: [u64; 2], items: &mut Vec<Late>) -> Result<(), (usize, u64)> {
+        let mut n = 0usize;
+        for l in &self.line {
+            if let Late::Run(flight) = l
+                && flight.fence > completed[flight.queue]
+            {
+                if n == 0 {
+                    return Err((flight.queue, flight.fence));
+                }
+                break;
+            }
+            n += 1;
+        }
+        self.settling = true;
+        items.clear();
+        if n == self.line.len() {
+            std::mem::swap(&mut self.line, items);
+        } else {
+            items.extend(self.line.drain(..n));
+        }
+        self.in_hand.clear();
+        self.in_hand.extend(items.iter().filter_map(|l| match l {
+            Late::Write(at, what, bytes, _) => Some((*at, *what, *bytes)),
+            _ => None,
+        }));
+        Ok(())
+    }
+}
+
 fn relay_worker() {
     frame_thread();
     let _mmcss = boost_mmcss_games();
@@ -7192,6 +7247,7 @@ fn relay_worker() {
         fail(format_args!("no event for the thread that lands submissions sent ahead"));
     };
     let mut fetch: Option<RelayFetch> = None;
+    let mut ready_items: Vec<Late> = Vec::new();
     loop {
         let next = {
             let mut line = line();
@@ -7201,35 +7257,16 @@ fn relay_worker() {
                     line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
-                let fences: Vec<Option<(usize, u64)>> = line
-                    .line
-                    .iter()
-                    .map(|l| match l {
-                        Late::Run(flight) => Some((flight.queue, flight.fence)),
-                        _ => None,
-                    })
-                    .collect();
                 // SAFETY: plain queries.
                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
-                let n = landable(&fences, completed);
-                if n == 0 {
-                    // The first thing is a flight the card has not run.
-                    break Err(fences[0].unwrap_or((crate::queues::GRAPHICS, 0)));
-                }
-                line.settling = true;
-                let items: Vec<Late> = line.line.drain(..n).collect();
-                line.in_hand = items
-                    .iter()
-                    .filter_map(|l| match l {
-                        Late::Write(at, what, bytes, _) => Some((*at, *what, *bytes)),
-                        _ => None,
-                    })
-                    .collect();
-                break Ok(items);
+                break line.take_ready(completed, &mut ready_items);
             }
         };
         match next {
-            Ok(items) => host.relay_land(items, &mut fetch),
+            Ok(()) => {
+                let items = std::mem::take(&mut ready_items);
+                host.relay_land(items, &mut fetch);
+            }
             Err((queue, target)) => {
                 let waiting = std::time::Instant::now();
                 // SAFETY: the flight's queue's fence and this thread's event.
@@ -8950,6 +8987,7 @@ impl Host {
                         list.ResourceBarrier(barriers);
                         barriers.clear();
                     }
+                    let mut detile_wave = crate::detile_gpu::begin_wave();
                     for rop in wave_ops.drain(..) {
                         match rop {
                             ResolvedOp::Upload { op_idx, into } => {
@@ -8971,27 +9009,10 @@ impl Host {
                             }
                             ResolvedOp::GpuUpload { op_idx, into } => {
                                 if let Op::GpuUpload { prepared, subresource, .. } = &ops[op_idx] {
-                                    // SAFETY: the list is open and buffers/gpu_holds retain
-                                    // prepared resources through submission.
-                                    crate::detile_gpu::record(&list, prepared);
-                                    let to = D3D12_TEXTURE_COPY_LOCATION {
-                                        pResource: std::mem::transmute_copy(&seen[into].texture),
-                                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: *subresource },
-                                    };
-                                    let from = D3D12_TEXTURE_COPY_LOCATION {
-                                        pResource: std::mem::transmute_copy(&prepared.output),
-                                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: prepared.footprint },
-                                    };
-                                    list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-                                    // The arena can hold another mip in this list or a
-                                    // later submission; each segment starts in common.
-                                    list.ResourceBarrier(&[transition(
-                                        &prepared.output,
-                                        D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                        D3D12_RESOURCE_STATE_COMMON,
-                                    )]);
+                                    // SAFETY: the list is open, `seen[into].texture` is already in
+                                    // `COPY_DEST`, and buffers/gpu_holds retain prepared resources
+                                    // through submission.
+                                    detile_wave.push(&list, prepared, &seen[into].texture, *subresource);
                                 }
                             }
                             ResolvedOp::Copy { op_idx, from: f, into: i } => {
@@ -9013,6 +9034,7 @@ impl Host {
                             }
                         }
                     }
+                    crate::detile_gpu::finish_wave(&list, detile_wave);
                 };
                 for rop in resolved {
                     match rop {
@@ -12695,6 +12717,15 @@ impl HostList {
         }
         if dirty & DIRTY_CARD_READS != 0 {
             self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if dirty & DIRTY_CARD_FILLS != 0 {
+            self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if dirty & DIRTY_CARD_DECLARED != 0 {
+            self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if dirty & DIRTY_CARD_CLOSED != 0 {
+            self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         self.rt_read.store(false, Ordering::Relaxed);
         self.rt_write.store(false, Ordering::Relaxed);
@@ -17171,12 +17202,13 @@ impl Host {
     /// is: the heap is new and made zeroed. The heap is counted in `pool`
     /// (`crate::hostmem`).
     #[track_caller]
-    pub(crate) fn uav_buffer_in_heap(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, ID3D12Heap)> {
-        crate::made::at("card buffer", size);
+    pub(crate) fn uav_buffer_in_heap(&self, pool: Pool, lead: u64, size: u64) -> Option<(ID3D12Resource, ID3D12Heap)> {
+        let heap_size = lead.checked_add(size)?.max(1);
+        crate::made::at("card buffer", heap_size);
         MADE[4].fetch_add(1, Ordering::Relaxed);
-        MADE[5].fetch_add(size, Ordering::Relaxed);
+        MADE[5].fetch_add(heap_size, Ordering::Relaxed);
         let desc = D3D12_HEAP_DESC {
-            SizeInBytes: size.max(1),
+            SizeInBytes: heap_size,
             Properties: D3D12_HEAP_PROPERTIES {
                 Type: D3D12_HEAP_TYPE_DEFAULT,
                 ..Default::default()
@@ -17190,12 +17222,12 @@ impl Host {
         let heap = match made.ok().and(heap) {
             Some(heap) => heap,
             None => {
-                tracing::warn!(size, "host buffers: no heap in the card's memory for an unordered-access buffer");
+                tracing::warn!(size = heap_size, "host buffers: no heap in the card's memory for an unordered-access buffer");
                 return None;
             }
         };
         crate::hostmem::heap(pool, &heap);
-        let buffer = self.uav_buffer_from(&heap, 0, size)?;
+        let buffer = self.uav_buffer_from(&heap, lead, size)?;
         note_buffer("unordered access, over a heap of its own", &buffer, size);
         Some((buffer, heap))
     }

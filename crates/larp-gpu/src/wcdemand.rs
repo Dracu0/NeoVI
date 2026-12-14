@@ -43,8 +43,14 @@ static ALLOCATOR: AtomicUsize = AtomicUsize::new(0);
 /// zeros until [`reserved`].
 static RANGE: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static PROTECT: AtomicUsize = AtomicUsize::new(0);
-/// Live allocations by address: their lengths.
-static LIVE: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+#[derive(Clone, Copy)]
+struct LiveRange {
+    len: usize,
+    committed_bytes: u64,
+}
+
+/// Live allocations by address: their lengths and committed page bytes.
+static LIVE: Mutex<BTreeMap<usize, LiveRange>> = Mutex::new(BTreeMap::new());
 /// Bytes committed now and at most, pages committed by the handler, and
 /// commits the host refused; then, since [`figures`] last took them, the
 /// commits of [`allocated`], nanoseconds in them, the decommits of
@@ -85,8 +91,15 @@ fn in_range(at: usize) -> bool {
     base != 0 && base <= at && at < RANGE[1].load(Relaxed)
 }
 
-fn live() -> std::sync::MutexGuard<'static, BTreeMap<usize, usize>> {
+fn live() -> std::sync::MutexGuard<'static, BTreeMap<usize, LiveRange>> {
     LIVE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn page_span(at: usize, len: usize) -> Option<(usize, usize)> {
+    let from = at & !(PAGE - 1);
+    let end = at.checked_add(len.max(1))?;
+    let to = end.checked_next_multiple_of(PAGE)?;
+    Some((from, to))
 }
 
 /// The allocator object `allocator` handed out `[at, at + len)`: its pages
@@ -96,9 +109,11 @@ pub fn allocated(allocator: usize, at: usize, len: usize) {
         return;
     }
     let len = len.max(1);
-    let (from, to) = (at & !(PAGE - 1), (at + len).next_multiple_of(PAGE));
+    let Some((from, to)) = page_span(at, len) else {
+        COUNTS[3].fetch_add(1, Relaxed);
+        return;
+    };
     let mut live = live();
-    live.insert(at, len);
     let started = std::time::Instant::now();
     // SAFETY: pages of the heap's reservation; committing a committed page
     // leaves it as it is.
@@ -108,10 +123,13 @@ pub fn allocated(allocator: usize, at: usize, len: usize) {
     if done.is_null() {
         let error = std::io::Error::last_os_error();
         COUNTS[3].fetch_add(1, Relaxed);
+        live.insert(at, LiveRange { len, committed_bytes: 0 });
         tracing::error!(at = format_args!("{at:#x}"), len, %error, "write-combined heap: an allocation's pages could not be committed");
         return;
     }
-    let now = COUNTS[0].fetch_add((to - from) as u64, Relaxed) + (to - from) as u64;
+    let committed_bytes = (to - from) as u64;
+    live.insert(at, LiveRange { len, committed_bytes });
+    let now = COUNTS[0].fetch_add(committed_bytes, Relaxed) + committed_bytes;
     COUNTS[1].fetch_max(now, Relaxed);
 }
 
@@ -122,17 +140,21 @@ pub fn freeing(allocator: usize, at: usize) {
         return;
     }
     let mut live = live();
-    let Some(len) = live.remove(&at) else {
+    let Some(range) = live.remove(&at) else {
         return;
     };
-    let below = live.range(..at).next_back().map_or(0, |(&a, &n)| a + n);
+    let Some((span_from, span_to)) = page_span(at, range.len) else {
+        COUNTS[0].fetch_sub(range.committed_bytes, Relaxed);
+        return;
+    };
+    let below = live.range(..at).next_back().map_or(0, |(&a, r)| a.saturating_add(r.len));
     let above = live.range(at..).next().map_or(usize::MAX, |(&a, _)| a);
-    let from = (at & !(PAGE - 1)).max(below.next_multiple_of(PAGE));
-    let to = (at + len).next_multiple_of(PAGE).min(above & !(PAGE - 1));
-    // What the commit counted and this does not give back stays counted
-    // with the neighbours that share it: the figure is pages, not bytes
-    // asked for, and a page two allocations share was counted by each.
-    COUNTS[0].fetch_sub(((at + len).next_multiple_of(PAGE) - (at & !(PAGE - 1))) as u64, Relaxed);
+    let below_end = below.checked_next_multiple_of(PAGE).unwrap_or(usize::MAX);
+    let from = span_from.max(below_end);
+    let to = span_to.min(above & !(PAGE - 1));
+    // Subtract only the bytes actually committed for this allocation so a
+    // failed `VirtualAlloc` never underflows `COUNTS[0]`.
+    COUNTS[0].fetch_sub(range.committed_bytes, Relaxed);
     if from < to {
         let started = std::time::Instant::now();
         // SAFETY: whole pages of the heap's reservation that no live

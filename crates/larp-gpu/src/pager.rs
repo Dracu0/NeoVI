@@ -937,11 +937,11 @@ impl State {
             ));
             return FreedSlots::default();
         }
-        s.used &= !mask;
-        // The buffers whose memory lies in the slots have their pieces
-        // released, and the ray-tracing structures named in them end.
+        // Finish any deferred vertex copy and invalidate piece identity before
+        // publishing free slots (LarpCity #6285; matches `unblock` above).
         crate::pieces::released(address, (n as usize) << 12);
         crate::rt::released(address, (n as usize) << 12);
+        s.used &= !mask;
         if s.used != 0 {
             self.set_small(page, s);
             return FreedSlots::single(s.gpu, longest_free(s.used).1);

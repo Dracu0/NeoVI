@@ -1165,6 +1165,7 @@ impl Module {
             }
         };
         let mut has_stores = false;
+        let mut bitcast_float_uses = vec![false; self.insts.len()];
         for blk in &self.blocks {
             for &i in &blk.body {
                 match &self.insts[i as usize].op {
@@ -1172,6 +1173,18 @@ impl Module {
                     Op::Cmp(p, a, b) if matches!(*p, pred::ORD | pred::UNO) => {
                         mark(*a, &mut strict, &mut work);
                         mark(*b, &mut strict, &mut work);
+                    }
+                    // OWN-3: bitcast-based float class checks (`f32_class_test`,
+                    // `emit_float_class`, `is_nan_f32`) inspect f32 bits via
+                    // integer ops/compares rather than `isSpecialFloat.*`.
+                    Op::Cmp(p, a, b)
+                        if !matches!(*p, pred::OEQ | pred::OGT | pred::OGE | pred::OLT | pred::OLE | pred::ONE | pred::ORD | pred::UNO | pred::UEQ | pred::UGT | pred::UGE | pred::ULT | pred::ULE | pred::UNE) =>
+                    {
+                        for v in [*a, *b] {
+                            if let V::Inst(idx) = v {
+                                bitcast_float_uses[idx as usize] = true;
+                            }
+                        }
                     }
                     Op::Call(f, args) => {
                         let name = self.funcs[*f as usize].name.as_str();
@@ -1194,6 +1207,33 @@ impl Module {
                     }
                     _ => {}
                 }
+            }
+        }
+        // Propagate bitcast-float class-test interest backward through integer
+        // bitops (`And`/`Or`/`Xor`/`LShr`/`Shl`) to seed `Bitcast(f32 -> i32)`.
+        let mut int_work: Vec<u32> = bitcast_float_uses
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &used)| used.then_some(idx as u32))
+            .collect();
+        while let Some(idx) = int_work.pop() {
+            match self.insts[idx as usize].op {
+                Op::Cast(Cast::Bitcast, V::Inst(src))
+                    if matches!(self.types[self.insts[src as usize].ty.0 as usize], TypeDef::Float) =>
+                {
+                    mark(V::Inst(src), &mut strict, &mut work);
+                }
+                Op::Bin(Bin::And | Bin::Or | Bin::Xor | Bin::LShr | Bin::Shl, a, b) => {
+                    for v in [a, b] {
+                        if let V::Inst(u) = v
+                            && !bitcast_float_uses[u as usize]
+                        {
+                            bitcast_float_uses[u as usize] = true;
+                            int_work.push(u);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         let mut seeded_lds = false;

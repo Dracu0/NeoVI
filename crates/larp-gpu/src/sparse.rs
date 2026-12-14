@@ -271,7 +271,7 @@ impl Sparse {
         if tier(&host.device) < class.tier() || chunk == 0 || !chunk.is_multiple_of(TILE) {
             return None;
         }
-        let width = size.max(1).next_multiple_of(chunk);
+        let width = size.max(1).checked_next_multiple_of(chunk)?;
         if width / chunk > u64::from(u32::MAX) {
             return None;
         }
@@ -324,7 +324,7 @@ impl Sparse {
         if at >= self.width {
             return None;
         }
-        let end = (at + len.max(1)).min(self.width);
+        let end = at.saturating_add(len.max(1)).min(self.width);
         let (first, last) = ((at / self.chunk) as u32, ((end - 1) / self.chunk) as u32);
         let host = crate::host::host()?;
         let mut r = registry();
@@ -536,9 +536,9 @@ pub(crate) fn send(host: &crate::host::Host) {
         host.tiles_send(true, |queue| update(queue, &mut unmaps));
     }
     if !maps.is_empty() {
-        host.tiles_send(false, |queue| update(queue, &mut maps));
+        host.tiles_send(geometry, |queue| update(queue, &mut maps));
     }
-    if geometry || (idle_geometry && host.tiles_after_copies()) {
+    if geometry || idle_geometry {
         host.geometry_tiles_sent();
     }
     // The buffers before their pieces: no buffer left maps a piece given back.

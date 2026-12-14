@@ -149,9 +149,9 @@ impl<H: Clone> Slabs<H> {
             out.placed = Some((n.heap.clone(), at, placed));
             return out;
         }
-        // Release the book before checking the budget. The last placed
-        // copy, if any, still keeps its share of the accounting alive.
-        out.gone = self.now.take().map(|n| n.heap);
+        // Keep the existing slab tail when growth is refused or heap creation
+        // fails so smaller subsequent buffers still place instead of spilling
+        // to committed allocations. Drop any replaced heap outside the lock.
         if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
             return out;
         }
@@ -164,11 +164,14 @@ impl<H: Clone> Slabs<H> {
             book: book.clone(),
             bytes,
         };
-        self.now = Some(Now {
-            heap: heap.clone(),
-            next: end,
-            book,
-        });
+        out.gone = self
+            .now
+            .replace(Now {
+                heap: heap.clone(),
+                next: end,
+                book,
+            })
+            .map(|n| n.heap);
         out.placed = Some((heap, at, placed));
         out
     }
@@ -306,10 +309,10 @@ mod tests {
             drop(place_owned(&slabs, ALIGN, true, || Some(make())).unwrap());
             slabs.lock().unwrap().now.as_mut().unwrap().next = HEAP;
             let next = place_owned(&slabs, ALIGN, true, || grow.then(make));
-            assert_eq!(released.load(Relaxed), 1);
+            assert_eq!(released.load(Relaxed), u64::from(grow));
             assert_eq!(next.is_some(), grow);
-            assert_eq!(slabs.lock().unwrap().now.is_some(), grow);
-            assert_eq!(c.kept.load(Relaxed), if grow { HEAP } else { 0 });
+            assert!(slabs.lock().unwrap().now.is_some());
+            assert_eq!(c.kept.load(Relaxed), HEAP);
             assert_eq!(c.live.load(Relaxed), if grow { ALIGN } else { 0 });
         }
     }

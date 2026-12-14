@@ -172,19 +172,24 @@ pub(crate) struct Shadow {
     pub(crate) place: crate::cardmem::placeline::Mark,
 }
 
-/// The host heap a copy's buffer is placed over, whole, and the buffers
-/// placed in it from a later 64 KiB line on ([`Shadow::on_element`]): the
-/// fed heap's own heap, or a loose window's heap of its own (with spare
-/// lines for the aliases, issue #266).
+const LINE_BYTES: u64 = 1 << 16;
+const FED_LEAD_LINES: u64 = 2;
+
+/// The host heap a copy's buffer is placed over, and the buffers
+/// placed in it from another 64 KiB line on ([`Shadow::on_element`]): the
+/// fed heap's own heap (with 128 KiB lead padding so low `element=12` SRVs
+/// align cleanly, VODKA #302 / `7fa18955`), or a loose window's heap of its
+/// own (with spare lines for the aliases, issue #266).
 struct Lines {
     heap: windows::Win32::Graphics::Direct3D12::ID3D12Heap,
-    /// The heap's bytes: the copy's buffer's.
+    /// Offset in `heap` where the copy's main buffer begins (multiple of 64 KiB).
+    lead: u64,
+    /// The heap's total bytes: `lead` + the copy's buffer's bytes.
     bytes: u64,
     /// Where the CPU maps the copy's buffer, when it is in card memory
     /// the CPU maps (`LARP_HEAP_DIRECT`, `crate::heapfeed`); 0 otherwise.
     mapped: usize,
-    /// By line: the buffer from that line to the heap's end. Made at the
-    /// first view that needs the line and kept while the copy stands.
+    /// By heap placement offset `from`: the buffer from `from` to the heap's end.
     made: Mutex<Vec<(u64, ID3D12Resource)>>,
 }
 
@@ -2557,11 +2562,12 @@ impl Shadow {
         let mapped = crate::heapfeed::direct_wanted()
             .then(|| host.uav_buffer_in_mapped_heap(crate::hostmem::Pool::FedHeap, size))
             .flatten();
-        let (buffer, heap, mapped) = match mapped {
-            Some((buffer, heap, data)) => (buffer, heap, data as usize),
+        let (buffer, heap, lead, mapped) = match mapped {
+            Some((buffer, heap, data)) => (buffer, heap, 0, data as usize),
             None => {
-                let (buffer, heap) = host.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size)?;
-                (buffer, heap, 0)
+                let lead = FED_LEAD_LINES * LINE_BYTES;
+                let (buffer, heap) = host.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, lead, size)?;
+                (buffer, heap, lead, 0)
             }
         };
         // SAFETY: a live buffer.
@@ -2570,7 +2576,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.fed = true;
-        shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()), mapped });
+        shadow.lines = Some(Lines { heap, lead, bytes: lead + size, made: Mutex::new(Vec::new()), mapped });
         Some(shadow)
     }
 
@@ -2622,22 +2628,11 @@ impl Shadow {
     /// made here at all (`crate::descriptor::host` `buffer_uav`).
     pub(crate) fn on_element(&self, address: u64, element: u64) -> Option<(ID3D12Resource, u64, u64)> {
         let lines = self.lines.as_ref()?;
-        if element == 0 {
-            return None;
-        }
         let offset = address.checked_sub(self.start)?;
-        let line = 1u64 << 16;
-        // 65,536 mod `element` repeats within `element` lines; line 0 is the
-        // copy's own buffer.
-        let k = (1..element).find(|&k| k * line <= offset && (offset - k * line).is_multiple_of(element))?;
-        let from = k * line;
-        if from >= lines.bytes {
-            return None;
-        }
-        let bytes = lines.bytes - from;
+        let (from, rel_offset, bytes) = element_grid_line(lines.lead, lines.bytes, offset, element)?;
         let mut made = lines.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(buffer) = made.iter().find(|m| m.0 == k) {
-            return Some((buffer.1.clone(), offset - from, bytes));
+        if let Some(buffer) = made.iter().find(|m| m.0 == from) {
+            return Some((buffer.1.clone(), rel_offset, bytes));
         }
         let buffer = host()?.uav_buffer_from(&lines.heap, from, bytes)?;
         crate::host::name(&buffer, || {
@@ -2649,8 +2644,8 @@ impl Shadow {
             bytes >> 20,
             lines.bytes >> 20
         );
-        made.push((k, buffer.clone()));
-        Some((buffer, offset - from, bytes))
+        made.push((from, buffer.clone()));
+        Some((buffer, rel_offset, bytes))
     }
 
     /// Whether this is the fed heap ([`Shadow::fed_copy`]).
@@ -5007,7 +5002,7 @@ fn zeros_of(bytes: u64, pool: crate::hostmem::Pool, what: &'static str) -> Optio
 
 /// The value of `cell`, made at the first ask that succeeds. A failed make is not kept:
 /// a later ask tries again, but not within the `frame` it failed in (`failed` holds `frame + 1`).
-fn kept_once<'a, T>(
+pub(crate) fn kept_once<'a, T>(
     cell: &'a std::sync::OnceLock<T>,
     failed: &AtomicU64,
     frame: u64,
@@ -6066,6 +6061,57 @@ fn make_window(
     Some(shadow)
 }
 
+fn element_grid_line(lead: u64, heap_bytes: u64, offset: u64, element: u64) -> Option<(u64, u64, u64)> {
+    if element == 0 {
+        return None;
+    }
+    let heap_pos = lead.checked_add(offset)?;
+    if heap_pos >= heap_bytes {
+        return None;
+    }
+    let lead_lines = lead / LINE_BYTES;
+    if let Some(back) = (1..=lead_lines).find(|&b| (heap_pos - (lead - b * LINE_BYTES)).is_multiple_of(element)) {
+        let from = lead - back * LINE_BYTES;
+        return Some((from, heap_pos - from, heap_bytes - from));
+    }
+    let k = (1..element).find(|&k| {
+        k.checked_mul(LINE_BYTES)
+            .and_then(|d| lead.checked_add(d))
+            .is_some_and(|from| from <= heap_pos && from < heap_bytes && (heap_pos - from).is_multiple_of(element))
+    })?;
+    let from = lead + k * LINE_BYTES;
+    Some((from, heap_pos - from, heap_bytes - from))
+}
+
+#[cfg(test)]
+mod element_grid_tests {
+    use super::*;
+
+    #[test]
+    fn element_grid_line_handles_low_unaligned_element_12_offsets() {
+        let lead = FED_LEAD_LINES * LINE_BYTES;
+        let copy_size = 0xae0_0000;
+        let heap_bytes = lead + copy_size;
+        for offset in [4u64, 8, 16720, 18880, 20624, 36800, 42400, 48592, 86000, 92816] {
+            let (from, rel, view_bytes) = element_grid_line(lead, heap_bytes, offset, 12)
+                .unwrap_or_else(|| panic!("expected element=12 grid line for offset={offset}"));
+            assert_eq!(from % LINE_BYTES, 0);
+            assert!(from < lead);
+            assert_eq!(from + rel, lead + offset);
+            assert_eq!(rel % 12, 0);
+            assert_eq!(from + view_bytes, heap_bytes);
+            assert!(rel < view_bytes);
+        }
+        assert_eq!(element_grid_line(lead, heap_bytes, 2, 12), None);
+        assert_eq!(element_grid_line(lead, heap_bytes, 16720, 0), None);
+        assert_eq!(element_grid_line(lead, heap_bytes, copy_size, 12), None);
+        let (from, rel, _) = element_grid_line(lead, heap_bytes, 4 * LINE_BYTES + 8, 20).expect("forward line");
+        assert!(from > lead);
+        assert_eq!(from + rel, lead + 4 * LINE_BYTES + 8);
+        assert_eq!(rel % 20, 0);
+    }
+}
+
 /// Spare 64 KiB lines in a window heap for the alias buffers
 /// [`Shadow::on_element`] places: 65,536 % 12 == 4, so lines 0, 1 and 2 put
 /// a stride-12 (`R32G32B32`) view on an element whatever its residue
@@ -6159,6 +6205,7 @@ fn heap_window_buffer(start: u64, len: u64) -> Option<(ID3D12Resource, *mut u8, 
     crate::host::MADE[3].fetch_add(size, Ordering::Relaxed);
     let lines = Lines {
         heap,
+        lead: 0,
         // The copy's own bytes: aliases past them would read the spare
         // lines, never the copy (as the fed heap's: no undefined bytes).
         bytes: size,

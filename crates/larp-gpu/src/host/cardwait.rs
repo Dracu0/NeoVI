@@ -23,14 +23,14 @@ pub(super) fn mode() -> Mode {
 }
 
 fn bound() -> Option<Duration> {
-    static SECONDS: OnceLock<u64> = OnceLock::new();
+    static SECONDS: OnceLock<Option<u64>> = OnceLock::new();
     let seconds = *SECONDS.get_or_init(|| {
         std::env::var("LARP_CARD_WAIT_BOUND_S")
             .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(30)
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&s| s != 0)
     });
-    (seconds != 0).then(|| Duration::from_secs(seconds))
+    seconds.map(Duration::from_secs)
 }
 
 /// Waits in one-second slices so removal and a stuck GPU are recognized
@@ -40,6 +40,7 @@ pub(super) fn wait(event: HANDLE, what: &str, on_slow: impl FnOnce()) {
     let start = Instant::now();
     let bound = bound();
     let mut on_slow = Some(on_slow);
+    let mut next_warn_s = 30u64;
     loop {
         let slice = if mode == Mode::Watchdog {
             1000
@@ -79,6 +80,16 @@ pub(super) fn wait(event: HANDLE, what: &str, on_slow: impl FnOnce()) {
             );
             crate::stall::say(&context);
             super::fail(format_args!("{context}"));
+        }
+        if bound.is_none() && elapsed.as_secs() >= next_warn_s {
+            tracing::warn!(
+                what,
+                secs = elapsed.as_secs(),
+                started = super::started(),
+                finished = super::finished(),
+                "card wait still running on healthy device"
+            );
+            next_warn_s = next_warn_s.saturating_add(30);
         }
         if elapsed >= Duration::from_secs(5)
             && let Some(on_slow) = on_slow.take()

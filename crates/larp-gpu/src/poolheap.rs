@@ -328,7 +328,7 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
 
 fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
     let range = crate::regions::pool_range_of(address)?;
-    if !crate::cardmem::share_pool() {
+    if !crate::cardmem::share_pool() && !crate::cardmem::may_share_by_need() {
         return None;
     }
     let placement = crate::regions::pool_placements();
@@ -355,8 +355,10 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
                 COUNT[BUSY].fetch_add(1, Relaxed);
                 return None;
             }
-            Err(Why::NoHeap) => {
-                COUNT[NO_HEAP].fetch_add(1, Relaxed);
+            Err(err_kind @ (Why::NoHeap | Why::NotNeeded)) => {
+                if matches!(err_kind, Why::NoHeap) {
+                    COUNT[NO_HEAP].fetch_add(1, Relaxed);
+                }
                 s.refused.push((range.0, range.1, placement));
                 return None;
             }
@@ -492,6 +494,7 @@ pub(crate) fn send(host: &crate::host::Host) {
 enum Why {
     Busy,
     NoHeap,
+    NotNeeded,
 }
 
 /// Adapted from ka1qux/clancy-larp adae0edb. Even a whole-page overlap
@@ -731,6 +734,12 @@ fn try_layout(
             bytes: (m.end - address) as u64,
             spans,
         });
+    }
+    if !crate::cardmem::share_pool() {
+        let own = ones.iter().fold(0u64, |acc, o| acc.saturating_add(o.size));
+        if crate::cardmem::share_pool_of(own, crate::cardmem::figures().map(|f| f.budget)).is_none() {
+            return Err(Why::NotNeeded);
+        }
     }
     let formats: Vec<_> = ones.iter().map(|o| o.desc.Format.0).collect();
     let mut shares = policy.sharing(&formats, &mut pages_of, &by_page, tiled);

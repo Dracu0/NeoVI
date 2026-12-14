@@ -4815,11 +4815,31 @@ impl Module {
     /// The value instruction `i` is known to have without it, if any: a
     /// constant or an earlier value. May instead give `i` simpler operands
     /// (`changed` says so).
-    fn simplify(&mut self, i: u32, changed: &mut bool) -> Option<V> {
+    fn simplify(&mut self, i: u32, strict: Option<&[bool]>, changed: &mut bool) -> Option<V> {
+        let fast = self.fast_fp && !strict.is_some_and(|s| s.get(i as usize).copied().unwrap_or(false));
         let ty = self.insts[i as usize].ty;
         match self.insts[i as usize].op {
             Op::Bin(op, a, b) => {
-                if self.fast_fp && matches!(self.types[ty.0 as usize], TypeDef::Float) {
+                // Dividing by a normal power-of-2 constant whose reciprocal is also normal
+                // (`x / 4.0 -> x * 0.25`) is bit-exact for every IEEE-754 f32 value (including
+                // subnormals, signed zeros, Inf, and NaN), so it is safe even in strict cones.
+                if self.fast_fp
+                    && op == Bin::SDiv
+                    && matches!(self.types[ty.0 as usize], TypeDef::Float)
+                    && self.f32_value(a).is_none()
+                    && let Some(y) = self.f32_value(b)
+                    && y.is_normal()
+                    && (y.to_bits() & 0x007f_ffff) == 0
+                {
+                    let inv = 1.0f32 / y;
+                    if inv.is_normal() {
+                        let inv_v = self.f32(inv.to_bits());
+                        self.insts[i as usize].op = Op::Bin(Bin::Mul, a, inv_v);
+                        *changed = true;
+                        return None;
+                    }
+                }
+                if fast && matches!(self.types[ty.0 as usize], TypeDef::Float) {
                     let fa = self.f32_value(a).filter(|x| x.is_finite());
                     let fb = self.f32_value(b).filter(|x| x.is_finite());
                     if let (Some(x), Some(y)) = (fa, fb) {
@@ -5649,16 +5669,16 @@ impl Module {
                     if let (Some(ka), Some(kb)) = (self.float_k(a), self.float_k(b))
                         && ka.is_finite()
                         && kb.is_finite()
-                        && (self.fast_fp
+                        && (fast
                             || !(ka == 0.0 && kb == 0.0 && ka.to_bits() != kb.to_bits()))
                     {
                         let res = if op_code == 35 { ka.max(kb) } else { ka.min(kb) };
                         return Some(self.f32(res.to_bits()));
                     }
-                    if a == b && (self.fast_fp || self.bounded(a, 4).is_some()) {
+                    if a == b && (fast || self.bounded(a, 4).is_some()) {
                         return Some(a);
                     }
-                    if self.fast_fp {
+                    if fast {
                         for (v, k) in [(a, b), (b, a)] {
                             if let Some(k) = self.f32_value(k)
                                 && (if op_code == 35 { k <= 0.0 } else { k >= 1.0 })
@@ -5808,7 +5828,7 @@ impl Module {
                             for (inner_x, inner_k_v) in [(ia, ib), (ib, ia)] {
                                 if let Some(k1) = self.float_k(inner_k_v)
                                     && k1.is_finite()
-                                    && (self.fast_fp
+                                    && (fast
                                         || !(k1 == 0.0
                                             && k2 == 0.0
                                             && k1.to_bits() != k2.to_bits()))
@@ -5834,7 +5854,7 @@ impl Module {
                     && let &[opcode, a, b, c] = args.as_slice()
                     && self.int_k(opcode) == Some((32, 46))
                 {
-                    if self.fast_fp {
+                    if fast {
                         let fa = self.f32_value(a).filter(|x| x.is_finite());
                         let fb = self.f32_value(b).filter(|x| x.is_finite());
                         let fc = self.f32_value(c).filter(|x| x.is_finite());
@@ -5908,7 +5928,7 @@ impl Module {
                     }
                     return None;
                 }
-                if self.fast_fp
+                if fast
                     && name == "dx.op.unary.f32"
                     && let &[opcode, a] = args.as_slice()
                 {
@@ -6992,11 +7012,26 @@ impl Module {
         }
         let keep_int = crate::emit::by_hash::keep_integer_calls(crate::emit::by_hash::current_hash());
         let mut index_kinds = self.heap_index_kinds();
+        // Two values that index handles of different kinds stay two (see
+        // `heap_index_kinds`): a merge must not make one value index both
+        // kinds where neither did. Where one of the two indexes both kinds
+        // already, the merge makes no new such value.
         let kinds_apart = |kinds: &[u8], i: u32, first: V| {
             let V::Inst(f) = first else { return false };
             let (a, b) = (kinds[i as usize], kinds[f as usize]);
-            a != 0 && b != 0 && a != b
+            a != 0 && b != 0 && a | b != a && a | b != b
         };
+        // A value kept apart from the first of its key (by kind, above) is the
+        // first of its own kind for that key: later equal values of that kind
+        // merge into it rather than each staying apart (c17045ac + OWN-5).
+        let mut alt_known: FxHashMap<(u32, u8), u32> = FxHashMap::default();
+        let mut alt_known_undo: Vec<(u32, u8)> = Vec::new();
+        let mut alt_local_known: FxHashMap<(u32, u8), u32> = FxHashMap::default();
+        let mut alt_dom_loads: FxHashMap<(u32, u8), u32> = FxHashMap::default();
+        let mut alt_dom_loads_undo: Vec<(u32, u8)> = Vec::new();
+        let mut alt_read: FxHashMap<(u32, u8), u32> = FxHashMap::default();
+        let mut alt_joins: FxHashMap<(u32, u8), u32> = FxHashMap::default();
+        let strict = (self.fast_fp && passes & FOLD != 0).then(|| self.strict_fp_insts());
         let effects = self.effects();
         let tree = self.dominator_tree();
         let immutable_reads = passes & (FIXED | IDIOMS) != 0 && !self.stores_to_buffers();
@@ -7035,6 +7070,14 @@ impl Module {
                             }
                         }
                         if let (true, Some(v)) = (same, one) {
+                            // FOLD must preserve the same uniform/non-uniform distinction as REUSE (#6121).
+                            if kinds_apart(&index_kinds, p, v) {
+                                continue;
+                            }
+                            if let V::Inst(i) = v {
+                                // The phi may be the only source of this kind.
+                                index_kinds[i as usize] |= index_kinds[p as usize];
+                            }
                             repl[p as usize] = Some(v);
                             again = true;
                             changed = true;
@@ -7057,18 +7100,24 @@ impl Module {
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
             Enter(usize),
-            Leave(usize, usize, usize, usize, usize),
+            Leave(usize, usize, usize, usize, usize, usize, usize),
         }
         let mut steps = vec![Step::Enter(0)];
         while let Some(step) = steps.pop() {
             let b = match step {
                 Step::Enter(b) => b,
-                Step::Leave(known_mark, dom_mark, bits_mark, cmp_mark, or_mark) => {
+                Step::Leave(known_mark, alt_known_mark, dom_mark, alt_dom_mark, bits_mark, cmp_mark, or_mark) => {
                     for (hash, idx) in known_undo.drain(known_mark..) {
                         known.remove(hash, idx);
                     }
+                    for key in alt_known_undo.drain(alt_known_mark..) {
+                        alt_known.remove(&key);
+                    }
                     for k in dom_loads_undo.drain(dom_mark..) {
                         known_dom_loads.remove(&k);
+                    }
+                    for key in alt_dom_loads_undo.drain(alt_dom_mark..) {
+                        alt_dom_loads.remove(&key);
                     }
                     for idx in facts.bits_undo.drain(bits_mark..) {
                         facts.bits[idx as usize] = 0;
@@ -7083,7 +7132,9 @@ impl Module {
                 }
             };
             let known_mark = known_undo.len();
+            let alt_known_mark = alt_known_undo.len();
             let dom_mark = dom_loads_undo.len();
+            let alt_dom_mark = alt_dom_loads_undo.len();
             let bits_mark = facts.bits_undo.len();
             let cmp_mark = facts.compares_undo.len();
             let or_mark = facts.or_pairs_undo.len();
@@ -7107,10 +7158,13 @@ impl Module {
             };
             let mut region = regions.as_ref().map_or(0, |r| r[b]);
             local_known.clear();
+            alt_local_known.clear();
             read.clear();
+            alt_read.clear();
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
                 joins.clear();
+                alt_joins.clear();
                 for &p in &self.blocks[b].phis {
                     if repl[p as usize].is_some() {
                         continue;
@@ -7135,7 +7189,21 @@ impl Module {
                             repl[p as usize] = Some(first);
                             changed = true;
                         }
-                        Some(_) => {}
+                        Some(&first) => {
+                            // Apart by kind: the first of this kind, if any.
+                            let V::Inst(f) = first else { unreachable!() };
+                            let slot = (f, index_kinds[p as usize]);
+                            match alt_joins.get(&slot) {
+                                Some(&r) => {
+                                    index_kinds[r as usize] |= index_kinds[p as usize];
+                                    repl[p as usize] = Some(V::Inst(r));
+                                    changed = true;
+                                }
+                                None => {
+                                    alt_joins.insert(slot, p);
+                                }
+                            }
+                        }
                         None => {
                             joins.insert(key, V::Inst(p));
                         }
@@ -7163,7 +7231,7 @@ impl Module {
                     continue;
                 }
                 if passes & FOLD != 0
-                    && let Some(v) = self.simplify(i, &mut changed)
+                    && let Some(v) = self.simplify(i, strict.as_deref(), &mut changed)
                 {
                     repl[i as usize] = Some(v);
                     changed = true;
@@ -7227,15 +7295,24 @@ impl Module {
                         CseScope::AllBlockLocal => true,
                     };
                     if keep_local {
-                        if let Lookup::Hit(first) = local_known.get_or_insert(&ctx, i)
-                            && !kinds_apart(&index_kinds, i, first)
-                        {
-                            if let V::Inst(f) = first {
-                                index_kinds[f as usize] |= index_kinds[i as usize];
+                        if let Lookup::Hit(first) = local_known.get_or_insert(&ctx, i) {
+                            if !kinds_apart(&index_kinds, i, first) {
+                                if let V::Inst(f) = first {
+                                    index_kinds[f as usize] |= index_kinds[i as usize];
+                                }
+                                repl[i as usize] = Some(first);
+                                changed = true;
+                                continue;
                             }
-                            repl[i as usize] = Some(first);
-                            changed = true;
-                            continue;
+                            let V::Inst(f) = first else { unreachable!() };
+                            let slot = (f, index_kinds[i as usize]);
+                            if let Some(&r) = alt_local_known.get(&slot) {
+                                index_kinds[r as usize] |= index_kinds[i as usize];
+                                repl[i as usize] = Some(V::Inst(r));
+                                changed = true;
+                                continue;
+                            }
+                            alt_local_known.insert(slot, i);
                         }
                     } else {
                         match known.get_or_insert(&ctx, i) {
@@ -7247,7 +7324,19 @@ impl Module {
                                 changed = true;
                                 continue;
                             }
-                            Lookup::Hit(_) => {}
+                            Lookup::Hit(first) => {
+                                // Apart by kind: the first of this kind, if any.
+                                let V::Inst(f) = first else { unreachable!() };
+                                let slot = (f, index_kinds[i as usize]);
+                                if let Some(&r) = alt_known.get(&slot) {
+                                    index_kinds[r as usize] |= index_kinds[i as usize];
+                                    repl[i as usize] = Some(V::Inst(r));
+                                    changed = true;
+                                    continue;
+                                }
+                                alt_known.insert(slot, i);
+                                alt_known_undo.push(slot);
+                            }
                             Lookup::Inserted(hash) => known_undo.push((hash, i)),
                             Lookup::Unkeyable => {}
                         }
@@ -7257,12 +7346,28 @@ impl Module {
                     && let Some(key) = self.raw_srv_key(i, region)
                 {
                     if let Some(&first) = known_dom_loads.get(&key) {
-                        repl[i as usize] = Some(first);
-                        changed = true;
-                        continue;
+                        if !kinds_apart(&index_kinds, i, first) {
+                            if let V::Inst(f) = first {
+                                index_kinds[f as usize] |= index_kinds[i as usize];
+                            }
+                            repl[i as usize] = Some(first);
+                            changed = true;
+                            continue;
+                        }
+                        let V::Inst(f) = first else { unreachable!() };
+                        let slot = (f, index_kinds[i as usize]);
+                        if let Some(&r) = alt_dom_loads.get(&slot) {
+                            index_kinds[r as usize] |= index_kinds[i as usize];
+                            repl[i as usize] = Some(V::Inst(r));
+                            changed = true;
+                            continue;
+                        }
+                        alt_dom_loads.insert(slot, i);
+                        alt_dom_loads_undo.push(slot);
+                    } else {
+                        known_dom_loads.insert(key.clone(), V::Inst(i));
+                        dom_loads_undo.push(key);
                     }
-                    known_dom_loads.insert(key.clone(), V::Inst(i));
-                    dom_loads_undo.push(key);
                 }
                 // Reads of memory, and wave operations (the same lanes run
                 // the whole block): the block's own earlier one.
@@ -7274,20 +7379,30 @@ impl Module {
                         consts: &self.consts,
                         fast_fp: self.fast_fp,
                     };
-                    if let Lookup::Hit(first) = read.get_or_insert(&ctx, i)
-                        && !kinds_apart(&index_kinds, i, first)
-                    {
-                        if let V::Inst(f) = first {
-                            index_kinds[f as usize] |= index_kinds[i as usize];
+                    if let Lookup::Hit(first) = read.get_or_insert(&ctx, i) {
+                        if !kinds_apart(&index_kinds, i, first) {
+                            if let V::Inst(f) = first {
+                                index_kinds[f as usize] |= index_kinds[i as usize];
+                            }
+                            repl[i as usize] = Some(first);
+                            changed = true;
+                            continue;
                         }
-                        repl[i as usize] = Some(first);
-                        changed = true;
-                        continue;
+                        let V::Inst(f) = first else { unreachable!() };
+                        let slot = (f, index_kinds[i as usize]);
+                        if let Some(&r) = alt_read.get(&slot) {
+                            index_kinds[r as usize] |= index_kinds[i as usize];
+                            repl[i as usize] = Some(V::Inst(r));
+                            changed = true;
+                            continue;
+                        }
+                        alt_read.insert(slot, i);
                     }
                 }
                 if class == Effect::Writes {
                     region = self.blocks.len() + i as usize;
                     read.clear();
+                    alt_read.clear();
                 }
                 kept.push(i);
             }
@@ -7297,7 +7412,7 @@ impl Module {
                 let c = if has_bits { known_bit(&facts.bits, c) } else { c };
                 self.blocks[b].term = Some(Term::CondBr(c, t, f));
             }
-            steps.push(Step::Leave(known_mark, dom_mark, bits_mark, cmp_mark, or_mark));
+            steps.push(Step::Leave(known_mark, alt_known_mark, dom_mark, alt_dom_mark, bits_mark, cmp_mark, or_mark));
             for &c in tree.children[b].iter().rev() {
                 steps.push(Step::Enter(c));
             }
@@ -9163,7 +9278,7 @@ impl Module {
         let kinds_apart = |kinds: &[u8], i: u32, cand: V| {
             let V::Inst(f) = cand else { return false };
             let (a, b) = (kinds[i as usize], kinds[f as usize]);
-            a != 0 && b != 0 && a != b
+            a != 0 && b != 0 && a | b != a && a | b != b
         };
         let mut repl = vec![None; self.insts.len()];
         for block in &self.blocks {
@@ -10398,30 +10513,23 @@ impl Module {
                 let a_fin = self.bounded(a, bdepth).is_some() || !self.may_be_non_finite(a, 4);
                 let b_fin = self.bounded(b_op, bdepth).is_some() || !self.may_be_non_finite(b_op, 4);
 
+                let a_nz = a_fin && self.is_provably_nonzero_float(a, 4);
+                let b_nz = b_fin && self.is_provably_nonzero_float(b_op, 4);
+
                 if let Some(&Op::Bin(Bin::Or, c1, c2)) = self.op_of(cond)
                     && let (Some(x1), Some(x2)) = (match_oeq_zero(self, c1), match_oeq_zero(self, c2))
                     && ((x1 == a && x2 == b_op) || (x1 == b_op && x2 == a))
                 {
                     let (c_a, c_b) = if x1 == a { (c1, c2) } else { (c2, c1) };
-                    if a == b_op || (a_fin && b_fin) {
+                    if a == b_op || (a_nz && b_nz) {
                         repl[i as usize] = Some(prod);
                         any_repl = true;
                         changed = true;
-                    } else if a_fin {
-                        if self.is_provably_nonzero_float(a, 4) {
-                            repl[i as usize] = Some(prod);
-                            any_repl = true;
-                        } else {
-                            self.insts[i as usize].op = Op::Select(c_a, zero, prod);
-                        }
+                    } else if a_nz {
+                        self.insts[i as usize].op = Op::Select(c_b, zero, prod);
                         changed = true;
-                    } else if b_fin {
-                        if self.is_provably_nonzero_float(b_op, 4) {
-                            repl[i as usize] = Some(prod);
-                            any_repl = true;
-                        } else {
-                            self.insts[i as usize].op = Op::Select(c_b, zero, prod);
-                        }
+                    } else if b_nz {
+                        self.insts[i as usize].op = Op::Select(c_a, zero, prod);
                         changed = true;
                     }
                     continue;
@@ -10430,11 +10538,8 @@ impl Module {
                 if let Some(x) = match_oeq_zero(self, cond)
                     && (x == a || x == b_op)
                 {
-                    let other_fin = if x == a { b_fin } else { a_fin };
-                    if a == b_op
-                        || other_fin
-                        || self.is_provably_nonzero_float(x, 4)
-                    {
+                    let x_nz = if x == a { a_nz } else { b_nz };
+                    if a == b_op || x_nz {
                         repl[i as usize] = Some(prod);
                         any_repl = true;
                         changed = true;
@@ -10453,7 +10558,7 @@ impl Module {
 
     fn simplify_nextgen_idioms(&mut self) -> bool {
         let reached = self.reached();
-        let mut protected = vec![false; self.insts.len()];
+        let mut protected = self.strict_fp_insts();
         if !self.strict_outputs.is_empty() {
             let mut seeds: Vec<V> = Vec::new();
             for (b, blk) in self.blocks.iter().enumerate() {
@@ -10547,7 +10652,9 @@ impl Module {
                                     any = true;
                                 }
                             }
-                            ("dx.op.binary.f32", Some(35 | 36), [_, a, b]) if a == b => {
+                            ("dx.op.binary.f32", Some(35 | 36), [_, a, b])
+                                if a == b && !protected[id as usize] =>
+                            {
                                 repl[id as usize] = Some(*a);
                                 any = true;
                             }

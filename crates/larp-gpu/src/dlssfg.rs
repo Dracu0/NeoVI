@@ -876,6 +876,7 @@ fn submit_pending<T>(pending: &mut Vec<(usize, Option<T>)>, lists: &[This], mut 
 /// What XeSS frame generation ([`crate::xefg`]) takes of the frame the title presents next.
 pub(crate) struct XefgInputs {
     pub(crate) depth: ID3D12Resource,
+    pub(crate) render: [u32; 2],
     pub(crate) vectors: ID3D12Resource,
     pub(crate) vectors_size: [u32; 2],
     pub(crate) vectors_scale: [f32; 2],
@@ -963,6 +964,7 @@ pub(crate) fn take_for_xefg() -> Option<XefgInputs> {
         .map(|v| (single(&v.from_world), single(&v.to_clip)));
     Some(XefgInputs {
         depth: i.copies.depth.clone(),
+        render: i.render,
         vectors: i.copies.vectors.clone(),
         vectors_size: i.vectors_size,
         vectors_scale: i.vectors_scale,
@@ -1196,6 +1198,11 @@ struct Presenting {
     /// The time between the title's last two presents.
     step: Duration,
     failures: u32,
+    /// The first generated picture of the title's last frame until the GPU has
+    /// made it (`fence` value, title present time). Waiting pictures shift by
+    /// the generation time (capped by [`anchor_wait_cap`]) so frames stay evenly
+    /// spaced instead of alternating short/long gaps (ba5dd55c + 01a17c45).
+    anchor: Option<(u64, Instant)>,
 }
 
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
@@ -1230,6 +1237,7 @@ impl Presenting {
             anew: true,
             step: Duration::from_micros(33_333),
             failures: 0,
+            anchor: None,
         })
     }
 
@@ -1372,6 +1380,7 @@ impl Presenting {
     /// The title's next frame is here: of what still waits, the generated
     /// pictures are let go and the title's own picture is shown now.
     fn catch_up(&mut self, host: &Host) {
+        self.anchor = None;
         let waiting = std::mem::take(&mut self.waiting);
         for (_, shown) in waiting {
             match shown {
@@ -1639,7 +1648,7 @@ pub(crate) fn present(
         p.step = now.duration_since(last);
         // Half the last step and half the one before: one long frame does
         // not double the next frame's steps.
-        let step = p.step.clamp(Duration::from_millis(4), Duration::from_millis(100));
+        let step = clamp_step(p.step);
         p.interval = (p.interval + step) / 2;
     }
     let inputs = take_submitted();
@@ -1824,6 +1833,7 @@ pub(crate) fn present(
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
     p.show(host, Shown::Generated(0));
+    p.anchor = pace_from_made().then_some((p.sent, now));
     let step = p.interval / (each + 1);
     for k in 1..each {
         p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
@@ -2011,6 +2021,41 @@ fn streamline_frame(
         }
         return off(&mut earlier, &FAILED[Generator::Dlss.index()], "no_reflex");
     }
+    static SL_LAST_FRAME: AtomicU64 = AtomicU64::new(0);
+    if frame <= SL_LAST_FRAME.load(Relaxed) {
+        static REJECTED_ORDER: AtomicU64 = AtomicU64::new(0);
+        let n = REJECTED_ORDER.fetch_add(1, Relaxed) + 1;
+        if n % 1000 == 1 {
+            tracing::warn!(frame, last = SL_LAST_FRAME.load(Relaxed), count = n, "DLSS frame generation: Reflex frame is not above the last one's; presenting without generation");
+        }
+        return off(&mut earlier, &FAILED[Generator::Dlss.index()], "reflex_order");
+    }
+    // Validate input extents and finite scalars before calling Streamline (LarpCity #6111).
+    let bad_size = window.contains(&0)
+        || [inputs.render, inputs.vectors_size]
+            .into_iter()
+            .zip(&inputs.copies.made_for)
+            .any(|(sz, desc)| sz.contains(&0) || u64::from(sz[0]) > desc.Width || sz[1] > desc.Height);
+    let bad_float = !inputs.jitter.iter().chain(&inputs.vectors_scale).all(|v| v.is_finite());
+    if bad_size || bad_float {
+        static REJECTED_INPUT: AtomicU64 = AtomicU64::new(0);
+        let n = REJECTED_INPUT.fetch_add(1, Relaxed) + 1;
+        if n % 1000 == 1 {
+            tracing::warn!(
+                count = n,
+                window = ?window,
+                render = ?inputs.render,
+                motion_vectors = ?inputs.vectors_size,
+                jitter = ?inputs.jitter,
+                vectors_scale = ?inputs.vectors_scale,
+                bad_size,
+                bad_float,
+                "DLSS frame generation: frame rejected before Streamline (invalid extent or non-finite scalar)"
+            );
+        }
+        return off(&mut earlier, &FAILED[Generator::Dlss.index()], if bad_size { "bad_extent" } else { "bad_scalar" });
+    }
+    SL_LAST_FRAME.store(frame, Relaxed);
     // Track window focus so Alt-Tabbing never permanently exhausts SL_STUCK_TRIES
     // and regaining focus immediately re-arms Streamline DLSS-G.
     let focused = unsafe {
@@ -2028,7 +2073,7 @@ fn streamline_frame(
         *earlier = None;
     }
     let [right, up, forward, position] = view.axes();
-    let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
+    let scale = |v: f32| if !v.is_finite() || v == 0.0 { 1.0 } else { v };
     let mut constants = crate::streamline::Constants::default();
     constants.view_to_clip = single(&view.to_clip);
     constants.clip_to_view = single(&view.from_clip);
@@ -2371,9 +2416,31 @@ pub(crate) fn before_resize() {
     let Some(p) = presenting.as_mut() else { return };
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
     p.waiting.clear();
+    p.anchor = None;
     p.anew = true;
     p.earlier = None;
     p.wait();
+}
+
+/// Whether the steps between shown pictures start when the card has made the
+/// first generated one (`LARP_FG_PACE_MADE`, on unless `0`).
+fn pace_from_made() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_FG_PACE_MADE").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Clamps a measured title frame step before smoothing into `Presenting::interval`.
+fn clamp_step(step: Duration) -> Duration {
+    step.clamp(Duration::from_millis(4), Duration::from_millis(160))
+}
+
+/// Maximum fence-wait / schedule-shift budget for `pacer()`'s anchor so
+/// `Shown::Kept` always stays strictly ahead of the next title present across
+/// 2x, 3x, and 4x.
+fn anchor_wait_cap(interval: Duration, each: u32) -> Duration {
+    let slot = interval / (each.max(1) + 1);
+    let margin = Duration::from_millis(1).min(slot / 4);
+    slot.saturating_sub(margin)
 }
 
 /// The thread that shows the pictures that wait, each at its time.
@@ -2382,6 +2449,28 @@ fn pacer() {
     let Some(host) = crate::host::host() else { return };
     let mut presenting = held(&PRESENTING);
     loop {
+        if let Some(p) = presenting.as_mut()
+            && let Some((value, since)) = p.anchor
+        {
+            // SAFETY: our fence.
+            let made = unsafe { p.fence.GetCompletedValue() } >= value;
+            let took = since.elapsed();
+            let each = (p.waiting.len() as u32).max(generated_each()).max(1);
+            let most = anchor_wait_cap(p.interval, each);
+            if made || took >= most {
+                p.anchor = None;
+                let shift = took.min(most);
+                for (at, _) in p.waiting.iter_mut() {
+                    *at += shift;
+                }
+            } else {
+                presenting = WAITING
+                    .wait_timeout(presenting, Duration::from_micros(500).min(most - took))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+                continue;
+            }
+        }
         let due = presenting.as_ref().and_then(|p| p.waiting.front().map(|(at, _)| *at));
         presenting = match due {
             None => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
@@ -2449,6 +2538,41 @@ pub(crate) fn report(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::{Arc, AtomicBool, COPY_SLOTS, CopySlot, continuous_interval, copy_slot, dlss_status, recent_presents};
+
+    #[test]
+    fn clamp_step_bounds_low_fps_and_spikes() {
+        use super::{Duration, clamp_step};
+        assert_eq!(clamp_step(Duration::from_millis(1)), Duration::from_millis(4));
+        assert_eq!(clamp_step(Duration::from_micros(33_333)), Duration::from_micros(33_333));
+        assert_eq!(clamp_step(Duration::from_micros(66_667)), Duration::from_micros(66_667));
+        assert_eq!(clamp_step(Duration::from_millis(120)), Duration::from_millis(120));
+        assert_eq!(clamp_step(Duration::from_millis(250)), Duration::from_millis(160));
+    }
+
+    #[test]
+    fn anchor_wait_cap_keeps_kept_before_next_present() {
+        use super::{Duration, anchor_wait_cap};
+        for interval in [
+            Duration::from_micros(16_667),
+            Duration::from_micros(33_333),
+            Duration::from_micros(66_667),
+            Duration::from_millis(160),
+        ] {
+            for each in 1..=3 {
+                let step = interval / (each + 1);
+                let cap = anchor_wait_cap(interval, each);
+                let kept_at = step * each + cap;
+                assert!(
+                    kept_at < interval,
+                    "each={each} interval={interval:?}: kept_at={kept_at:?} must stay < interval"
+                );
+                assert!(cap > Duration::ZERO, "each={each} interval={interval:?}: cap must be positive");
+            }
+        }
+        assert_eq!(anchor_wait_cap(Duration::from_millis(66), 1), Duration::from_millis(32));
+        assert_eq!(anchor_wait_cap(Duration::from_millis(34), 1), Duration::from_millis(16));
+        assert_eq!(anchor_wait_cap(Duration::from_millis(64), 3), Duration::from_millis(15));
+    }
 
     #[test]
     fn guide_copy_brackets_queue_specific_srvs_on_the_recording_list() {

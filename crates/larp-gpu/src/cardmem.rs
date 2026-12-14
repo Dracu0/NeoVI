@@ -761,9 +761,10 @@ fn adapter_info(device: &ID3D12Device) -> &'static AdapterInfo {
     ADAPTER.get_or_init(|| query_adapter_info(device))
 }
 
-/// `LARP_ALIAS_SHARE` policy: opt-in (`Off` by default until Focus-view/water
-/// verification completes; `need` applies `#6272` auto-sharing rules; `all`/`1`/`on`
-/// forces sharing for every pooled placement).
+/// `LARP_ALIAS_SHARE` policy: defaults to `Need` (with hardened `#6271`
+/// discard-zeroing in `barriers.rs`, `#6272` auto-shares on discrete NVIDIA
+/// `< 16 GiB` when unshared pool exceeds 25% of budget — saving ~2.5 GB VRAM
+/// at 4K on RTX 3080 12 GB). `0`/`off` disables; `all`/`1`/`on` forces on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AliasShareMode {
     Off,
@@ -772,14 +773,17 @@ enum AliasShareMode {
 }
 
 fn parse_alias_share(value: Option<&OsStr>) -> AliasShareMode {
+    let Some(raw) = value.filter(|v| !v.to_string_lossy().trim().is_empty()) else {
+        return AliasShareMode::Need;
+    };
     match larp_core::switch::word_in(
         "LARP_ALIAS_SHARE",
-        value,
+        Some(raw),
         &["need", "all", "1", "true", "on", "yes", "0", "false", "off", "no"],
     ) {
-        Some("need") => AliasShareMode::Need,
+        Some("0" | "false" | "off" | "no") => AliasShareMode::Off,
         Some("all" | "1" | "true" | "on" | "yes") => AliasShareMode::All,
-        _ => AliasShareMode::Off,
+        _ => AliasShareMode::Need,
     }
 }
 
@@ -1492,9 +1496,12 @@ mod tests {
     }
 
     #[test]
-    fn alias_share_is_opt_in_by_default_and_parses_need_and_all() {
-        assert_eq!(parse_alias_share(None), AliasShareMode::Off);
-        for off in ["", "   ", "0", "off", "OFF", "false", "no", "invalid"] {
+    fn alias_share_is_need_by_default_and_parses_off_need_and_all() {
+        assert_eq!(parse_alias_share(None), AliasShareMode::Need);
+        assert_eq!(parse_alias_share(Some(OsStr::new(""))), AliasShareMode::Need);
+        assert_eq!(parse_alias_share(Some(OsStr::new("   "))), AliasShareMode::Need);
+        assert_eq!(parse_alias_share(Some(OsStr::new("invalid"))), AliasShareMode::Need);
+        for off in ["0", "off", "OFF", "false", "no"] {
             assert_eq!(parse_alias_share(Some(OsStr::new(off))), AliasShareMode::Off, "{off:?}");
         }
         for need in ["need", "NEED", " need "] {
