@@ -15,6 +15,7 @@ use super::{Host, NgxLatewarpState, View, WarpFrameInputs, transition};
 
 const READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 const WRITE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+const SRC: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_COPY_SOURCE;
 const SLOTS: usize = 8;
 const VIEWS: u32 = 4;
 const DEPTH: DXGI_FORMAT = DXGI_FORMAT_R32_FLOAT;
@@ -23,6 +24,8 @@ const SHADER: &str = r#"
 cbuffer Bounds : register(b0) {
     int2 colorSize, depthSize;
     int2 colorPad, depthPad;
+    float2 depthScale;
+    uint2 exactDepth;
 };
 Texture2D<float4> colorIn : register(t0);
 Texture2D<float> depthIn : register(t1);
@@ -39,30 +42,41 @@ void main(uint3 tid : SV_DispatchThreadID) {
     int2 p = int2(tid.xy);
     if (all(p < colorSize + 2 * colorPad))
         colorOut[p] = colorIn.Load(int3(mirrorPixel(p - colorPad, colorSize), 0));
-    if (all(p < depthSize + 2 * depthPad)) {
-        int2 wideColor = colorSize + 2 * colorPad;
-        int2 wideDepth = depthSize + 2 * depthPad;
+    int2 wideDepth = depthSize + 2 * depthPad;
+    if (all(p < wideDepth)) {
         // Match color's exact FOV ratio (wideColor / colorSize) when depth_pad
         // had to round to a whole texel at non-integer upscaler ratios.
         int2 src;
-        if (depthPad.x * colorSize.x == colorPad.x * depthSize.x) {
+        if (exactDepth.x != 0u) {
             src.x = p.x - depthPad.x;
         } else {
             float u = (float(p.x) + 0.5) / float(wideDepth.x);
-            float su = 0.5 + (u - 0.5) * (float(wideColor.x) / float(colorSize.x));
+            float su = 0.5 + (u - 0.5) * depthScale.x;
             src.x = int(floor(su * float(depthSize.x)));
         }
-        if (depthPad.y * colorSize.y == colorPad.y * depthSize.y) {
+        if (exactDepth.y != 0u) {
             src.y = p.y - depthPad.y;
         } else {
             float u = (float(p.y) + 0.5) / float(wideDepth.y);
-            float su = 0.5 + (u - 0.5) * (float(wideColor.y) / float(colorSize.y));
+            float su = 0.5 + (u - 0.5) * depthScale.y;
             src.y = int(floor(su * float(depthSize.y)));
         }
         depthOut[p] = depthIn.Load(int3(clamp(mirrorPixel(src, depthSize), int2(0, 0), depthSize - 1), 0));
     }
 }
 "#;
+
+#[repr(C)]
+struct Constants {
+    color_size: [i32; 2],
+    depth_size: [i32; 2],
+    color_pad: [i32; 2],
+    depth_pad: [i32; 2],
+    depth_scale: [f32; 2],
+    exact_depth: [u32; 2],
+}
+
+const WORDS: u32 = (size_of::<Constants>() / 4) as u32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Layout {
@@ -82,6 +96,34 @@ impl Layout {
         render: [u32; 2],
         pad: u32,
     ) -> Option<Self> {
+        if output.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || output.DepthOrArraySize != 1
+            || output.SampleDesc.Count != 1
+            || output.MipLevels != 1
+            || !output
+                .Flags
+                .contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+        {
+            return None;
+        }
+        Self::new_for_output(
+            color,
+            depth,
+            [u32::try_from(output.Width).ok()?, output.Height],
+            output.Format,
+            render,
+            pad,
+        )
+    }
+
+    fn new_for_output(
+        color: &D3D12_RESOURCE_DESC,
+        depth: &D3D12_RESOURCE_DESC,
+        out_size: [u32; 2],
+        out_format: DXGI_FORMAT,
+        render: [u32; 2],
+        pad: u32,
+    ) -> Option<Self> {
         let plain = |d: &D3D12_RESOURCE_DESC| {
             d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
                 && d.DepthOrArraySize == 1
@@ -91,17 +133,13 @@ impl Layout {
         if !(1..=256).contains(&pad)
             || !plain(color)
             || !plain(depth)
-            || !plain(output)
             || color
                 .Flags
                 .contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
             || depth
                 .Flags
                 .contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
-            || !output
-                .Flags
-                .contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
-            || (color.Width, color.Height) != (output.Width, output.Height)
+            || (color.Width, color.Height) != (u64::from(out_size[0]), out_size[1])
             || u64::from(render[0]) > depth.Width
             || render[1] > depth.Height
         {
@@ -124,7 +162,7 @@ impl Layout {
             }
             _ => return None,
         };
-        if format != output.Format {
+        if format != out_format {
             return None;
         }
         // Plane zero of a typeless depth/stencil resource is the depth.
@@ -177,11 +215,31 @@ impl Layout {
         [0, 1].map(|i| self.depth[i] + 2 * self.depth_pad[i])
     }
 
+    #[cfg(test)]
     fn constants(self) -> [u32; 8] {
         let [w, h] = self.size;
         let [dw, dh] = self.depth;
         let [dx, dy] = self.depth_pad;
         [w, h, dw, dh, self.pad, self.pad, dx, dy]
+    }
+
+    fn shader_constants(self) -> Constants {
+        let wide = self.wide();
+        let exact_depth = [0, 1].map(|i| {
+            u32::from(
+                u64::from(self.depth_pad[i]) * u64::from(self.size[i])
+                    == u64::from(self.pad) * u64::from(self.depth[i]),
+            )
+        });
+        let depth_scale = [0, 1].map(|i| wide[i] as f32 / self.size[i] as f32);
+        Constants {
+            color_size: self.size.map(|n| n as i32),
+            depth_size: self.depth.map(|n| n as i32),
+            color_pad: [self.pad as i32; 2],
+            depth_pad: self.depth_pad.map(|n| n as i32),
+            depth_scale,
+            exact_depth,
+        }
     }
 
     fn crop(self) -> D3D12_BOX {
@@ -231,7 +289,7 @@ impl Pass {
         let root = crate::host::root_signature_from_params(
             device,
             &[
-                crate::host::root_param_constants(0, 8),
+                crate::host::root_param_constants(0, WORDS),
                 D3D12_ROOT_PARAMETER {
                     ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
                     Anonymous: D3D12_ROOT_PARAMETER_0 {
@@ -281,7 +339,7 @@ impl Pass {
         targets: &Targets,
     ) {
         let layout = targets.layout;
-        let constants = layout.constants();
+        let constants = layout.shader_constants();
         let [x, y] = [0, 1].map(|i| layout.wide()[i].max(layout.wide_depth()[i]).div_ceil(8));
         // SAFETY: the slot is exclusively leased until this list retires. Both
         // inputs are in READ. Only our two private UAVs change state here.
@@ -318,7 +376,7 @@ impl Pass {
             list.SetDescriptorHeaps(&[Some(self.heap.clone())]);
             list.SetComputeRootSignature(&self.root);
             list.SetPipelineState(&self.pipeline);
-            list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
+            list.SetComputeRoot32BitConstants(0, WORDS, (&raw const constants).cast(), 0);
             list.SetComputeRootDescriptorTable(1, gpu);
             let barriers = |from, to| {
                 [
@@ -417,15 +475,14 @@ impl Targets {
             ngx: Mutex::new(NgxLatewarpState::new()?),
             color: texture(layout.wide(), layout.format, READ)?,
             depth: texture(layout.wide_depth(), DEPTH, READ)?,
-            out: texture(layout.wide(), layout.format, WRITE)?,
+            out: texture(layout.wide(), layout.format, SRC)?,
         })
     }
 
     fn crop(&self, list: &ID3D12GraphicsCommandList, output: &ID3D12Resource) {
-        let src = D3D12_RESOURCE_STATE_COPY_SOURCE;
         let dst = D3D12_RESOURCE_STATE_COPY_DEST;
         // SAFETY: matching formats, full-sized destination and a checked center
-        // box. Both textures are in WRITE on entry and restored before return.
+        // box. `self.out` rests in COPY_SOURCE; `output` enters and leaves in WRITE.
         unsafe {
             let location = |r: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
                 pResource: std::mem::transmute_copy(r),
@@ -434,10 +491,7 @@ impl Targets {
                     SubresourceIndex: 0,
                 },
             };
-            list.ResourceBarrier(&[
-                transition(&self.out, WRITE, src),
-                transition(output, WRITE, dst),
-            ]);
+            list.ResourceBarrier(&[transition(output, WRITE, dst)]);
             list.CopyTextureRegion(
                 &location(output),
                 0,
@@ -446,10 +500,7 @@ impl Targets {
                 &location(&self.out),
                 Some(&self.layout.crop()),
             );
-            list.ResourceBarrier(&[
-                transition(&self.out, src, WRITE),
-                transition(output, dst, WRITE),
-            ]);
+            list.ResourceBarrier(&[transition(output, dst, WRITE)]);
         }
     }
 }
@@ -461,7 +512,18 @@ pub(crate) struct Hold {
     _slot: Arc<()>,
     _pass: Arc<Pass>,
     _targets: Arc<Targets>,
-    _resources: [ID3D12Resource; 3],
+    _color: ID3D12Resource,
+    _depth: ID3D12Resource,
+    _output: Option<ID3D12Resource>,
+}
+
+pub(super) struct MarginResult {
+    pub(super) ok: bool,
+    pub(super) hold: Hold,
+    pub(super) mask_hold: Option<super::mask::Hold>,
+    /// Populated when `output` was `None` (Direct crop): the padded `targets.out`
+    /// resting in `COPY_SOURCE` and its center crop box.
+    pub(super) direct: Option<(ID3D12Resource, D3D12_BOX)>,
 }
 
 #[derive(Default)]
@@ -504,7 +566,9 @@ impl Margin {
         }
     }
 
-    /// Inputs enter and leave in READ, output in WRITE. None means no
+    /// Inputs enter and leave in READ. When `output` is `Some`, it enters and
+    /// leaves in WRITE; when `None`, `targets.out` (resting in `COPY_SOURCE`)
+    /// and its center crop box are returned in `direct`. `None` means no
     /// commands recorded, so the caller can evaluate its original warp.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn record(
@@ -512,26 +576,38 @@ impl Margin {
         host: &Host,
         list: &ID3D12GraphicsCommandList,
         color: &ID3D12Resource,
-        output: &ID3D12Resource,
+        output: Option<&ID3D12Resource>,
+        out_size: [u32; 2],
+        out_format: DXGI_FORMAT,
         inputs: &WarpFrameInputs,
         target: &View,
         pad: u32,
         matrix_buffer: Option<&ID3D12Resource>,
         weapon_dist: Option<f32>,
         weapon_mask: &mut super::mask::WeaponMask,
-    ) -> Option<(bool, Hold, Option<super::mask::Hold>)> {
+    ) -> Option<MarginResult> {
         if pad == 0 || self.failed {
             return None;
         }
-        // SAFETY: the caller owns all three textures for the recording.
+        // SAFETY: the caller owns the textures for the recording.
         let layout = unsafe {
-            Layout::new(
-                &color.GetDesc(),
-                &inputs.depth.GetDesc(),
-                &output.GetDesc(),
-                inputs.depth_size,
-                pad,
-            )?
+            match output {
+                Some(out) => Layout::new(
+                    &color.GetDesc(),
+                    &inputs.depth.GetDesc(),
+                    &out.GetDesc(),
+                    inputs.depth_size,
+                    pad,
+                )?,
+                None => Layout::new_for_output(
+                    &color.GetDesc(),
+                    &inputs.depth.GetDesc(),
+                    out_size,
+                    out_format,
+                    inputs.depth_size,
+                    pad,
+                )?,
+            }
         };
         if self.pass.is_none() {
             match Pass::new(&host.device) {
@@ -568,7 +644,9 @@ impl Margin {
             _slot: pass.slots[slot].clone(),
             _pass: pass.clone(),
             _targets: targets.clone(),
-            _resources: [color.clone(), inputs.depth.clone(), output.clone()],
+            _color: color.clone(),
+            _depth: inputs.depth.clone(),
+            _output: output.cloned(),
         };
         pass.dispatch(&host.device, list, slot, color, &inputs.depth, targets);
         let wide_rendered = layout.camera(&inputs.view);
@@ -581,6 +659,10 @@ impl Margin {
             None => (None, None),
         };
         let no_warp_mask = mask_tex.as_ref().map(|tex| (tex, wide_depth));
+        // SAFETY: `targets.out` rests in COPY_SOURCE; bracket NGX Evaluate in WRITE.
+        unsafe {
+            list.ResourceBarrier(&[transition(&targets.out, SRC, WRITE)]);
+        }
         let ok = targets
             .ngx
             .lock()
@@ -598,12 +680,28 @@ impl Margin {
                 matrix_buffer,
                 no_warp_mask,
             );
-        if ok {
-            targets.crop(list, output);
-        } else {
-            self.disable();
+        // SAFETY: restore `targets.out` to COPY_SOURCE on either result.
+        unsafe {
+            list.ResourceBarrier(&[transition(&targets.out, WRITE, SRC)]);
         }
-        Some((ok, hold, mask_hold))
+        let direct = if ok {
+            if let Some(out) = output {
+                targets.crop(list, out);
+                None
+            } else {
+                Some((targets.out.clone(), layout.crop()))
+            }
+        } else {
+            let direct = output.is_none().then(|| (targets.out.clone(), layout.crop()));
+            self.disable();
+            direct
+        };
+        Some(MarginResult {
+            ok,
+            hold,
+            mask_hold,
+            direct,
+        })
     }
 }
 

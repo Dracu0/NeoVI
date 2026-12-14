@@ -369,7 +369,7 @@ fn wanted() -> (Generator, u32) {
 
 /// Whether DLSS Frame Generation through Streamline is currently requested.
 pub(crate) fn dlss_wanted() -> bool {
-    !crate::xefg::on() && {
+    asked() != 0 && !crate::xefg::on() && {
         let (generator, count) = wanted();
         generator == Generator::Dlss && count != 0
     }
@@ -1501,23 +1501,16 @@ impl Presenting {
     /// generated ones, and our copies for the planes `over` it.
     fn pictures_for(&mut self, size: [u32; 2], format: DXGI_FORMAT, count: usize, over: &[Over]) -> Option<Arc<Pictures>> {
         let key = (size[0], size[1], format.0);
-        let (over_descs, over_for): (Vec<_>, Vec<_>) = over.iter().map(|plane| describe(&plane.0.texture)).unzip();
-        if let Some(p) =
-            self.pictures.as_ref().filter(|p| p.made_for == key && p.generated.len() == count && p.over_for == over_for)
-        {
+        if let Some(p) = self.pictures.as_ref().filter(|p| {
+            p.made_for == key
+                && p.generated.len() == count
+                && p.over_for.len() == over.len()
+                && p.over_for.iter().zip(over).all(|(known, plane)| *known == describe(&plane.0.texture).1)
+        }) {
             return Some(p.clone());
         }
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: u64::from(size[0]),
-            Height: size[1],
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            Format: format,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            ..Default::default()
-        };
+        let (over_descs, over_for): (Vec<_>, Vec<_>) = over.iter().map(|plane| describe(&plane.0.texture)).unzip();
+        let desc = picture_desc(size, format);
         let kept = texture(&desc, PICTURE_REST)?;
         let generated = (0..count).map(|_| texture(&desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
         // As the title's, less what only its own use needs: a copy is
@@ -1898,7 +1891,7 @@ pub(crate) fn present(
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             )]);
             if let Some(feature) = &feature {
-                let to_write: Vec<_> = pictures
+                let to_write: smallvec::SmallVec<[_; FSR_MOST as usize]> = pictures
                     .generated
                     .iter()
                     .map(|g| transition(g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
@@ -1926,7 +1919,7 @@ pub(crate) fn present(
                     forward,
                 };
                 failure = feature.context.generate(list, &frame).err();
-                let to_show: Vec<_> = pictures
+                let to_show: smallvec::SmallVec<[_; FSR_MOST as usize]> = pictures
                     .generated
                     .iter()
                     .map(|g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST))
@@ -2086,6 +2079,27 @@ fn streamline_off() {
 
 static SL_STRETCHED: Mutex<Option<(ID3D12Resource, [u32; 2], i32)>> = Mutex::new(None);
 
+fn picture_desc(size: [u32; 2], format: DXGI_FORMAT) -> D3D12_RESOURCE_DESC {
+    D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: u64::from(size[0]),
+        Height: size[1],
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    }
+}
+
+fn stretched_desc(window: [u32; 2], format: DXGI_FORMAT) -> D3D12_RESOURCE_DESC {
+    D3D12_RESOURCE_DESC {
+        Flags: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ..picture_desc(window, format)
+    }
+}
+
 /// The HUD-less picture for Streamline where the title's picture is
 /// stretched to the window: a render target of the window's size and
 /// format, in [`PICTURE_REST`] between uses, made again when either changes.
@@ -2097,17 +2111,7 @@ fn sl_stretched(side: &mut Presenting, window: [u32; 2], format: DXGI_FORMAT) ->
     {
         return Some(t.clone());
     }
-    let desc = D3D12_RESOURCE_DESC {
-        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-        Width: u64::from(window[0]),
-        Height: window[1],
-        DepthOrArraySize: 1,
-        MipLevels: 1,
-        Format: format,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-        Flags: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-        ..Default::default()
-    };
+    let desc = stretched_desc(window, format);
     let t = texture(&desc, PICTURE_REST)?;
     // The one made before may still be read by lists in flight.
     if let Some((old, _, _)) = made.replace((t.clone(), window, format.0)) {
@@ -2300,7 +2304,7 @@ fn streamline_frame(
     let direct_shown_state = (!stretch)
         .then(|| crate::barriers::bracketed_legacy_state(shown, crate::barriers::ACCESS_COPY_SOURCE))
         .flatten();
-    let need_kept = stretch || path.is_some() || direct_shown_state.is_none();
+    let need_kept = stretch || direct_shown_state.is_none();
     let hudless: Option<ID3D12Resource> = if !need_kept {
         None
     } else if !stretch {
@@ -2316,12 +2320,13 @@ fn streamline_frame(
     let mut work = crate::framewarp::WarpWork::default();
     let mut field = p.warp_field.take();
     let mut field_recorded = false;
+    let mut field_identity: Option<bool> = None;
     let mut field_failed = false;
     let mut sl_plane_lease = None;
     let hdr_active = crate::hdr::hdr_active();
     let ran = p.run(host, |list| {
         let mut shown_unread = Vec::new();
-        let mut hudless_direct: Option<(&ID3D12Resource, u32)> = None;
+        let mut hudless_direct: Option<(&ID3D12Resource, u32, Option<D3D12_RESOURCE_DESC>)> = None;
         // SAFETY: an open list of ours; the title's picture and UI planes read
         // where their layouts allow or bracketed around our reads; our textures
         // enter and leave in their states of rest.
@@ -2334,7 +2339,7 @@ fn streamline_frame(
                     sl_plane_lease = crate::planes::record(host, list, kept, window, format, &shown.texture, format, false);
                     list.ResourceBarrier(&[transition(kept, D3D12_RESOURCE_STATE_RENDER_TARGET, PICTURE_REST)]);
                     crate::barriers::record_textures(list, &unread);
-                    hudless_direct = Some((kept, PICTURE_REST.0 as u32));
+                    hudless_direct = Some((kept, PICTURE_REST.0 as u32, Some(stretched_desc(window, format))));
                 }
             } else {
                 let target = path.and_then(|path| {
@@ -2363,9 +2368,10 @@ fn streamline_frame(
                 if path == Some(crate::framewarp::WarpPath::RotationField) && (target.is_some() || field.is_some()) {
                     match crate::framewarp::field::Field::ensure(&mut field, &host.device, window) {
                         Ok(()) => {
-                            field_recorded = field.as_ref().is_some_and(|f| {
-                                f.record(list, &view, &target.unwrap_or(view), constants.mvec_scale)
+                            field_identity = field.as_mut().and_then(|f| {
+                                f.record_tracked(list, &view, &target.unwrap_or(view), constants.mvec_scale)
                             });
+                            field_recorded = field_identity.is_some();
                             field_failed = !field_recorded;
                         }
                         Err(error) => {
@@ -2375,19 +2381,19 @@ fn streamline_frame(
                     }
                 }
                 let fw_src = work.output.as_ref().filter(|_| use_warped_picture(path, target.is_some(), field_recorded));
-                if let (Some(src), Some(kept)) = (fw_src, &hudless) {
-                    list.ResourceBarrier(&[transition(kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
-                    list.CopyResource(kept, src);
-                    list.ResourceBarrier(&[transition(kept, D3D12_RESOURCE_STATE_COPY_DEST, PICTURE_REST)]);
-                    warped_for_present = Some(kept.clone());
-                    hudless_direct = Some((kept, PICTURE_REST.0 as u32));
+                if let Some(src) = fw_src {
+                    // `record_warp` leaves `work.output` resting in `COPY_SOURCE`; tag it
+                    // directly for Streamline (`ONLY_VALID_NOW`) and hand the same resource
+                    // to `host::present` on the serialized graphics queue without a `kept` copy.
+                    warped_for_present = Some(src.clone());
+                    hudless_direct = Some((src, D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32, None));
                 } else if let Some(shown_state) = direct_shown_state {
                     // Zero-copy HUDless path: bracket `shown` directly around
                     // `streamline::tag` (`ONLY_VALID_NOW`) with its real state.
                     let (read, unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
                     crate::barriers::record_textures(list, &read);
                     shown_unread = unread;
-                    hudless_direct = Some((&shown.texture, shown_state.0 as u32));
+                    hudless_direct = Some((&shown.texture, shown_state.0 as u32, None));
                 } else if let Some(kept) = &hudless {
                     let (read, unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
                     crate::barriers::record_textures(list, &read);
@@ -2395,7 +2401,7 @@ fn streamline_frame(
                     list.CopyResource(kept, &shown.texture);
                     list.ResourceBarrier(&[transition(kept, D3D12_RESOURCE_STATE_COPY_DEST, PICTURE_REST)]);
                     crate::barriers::record_textures(list, &unread);
-                    hudless_direct = Some((kept, PICTURE_REST.0 as u32));
+                    hudless_direct = Some((kept, PICTURE_REST.0 as u32, Some(picture_desc(size, format))));
                 }
             }
         }
@@ -2410,7 +2416,7 @@ fn streamline_frame(
             over_unread.extend(from);
         }
         crate::barriers::record_textures(list, &over_read);
-        composed_ui = crate::ui_surface::compose(host, list, window, over, true, hdr_active);
+        composed_ui = crate::ui_surface::compose(host, list, window, over, true, hdr_active && hudless_direct.is_some());
         crate::barriers::record_textures(list, &over_unread);
 
         let extent = |w: u32, h: u32| crate::streamline::Extent { top: 0, left: 0, width: w, height: h };
@@ -2424,6 +2430,7 @@ fn streamline_frame(
                             texture: tex,
                             state: crate::ui_surface::ALPHA_REST.0 as u32,
                             extent: extent(window[0], window[1]),
+                            desc: Some(ui.surface.alpha_desc()),
                         })
                     })
             } else {
@@ -2431,6 +2438,7 @@ fn streamline_frame(
                     texture: &ui.surface.color_alpha,
                     state: crate::ui_surface::REST.0 as u32,
                     extent: extent(window[0], window[1]),
+                    desc: Some(ui.surface.color_desc()),
                 }))
             }
         });
@@ -2443,26 +2451,33 @@ fn streamline_frame(
                 texture: &inputs.copies.depth,
                 state: INPUT_REST.0 as u32,
                 extent: extent(inputs.render[0], inputs.render[1]),
+                desc: Some(inputs.copies.made_for[0]),
             },
             crate::streamline::Tag {
                 texture: &inputs.copies.vectors,
                 state: INPUT_REST.0 as u32,
                 extent: extent(inputs.vectors_size[0], inputs.vectors_size[1]),
+                desc: Some(inputs.copies.made_for[1]),
             },
-            hudless_direct.map(|(texture, state)| crate::streamline::Tag {
+            hudless_direct.map(|(texture, state, desc)| crate::streamline::Tag {
                 texture,
                 state,
                 extent: extent(window[0], window[1]),
+                desc,
             }),
             field.as_ref().filter(|_| field_recorded).map(|f| crate::streamline::Tag {
                 texture: &f.texture,
                 state: crate::framewarp::field::REST.0 as u32,
                 extent: extent(f.size[0], f.size[1]),
+                desc: None,
             }),
             ui_tag,
         );
         crate::barriers::record_textures(list, &shown_unread);
     });
+    if let Some(f) = field.as_mut() {
+        f.finish_record(ran, field_identity);
+    }
     let ui_surface_for_present = composed_ui.as_ref().map(|c| c.surface.clone());
     p.retire(Box::new((
         hudless,
@@ -2675,11 +2690,19 @@ pub(crate) fn before_resize() {
     *held(&SL_UI) = None;
     if let Some(p) = held(&SL_SIDE).as_mut() {
         p.wait();
-        p.reap();
+        let finished = p.reap();
         p.warp_field = None;
         p.field_refused = false;
-        if let Some((old, _, _)) = held(&SL_STRETCHED).take() {
-            p.retire(Box::new(old));
+        if finished != u64::MAX && finished >= p.sent {
+            drop(held(&SL_STRETCHED).take());
+            p.pictures = None;
+        } else {
+            if let Some((old, _, _)) = held(&SL_STRETCHED).take() {
+                p.retire(Box::new(old));
+            }
+            if let Some(old_pics) = p.pictures.take() {
+                p.retire(Box::new(old_pics));
+            }
         }
     }
     crate::ui_surface::clear_idle();

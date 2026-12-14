@@ -346,10 +346,12 @@ unsafe impl Send for Parameters {}
 unsafe impl Sync for Parameters {}
 
 impl Parameters {
-    fn new(ngx: &Ngx) -> Result<Self, &'static str> {
-        let _held = crate::dlss::lock();
+    fn new_locked(
+        ngx: &Ngx,
+        _held: &std::sync::MutexGuard<'static, ()>,
+    ) -> Result<Self, &'static str> {
         let mut params = std::ptr::null_mut();
-        // SAFETY: the core writes a private capability map.
+        // SAFETY: the core writes a private capability map; caller holds the NGX lock.
         let result = unsafe { (ngx.capability)(&mut params) };
         if result == OUT_OF_DATE {
             return Err(UPDATE);
@@ -366,8 +368,12 @@ impl Parameters {
         })
     }
 
-    fn probe(&self) -> Capabilities {
-        let _held = crate::dlss::lock();
+    fn new(ngx: &Ngx) -> Result<Self, &'static str> {
+        let held = crate::dlss::lock();
+        Self::new_locked(ngx, &held)
+    }
+
+    fn probe_locked(&self, _held: &std::sync::MutexGuard<'static, ()>) -> Capabilities {
         Capabilities {
             available: self.map.get_i32(c"DLSSNR.Available"),
             needs_driver: self.map.get_i32(c"DLSSNR.NeedsUpdatedDriver"),
@@ -376,6 +382,11 @@ impl Parameters {
                 .get_i32(c"DLSSNR.FeatureInitResult")
                 .map(|v| v as u32),
         }
+    }
+
+    fn probe(&self) -> Capabilities {
+        let held = crate::dlss::lock();
+        self.probe_locked(&held)
     }
 }
 
@@ -519,12 +530,19 @@ impl Feature {
         session: &Arc<Backend>,
         configure: impl FnOnce(&Map),
     ) -> Result<Self, &'static str> {
-        let params = Parameters::new(crate::dlss::ngx().ok_or(NO_NGX)?)?;
-        if params.probe().needs_update() {
-            return Err(UPDATE);
+        let ngx = crate::dlss::ngx().ok_or(NO_NGX)?;
+        // Declare `params` outside the lock scope so `held` always drops
+        // before `Parameters::drop` can re-acquire the NGX lock (on UPDATE
+        // or unwind).
+        let params;
+        {
+            let held = crate::dlss::lock();
+            params = Parameters::new_locked(ngx, &held)?;
+            if params.probe_locked(&held).needs_update() {
+                return Err(UPDATE);
+            }
+            configure(&params.map);
         }
-        let _held = crate::dlss::lock();
-        configure(&params.map);
         Ok(Self {
             params,
             session: session.clone(),

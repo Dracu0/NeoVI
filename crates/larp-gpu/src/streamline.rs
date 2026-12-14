@@ -36,11 +36,12 @@
 //! each shown at its time. The frame's number is the one Reflex's markers
 //! carry ([`crate::reflex`]), so the constants and the present match.
 
+use std::cell::Cell;
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
-use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource};
+use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::IDXGIFactory2;
 use windows::core::Interface;
 
@@ -924,12 +925,46 @@ pub(crate) fn upgrade_factory(factory: &IDXGIFactory2) -> Option<IDXGIFactory2> 
     Some(upgraded)
 }
 
-fn token(api: &Api, frame: u64) -> Option<Token> {
+thread_local! {
+    /// Active present's `(frame_index, FrameToken*)` on the presenter thread only.
+    /// Enabled by [`begin_frame_token`] in `reflex::present_begin` and cleared
+    /// unconditionally by [`end_frame_token`] in `reflex::present_end` so a
+    /// token is never shared across threads or held past `PresentEnd`.
+    static PRESENT_TOKEN: Cell<(u32, Token)> = const { Cell::new((0, std::ptr::null())) };
+}
+
+/// Opens per-frame `FrameToken*` reuse on the calling (presenter) thread for
+/// `frame`, discarding any prior entry even if `frame` wraps to the same `u32`.
+pub(crate) fn begin_frame_token(frame: u64) {
     let index = (frame as u32).max(1);
-    let mut token: Token = std::ptr::null();
-    // SAFETY: the out pointer and the frame's number.
-    let result = unsafe { (api.new_frame_token)(&mut token, &index) };
-    (result == 0 && !token.is_null()).then_some(token)
+    PRESENT_TOKEN.with(|c| c.set((index, std::ptr::null())));
+}
+
+/// Invalidates the calling thread's cached `FrameToken*` after `PresentEnd`.
+pub(crate) fn end_frame_token() {
+    PRESENT_TOKEN.with(|c| c.set((0, std::ptr::null())));
+}
+
+fn token_with(frame: u64, fetch: impl FnOnce(u32) -> Option<Token>) -> Option<Token> {
+    let index = (frame as u32).max(1);
+    let (cached_index, cached_token) = PRESENT_TOKEN.with(Cell::get);
+    if cached_index == index && !cached_token.is_null() {
+        return Some(cached_token);
+    }
+    let token = fetch(index)?;
+    if cached_index == index {
+        PRESENT_TOKEN.with(|c| c.set((index, token)));
+    }
+    Some(token)
+}
+
+fn token(api: &Api, frame: u64) -> Option<Token> {
+    token_with(frame, |index| {
+        let mut token: Token = std::ptr::null();
+        // SAFETY: the out pointer and the frame's number.
+        let result = unsafe { (api.new_frame_token)(&mut token, &index) };
+        (result == 0 && !token.is_null()).then_some(token)
+    })
 }
 
 fn viewport() -> Viewport {
@@ -1001,11 +1036,13 @@ pub(crate) fn set_constants(frame: u64, constants: &Constants) -> bool {
 }
 
 /// One of frame `frame`'s inputs: a texture of ours in legacy state
-/// `state`, and the part of it the frame uses.
+/// `state`, the part of it the frame uses, and its description when already
+/// known (avoids per-frame `GetDesc()` COM calls).
 pub(crate) struct Tag<'a> {
     pub texture: &'a ID3D12Resource,
     pub state: u32,
     pub extent: Extent,
+    pub desc: Option<D3D12_RESOURCE_DESC>,
 }
 
 /// Optional explicit UI buffer for Streamline DLSS-G UI recomposition:
@@ -1032,8 +1069,11 @@ pub(crate) fn tag(
     let Some(api) = api() else { return false };
     let Some(token) = token(api, frame) else { return false };
     let resource = |t: &Tag| {
-        // SAFETY: a live texture of ours.
-        let desc = unsafe { t.texture.GetDesc() };
+        let desc = match t.desc {
+            Some(desc) => desc,
+            // SAFETY: a live texture of ours.
+            None => unsafe { t.texture.GetDesc() },
+        };
         Resource {
             base: Base::new(Guid(0x3a9d70cf, 0x2418, 0x4b72, [0x83, 0x91, 0x13, 0xf8, 0x72, 0x1c, 0x72, 0x61]), 1),
             kind: 0,
@@ -1401,5 +1441,46 @@ mod tests {
             assert!(keys.insert(dlssg_options_key(true, count, true)));
         }
         assert_eq!(keys.len(), 9);
+    }
+
+    #[test]
+    fn present_frame_token_reuses_within_scope_and_invalidates_on_end() {
+        use std::cell::Cell;
+        let tokens = [1u8, 2u8, 3u8];
+        let ptr = |i: usize| std::ptr::from_ref(&tokens[i]).cast::<std::ffi::c_void>();
+        let calls = Cell::new(0usize);
+        let get = |frame: u64, next: usize| {
+            super::token_with(frame, |index| {
+                assert_eq!(index, (frame as u32).max(1));
+                calls.set(calls.get() + 1);
+                Some(ptr(next))
+            })
+        };
+        // Outside present scope: never caches.
+        assert_eq!(get(7, 0), Some(ptr(0)));
+        assert_eq!(get(7, 1), Some(ptr(1)));
+        assert_eq!(calls.get(), 2);
+        // Inside present scope: fetches once, reuses for matching frame, ignores others.
+        super::begin_frame_token(0);
+        assert_eq!(get(0, 0), Some(ptr(0)));
+        assert_eq!(get(1, 1), Some(ptr(0)));
+        assert_eq!(calls.get(), 3);
+        assert_eq!(get(8, 2), Some(ptr(2)));
+        assert_eq!(calls.get(), 4);
+        assert_eq!(get(1, 1), Some(ptr(0)));
+        assert_eq!(calls.get(), 4);
+        // Failed fetch is never cached.
+        super::begin_frame_token(9);
+        assert_eq!(super::token_with(9, |_| None), None);
+        assert_eq!(get(9, 2), Some(ptr(2)));
+        assert_eq!(calls.get(), 5);
+        // Ending invalidates; re-opening for the same index discards stale token.
+        super::end_frame_token();
+        assert_eq!(get(9, 1), Some(ptr(1)));
+        assert_eq!(calls.get(), 6);
+        super::begin_frame_token(9);
+        assert_eq!(get(9, 0), Some(ptr(0)));
+        assert_eq!(calls.get(), 7);
+        super::end_frame_token();
     }
 }

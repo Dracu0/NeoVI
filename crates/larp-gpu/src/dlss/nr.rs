@@ -442,13 +442,12 @@ struct Made {
     picture: Picture,
 }
 
-/// Our compute passes (`nr/shader.hlsl`): the root signature, the
-/// pipeline and a ring of descriptors.
+/// Our compute passes (`nr/shader.hlsl`): the root signature and a ring of
+/// descriptors. Pipelines are compiled and cached per [`Variant`] on `State`.
 #[derive(Clone)]
 struct Pass {
     device: ID3D12Device,
     root: ID3D12RootSignature,
-    pipeline: ID3D12PipelineState,
     views: ID3D12DescriptorHeap,
     cpu: usize,
     gpu: u64,
@@ -456,6 +455,81 @@ struct Pass {
 }
 
 const SHADER: &str = include_str!("nr/shader.hlsl");
+
+/// Compile-time encode pass specialization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum EncodeMode {
+    /// Model works at the picture's own size (`work == src`).
+    SameSize = 0,
+    /// Exact 2x2 box downsample (`src == 2 * work`).
+    Exact2x2 = 1,
+    /// `12x12` groupshared tile for ratios up to 11/8 (`src * 8 <= work * 11`).
+    Tile12x12 = 2,
+    /// Untiled exact-rational area-weighted box downsample (e.g. 1366 -> 682).
+    UntiledBox = 3,
+}
+
+impl EncodeMode {
+    fn select(src: [u32; 2], work: [u32; 2]) -> Self {
+        if work == src {
+            Self::SameSize
+        } else if u64::from(src[0]) == u64::from(work[0]) * 2
+            && u64::from(src[1]) == u64::from(work[1]) * 2
+        {
+            Self::Exact2x2
+        } else if u64::from(src[0]) * 8 <= u64::from(work[0]) * 11
+            && u64::from(src[1]) * 8 <= u64::from(work[1]) * 11
+        {
+            Self::Tile12x12
+        } else {
+            Self::UntiledBox
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Variant {
+    resolve: bool,
+    hdr: bool,
+    src_srgb: bool,
+    same_size: bool,
+    encode_mode: EncodeMode,
+}
+
+impl Variant {
+    fn encode(kind: Picture, src: [u32; 2], work: [u32; 2]) -> Self {
+        let encode_mode = EncodeMode::select(src, work);
+        Self {
+            resolve: false,
+            hdr: kind.hdr,
+            src_srgb: !kind.hdr && kind.srgb_view,
+            same_size: encode_mode == EncodeMode::SameSize,
+            encode_mode,
+        }
+    }
+
+    fn resolve(kind: Picture, src: [u32; 2], work: [u32; 2]) -> Self {
+        Self {
+            resolve: true,
+            hdr: kind.hdr,
+            src_srgb: !kind.hdr && kind.srgb_view,
+            same_size: work == src,
+            encode_mode: EncodeMode::SameSize,
+        }
+    }
+
+    fn source(self) -> String {
+        format!(
+            "#define NR_MODE {}\n#define NR_HDR {}\n#define NR_SRC_SRGB {}\n#define NR_SAME_SIZE {}\n#define NR_ENCODE_MODE {}\n{SHADER}",
+            u8::from(self.resolve),
+            u8::from(self.hdr),
+            u8::from(self.src_srgb),
+            u8::from(self.same_size),
+            self.encode_mode as u8,
+        )
+    }
+}
 
 /// The shader's constants, as its `Params`.
 #[repr(C)]
@@ -541,15 +615,9 @@ impl Pass {
             pStaticSamplers: &sampler,
             Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
         };
-        let code = crate::host::compile(
-            SHADER,
-            windows::core::s!("main"),
-            windows::core::s!("cs_5_1"),
-        )
-        .map_err(|e| format!("its shader did not compile ({e})"))?;
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        // SAFETY: the descriptions point at live parameters, ranges, sampler
-        // and code; the blob's bytes are used before it is dropped.
+        // SAFETY: the descriptions point at live parameters, ranges and sampler;
+        // the blob's bytes are used before it is dropped.
         unsafe {
             let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
             D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)
@@ -562,16 +630,6 @@ impl Pass {
             let root: ID3D12RootSignature = device
                 .CreateRootSignature(0, bytes)
                 .map_err(|e| format!("its root signature was not made ({e})"))?;
-            let pipeline: ID3D12PipelineState = device
-                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                    pRootSignature: std::mem::transmute_copy(&root),
-                    CS: D3D12_SHADER_BYTECODE {
-                        pShaderBytecode: code.as_ptr().cast(),
-                        BytecodeLength: code.len(),
-                    },
-                    ..Default::default()
-                })
-                .map_err(|e| format!("its pipeline was not made ({e})"))?;
             let views: ID3D12DescriptorHeap = device
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: kind,
@@ -586,10 +644,40 @@ impl Pass {
                 gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
                 step: device.GetDescriptorHandleIncrementSize(kind),
                 root,
-                pipeline,
                 views,
             })
         }
+    }
+
+    fn pipeline_for(
+        &self,
+        cache: &mut Vec<(Variant, ID3D12PipelineState)>,
+        variant: Variant,
+    ) -> Result<ID3D12PipelineState, String> {
+        if let Some((_, pso)) = cache.iter().find(|(v, _)| *v == variant) {
+            return Ok(pso.clone());
+        }
+        let code = crate::host::compile(
+            &variant.source(),
+            windows::core::s!("main"),
+            windows::core::s!("cs_5_1"),
+        )
+        .map_err(|e| format!("its shader did not compile ({e})"))?;
+        // SAFETY: `self.root` and `code` are live for the call.
+        let pipeline: ID3D12PipelineState = unsafe {
+            self.device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&self.root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.as_ptr().cast(),
+                        BytecodeLength: code.len(),
+                    },
+                    ..Default::default()
+                })
+        }
+        .map_err(|e| format!("its pipeline was not made ({e})"))?;
+        cache.push((variant, pipeline.clone()));
+        Ok(pipeline)
     }
 
     /// Records one dispatch over `groups_of` pixels into `list`: `read` as
@@ -603,6 +691,7 @@ impl Pass {
     unsafe fn dispatch(
         &self,
         list: &ID3D12GraphicsCommandList,
+        pipeline: &ID3D12PipelineState,
         slot: u32,
         read: [Option<(&ID3D12Resource, DXGI_FORMAT)>; 3],
         target: (&ID3D12Resource, DXGI_FORMAT),
@@ -668,7 +757,7 @@ impl Pass {
             );
             list.SetDescriptorHeaps(&[Some(self.views.clone())]);
             list.SetComputeRootSignature(&self.root);
-            list.SetPipelineState(&self.pipeline);
+            list.SetPipelineState(pipeline);
             list.SetComputeRoot32BitConstants(0, CONSTANT_WORDS, (&raw const *constants).cast(), 0);
             list.SetComputeRootDescriptorTable(
                 1,
@@ -711,6 +800,8 @@ struct State {
     made_for: Option<Made>,
     /// Our passes, made at the first frame.
     pass: Option<Pass>,
+    /// Compiled compute pipelines cached by specialization variant.
+    pipelines: Vec<(Variant, ID3D12PipelineState)>,
     textures: Option<Textures>,
     session: Option<Arc<runtime::Backend>>,
     feature: Option<Feature>,
@@ -756,6 +847,7 @@ impl State {
             lists: Vec::new(),
             made_for: None,
             pass: None,
+            pipelines: Vec::new(),
             textures: None,
             session: None,
             feature: None,
@@ -1290,11 +1382,22 @@ fn evaluate(
         return;
     };
     let inner = feature.inner.clone();
+    let fresh = feature.fresh;
+    let gap = s.gap;
+    let encode_pso = match pass.pipeline_for(&mut s.pipelines, Variant::encode(kind, size, work)) {
+        Ok(pso) => pso,
+        Err(why) => return give_up(why),
+    };
+    let resolve_pso = match pass.pipeline_for(&mut s.pipelines, Variant::resolve(kind, size, work))
+    {
+        Ok(pso) => pso,
+        Err(why) => return give_up(why),
+    };
     let frame = Frame {
         textures: &textures,
         inputs: &inputs,
         size: work,
-        reset: inputs.reset || feature.fresh || s.gap,
+        reset: inputs.reset || fresh || gap,
     };
     let constants = Constants {
         mode: 0,
@@ -1333,6 +1436,7 @@ fn evaluate(
             )]);
             pass.dispatch(
                 list,
+                &encode_pso,
                 slot,
                 [picture_view, None, None],
                 (proxy, PROXY_FORMAT),
@@ -1365,6 +1469,7 @@ fn evaluate(
                 ]);
                 pass.dispatch(
                     list,
+                    &resolve_pso,
                     slot + 4,
                     [
                         picture_view,
@@ -1623,13 +1728,96 @@ mod tests {
 
     #[test]
     fn the_passes_compile() {
-        let code = crate::host::compile(
-            SHADER,
-            windows::core::s!("main"),
-            windows::core::s!("cs_5_1"),
-        )
-        .unwrap_or_else(|e| panic!("neural rendering's shader failed to compile: {e}"));
-        assert!(code.len() > 64, "bytecode unexpectedly tiny");
+        assert_eq!(
+            EncodeMode::select([3840, 2160], [3840, 2160]),
+            EncodeMode::SameSize
+        );
+        assert_eq!(
+            EncodeMode::select([3840, 2160], [1920, 1080]),
+            EncodeMode::Exact2x2
+        );
+        assert_eq!(
+            EncodeMode::select([3840, 2160], [2880, 1620]),
+            EncodeMode::Tile12x12
+        );
+        assert_eq!(
+            EncodeMode::select([1366, 768], [1024, 576]),
+            EncodeMode::Tile12x12
+        );
+        assert_eq!(
+            EncodeMode::select([65, 74], [64, 64]),
+            EncodeMode::Tile12x12
+        );
+        assert_eq!(
+            EncodeMode::select([88, 88], [64, 64]),
+            EncodeMode::Tile12x12
+        );
+        assert_eq!(
+            EncodeMode::select([89, 89], [64, 64]),
+            EncodeMode::UntiledBox
+        );
+        assert_eq!(
+            EncodeMode::select([1366, 768], [682, 384]),
+            EncodeMode::UntiledBox
+        );
+        assert_eq!(
+            EncodeMode::select([1365, 767], [682, 384]),
+            EncodeMode::UntiledBox
+        );
+        assert_eq!(
+            EncodeMode::select([128, 64], [64, 64]),
+            EncodeMode::UntiledBox
+        );
+        assert_eq!(
+            EncodeMode::select([128, 64], [96, 64]),
+            EncodeMode::Tile12x12
+        );
+        for hdr in [false, true] {
+            let srgb_modes: &[bool] = if hdr { &[false] } else { &[false, true] };
+            for &src_srgb in srgb_modes {
+                for same_size in [false, true] {
+                    let resolve = Variant {
+                        resolve: true,
+                        hdr,
+                        src_srgb,
+                        same_size,
+                        encode_mode: EncodeMode::SameSize,
+                    };
+                    let code = crate::host::compile(
+                        &resolve.source(),
+                        windows::core::s!("main"),
+                        windows::core::s!("cs_5_1"),
+                    )
+                    .unwrap_or_else(|e| {
+                        panic!("neural rendering's shader {resolve:?} failed to compile: {e}")
+                    });
+                    assert!(code.len() > 64, "bytecode unexpectedly tiny");
+                }
+                for encode_mode in [
+                    EncodeMode::SameSize,
+                    EncodeMode::Exact2x2,
+                    EncodeMode::Tile12x12,
+                    EncodeMode::UntiledBox,
+                ] {
+                    let encode = Variant {
+                        resolve: false,
+                        hdr,
+                        src_srgb,
+                        same_size: encode_mode == EncodeMode::SameSize,
+                        encode_mode,
+                    };
+                    let code = crate::host::compile(
+                        &encode.source(),
+                        windows::core::s!("main"),
+                        windows::core::s!("cs_5_1"),
+                    )
+                    .unwrap_or_else(|e| {
+                        panic!("neural rendering's shader {encode:?} failed to compile: {e}")
+                    });
+                    assert!(code.len() > 64, "bytecode unexpectedly tiny");
+                }
+            }
+        }
     }
 
     #[test]

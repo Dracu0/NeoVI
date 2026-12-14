@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.7 — larp-gpu shader tiling, Frame Warp, FG/NR and CPU optimizations
+
+> **Note:** Build and verification deferred until the Final Gate after Phase 6 (`v0.4.11`).
+
+- **R5 `H3`, `H4` (`dlss/nr/shader.hlsl`, `dlss/nr.rs`):** Add split `#define` variants with `[9][9]` LDS tile cache (`1,944 B`, covering tiny `65..=74` px windows) for `resolve_pass`, exact-rational `[12][12]` LDS tile (`1,728 B`, gated on `8*src <= 11*work`) + exact `2×2` shortcut + `UntiledBox` fallback for `encode_pass`; move OOB early returns strictly after `GroupMemoryBarrierWithGroupSync()`.
+- **R5 `H5` (`sharpen.rs`, incl. `rsqrt` opt-in):** Default `LARP_SHARPEN_RCAS_TILE` on for linear HDR RCAS and add `10×10` LDS tile (+4 corners on lanes `32..35`) for linear HDR CAS; opt in to `rsqrt(m * (1.0 + m))` with updated CPU reference/test parity; keep `#[cfg(feature = "replay")]` live/capture hooks active via lazy `replay_direct` baseline.
+- **R5 `M1` (`dlssfg.rs`, `framewarp.rs`, `framewarp/margin.rs`, `host.rs`):** Tag `work.output` directly in `COPY_SOURCE` for Streamline (eliminating the `kept` copy on the serialized graphics queue) and crop Direct Frame Warp `margin` `targets.out` directly into `back` via `CopyTextureRegion` (skipping `eng.output` + 4 barriers; DLSS-G + Margin crop remains deferred).
+- **R5 `M2`, `M3`, `M5`, `M6`, `M8`, `M9`, `M10`:** Skip consecutive still-frame zero-fills in `framewarp/field.rs` (`is_zero` committed only when `p.run` succeeds); pass `hdr_active && hudless_direct.is_some()` for `want_alpha_only`; pack lock-free `LIVE_MOUSE` into one `AtomicU64` `(i32, i32)` + plain `live_stick_x`/`y` + delay-0 fast path; reuse `thread_local!` Streamline `FrameToken*` per present; add `16 B` 2-compare open depth interval fast path (`d > d_lo && d < d_hi`) in `framewarp/mask.rs` guarding `NaN`/`±Inf`/poles/`view.w` overflow; cache `GetModuleHandleW(NULL)` and consolidate `dlss::lock()` in `dlss/nr/runtime`; track observed XeSS reactive mask presence.
+- **R5 `L2`, `L3`, `L4`, `L5` (#1, #3–6, #8–10):** Promote `mask_composite` pass with release, root-constant scales, redundant flush removal, and compute-only `draw.rs::after_foreign_compute` (`dirty_targets = false`); gate `GpuTimer` with fence-paired `timer_token` and cache `field.rs` `(root, pipeline)` in `OnceLock` (`MatrixRing` excluded); add idle `ui_surface` trim after 120 UI-less frames, `SmallVec` FSR barriers, direct `over_for` comparison, and immediate post-wait resize drop; remove redundant `host_side`/`alias_of`/`GetDimensions`/`GetDesc()`/lock churn across `fsr`, `xess`, `xefg`, `rr/convert`, `streamline`, `reflex`, and `framewarp/margin`.
+
 ## 0.4.6 — larp-gpu safe runtime skips and idle VRAM reclamation
 
 > **Note:** Build and verification deferred until the Final Gate after Phase 6 (`v0.4.11`).

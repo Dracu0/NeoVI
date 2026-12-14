@@ -62,18 +62,20 @@ impl Kinds {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=5))"
+#define RS "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=5))"
 cbuffer Constants : register(b0) {
     uint width;
     uint height;
     float nov;
     uint camera;
     float3 right;
-    float scale_x;
+    float inv_scale_x;
     float3 up;
-    float scale_y;
+    float inv_scale_y;
     float3 back;
     uint flags;
+    uint2 hit_size;
+    float2 hit_scale;
 };
 Texture2D<float4> albedo_in : register(t0);
 Texture2D<float4> normals_in : register(t1);
@@ -127,13 +129,11 @@ void main(uint3 id : SV_DispatchThreadID) {
         return;
     }
     if ((flags & 1u) != 0u) {
-        uint2 hit_size;
-        hit_in.GetDimensions(hit_size.x, hit_size.y);
         float hit_value;
         if (hit_size.x == width && hit_size.y == height) {
             hit_value = hit_in[id.xy];
         } else {
-            float2 pos = ((float2(id.xy) + 0.5) * float2(hit_size) / float2(width, height)) - 0.5;
+            float2 pos = ((float2(id.xy) + 0.5) * hit_scale) - 0.5;
             pos = clamp(pos, float2(0.0, 0.0), float2(hit_size) - 1.0);
             uint2 p0 = (uint2)floor(pos);
             uint2 p1 = min(p0 + uint2(1u, 1u), hit_size - 1u);
@@ -187,7 +187,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     float n_dot_v = nov;
     if (camera != 0) {
         float2 ndc = float2(((float)id.x + 0.5) / width * 2.0 - 1.0, 1.0 - ((float)id.y + 0.5) / height * 2.0);
-        float3 ray = normalize(ndc.x / scale_x * right + ndc.y / scale_y * up - back);
+        float3 ray = normalize(ndc.x * inv_scale_x * right + ndc.y * inv_scale_y * up - back);
         n_dot_v = dot(n, -ray);
     }
 #if SPECULAR != 0
@@ -328,10 +328,10 @@ fn ring_slot<H: Clone, E>(
     Ok(r.take().map(|(slot, token)| (r.heap.clone(), slot, token)))
 }
 
-struct HeldRing(Option<Ring<ID3D12DescriptorHeap>>);
+struct HeldRing(Option<Ring<ID3D12DescriptorHeap>>, usize);
 // SAFETY: a D3D12 descriptor heap is free-threaded; reached under `RING`'s lock.
 unsafe impl Send for HeldRing {}
-static RING: Mutex<HeldRing> = Mutex::new(HeldRing(None));
+static RING: Mutex<HeldRing> = Mutex::new(HeldRing(None, 0));
 
 fn view_heap(device: &ID3D12Device, descriptors: u32) -> windows::core::Result<ID3D12DescriptorHeap> {
     // SAFETY: plain creation of a shader-visible heap.
@@ -347,8 +347,13 @@ fn view_heap(device: &ID3D12Device, descriptors: u32) -> windows::core::Result<I
 
 /// The heap and slot this conversion writes its views to: a slot of the
 /// ring, held by `list` until it has run.
-fn views_slot(list: &HostList, device: &ID3D12Device) -> windows::core::Result<(ID3D12DescriptorHeap, usize)> {
+fn views_slot(list: &HostList, device: &ID3D12Device) -> windows::core::Result<(ID3D12DescriptorHeap, usize, usize)> {
     let mut ring = RING.lock().unwrap_or_else(|e| e.into_inner());
+    if ring.1 == 0 {
+        // SAFETY: descriptor increment size is constant for the device lifetime.
+        ring.1 = unsafe { device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) } as usize;
+    }
+    let step = ring.1;
     let mut grown = None;
     let taken = ring_slot(&mut ring.0, |slots| {
         grown = Some(slots);
@@ -362,13 +367,13 @@ fn views_slot(list: &HostList, device: &ID3D12Device) -> windows::core::Result<(
     }
     if let Some((heap, slot, token)) = taken {
         list.hold(Box::new(token));
-        return Ok((heap, slot));
+        return Ok((heap, slot, step));
     }
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
         tracing::warn!("Ray Reconstruction: all {RING_MOST} guide view slots are held by lists; a heap of their own (said once)");
     }
-    Ok((view_heap(device, VIEWS)?, 0))
+    Ok((view_heap(device, VIEWS)?, 0, step))
 }
 
 /// The conversion's outputs.
@@ -524,9 +529,10 @@ fn make_views(
     device: &ID3D12Device,
     heap: &ID3D12DescriptorHeap,
     slot: usize,
+    step: usize,
     inputs: &[Input<'_>; 4],
     rough_shared: bool,
-    hit: Option<&ID3D12Resource>,
+    hit: Option<(&ID3D12Resource, DXGI_FORMAT)>,
     color: Option<&ID3D12Resource>,
     outputs: &[Option<&ID3D12Resource>; 5],
 ) -> D3D12_GPU_DESCRIPTOR_HANDLE {
@@ -538,7 +544,6 @@ fn make_views(
     };
     // SAFETY: views of live resources into a slot no list on the card names ([`Ring`]).
     unsafe {
-        let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
         let offset = slot_offset(slot, step);
         let start = heap.GetCPUDescriptorHandleForHeapStart().ptr + offset;
         let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + i * step };
@@ -550,8 +555,11 @@ fn make_views(
             };
             device.CreateShaderResourceView(tex, Some(&srv(fmt)), at(i));
         }
-        let hit_format = hit.map_or(DXGI_FORMAT_R32_FLOAT, |h| h.GetDesc().Format);
-        device.CreateShaderResourceView(hit, Some(&srv(hit_format)), at(4));
+        let (hit_tex, hit_format) = match hit {
+            Some((h, fmt)) => (Some(h), fmt),
+            None => (None, DXGI_FORMAT_R32_FLOAT),
+        };
+        device.CreateShaderResourceView(hit_tex, Some(&srv(hit_format)), at(4));
         let color_format = color.map_or(FORMAT, |c| c.GetDesc().Format);
         device.CreateShaderResourceView(color, Some(&srv(color_format)), at(5));
         for (i, (output, guide)) in outputs.iter().zip(GUIDES).enumerate() {
@@ -569,15 +577,28 @@ fn make_views(
 /// The outputs in the order of the shader's `u0..u4`.
 const GUIDES: [Guide; 5] = [Guide::Albedo, Guide::Specular, Guide::Normals, Guide::Hit, Guide::Reactive];
 
-fn constants(render: [u32; 2], view: Option<super::View>, hit: bool, reactive: bool) -> [u32; 16] {
+fn constants(render: [u32; 2], view: Option<super::View>, hit_size: Option<[u32; 2]>, reactive: bool) -> [u32; 20] {
     let camera = view.filter(|v| v.scale[0] > 0.0 && v.scale[1] > 0.0);
-    let flags = u32::from(hit) | (u32::from(reactive) << 1);
-    let mut words = [render[0], render[1], NOV.to_bits(), u32::from(camera.is_some()), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, flags];
+    let flags = u32::from(hit_size.is_some()) | (u32::from(reactive) << 1);
+    let mut words = [0u32; 20];
+    words[0] = render[0];
+    words[1] = render[1];
+    words[2] = NOV.to_bits();
+    words[3] = u32::from(camera.is_some());
     if let Some(v) = camera {
         for (row, axis) in v.view_to_world.iter().take(3).enumerate() {
             words[4 + row * 4..7 + row * 4].copy_from_slice(&[axis[0], axis[1], axis[2]].map(f32::to_bits));
         }
-        (words[7], words[11]) = (v.scale[0].to_bits(), v.scale[1].to_bits());
+        (words[7], words[11]) = ((1.0 / v.scale[0]).to_bits(), (1.0 / v.scale[1]).to_bits());
+    }
+    words[15] = flags;
+    if let Some(hs) = hit_size {
+        words[16] = hs[0];
+        words[17] = hs[1];
+        if render[0] > 0 && render[1] > 0 {
+            words[18] = (hs[0] as f32 / render[0] as f32).to_bits();
+            words[19] = (hs[1] as f32 / render[1] as f32).to_bits();
+        }
     }
     words
 }
@@ -606,10 +627,16 @@ pub(super) fn record(
     let made = made(&host.device, kinds)?;
     let outputs = targets(&host.device, render, [hit.is_some(), color.is_some()])?;
     let present = [Some(&outputs.albedo), Some(&outputs.specular), Some(&outputs.normals), outputs.hit.as_ref(), outputs.reactive.as_ref()];
-    let (heap, slot) =
+    let hit_desc = hit.map(|h| {
+        // SAFETY: live D3D12 resource.
+        unsafe { h.GetDesc() }
+    });
+    let hit_size = hit_desc.map(|d| [d.Width.min(u64::from(u32::MAX)) as u32, d.Height]);
+    let hit_view = hit.zip(hit_desc.map(|d| d.Format));
+    let (heap, slot, step) =
         views_slot(list, &host.device).map_err(|e| format!("failed creating RR guide descriptor heap: {e}"))?;
-    let table = make_views(&host.device, &heap, slot, inputs, rough_shared, hit, color, &present);
-    let words = constants(render, view, hit.is_some(), color.is_some());
+    let table = make_views(&host.device, &heap, slot, step, inputs, rough_shared, hit_view, color, &present);
+    let words = constants(render, view, hit_size, color.is_some());
     for tex in present.iter().flatten() {
         list.keep(*tex);
     }
@@ -623,7 +650,7 @@ pub(super) fn record(
         list.list.SetDescriptorHeaps(&[Some(heap.clone())]);
         list.list.SetComputeRootSignature(&made.root);
         list.list.SetPipelineState(&made.pso);
-        list.list.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
+        list.list.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
         list.list.SetComputeRootDescriptorTable(1, table);
         list.list.Dispatch(render[0].div_ceil(GROUP), render[1].div_ceil(GROUP), 1);
     }
@@ -688,7 +715,9 @@ mod tests {
     fn hit_upsample_uses_bilinear_and_oct24_empty_guard_checks_alpha() {
         let hit_block = block_after("if ((flags & 1u) != 0u) {");
         assert!(hit_block.contains("lerp(lerp(h00, h10, f.x), lerp(h01, h11, f.x), f.y)"));
+        assert!(!hit_block.contains("GetDimensions"));
         assert!(!hit_block.contains("id.xy * hit_size / uint2(width, height)"));
+        assert!(SOURCE.contains("ndc.x * inv_scale_x * right + ndc.y * inv_scale_y * up - back"));
         assert!(SOURCE.contains("#if OCT24\n    if (!any(normal_texel) && !any(albedo) && !any(specular)) {"));
     }
 

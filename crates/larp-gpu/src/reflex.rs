@@ -193,22 +193,23 @@ enum Backend {
 ///   `Off` to `On` because DLSS-G requires Reflex.
 fn wanted_now() -> u8 {
     let wanted = WANTED.load(Relaxed);
+    if wanted == Mode::Off as u8 {
+        return if crate::streamline::active() && crate::dlssfg::dlss_wanted() {
+            Mode::On as u8
+        } else {
+            Mode::Off as u8
+        };
+    }
     if crate::xefg::on() && !reflex_with_xefg() {
-        if wanted != Mode::Off as u8 {
-            static SAID: AtomicBool = AtomicBool::new(false);
-            if !SAID.swap(true, Relaxed) {
-                tracing::info!(
-                    "Reflex: paused while XeSS frame generation uses Intel XeLL (set LARP_REFLEX_WITH_XEFG=1 to force both)"
-                );
-            }
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!(
+                "Reflex: paused while XeSS frame generation uses Intel XeLL (set LARP_REFLEX_WITH_XEFG=1 to force both)"
+            );
         }
         return Mode::Off as u8;
     }
-    if wanted == Mode::Off as u8 && crate::streamline::active() && crate::dlssfg::dlss_wanted() {
-        Mode::On as u8
-    } else {
-        wanted
-    }
+    wanted
 }
 
 /// The calls while the mode is on. A change of what is asked for is given
@@ -571,6 +572,9 @@ pub(crate) fn present_begin() -> u64 {
     }
     LAST_PRESENTED.store(frame, Relaxed);
     if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
+    if matches!(api, Backend::Streamline) {
+        crate::streamline::begin_frame_token(frame);
+    }
     mark(api, frame, Kind::SubmitEnd);
     mark(api, frame, Kind::PresentStart);
     PRESENTING.store(frame, Relaxed);
@@ -580,10 +584,11 @@ pub(crate) fn present_begin() -> u64 {
 /// The present [`present_begin`] opened has been made.
 pub(crate) fn present_end(frame: u64) {
     PRESENTING.store(0, Relaxed);
-    if frame != 0
-        && let Some(api) = api()
-    {
-        mark(api, frame, Kind::PresentEnd);
+    if frame != 0 {
+        if let Some(api) = api() {
+            mark(api, frame, Kind::PresentEnd);
+        }
+        crate::streamline::end_frame_token();
     }
 }
 

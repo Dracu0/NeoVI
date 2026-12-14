@@ -96,126 +96,246 @@ float3 bt709_to_bt2020(float3 c) {
 // The picture's value as linear light: SDR in [0, 1], HDR10 in BT.709
 // with the paper white at 1 (below zero outside BT.709).
 float3 decode(float3 c) {
-    if (g_hdr != 0) {
-        return finite_or_zero(bt2020_to_bt709(pq_to_nits(c)) / max(g_white, 1.0));
-    }
-    return g_src_srgb != 0 ? saturate(c) : srgb_to_linear(c);
+#if NR_HDR
+    return finite_or_zero(bt2020_to_bt709(pq_to_nits(c)) / max(g_white, 1.0));
+#elif NR_SRC_SRGB
+    return saturate(c);
+#else
+    return srgb_to_linear(c);
+#endif
 }
 
 // The inverse of `decode`, in what the picture stores.
 float3 encode(float3 lin) {
-    if (g_hdr != 0) {
-        return nits_to_pq(max(bt709_to_bt2020(lin), 0.0) * max(g_white, 1.0));
-    }
+#if NR_HDR
+    return nits_to_pq(max(bt709_to_bt2020(lin), 0.0) * max(g_white, 1.0));
+#else
     return linear_to_srgb(lin);
+#endif
 }
 
 // Linear light into the proxy's range: one scalar on the peak channel, so
 // no hue moves and no channel clips.
 float3 to_proxy(float3 lin) {
     lin = max(lin, 0.0);
-    if (g_hdr == 0) {
-        return saturate(lin);
-    }
+#if NR_HDR
     float m = max(lin.r, max(lin.g, lin.b));
     return m > 1e-6 ? lin * rsqrt(m * m + 1.0) : lin;
+#else
+    return saturate(lin);
+#endif
 }
 
-float4 load_src(int2 at) {
-    int2 q = clamp(at, int2(0, 0), int2((int)g_src_w - 1, (int)g_src_h - 1));
-    return g_src.Load(int3(q, 0));
-}
+#if NR_MODE == 0
+#if NR_ENCODE_MODE == 2
+// Worst case when `g_src * 8 <= g_work * 11` (up to span = 1.375, covering
+// 75% scale and tiny clamped windows): 2 + floor((8*S - 2) / W) <= 12.
+// 12 * 12 * 12 bytes = 1,728 bytes of LDS per threadgroup.
+groupshared float3 g_enc_tile[12][12];
+#endif
 
-void encode_pass(uint2 tid) {
+void encode_pass(uint2 tid, uint2 gid, uint gidx) {
+#if NR_ENCODE_MODE == 0
     if (tid.x >= g_work_w || tid.y >= g_work_h) {
         return;
     }
-    if (g_same_size != 0) {
-        float3 p = to_proxy(decode(load_src(int2(tid)).rgb));
-        g_dst[tid] = float4(linear_to_srgb(p), 1.0);
+    float3 p = to_proxy(decode(g_src.Load(int3((int2)tid, 0)).rgb));
+    g_dst[tid] = float4(linear_to_srgb(p), 1.0);
+#elif NR_ENCODE_MODE == 1
+    if (tid.x >= g_work_w || tid.y >= g_work_h) {
         return;
     }
-    // Area-weighted box downsample over the output pixel's footprint in the
-    // picture, accumulated in linear light before re-encoding to sRGB so
-    // non-integer ratios (such as 75%) never skip or double-snap pixels.
-    float2 span = float2((float)g_src_w / (float)g_work_w, (float)g_src_h / (float)g_work_h);
-    float2 p0 = float2(tid) * span;
-    float2 p1 = float2(tid + 1u) * span;
-    int2 max_coord = int2((int)g_src_w - 1, (int)g_src_h - 1);
-    int2 i0 = clamp((int2)floor(p0), int2(0, 0), max_coord);
-    int2 i1 = clamp((int2)ceil(p1) - 1, i0, max_coord);
-    float3 sum = float3(0.0, 0.0, 0.0);
-    float wsum = 0.0;
-    for (int y = i0.y; y <= i1.y; ++y) {
-        float wy = max(0.0, min(p1.y, (float)(y + 1)) - max(p0.y, (float)y));
-        for (int x = i0.x; x <= i1.x; ++x) {
-            float wx = max(0.0, min(p1.x, (float)(x + 1)) - max(p0.x, (float)x));
-            float w = wx * wy;
-            if (w > 0.0) {
-                sum += to_proxy(decode(load_src(int2(x, y)).rgb)) * w;
-                wsum += w;
-            }
-        }
+    // Exact 2x2 box downsample: all four weights are 1.0 and sum to 4.0.
+    int2 p = (int2)(tid * 2u);
+    float3 sum = to_proxy(decode(g_src.Load(int3(p, 0)).rgb))
+        + to_proxy(decode(g_src.Load(int3(p + int2(1, 0), 0)).rgb))
+        + to_proxy(decode(g_src.Load(int3(p + int2(0, 1), 0)).rgb))
+        + to_proxy(decode(g_src.Load(int3(p + int2(1, 1), 0)).rgb));
+    g_dst[tid] = float4(linear_to_srgb(sum * 0.25), 1.0);
+#elif NR_ENCODE_MODE == 2
+    // Exact rational footprint bounds for the 8x8 output group: avoids FP32
+    // overshoot (e.g. float(4)/float(3) = 0x3faaaaab) pushing gx = 3k+2 to a
+    // bogus 12th tap or reading outside the 12x12 tile.
+    uint2 work = uint2(g_work_w, g_work_h);
+    uint2 src = uint2(g_src_w, g_src_h);
+    uint2 base = gid * 8u;
+    uint2 tile_end = min(base + 8u, work);
+    uint2 tile_i0 = (base * src) / work;
+    uint2 tile_i1 = (tile_end * src - 1u) / work;
+    uint2 tile_size = tile_i1 - tile_i0 + uint2(1u, 1u);
+    uint tile_count = tile_size.x * tile_size.y;
+    for (uint i = gidx; i < tile_count; i += 64u) {
+        uint ly = i / tile_size.x;
+        uint lx = i - ly * tile_size.x;
+        uint2 src_at = tile_i0 + uint2(lx, ly);
+        g_enc_tile[ly][lx] = to_proxy(decode(g_src.Load(int3((int2)src_at, 0)).rgb));
     }
-    g_dst[tid] = float4(linear_to_srgb(sum / max(wsum, 1e-6)), 1.0);
+    GroupMemoryBarrierWithGroupSync();
+    if (tid.x >= g_work_w || tid.y >= g_work_h) {
+        return;
+    }
+    uint2 a = tid * src;
+    uint2 b = (tid + 1u) * src;
+    uint2 i0 = a / work;
+    uint2 i1 = (b - 1u) / work;
+    float3 sum = float3(0.0, 0.0, 0.0);
+    for (uint y = i0.y; y <= i1.y; ++y) {
+        uint lo_y = max(a.y, y * work.y);
+        uint hi_y = min(b.y, (y + 1u) * work.y);
+        float wy = (float)(hi_y - lo_y);
+        float3 row = float3(0.0, 0.0, 0.0);
+        for (uint x = i0.x; x <= i1.x; ++x) {
+            uint lo_x = max(a.x, x * work.x);
+            uint hi_x = min(b.x, (x + 1u) * work.x);
+            float wx = (float)(hi_x - lo_x);
+            row += g_enc_tile[y - tile_i0.y][x - tile_i0.x] * wx;
+        }
+        sum += row * wy;
+    }
+    g_dst[tid] = float4(linear_to_srgb(sum / ((float)src.x * (float)src.y)), 1.0);
+#else
+    if (tid.x >= g_work_w || tid.y >= g_work_h) {
+        return;
+    }
+    // Untiled exact rational area-weighted box downsample for ratios steeper
+    // than 11/8 (e.g. non-exact 50% such as 1366 -> 682, which spans > 12 px).
+    uint2 work = uint2(g_work_w, g_work_h);
+    uint2 src = uint2(g_src_w, g_src_h);
+    uint2 a = tid * src;
+    uint2 b = (tid + 1u) * src;
+    uint2 i0 = a / work;
+    uint2 i1 = (b - 1u) / work;
+    float3 sum = float3(0.0, 0.0, 0.0);
+    for (uint y = i0.y; y <= i1.y; ++y) {
+        uint lo_y = max(a.y, y * work.y);
+        uint hi_y = min(b.y, (y + 1u) * work.y);
+        float wy = (float)(hi_y - lo_y);
+        float3 row = float3(0.0, 0.0, 0.0);
+        for (uint x = i0.x; x <= i1.x; ++x) {
+            uint lo_x = max(a.x, x * work.x);
+            uint hi_x = min(b.x, (x + 1u) * work.x);
+            float wx = (float)(hi_x - lo_x);
+            row += to_proxy(decode(g_src.Load(int3((int)x, (int)y, 0)).rgb)) * wx;
+        }
+        sum += row * wy;
+    }
+    g_dst[tid] = float4(linear_to_srgb(sum / ((float)src.x * (float)src.y)), 1.0);
+#endif
 }
+#else
+#if !NR_SAME_SIZE
+// Worst case across all `g_work <= g_src` (including tiny clamped windows
+// 65..=74 px where `g_work = 64` makes `scale > 6/7`) is a 9x9 tile:
+// 2 * 81 * 12 bytes = 1,944 bytes of LDS per threadgroup.
+groupshared float3 g_tile_proxy[9][9];
+groupshared float3 g_tile_model[9][9];
+
+// Exact rational equivalent of `clamp((t + 0.5) * work / src - 0.5, 0, work - 1)`:
+// keeps tile spans bounded to <= 9 texels without FP32 rounding drift and
+// avoids loading a second texel when the blend weight is exactly zero.
+void proxy_coord(uint t, uint work, uint src, out uint p0, out uint p1, out float f) {
+    uint lhs = (2u * t + 1u) * work;
+    uint den = 2u * src;
+    if (lhs <= src) {
+        p0 = 0u;
+        p1 = 0u;
+        f = 0.0;
+        return;
+    }
+    uint num = lhs - src;
+    uint max_p = work - 1u;
+    if (num >= max_p * den) {
+        p0 = max_p;
+        p1 = max_p;
+        f = 0.0;
+        return;
+    }
+    p0 = num / den;
+    uint rem = num - p0 * den;
+    p1 = rem != 0u ? (p0 + 1u) : p0;
+    f = (float)rem / (float)den;
+}
+#endif
 
 // `PROXY_FORMAT` is `DXGI_FORMAT_R8G8B8A8_UNORM` holding sRGB values, so
 // hardware bilinear filtering would average in gamma space and darken thin
 // foliage and waterline edges. Decode each tap to linear before blending.
-float3 sample_proxy_linear(Texture2D<float4> tex, uint2 tid) {
-    float2 scale = float2((float)g_work_w / (float)g_src_w, (float)g_work_h / (float)g_src_h);
-    float2 max_pos = float2((float)(g_work_w - 1u), (float)(g_work_h - 1u));
-    float2 pos = clamp((float2(tid) + 0.5) * scale - 0.5, float2(0.0, 0.0), max_pos);
-    int2 max_coord = int2((int)g_work_w - 1, (int)g_work_h - 1);
-    int2 p0 = (int2)floor(pos);
-    int2 p1 = min(p0 + int2(1, 1), max_coord);
-    float2 f = pos - float2(p0);
-    float3 c00 = srgb_to_linear(tex.Load(int3(p0, 0)).rgb);
-    float3 c10 = srgb_to_linear(tex.Load(int3(p1.x, p0.y, 0)).rgb);
-    float3 c01 = srgb_to_linear(tex.Load(int3(p0.x, p1.y, 0)).rgb);
-    float3 c11 = srgb_to_linear(tex.Load(int3(p1, 0)).rgb);
-    return lerp(lerp(c00, c10, f.x), lerp(c01, c11, f.x), f.y);
-}
-
-void resolve_pass(uint2 tid) {
+void resolve_pass(uint2 tid, uint2 gid, uint gidx) {
+#if !NR_SAME_SIZE
+    uint2 base = gid * 8u;
+    uint2 last = min(base + 7u, uint2(g_src_w - 1u, g_src_h - 1u));
+    uint tile_p0x, tile_p0y, tile_p1x, tile_p1y;
+    uint unused_u;
+    float unused_f;
+    proxy_coord(base.x, g_work_w, g_src_w, tile_p0x, unused_u, unused_f);
+    proxy_coord(base.y, g_work_h, g_src_h, tile_p0y, unused_u, unused_f);
+    proxy_coord(last.x, g_work_w, g_src_w, unused_u, tile_p1x, unused_f);
+    proxy_coord(last.y, g_work_h, g_src_h, unused_u, tile_p1y, unused_f);
+    uint2 tile_p0 = uint2(tile_p0x, tile_p0y);
+    uint2 tile_p1 = uint2(tile_p1x, tile_p1y);
+    uint2 tile_size = tile_p1 - tile_p0 + uint2(1u, 1u);
+    uint tile_count = tile_size.x * tile_size.y;
+    for (uint i = gidx; i < tile_count; i += 64u) {
+        uint ly = i / tile_size.x;
+        uint lx = i - ly * tile_size.x;
+        int3 src_at = int3((int2)(tile_p0 + uint2(lx, ly)), 0);
+        g_tile_proxy[ly][lx] = srgb_to_linear(g_proxy.Load(src_at).rgb);
+        g_tile_model[ly][lx] = srgb_to_linear(g_model.Load(src_at).rgb);
+    }
+    GroupMemoryBarrierWithGroupSync();
+#endif
     if (tid.x >= g_src_w || tid.y >= g_src_h) {
         return;
     }
-    float4 source = g_src.Load(int3(tid, 0));
+    float4 source = g_src.Load(int3((int2)tid, 0));
     float3 original = decode(source.rgb);
     float3 shown_lin;
     float3 given_lin;
-    if (g_same_size != 0) {
-        shown_lin = srgb_to_linear(g_proxy.Load(int3(tid, 0)).rgb);
-        given_lin = srgb_to_linear(g_model.Load(int3(tid, 0)).rgb);
-    } else {
-        shown_lin = sample_proxy_linear(g_proxy, tid);
-        given_lin = sample_proxy_linear(g_model, tid);
-    }
+#if NR_SAME_SIZE
+    shown_lin = srgb_to_linear(g_proxy.Load(int3((int2)tid, 0)).rgb);
+    given_lin = srgb_to_linear(g_model.Load(int3((int2)tid, 0)).rgb);
+#else
+    uint p0x, p1x, p0y, p1y;
+    float fx, fy;
+    proxy_coord(tid.x, g_work_w, g_src_w, p0x, p1x, fx);
+    proxy_coord(tid.y, g_work_h, g_src_h, p0y, p1y, fy);
+    uint lx0 = p0x - tile_p0.x;
+    uint lx1 = p1x - tile_p0.x;
+    uint ly0 = p0y - tile_p0.y;
+    uint ly1 = p1y - tile_p0.y;
+    shown_lin = lerp(
+        lerp(g_tile_proxy[ly0][lx0], g_tile_proxy[ly0][lx1], fx),
+        lerp(g_tile_proxy[ly1][lx0], g_tile_proxy[ly1][lx1], fx),
+        fy);
+    given_lin = lerp(
+        lerp(g_tile_model[ly0][lx0], g_tile_model[ly0][lx1], fx),
+        lerp(g_tile_model[ly1][lx0], g_tile_model[ly1][lx1], fx),
+        fy);
+#endif
     float3 before = max(original, 0.0);
     float3 result =
         (before + K) * (given_lin + K) / (shown_lin + K) - K;
-    if (g_hdr != 0) {
-        // Brightening is held to `g_max_ratio` of the pixel's light (plus
-        // a floor): a highlight in a part the model brightened as a whole.
-        float was = dot(before, LUMA);
-        float now = dot(max(result, 0.0), LUMA);
-        float most = was * g_max_ratio + 0.02;
-        if (now > most) {
-            result *= most / now;
-        }
+#if NR_HDR
+    // Brightening is held to `g_max_ratio` of the pixel's light (plus
+    // a floor): a highlight in a part the model brightened as a whole.
+    float was = dot(before, LUMA);
+    float now = dot(max(result, 0.0), LUMA);
+    float most = was * g_max_ratio + 0.02;
+    if (now > most) {
+        result *= most / now;
     }
+#endif
     // Colour outside BT.709, which the proxy cannot hold, is kept as it was.
     result += min(original, 0.0);
     g_dst[tid] = float4(encode(finite_or_zero(result)), source.a);
 }
+#endif
 
 [numthreads(8, 8, 1)]
-void main(uint3 tid : SV_DispatchThreadID) {
-    if (g_mode == 0) {
-        encode_pass(tid.xy);
-    } else {
-        resolve_pass(tid.xy);
-    }
+void main(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
+#if NR_MODE == 0
+    encode_pass(tid.xy, gid.xy, gidx);
+#else
+    resolve_pass(tid.xy, gid.xy, gidx);
+#endif
 }

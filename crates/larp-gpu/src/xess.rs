@@ -35,7 +35,7 @@
 //! (blocking) when the title makes its context, at its start or reset.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::core::Interface;
@@ -436,6 +436,28 @@ fn create_and_init_runtime(api: &Api, ctx: &Context, flags: u32) -> Result<Arc<R
     Ok(Arc::new(runtime))
 }
 
+/// Observed reactive mask presence across dispatches in this run:
+/// 0 = unknown (no dispatch yet), 1 = seen absent only, 2 = seen present.
+const REACTIVE_UNKNOWN: u8 = 0;
+const REACTIVE_ABSENT: u8 = 1;
+const REACTIVE_PRESENT: u8 = 2;
+static OBSERVED_REACTIVE: AtomicU8 = AtomicU8::new(REACTIVE_UNKNOWN);
+
+fn predict_responsive_mask(observed: u8, policy_allows: bool) -> bool {
+    policy_allows && observed != REACTIVE_ABSENT
+}
+
+fn observe_responsive_mask(present: bool) {
+    let cur = OBSERVED_REACTIVE.load(Relaxed);
+    if present {
+        if cur != REACTIVE_PRESENT {
+            OBSERVED_REACTIVE.store(REACTIVE_PRESENT, Relaxed);
+        }
+    } else if cur == REACTIVE_UNKNOWN {
+        let _ = OBSERVED_REACTIVE.compare_exchange(REACTIVE_UNKNOWN, REACTIVE_ABSENT, Relaxed, Relaxed);
+    }
+}
+
 /// The init flags for the title's create flags, with or without the
 /// title's exposure texture.
 fn init_flags(ffx_flags: u32, exposure_texture: bool, responsive_mask: bool) -> u32 {
@@ -504,9 +526,12 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     let runtime = Arc::new(Runtime { handle, state: Mutex::new(State::default()) });
     CREATED.fetch_add(1, Relaxed);
     // The pipelines for the flags the first dispatch most likely asks (no
-    // exposure texture where the title asks for auto exposure), built
+    // exposure texture where the title asks for auto exposure, and responsive
+    // mask only until dispatches show the title never sends one), built
     // before the title's first frame needs them.
-    let predicted = init_flags(flags, flags & FFX_AUTO_EXPOSURE == 0, crate::dlss::uses_title_reactive_mask());
+    let predicted_responsive =
+        predict_responsive_mask(OBSERVED_REACTIVE.load(Relaxed), crate::dlss::uses_title_reactive_mask());
+    let predicted = init_flags(flags, flags & FFX_AUTO_EXPOSURE == 0, predicted_responsive);
     let started = std::time::Instant::now();
     // SAFETY: a context the runtime made, no pipeline library.
     let built = unsafe { (api.build)(handle, std::ptr::null_mut(), true, predicted) };
@@ -515,6 +540,7 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
         max_render = format_args!("{}x{}", max_render[0], max_render[1]),
         output = format_args!("{}x{}", output[0], output[1]),
         preset = quality_name,
+        responsive_mask = predicted_responsive,
         pipelines = %result_name(built),
         build_ms = started.elapsed().as_millis() as u64,
         "XeSS: the title's upscaler context made"
@@ -621,69 +647,71 @@ pub(crate) fn dispatch(
         list.keep(r);
         r.as_raw()
     });
-    let mut flags = {
-        let mut s = runtime.state.lock().unwrap_or_else(|e| e.into_inner());
-        match s.initialised {
-            Some(flags) => flags,
-            None => {
-                let flags = init_flags(ctx.flags, exposure.is_some(), !d.reactive.is_null());
-                let params = init_params(ctx, flags);
-                let memory = |when| {
-                    if let Some(host) = crate::host::host() {
-                        host.log_video_memory(when);
-                    }
-                };
-                memory("right before the XeSS context is initialised");
-                // SAFETY: a context the runtime made and parameters alive for
-                // the call.
-                let result = unsafe { (api.init)(runtime.handle, &params) };
-                memory("right after the XeSS context is initialised");
-                if result < SUCCESS {
-                    once_failed("initialising", result);
-                    return Err(());
+    let reactive_present = !d.reactive.is_null();
+    observe_responsive_mask(reactive_present);
+    let mut s = runtime.state.lock().unwrap_or_else(|e| e.into_inner());
+    let mut flags = match s.initialised {
+        Some(flags) => flags,
+        None => {
+            let flags = init_flags(ctx.flags, exposure.is_some(), reactive_present);
+            let params = init_params(ctx, flags);
+            let memory = |when| {
+                if let Some(host) = crate::host::host() {
+                    host.log_video_memory(when);
                 }
-                tracing::info!(
-                    init_flags = format_args!("{flags:#x}"),
-                    exposure_texture = flags & EXPOSURE_SCALE_TEXTURE != 0,
-                    auto_exposure = flags & ENABLE_AUTOEXPOSURE != 0,
-                    responsive_mask = flags & RESPONSIVE_PIXEL_MASK != 0,
-                    result = %result_name(result),
-                    "XeSS: context initialised"
-                );
-                s.initialised = Some(flags);
-                flags
+            };
+            memory("right before the XeSS context is initialised");
+            // SAFETY: a context the runtime made and parameters alive for
+            // the call.
+            let result = unsafe { (api.init)(runtime.handle, &params) };
+            memory("right after the XeSS context is initialised");
+            if result < SUCCESS {
+                once_failed("initialising", result);
+                return Err(());
             }
+            tracing::info!(
+                init_flags = format_args!("{flags:#x}"),
+                exposure_texture = flags & EXPOSURE_SCALE_TEXTURE != 0,
+                auto_exposure = flags & ENABLE_AUTOEXPOSURE != 0,
+                responsive_mask = flags & RESPONSIVE_PIXEL_MASK != 0,
+                result = %result_name(result),
+                "XeSS: context initialised"
+            );
+            s.initialised = Some(flags);
+            flags
         }
     };
     if should_upgrade_responsive(
         flags,
-        !d.reactive.is_null(),
+        reactive_present,
         ctx.responsive_upgrade_failed.load(Relaxed),
     ) {
         // `runtime.state` is unlocked before taking `ctx.runtime` to preserve
         // lock ordering (`ctx.runtime` -> `runtime.state`). Earlier command
         // lists keep the old `Arc<Runtime>` alive until GPU completion.
-        let mut slot = ctx.runtime.lock().unwrap_or_else(|e| e.into_inner());
-        let upgraded = match slot.as_ref() {
-            Some(cur) if !Arc::ptr_eq(cur, &runtime) => Some(cur.clone()),
-            _ => match create_and_init_runtime(api, ctx, flags | RESPONSIVE_PIXEL_MASK) {
-                Ok(new_rt) => {
-                    *slot = Some(new_rt.clone());
-                    Some(new_rt)
-                }
-                Err(()) => {
-                    ctx.responsive_upgrade_failed.store(true, Relaxed);
-                    None
-                }
-            },
+        drop(s);
+        let upgraded = {
+            let mut slot = ctx.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            match slot.as_ref() {
+                Some(cur) if !Arc::ptr_eq(cur, &runtime) => Some(cur.clone()),
+                _ => match create_and_init_runtime(api, ctx, flags | RESPONSIVE_PIXEL_MASK) {
+                    Ok(new_rt) => {
+                        *slot = Some(new_rt.clone());
+                        Some(new_rt)
+                    }
+                    Err(()) => {
+                        ctx.responsive_upgrade_failed.store(true, Relaxed);
+                        None
+                    }
+                },
+            }
         };
-        drop(slot);
         if let Some(new_rt) = upgraded {
             runtime = new_rt;
         }
+        s = runtime.state.lock().unwrap_or_else(|e| e.into_inner());
+        flags = s.initialised.unwrap_or(flags);
     }
-    let mut s = runtime.state.lock().unwrap_or_else(|e| e.into_inner());
-    flags = s.initialised.unwrap_or(flags);
     let scale = [
         if d.vectors_scale[0].is_finite() && d.vectors_scale[0] != 0.0 { d.vectors_scale[0] } else { 1.0 },
         if d.vectors_scale[1].is_finite() && d.vectors_scale[1] != 0.0 { d.vectors_scale[1] } else { 1.0 },
@@ -746,6 +774,12 @@ pub(crate) fn dispatch(
     // SAFETY: an initialised context, an open host list and live host
     // resources in the states the runtime asks.
     let result = unsafe { (api.execute)(runtime.handle, list.list.as_raw(), &params) };
+    if result < SUCCESS {
+        s.gap = true;
+    } else {
+        s.evaluated = true;
+        s.gap = false;
+    }
     drop(s);
     // The runtime set its own heaps, root signature and pipeline.
     state.after_foreign(list);
@@ -753,18 +787,12 @@ pub(crate) fn dispatch(
     list.hold(Box::new(runtime.clone()));
     if result < SUCCESS {
         once_failed("executing", result);
-        runtime.state.lock().unwrap_or_else(|e| e.into_inner()).gap = true;
         return Err(());
     }
     if let Some((src, strength, mode)) = sharpen_src
         && !crate::sharpen::record_from(list, state, &src, output.as_raw(), hdr, strength, mode)
     {
         crate::sharpen::copy_fallback(list, &src, output.as_raw());
-    }
-    {
-        let mut s = runtime.state.lock().unwrap_or_else(|e| e.into_inner());
-        s.evaluated = true;
-        s.gap = false;
     }
     EVALUATED.fetch_add(1, Relaxed);
     Ok(())
@@ -820,5 +848,15 @@ mod tests {
         assert!(!should_upgrade_responsive(without, true, true));
         assert!(!should_upgrade_responsive(with, true, false));
         assert!(!should_upgrade_responsive(with, false, false));
+    }
+
+    #[test]
+    fn responsive_mask_prediction_follows_observed_presence_and_policy() {
+        assert!(!predict_responsive_mask(REACTIVE_UNKNOWN, false));
+        assert!(predict_responsive_mask(REACTIVE_UNKNOWN, true));
+        assert!(!predict_responsive_mask(REACTIVE_ABSENT, false));
+        assert!(!predict_responsive_mask(REACTIVE_ABSENT, true));
+        assert!(!predict_responsive_mask(REACTIVE_PRESENT, false));
+        assert!(predict_responsive_mask(REACTIVE_PRESENT, true));
     }
 }

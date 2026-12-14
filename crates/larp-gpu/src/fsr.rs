@@ -364,14 +364,18 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         let named = title.resources.map(|r| r.resource as This);
         // Resolve host resources (including any aliased-texture copies) first
         // so we know which inputs exist before emitting any transitions.
-        let host: [Option<&windows::Win32::Graphics::Direct3D12::ID3D12Resource>; 7] =
+        let host: [(Option<&windows::Win32::Graphics::Direct3D12::ID3D12Resource>, bool); 7] =
             std::array::from_fn(|i| match i {
-                OUTPUT => crate::dlss::output_resource(list, named[i]),
-                _ => crate::dlss::input_resource(list, named[i]),
+                OUTPUT => {
+                    let res = crate::dlss::output_resource(list, named[i]);
+                    let aliased = res.is_some() && crate::resource::alias_of(named[i]).is_some();
+                    (res, aliased)
+                }
+                _ => crate::dlss::input_resource_and_alias(list, named[i]),
             });
         let mut missing_mask: u8 = 0;
         for i in REQUIRED.into_iter().chain([OUTPUT]) {
-            if host[i].is_none() {
+            if host[i].0.is_none() {
                 missing_mask |= 1u8 << i;
             }
         }
@@ -385,11 +389,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         let mut result = None;
         if missing_mask == 0 {
             for i in 0..7 {
-                if named[i].is_null()
-                    || host[i].is_none()
-                    || crate::resource::host_side(named[i]).is_none()
-                    || crate::resource::alias_of(named[i]).is_some()
-                {
+                if named[i].is_null() || host[i].0.is_none() || host[i].1 {
                     continue;
                 }
                 let need = needs(i);
@@ -417,7 +417,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             d.command_list = list.list.as_raw();
             for (i, resource) in d.resources.iter_mut().enumerate() {
                 let stated = if moved_mask & (1u8 << i) != 0 { needs(i) } else { title.resources[i].state };
-                *resource = match host[i] {
+                *resource = match host[i].0 {
                     Some(h) => ffx::resource(h, stated),
                     None => ffx::Resource::NONE,
                 };

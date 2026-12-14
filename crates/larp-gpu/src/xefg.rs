@@ -678,41 +678,42 @@ pub(crate) fn tag(
     // XeLL id when those hooks are active; otherwise synthesize one and run
     // `xellSleep` without holding `RUNNING`.
     let from_submit = xell_queue().current.take();
-    let (id, xell, need_fallback_markers, need_sleep) = {
-        let mut running = held();
-        let r = running.as_mut()?;
-        let (id, from_hook) = match from_submit {
-            Some(sub_id) if sub_id > r.last_present_id => (sub_id, true),
-            _ => {
-                let mut next = xell_next_id();
-                if next <= r.last_present_id {
-                    next = r.last_present_id.wrapping_add(1).max(1);
-                    XELL_NEXT_ID.store(next, Relaxed);
-                }
-                (next, false)
-            }
-        };
-        r.id = id;
-        r.last_present_id = id;
-        r.tagged = false;
-        let need_sleep = !from_hook && r.slept != Some(id);
-        if need_sleep {
-            r.slept = Some(id);
-        }
-        (id, r.xell, !from_hook, need_sleep)
-    };
-    if need_sleep {
-        xell_sleep_unlocked(api, xell, id);
-    }
-    if need_fallback_markers {
-        // SAFETY: live XeLL context; markers for a frame without tick/submit hooks.
-        unsafe {
-            for marker in [XELL_SIMULATION_START, XELL_SIMULATION_END, XELL_RENDERSUBMIT_START] {
-                (api.xell_marker)(xell, id, marker);
-            }
-        }
-    }
     let mut running = held();
+    let r = running.as_mut()?;
+    let (id, from_hook) = match from_submit {
+        Some(sub_id) if sub_id > r.last_present_id => (sub_id, true),
+        _ => {
+            let mut next = xell_next_id();
+            if next <= r.last_present_id {
+                next = r.last_present_id.wrapping_add(1).max(1);
+                XELL_NEXT_ID.store(next, Relaxed);
+            }
+            (next, false)
+        }
+    };
+    r.id = id;
+    r.last_present_id = id;
+    r.tagged = false;
+    let need_sleep = !from_hook && r.slept != Some(id);
+    if need_sleep {
+        r.slept = Some(id);
+    }
+    let (xell, need_fallback_markers) = (r.xell, !from_hook);
+    if need_sleep || need_fallback_markers {
+        drop(running);
+        if need_sleep {
+            xell_sleep_unlocked(api, xell, id);
+        }
+        if need_fallback_markers {
+            // SAFETY: live XeLL context; markers for a frame without tick/submit hooks.
+            unsafe {
+                for marker in [XELL_SIMULATION_START, XELL_SIMULATION_END, XELL_RENDERSUBMIT_START] {
+                    (api.xell_marker)(xell, id, marker);
+                }
+            }
+        }
+        running = held();
+    }
     let r = running.as_mut()?;
     let Some(input) = crate::dlssfg::take_for_xefg() else {
         r.meter.untagged += 1;

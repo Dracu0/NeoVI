@@ -7,7 +7,7 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Instant;
 
@@ -417,9 +417,42 @@ pub fn status() -> String {
 /// Fixed-point scale for integrated controller stick units (`sx * dt`, 1e-6 precision).
 const STICK_SCALE: f64 = 1_000_000.0;
 
-/// Monotonic cumulative shaped right-stick integral (`sx * dt`, `sy * dt` * `STICK_SCALE`).
-static LIVE_STICK_X: AtomicI64 = AtomicI64::new(0);
-static LIVE_STICK_Y: AtomicI64 = AtomicI64::new(0);
+/// Lock-free packed `(i32, i32)` cumulative raw mouse count totals so the
+/// dedicated raw-input thread avoids locking `POSE` when `INPUT_DELAY_MS == 0`.
+static LIVE_MOUSE: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn pack_mouse(x: i32, y: i32) -> u64 {
+    u64::from(x as u32) | (u64::from(y as u32) << 32)
+}
+
+#[inline]
+fn unpack_mouse_i32(packed: u64) -> (i32, i32) {
+    (packed as u32 as i32, (packed >> 32) as u32 as i32)
+}
+
+#[inline]
+fn unpack_mouse(packed: u64) -> (i64, i64) {
+    let (x, y) = unpack_mouse_i32(packed);
+    (i64::from(x), i64::from(y))
+}
+
+#[inline]
+fn add_live_mouse(dx: i32, dy: i32) -> (i64, i64) {
+    let prev = LIVE_MOUSE
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |packed| {
+            let (x, y) = unpack_mouse_i32(packed);
+            Some(pack_mouse(x.wrapping_add(dx), y.wrapping_add(dy)))
+        })
+        .unwrap_or_else(|p| p);
+    let (x, y) = unpack_mouse_i32(prev);
+    (i64::from(x.wrapping_add(dx)), i64::from(y.wrapping_add(dy)))
+}
+
+#[inline]
+fn mouse_delta(now: i64, base: i64) -> f64 {
+    f64::from((now as i32).wrapping_sub(base as i32))
+}
 
 static EPOCH: OnceLock<Instant> = OnceLock::new();
 
@@ -467,9 +500,13 @@ pub fn record_mouse_counts(dx: i32, dy: i32) {
     if !active() || (dx == 0 && dy == 0) || look_locked() {
         return;
     }
+    if INPUT_DELAY_MS_BITS.load(Ordering::Relaxed) == 0 {
+        let _ = add_live_mouse(dx, dy);
+        return;
+    }
     let mut tracker = POSE.lock().unwrap_or_else(|e| e.into_inner());
-    let (x, y) = tracker.live_mouse;
-    tracker.push_mouse(now_ns(), x + i64::from(dx), y + i64::from(dy));
+    let (x, y) = add_live_mouse(dx, dy);
+    tracker.push_mouse_history(now_ns(), x, y);
 }
 
 pub fn mark_input_consumed(scale: [f32; 2]) {
@@ -483,7 +520,7 @@ pub fn mark_input_consumed(scale: [f32; 2]) {
 pub fn discard_mouse() {
     if active() {
         let mut tracker = POSE.lock().unwrap_or_else(|e| e.into_inner());
-        if tracker.live_mouse != (tracker.consumed.mouse_x, tracker.consumed.mouse_y) {
+        if tracker.current_mouse() != (tracker.consumed.mouse_x, tracker.consumed.mouse_y) {
             tracker.consume_mouse(now_ns());
             GENERATION.fetch_add(1, Ordering::AcqRel);
         }
@@ -680,7 +717,13 @@ struct MouseSample {
 struct PoseTracker {
     tuning: CameraTuning,
     consumed: ConsumedInput,
+    /// Global lock-free packed `(i32, i32)` mouse counter (`None` in unit tests).
+    shared_mouse: Option<&'static AtomicU64>,
     live_mouse: (i64, i64),
+    /// Cumulative shaped right-stick integral (`sx * dt`, `sy * dt` * `STICK_SCALE`),
+    /// accessed strictly under `POSE`.
+    live_stick_x: i64,
+    live_stick_y: i64,
     correction: [f64; 2],
     orbit: Orbit,
     latest: Option<(View, ConsumedInput)>,
@@ -701,11 +744,14 @@ struct PoseTracker {
 }
 
 impl PoseTracker {
-    fn new(tuning: CameraTuning) -> Self {
+    fn new_with_mouse(tuning: CameraTuning, shared_mouse: Option<&'static AtomicU64>) -> Self {
         Self {
             tuning,
             consumed: ConsumedInput::default(),
+            shared_mouse,
             live_mouse: (0, 0),
+            live_stick_x: 0,
+            live_stick_y: 0,
             correction: [0.0; 2],
             orbit: Orbit::default(),
             latest: None,
@@ -723,17 +769,38 @@ impl PoseTracker {
         }
     }
 
+    #[cfg(test)]
+    fn new(tuning: CameraTuning) -> Self {
+        Self::new_with_mouse(tuning, None)
+    }
+
+    #[inline]
+    fn current_mouse(&self) -> (i64, i64) {
+        match self.shared_mouse {
+            Some(m) => unpack_mouse(m.load(Ordering::Acquire)),
+            None => self.live_mouse,
+        }
+    }
+
     fn consume_mouse(&mut self, ts: u64) {
-        (self.consumed.mouse_x, self.consumed.mouse_y) = self.live_mouse;
+        (self.consumed.mouse_x, self.consumed.mouse_y) = self.current_mouse();
         self.consumed.mouse_ts = ts;
     }
 
-    fn push_mouse(&mut self, ts_ns: u64, x: i64, y: i64) {
-        self.live_mouse = (x, y);
+    fn push_mouse_history(&mut self, ts_ns: u64, x: i64, y: i64) {
         if self.mouse_history.len() >= 512 {
             self.mouse_history.pop_front();
         }
         self.mouse_history.push_back(MouseSample { ts_ns, x, y });
+    }
+
+    #[cfg(test)]
+    fn push_mouse(&mut self, ts_ns: u64, x: i64, y: i64) {
+        self.live_mouse = (x, y);
+        if let Some(shared) = self.shared_mouse {
+            shared.store(pack_mouse(x as i32, y as i32), Ordering::Release);
+        }
+        self.push_mouse_history(ts_ns, x, y);
     }
 
     fn live_mouse_at(&self, target: u64, base: ConsumedInput) -> (i64, i64) {
@@ -750,26 +817,15 @@ impl PoseTracker {
         self.stick_rx = rx;
         self.stick_ry = ry;
         if prev_ts == 0 || ts_ns <= prev_ts {
-            return (
-                LIVE_STICK_X.load(Ordering::Acquire),
-                LIVE_STICK_Y.load(Ordering::Acquire),
-            );
+            return (self.live_stick_x, self.live_stick_y);
         }
         let dt = ((ts_ns - prev_ts) as f64 * 1e-9).min(0.05);
         let (sx, sy) = stick_curve(prev_rx, prev_ry);
         let dx = (sx * dt * STICK_SCALE).round() as i64;
         let dy = (sy * dt * STICK_SCALE).round() as i64;
-        let nx = if dx != 0 {
-            LIVE_STICK_X.fetch_add(dx, Ordering::AcqRel) + dx
-        } else {
-            LIVE_STICK_X.load(Ordering::Acquire)
-        };
-        let ny = if dy != 0 {
-            LIVE_STICK_Y.fetch_add(dy, Ordering::AcqRel) + dy
-        } else {
-            LIVE_STICK_Y.load(Ordering::Acquire)
-        };
-        (nx, ny)
+        self.live_stick_x = self.live_stick_x.wrapping_add(dx);
+        self.live_stick_y = self.live_stick_y.wrapping_add(dy);
+        (self.live_stick_x, self.live_stick_y)
     }
 
     fn reset_prediction(&mut self) {
@@ -801,7 +857,7 @@ impl PoseTracker {
             self.reset_prediction();
             return Prediction::default();
         }
-        let mouse = [(c.mouse_x - p.mouse_x) as f64, (c.mouse_y - p.mouse_y) as f64];
+        let mouse = [mouse_delta(c.mouse_x, p.mouse_x), mouse_delta(c.mouse_y, p.mouse_y)];
         let stick = [(c.stick_x - p.stick_x) as f64 / STICK_SCALE, (c.stick_y - p.stick_y) as f64 / STICK_SCALE];
         let observed = [yaw, pitch];
         let error = [yaw - self.correction[0], pitch - self.correction[1]];
@@ -828,8 +884,8 @@ impl PoseTracker {
         });
         let (base, b) = newer.unwrap_or((*view, c));
         let (lx, ly, _) = observed_camera_delta(view, &base);
-        let (mx, my) = if delay == 0 { self.live_mouse } else { self.live_mouse_at(now.saturating_sub(delay), b) };
-        let remaining = [(mx - b.mouse_x) as f64, (my - b.mouse_y) as f64];
+        let (mx, my) = if delay == 0 { self.current_mouse() } else { self.live_mouse_at(now.saturating_sub(delay), b) };
+        let remaining = [mouse_delta(mx, b.mouse_x), mouse_delta(my, b.mouse_y)];
         let mut pad = [(self.consumed.stick_x - b.stick_x) as f64 / STICK_SCALE,
                        (self.consumed.stick_y - b.stick_y) as f64 / STICK_SCALE];
         let elapsed = now.saturating_sub(self.stick_last_ts_ns);
@@ -911,8 +967,8 @@ impl PoseTracker {
         });
         let (base, b) = newer.unwrap_or((*view, c));
         let (lx, ly, _) = observed_camera_delta(view, &base);
-        let (mx, my) = if delay == 0 { self.live_mouse } else { self.live_mouse_at(now.saturating_sub(delay), b) };
-        let remaining = [(mx - b.mouse_x) as f64, (my - b.mouse_y) as f64];
+        let (mx, my) = if delay == 0 { self.current_mouse() } else { self.live_mouse_at(now.saturating_sub(delay), b) };
+        let remaining = [mouse_delta(mx, b.mouse_x), mouse_delta(my, b.mouse_y)];
         let mut pad = [
             (self.consumed.stick_x - b.stick_x) as f64 / STICK_SCALE,
             (self.consumed.stick_y - b.stick_y) as f64 / STICK_SCALE,
@@ -1055,7 +1111,7 @@ impl LazyPose {
         Self(OnceLock::new())
     }
     fn get(&self) -> &Mutex<PoseTracker> {
-        self.0.get_or_init(|| Mutex::new(PoseTracker::new(*camera_tuning())))
+        self.0.get_or_init(|| Mutex::new(PoseTracker::new_with_mouse(*camera_tuning(), Some(&LIVE_MOUSE))))
     }
     fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, PoseTracker>> {
         self.get().lock()
@@ -1519,7 +1575,9 @@ struct GpuTimer {
     readback: ID3D12Resource,
     ptr: *const u64,
     freq: u64,
-    has_sample: bool,
+    /// Weak handle to the `WarpWork::timer_token` held until the submission's
+    /// GPU fence passes so timestamps are never read or overwritten while in flight.
+    pending: Option<Weak<()>>,
 }
 
 // SAFETY: accessed strictly under `ENGINE` mutex.
@@ -1578,16 +1636,27 @@ impl GpuTimer {
             readback,
             ptr: ptr.cast::<u64>(),
             freq,
-            has_sample: false,
+            pending: None,
         })
     }
 
-    fn read_last_us(&self) -> Option<u32> {
-        if !self.has_sample || self.freq == 0 {
+    fn idle(&self) -> bool {
+        self.pending.is_none()
+    }
+
+    fn reap_last_us(&mut self) -> Option<u32> {
+        let weak = self.pending.as_ref()?;
+        if weak.strong_count() > 0 {
             return None;
         }
-        // SAFETY: mapped readback buffer holds 2 u64 timestamps.
-        let (t0, t1) = unsafe { (*self.ptr, *self.ptr.add(1)) };
+        // Synchronize with the fence-gated Arc::drop of `WarpWork::timer_token`.
+        std::sync::atomic::fence(Ordering::Acquire);
+        self.pending = None;
+        if self.freq == 0 {
+            return None;
+        }
+        // SAFETY: mapped readback buffer holds 2 u64 timestamps from a completed resolve.
+        let (t0, t1) = unsafe { (self.ptr.read_volatile(), self.ptr.add(1).read_volatile()) };
         if t1 > t0 {
             let us = ((t1 - t0) as f64 * 1_000_000.0 / self.freq as f64).round() as u32;
             (us <= 50_000).then_some(us)
@@ -1602,7 +1671,7 @@ impl GpuTimer {
         }
     }
 
-    unsafe fn end(&mut self, list: &ID3D12GraphicsCommandList) {
+    unsafe fn end(&mut self, list: &ID3D12GraphicsCommandList, token: Weak<()>) {
         unsafe {
             list.EndQuery(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
             list.ResolveQueryData(
@@ -1614,7 +1683,7 @@ impl GpuTimer {
                 0,
             );
         }
-        self.has_sample = true;
+        self.pending = Some(token);
     }
 }
 
@@ -1869,10 +1938,18 @@ pub(crate) struct WarpFrameInputs {
 #[derive(Default)]
 pub(crate) struct WarpWork {
     pub(crate) output: Option<ID3D12Resource>,
+    /// When `true` on `WarpPath::Direct` with `edge_pad() > 0`, `record_warp`
+    /// returns margin's padded `targets.out` directly in `COPY_SOURCE` with
+    /// [`Self::src_box`] set, skipping `eng.output` and 4 barriers. Caller must
+    /// copy via `CopyTextureRegion` using `src_box` when `Some`. Defaults `false`
+    /// so callers that always `CopyResource` remain safe.
+    pub(crate) allow_direct_crop: bool,
+    pub(crate) src_box: Option<D3D12_BOX>,
     margin: Option<margin::Hold>,
     mask: Option<mask::Hold>,
     matrix_slot: Option<Arc<MatrixSlot>>,
     fence_token: Option<Arc<()>>,
+    timer_token: Option<Arc<()>>,
 }
 
 struct FrameWarpEngine {
@@ -2139,43 +2216,57 @@ pub(crate) fn record_warp(
     if eng.ngx.is_none() {
         return None;
     }
-    if !eng.ensure_output(&host.device, out_size, color_fmt) {
-        return None;
-    }
-    let output = eng.output.as_ref()?.clone();
+    let pad = edge_pad();
+    let want_direct_crop = path == WarpPath::Direct && work.allow_direct_crop && pad > 0;
+    work.src_box = None;
+    let mut output_opt = if want_direct_crop {
+        None
+    } else {
+        if !eng.ensure_output(&host.device, out_size, color_fmt) {
+            return None;
+        }
+        let output = eng.output.as_ref()?.clone();
+        work.output = Some(output.clone());
+        Some(output)
+    };
 
     let target_view = orbit_view(&inputs.view, dyaw, dpitch, path.radius(pred.radius));
-    work.output = Some(output.clone());
     work.fence_token = Some(eng.in_flight.clone());
 
     eng.frame_counter = eng.frame_counter.wrapping_add(1);
-    if eng.timer.is_none() {
+    let want_timer = crate::overlay::shown()
+        || TRACE.load(Ordering::Relaxed)
+        || tracing::enabled!(tracing::Level::DEBUG);
+    if want_timer && eng.timer.is_none() {
         eng.timer = GpuTimer::new(host);
     }
-    if let Some(ref timer) = eng.timer
-        && let Some(us) = timer.read_last_us()
+    if let Some(ref mut timer) = eng.timer
+        && let Some(us) = timer.reap_last_us()
     {
         LAST_GPU_US.store(us, Ordering::Relaxed);
     }
-    let time_this = eng.frame_counter % 8 == 1 && eng.timer.is_some();
+    let time_this =
+        want_timer && eng.frame_counter % 8 == 1 && eng.timer.as_ref().is_some_and(GpuTimer::idle);
+    let timer_token = time_this.then(|| Arc::new(()));
 
     let hudless_tex = &shown.texture;
     let (read, unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_SHADER_RESOURCE);
     crate::barriers::record_textures(list, &read);
     // SAFETY: valid open graphics command list, live resources, states restored before return.
     unsafe {
-        list.ResourceBarrier(&[transition(
-            &output,
-            D3D12_RESOURCE_STATE_COPY_SOURCE,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-        )]);
+        if let Some(ref output) = output_opt {
+            list.ResourceBarrier(&[transition(
+                output,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+        }
 
         if time_this && let Some(ref timer) = eng.timer {
             timer.begin(list);
         }
     }
 
-    let pad = edge_pad();
     let use_matrix_buf = MatrixMode::from_u8(MATRIX_MODE.load(Ordering::Relaxed)).use_buffer(turn_deg);
     let matrix_slot = use_matrix_buf.then(|| eng.matrices.acquire(&host.device)).flatten();
     if let Some(ref slot) = matrix_slot {
@@ -2219,6 +2310,7 @@ pub(crate) fn record_warp(
     let weapon_dist = WeaponMaskMode::from_u8(WEAPON_MASK_MODE.load(Ordering::Relaxed))
         .active(c.first)
         .then(|| f32::from_bits(WEAPON_DIST_M_BITS.load(Ordering::Relaxed)));
+    let out_format = uav_compatible_format(color_fmt);
     let eng = &mut *eng;
     let padded = if pad == 0 {
         None
@@ -2227,7 +2319,9 @@ pub(crate) fn record_warp(
             host,
             list,
             hudless_tex,
-            &output,
+            output_opt.as_ref(),
+            out_size,
+            out_format,
             inputs,
             &target_view,
             pad,
@@ -2246,53 +2340,85 @@ pub(crate) fn record_warp(
             }
         });
     }
-    let (ok, used_mask) = if let Some((ok, hold, mask_hold)) = padded {
-        let used_mask = mask_hold.is_some();
-        work.margin = Some(hold);
-        work.mask = mask_hold;
-        (ok, used_mask)
-    } else if let Some(ngx) = eng.ngx.as_mut() {
-        let mask_out = weapon_dist.and_then(|dist| {
-            eng.mask
-                .record(&host.device, list, &inputs.depth, inputs.depth_size, &inputs.view, dist)
-        });
-        let (mask_tex, mask_hold) = match mask_out {
-            Some((tex, hold)) => (Some(tex), Some(hold)),
-            None => (None, None),
-        };
-        let used_mask = mask_tex.is_some();
-        let no_warp_mask = mask_tex.as_ref().map(|tex| (tex, inputs.depth_size));
-        if mask_hold.is_some() {
-            work.mask = mask_hold;
+    let (ok, used_mask) = if let Some(res) = padded {
+        let used_mask = res.mask_hold.is_some();
+        work.margin = Some(res.hold);
+        work.mask = res.mask_hold;
+        if let Some((direct_out, crop)) = res.direct {
+            work.output = Some(direct_out);
+            work.src_box = res.ok.then_some(crop);
         }
-        let ok = ngx.evaluate(
-            list,
-            hudless_tex,
-            &inputs.depth,
-            &output,
-            out_size,
-            inputs.depth_size,
-            inputs.depth_inverted,
-            &target_view,
-            &inputs.view,
-            matrix_res,
-            no_warp_mask,
-        );
-        (ok, used_mask)
+        (res.ok, used_mask)
+    } else if eng.ngx.is_some() {
+        if output_opt.is_none()
+            && eng.ensure_output(&host.device, out_size, color_fmt)
+            && let Some(output) = eng.output.as_ref().cloned()
+        {
+            // SAFETY: open graphics list, fallback output enters in COPY_SOURCE.
+            unsafe {
+                list.ResourceBarrier(&[transition(
+                    &output,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )]);
+            }
+            work.output = Some(output.clone());
+            output_opt = Some(output);
+        }
+        if let Some(ref output) = output_opt
+            && let Some(ngx) = eng.ngx.as_mut()
+        {
+            let mask_out = weapon_dist.and_then(|dist| {
+                eng.mask
+                    .record(&host.device, list, &inputs.depth, inputs.depth_size, &inputs.view, dist)
+            });
+            let (mask_tex, mask_hold) = match mask_out {
+                Some((tex, hold)) => (Some(tex), Some(hold)),
+                None => (None, None),
+            };
+            let used_mask = mask_tex.is_some();
+            let no_warp_mask = mask_tex.as_ref().map(|tex| (tex, inputs.depth_size));
+            if mask_hold.is_some() {
+                work.mask = mask_hold;
+            }
+            let ok = ngx.evaluate(
+                list,
+                hudless_tex,
+                &inputs.depth,
+                output,
+                out_size,
+                inputs.depth_size,
+                inputs.depth_inverted,
+                &target_view,
+                &inputs.view,
+                matrix_res,
+                no_warp_mask,
+            );
+            (ok, used_mask)
+        } else {
+            (false, false)
+        }
     } else {
         (false, false)
     };
 
     // SAFETY: restore the output to its resting copy state on either result.
     unsafe {
-        if time_this && let Some(ref mut timer) = eng.timer {
-            timer.end(list);
+        if time_this
+            && work.output.is_some()
+            && let Some(ref mut timer) = eng.timer
+            && let Some(token) = timer_token
+        {
+            timer.end(list, Arc::downgrade(&token));
+            work.timer_token = Some(token);
         }
-        list.ResourceBarrier(&[transition(
-            &output,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_COPY_SOURCE,
-        )]);
+        if let Some(ref output) = output_opt {
+            list.ResourceBarrier(&[transition(
+                output,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+        }
     }
     crate::barriers::record_textures(list, &unread);
 
@@ -2665,5 +2791,15 @@ mod tests {
         assert!(!eng.ngx_tried);
         assert_eq!(eng.out_size, [0, 0]);
         assert_eq!(eng.out_fmt, DXGI_FORMAT_UNKNOWN);
+    }
+
+    #[test]
+    fn packed_live_mouse_round_trips_and_wraps_cleanly() {
+        for (x, y) in [(0, 0), (-1, -2), (i32::MIN, i32::MAX), (i32::MAX, i32::MIN), (12345, -67890)] {
+            assert_eq!(unpack_mouse(pack_mouse(x, y)), (i64::from(x), i64::from(y)));
+        }
+        assert_eq!(mouse_delta(i64::from(i32::MIN), i64::from(i32::MAX)), 1.0);
+        assert_eq!(mouse_delta(i64::from(i32::MAX), i64::from(i32::MIN)), -1.0);
+        assert_eq!(mouse_delta(20, 3), 17.0);
     }
 }

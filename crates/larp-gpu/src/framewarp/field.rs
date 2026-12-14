@@ -4,6 +4,7 @@
 //! any depth. There is no depth SRV, inverse search or per-frame descriptor edit.
 
 use std::mem::ManuallyDrop;
+use std::sync::OnceLock;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -123,6 +124,58 @@ pub(crate) struct Field {
     heap: ID3D12DescriptorHeap,
     root: ID3D12RootSignature,
     pipeline: ID3D12PipelineState,
+    is_zero: bool,
+}
+
+fn create_pipeline(
+    device: &ID3D12Device,
+) -> Result<(ID3D12RootSignature, ID3D12PipelineState), String> {
+    let range = D3D12_DESCRIPTOR_RANGE {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+        NumDescriptors: 1,
+        ..Default::default()
+    };
+    let table = D3D12_ROOT_PARAMETER {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+        Anonymous: D3D12_ROOT_PARAMETER_0 {
+            DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                NumDescriptorRanges: 1,
+                pDescriptorRanges: &range,
+            },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    };
+    let root = host::root_signature_from_params(
+        device,
+        &[host::root_param_constants(0, WORDS), table],
+    )
+    .map_err(|e| format!("field root signature: {e}"))?;
+    let code =
+        host::compile(SOURCE, s!("main"), s!("cs_5_1")).map_err(|e| format!("field shader: {e}"))?;
+    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        pRootSignature: ManuallyDrop::new(Some(root.clone())),
+        CS: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: code.as_ptr().cast(),
+            BytecodeLength: code.len(),
+        },
+        ..Default::default()
+    };
+    // SAFETY: the shader and signature are live for the call.
+    let pipeline = unsafe { device.CreateComputePipelineState(&desc) };
+    drop(ManuallyDrop::into_inner(desc.pRootSignature));
+    let pipeline = pipeline.map_err(|e| format!("field pipeline: {e}"))?;
+    Ok((root, pipeline))
+}
+
+fn shared_pipeline(
+    device: &ID3D12Device,
+) -> Result<&'static (ID3D12RootSignature, ID3D12PipelineState), String> {
+    static PIPELINE: OnceLock<(ID3D12RootSignature, ID3D12PipelineState)> = OnceLock::new();
+    if let Some(pair) = PIPELINE.get() {
+        return Ok(pair);
+    }
+    let pair = create_pipeline(device)?;
+    Ok(PIPELINE.get_or_init(|| pair))
 }
 
 impl Field {
@@ -165,40 +218,9 @@ impl Field {
             return Err("RGBA16F field sampling or typed stores unsupported".into());
         }
 
-        let range = D3D12_DESCRIPTOR_RANGE {
-            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
-            NumDescriptors: 1,
-            ..Default::default()
-        };
-        let table = D3D12_ROOT_PARAMETER {
-            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
-            Anonymous: D3D12_ROOT_PARAMETER_0 {
-                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
-                    NumDescriptorRanges: 1,
-                    pDescriptorRanges: &range,
-                },
-            },
-            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-        };
-        let root = host::root_signature_from_params(
-            device,
-            &[host::root_param_constants(0, WORDS), table],
-        )
-        .map_err(|e| format!("field root signature: {e}"))?;
-        let code = host::compile(SOURCE, s!("main"), s!("cs_5_1"))
-            .map_err(|e| format!("field shader: {e}"))?;
-        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-            pRootSignature: ManuallyDrop::new(Some(root.clone())),
-            CS: D3D12_SHADER_BYTECODE {
-                pShaderBytecode: code.as_ptr().cast(),
-                BytecodeLength: code.len(),
-            },
-            ..Default::default()
-        };
-        // SAFETY: the shader and signature are live for the call.
-        let pipeline = unsafe { device.CreateComputePipelineState(&desc) };
-        drop(ManuallyDrop::into_inner(desc.pRootSignature));
-        let pipeline = pipeline.map_err(|e| format!("field pipeline: {e}"))?;
+        let (root, pipeline) = shared_pipeline(device)?;
+        let root = root.clone();
+        let pipeline = pipeline.clone();
 
         let props = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
@@ -260,7 +282,24 @@ impl Field {
                 heap,
                 root,
                 pipeline,
+                is_zero: false,
             })
+        }
+    }
+
+    fn dispatch(&self, list: &ID3D12GraphicsCommandList, cb: &Constants) {
+        let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        // SAFETY: the presenter's open list and live, immutable views. Root
+        // constants are copied by value. The resource returns to its tagged state.
+        unsafe {
+            list.ResourceBarrier(&[transition(&self.texture, REST, uav)]);
+            list.SetDescriptorHeaps(&[Some(self.heap.clone())]);
+            list.SetComputeRootSignature(&self.root);
+            list.SetComputeRoot32BitConstants(0, WORDS, std::ptr::from_ref(cb).cast(), 0);
+            list.SetComputeRootDescriptorTable(1, self.heap.GetGPUDescriptorHandleForHeapStart());
+            list.SetPipelineState(&self.pipeline);
+            list.Dispatch(self.size[0].div_ceil(8), self.size[1].div_ceil(8), 1);
+            list.ResourceBarrier(&[transition(&self.texture, uav, REST)]);
         }
     }
 
@@ -275,20 +314,42 @@ impl Field {
         let Some(cb) = constants(rendered, target, self.size, mvec_scale) else {
             return false;
         };
-        let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        // SAFETY: the presenter's open list and live, immutable views. Root
-        // constants are copied by value. The resource returns to its tagged state.
-        unsafe {
-            list.ResourceBarrier(&[transition(&self.texture, REST, uav)]);
-            list.SetDescriptorHeaps(&[Some(self.heap.clone())]);
-            list.SetComputeRootSignature(&self.root);
-            list.SetComputeRoot32BitConstants(0, WORDS, (&raw const cb).cast(), 0);
-            list.SetComputeRootDescriptorTable(1, self.heap.GetGPUDescriptorHandleForHeapStart());
-            list.SetPipelineState(&self.pipeline);
-            list.Dispatch(self.size[0].div_ceil(8), self.size[1].div_ceil(8), 1);
-            list.ResourceBarrier(&[transition(&self.texture, uav, REST)]);
+        if cb.identity != 0 && self.is_zero {
+            return true;
         }
+        self.dispatch(list, &cb);
         true
+    }
+
+    /// Records the distortion field, returning `Some(is_identity)` on valid
+    /// input (`None` if invalid, recording no commands). Skips the zero-fill
+    /// dispatch when `is_zero` is already committed. Pair with
+    /// [`Self::finish_record`] after submission so `is_zero` only becomes `true`
+    /// when `p.run` succeeds.
+    pub(crate) fn record_tracked(
+        &mut self,
+        list: &ID3D12GraphicsCommandList,
+        rendered: &View,
+        target: &View,
+        mvec_scale: [f32; 2],
+    ) -> Option<bool> {
+        let cb = constants(rendered, target, self.size, mvec_scale)?;
+        if cb.identity != 0 {
+            if self.is_zero {
+                return Some(true);
+            }
+        } else {
+            self.is_zero = false;
+        }
+        self.dispatch(list, &cb);
+        Some(cb.identity != 0)
+    }
+
+    /// Commits `is_zero` only after command-list submission succeeds.
+    pub(crate) fn finish_record(&mut self, ran: bool, recorded_identity: Option<bool>) {
+        if let Some(identity) = recorded_identity {
+            self.is_zero = ran && identity;
+        }
     }
 }
 

@@ -347,6 +347,7 @@ pub fn resetting() {
     let active = wanted() && NOT_USED.get().is_none() && upscaler_of(asked) != OWN;
     if !active || !matches!(upscaler_of(asked), DLSS | XESS) {
         crate::sharpen::release_scratch();
+        mask_composite::release_target();
     }
     crate::mip_bias::set_scale(active.then(|| f32::from_bits(asked as u32)));
     let was = TAKEN.swap(asked, Relaxed);
@@ -1219,6 +1220,9 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         fsr,
         xess,
     };
+    if ctx.fsr.is_none() {
+        mask_composite::context_created();
+    }
     tracing::info!(
         upscaler = name(upscaler),
         flags = format_args!("{:#x}", ctx.flags),
@@ -1254,6 +1258,7 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
     }
     if uses_sharpen {
         crate::sharpen::release_scratch();
+        mask_composite::context_destroyed();
     }
     // SAFETY: the title's slot.
     unsafe { context.write(std::ptr::null_mut()) };
@@ -1732,7 +1737,20 @@ fn input(list: &crate::host::HostList, resource: This) -> Option<*mut c_void> {
 
 /// As [`input`], the host copy itself (for [`crate::fsr`]).
 pub(crate) fn input_resource<'a>(list: &crate::host::HostList, resource: This) -> Option<&'a ID3D12Resource> {
-    resolved_input(list, resource, crate::resource::alias_of(resource))
+    input_resource_and_alias(list, resource).0
+}
+
+/// As [`input_resource`], also reporting whether `resource` is a placed format
+/// alias without looking up `alias_of` a second time.
+pub(crate) fn input_resource_and_alias<'a>(
+    list: &crate::host::HostList,
+    resource: This,
+) -> (Option<&'a ID3D12Resource>, bool) {
+    if resource.is_null() {
+        return (None, false);
+    }
+    let source = crate::resource::alias_of(resource);
+    (resolved_input(list, resource, source), source.is_some())
 }
 
 fn resolved_input<'a>(
@@ -1790,7 +1808,7 @@ const _: () = assert!(MASK_STATE == 0x100 && TRANSPARENCY_STATE == 0x130);
 /// present it is forwarded directly with zero extra pass.
 mod mask_composite {
     use std::ffi::c_void;
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
     use std::sync::{Arc, Mutex, OnceLock};
 
     use windows::Win32::Graphics::Direct3D12::*;
@@ -1807,6 +1825,12 @@ mod mask_composite {
 cbuffer Params : register(b0) {
     uint g_width;
     uint g_height;
+    uint g_flags;
+    uint g_pad;
+    float2 g_r_scale;
+    uint2 g_r_max;
+    float2 g_t_scale;
+    uint2 g_t_max;
 };
 Texture2D<float4> g_reactive : register(t0);
 Texture2D<float4> g_transparency : register(t1);
@@ -1817,24 +1841,19 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= g_width || id.y >= g_height) {
         return;
     }
-    uint2 dst_size = uint2(g_width, g_height);
-    uint2 r_size;
-    g_reactive.GetDimensions(r_size.x, r_size.y);
     float r = 0.0;
-    if (r_size.x > 0u && r_size.y > 0u) {
-        uint2 at = (r_size.x >= dst_size.x && r_size.y >= dst_size.y)
+    if ((g_flags & 4u) != 0u) {
+        uint2 at = ((g_flags & 1u) != 0u)
             ? id.xy
-            : min((uint2)((float2(id.xy) + 0.5) * float2(r_size) / float2(dst_size)), r_size - 1u);
+            : min((uint2)((float2(id.xy) + 0.5) * g_r_scale), g_r_max);
         float rv = g_reactive.Load(int3(at, 0)).r;
         r = isfinite(rv) ? saturate(rv) : 0.0;
     }
-    uint2 t_size;
-    g_transparency.GetDimensions(t_size.x, t_size.y);
     float t = 0.0;
-    if (t_size.x > 0u && t_size.y > 0u) {
-        uint2 at = (t_size.x >= dst_size.x && t_size.y >= dst_size.y)
+    if ((g_flags & 8u) != 0u) {
+        uint2 at = ((g_flags & 2u) != 0u)
             ? id.xy
-            : min((uint2)((float2(id.xy) + 0.5) * float2(t_size) / float2(dst_size)), t_size - 1u);
+            : min((uint2)((float2(id.xy) + 0.5) * g_t_scale), g_t_max);
         float tv = g_transparency.Load(int3(at, 0)).r;
         t = isfinite(tv) ? saturate(tv) : 0.0;
     }
@@ -1904,7 +1923,7 @@ void main(uint3 id : SV_DispatchThreadID) {
                 },
             ];
             let params = [
-                crate::host::root_param_constants(0, 2),
+                crate::host::root_param_constants(0, 12),
                 D3D12_ROOT_PARAMETER {
                     ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
                     Anonymous: D3D12_ROOT_PARAMETER_0 {
@@ -2014,8 +2033,26 @@ void main(uint3 id : SV_DispatchThreadID) {
         }
     }
 
+    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+    static CONTEXTS: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn context_created() {
+        CONTEXTS.fetch_add(1, Relaxed);
+    }
+
+    pub(super) fn context_destroyed() {
+        if CONTEXTS.fetch_sub(1, Relaxed) == 1 {
+            release_target();
+        }
+    }
+
+    pub(super) fn release_target() {
+        if let Some(Some(pass)) = PASS.get() {
+            pass.target.lock().unwrap_or_else(|e| e.into_inner()).take();
+        }
+    }
+
     fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
-        static PASS: OnceLock<Option<Pass>> = OnceLock::new();
         PASS.get_or_init(|| match Pass::new(device) {
             Ok(p) => Some(p),
             Err(why) => {
@@ -2061,13 +2098,41 @@ void main(uint3 id : SV_DispatchThreadID) {
             }
             return Some(r.as_raw());
         };
+        let r_size = [r_desc.Width.min(u64::from(u32::MAX)) as u32, r_desc.Height];
+        let t_size = [t_desc.Width.min(u64::from(u32::MAX)) as u32, t_desc.Height];
         let size = [
-            if render[0] > 0 { render[0] } else { r_desc.Width.max(t_desc.Width) as u32 },
-            if render[1] > 0 { render[1] } else { r_desc.Height.max(t_desc.Height) },
+            if render[0] > 0 { render[0] } else { r_size[0].max(t_size[0]) },
+            if render[1] > 0 { render[1] } else { r_size[1].max(t_size[1]) },
         ];
         if size[0] == 0 || size[1] == 0 {
             return Some(r.as_raw());
         }
+        let r_valid = r_size[0] > 0 && r_size[1] > 0;
+        let t_valid = t_size[0] > 0 && t_size[1] > 0;
+        let r_direct = r_size[0] >= size[0] && r_size[1] >= size[1];
+        let t_direct = t_size[0] >= size[0] && t_size[1] >= size[1];
+        let flags = u32::from(r_direct)
+            | (u32::from(t_direct) << 1)
+            | (u32::from(r_valid) << 2)
+            | (u32::from(t_valid) << 3);
+        let r_scale = [r_size[0] as f32 / size[0] as f32, r_size[1] as f32 / size[1] as f32];
+        let t_scale = [t_size[0] as f32 / size[0] as f32, t_size[1] as f32 / size[1] as f32];
+        let r_max = [r_size[0].saturating_sub(1), r_size[1].saturating_sub(1)];
+        let t_max = [t_size[0].saturating_sub(1), t_size[1].saturating_sub(1)];
+        let params: [u32; 12] = [
+            size[0],
+            size[1],
+            flags,
+            0,
+            r_scale[0].to_bits(),
+            r_scale[1].to_bits(),
+            r_max[0],
+            r_max[1],
+            t_scale[0].to_bits(),
+            t_scale[1].to_bits(),
+            t_max[0],
+            t_max[1],
+        ];
         let Some(out) = pass.target(&host.device, size) else {
             return Some(r.as_raw());
         };
@@ -2104,7 +2169,6 @@ void main(uint3 id : SV_DispatchThreadID) {
             },
         };
         let [to_uav, to_srv] = crate::barriers::srv_to_uav_around(&out);
-        list.flush_pending_barriers();
         list.note_gpu_work();
         crate::cardzones::own(list, "layer: composite reactive and transparency masks");
         crate::barriers::record_textures(&list.list, &[to_uav]);
@@ -2116,7 +2180,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             list.list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
             list.list.SetComputeRootSignature(&pass.root);
             list.list.SetPipelineState(&pass.pipeline);
-            list.list.SetComputeRoot32BitConstants(0, 2, size.as_ptr().cast(), 0);
+            list.list.SetComputeRoot32BitConstants(0, params.len() as u32, params.as_ptr().cast(), 0);
             list.list.SetComputeRootDescriptorTable(
                 1,
                 D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) },
@@ -2127,7 +2191,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         list.keep(r);
         list.keep(t);
         list.keep(&out);
-        state.after_foreign(list);
+        state.after_foreign_compute(list);
         Some(out.as_raw())
     }
 }
@@ -2452,7 +2516,6 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 let vtc = view_to_clip(planes, fov, aspect, depth_inverted);
                 let rr_reset = reset || crate::rr::switching(true);
                 let rr_reactive = bias_mask::for_dispatch(true, reactive, guides.reactive.as_ref().map(Interface::as_raw));
-                list.flush_pending_barriers();
                 let result = {
                     let _held = lock();
                     evaluate_with_history(&feature.last_evaluated, dispatch, rr_reset, |reset| {
@@ -2481,7 +2544,6 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                         if let Some(sr) = standby_request(request, slot.feature.is_some(), slot.refused)
                             && crate::cardmem::fresh_figures().is_some_and(|m| prewarm_room(m.budget, m.used))
                         {
-                            list.flush_pending_barriers();
                             let standby = {
                                 let _held = lock();
                                 make_feature(ngx, ctx, raw, sr).map(Arc::new)
@@ -2525,7 +2587,6 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             crate::cardzones::own(list, "layer: DLSS upscale");
             let sr_reset = reset || crate::rr::switching(false);
             let sr_reactive = bias_mask::for_dispatch(false, reactive, None);
-            list.flush_pending_barriers();
             let result = {
                 let _held = lock();
                 evaluate_with_history(&feature.last_evaluated, dispatch, sr_reset, |reset| {
@@ -2938,8 +2999,11 @@ mod tests {
         let mut vol = ok;
         vol.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
         assert_eq!(super::mask_composite::usable_2d_format(&vol), None);
-        assert!(super::mask_composite::SOURCE.contains("r_size.x >= dst_size.x && r_size.y >= dst_size.y"));
-        assert!(super::mask_composite::SOURCE.contains("t_size.x >= dst_size.x && t_size.y >= dst_size.y"));
+        assert!(!super::mask_composite::SOURCE.contains("GetDimensions"));
+        assert!(super::mask_composite::SOURCE.contains("(g_flags & 1u) != 0u"));
+        assert!(super::mask_composite::SOURCE.contains("(g_flags & 2u) != 0u"));
+        assert!(super::mask_composite::SOURCE.contains("g_r_scale"));
+        assert!(super::mask_composite::SOURCE.contains("g_t_scale"));
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! Only the verified openNR image sees the alias, only on the thread inside
 //! a direct call, and only for an explicit query about the host executable.
 use std::cell::Cell;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, HMODULE, SetLastError};
 use windows_sys::Win32::System::Diagnostics::Debug::{
@@ -18,6 +19,12 @@ thread_local! {
     static CALLER: Cell<HMODULE> = const { Cell::new(std::ptr::null_mut()) };
 }
 
+fn exe() -> HMODULE {
+    static EXE: OnceLock<usize> = OnceLock::new();
+    // SAFETY: null asks for the current executable without taking a reference.
+    (*EXE.get_or_init(|| unsafe { GetModuleHandleW(std::ptr::null()) } as usize)) as HMODULE
+}
+
 pub(super) fn scoped<T>(call: impl FnOnce() -> T) -> T {
     struct Reset(HMODULE);
     impl Drop for Reset {
@@ -25,8 +32,7 @@ pub(super) fn scoped<T>(call: impl FnOnce() -> T) -> T {
             CALLER.set(self.0);
         }
     }
-    // SAFETY: null asks for the current executable without taking a reference.
-    let _reset = Reset(CALLER.replace(unsafe { GetModuleHandleW(std::ptr::null()) }));
+    let _reset = Reset(CALLER.replace(exe()));
     call()
 }
 

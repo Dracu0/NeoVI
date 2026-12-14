@@ -13,6 +13,7 @@
 //!   exact linear-light BT.2020 PQ blending under HDR10) without re-drawing
 //!   title planes or re-copying overlay panels.
 
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -31,6 +32,9 @@ pub(crate) const ALPHA_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PI
 
 /// Pool size matching overlapping in-flight frames (title present + SL/XeFG + pacer).
 const TARGETS: usize = 3;
+/// Consecutive UI-less frames before idle pooled surfaces are released (covers
+/// XeSS FG and DLSS-G without reallocating during brief UI flickers).
+const IDLE_TRIM_FRAMES: u32 = 120;
 const ALPHA_SLOTS: usize = 16;
 const ALPHA_VIEWS: u32 = 2;
 
@@ -193,15 +197,18 @@ pub(crate) struct Surface {
 unsafe impl Send for Surface {}
 unsafe impl Sync for Surface {}
 
-fn create_tex(
-    device: &ID3D12Device,
-    size: [u32; 2],
-    format: DXGI_FORMAT,
-    flags: D3D12_RESOURCE_FLAGS,
-    initial: D3D12_RESOURCE_STATES,
-) -> Option<ID3D12Resource> {
-    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-    let desc = D3D12_RESOURCE_DESC {
+impl Surface {
+    pub(crate) fn color_desc(&self) -> D3D12_RESOURCE_DESC {
+        tex_desc(self.size, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+    }
+
+    pub(crate) fn alpha_desc(&self) -> D3D12_RESOURCE_DESC {
+        tex_desc(self.size, DXGI_FORMAT_R8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+    }
+}
+
+fn tex_desc(size: [u32; 2], format: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
+    D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
         Width: u64::from(size[0]),
         Height: size[1],
@@ -211,7 +218,18 @@ fn create_tex(
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         Flags: flags,
         ..Default::default()
-    };
+    }
+}
+
+fn create_tex(
+    device: &ID3D12Device,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    flags: D3D12_RESOURCE_FLAGS,
+    initial: D3D12_RESOURCE_STATES,
+) -> Option<ID3D12Resource> {
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let desc = tex_desc(size, format, flags);
     let clear = flags.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET).then(|| D3D12_CLEAR_VALUE {
         Format: format,
         Anonymous: D3D12_CLEAR_VALUE_0 { Color: [0.0, 0.0, 0.0, 0.0] },
@@ -226,15 +244,27 @@ fn create_tex(
     Some(tex)
 }
 
-/// Releases idle pooled UI surfaces on swap-chain resize or FG teardown.
+/// Releases idle pooled UI surfaces on swap-chain resize, FG teardown, or
+/// extended stretches without UI (including under XeSS FG).
 pub(crate) fn clear_idle() {
-    SHARED_POOL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|s| Arc::strong_count(s) > 1);
+    let mut pool = SHARED_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    pool.retain(|s| Arc::strong_count(s) > 1);
+    HAS_POOLED.store(!pool.is_empty(), Relaxed);
 }
 
 static SHARED_POOL: Mutex<Vec<Arc<Surface>>> = Mutex::new(Vec::new());
+static HAS_POOLED: AtomicBool = AtomicBool::new(false);
+static UNUSED_FRAMES: AtomicU32 = AtomicU32::new(0);
+
+fn should_trim_idle(unused: &AtomicU32, limit: u32) -> bool {
+    let cur = unused.load(Relaxed);
+    if cur >= limit {
+        return true;
+    }
+    let next = cur + 1;
+    unused.store(next, Relaxed);
+    next >= limit
+}
 
 fn acquire_shared(device: &ID3D12Device, size: [u32; 2], want_alpha: bool) -> Option<Arc<Surface>> {
     let mut pool = SHARED_POOL.lock().unwrap_or_else(|e| e.into_inner());
@@ -274,6 +304,7 @@ fn acquire_shared(device: &ID3D12Device, size: [u32; 2], want_alpha: bool) -> Op
     } else {
         pool.push(made.clone());
     }
+    HAS_POOLED.store(true, Relaxed);
     Some(made)
 }
 
@@ -311,7 +342,16 @@ pub(crate) fn compose(
     want_alpha_only: bool,
 ) -> Option<Composed> {
     let show_overlay = include_overlay && crate::overlay::shown();
-    if (over.is_empty() && !show_overlay) || size[0] == 0 || size[1] == 0 {
+    if over.is_empty() && !show_overlay {
+        if HAS_POOLED.load(Relaxed) && should_trim_idle(&UNUSED_FRAMES, IDLE_TRIM_FRAMES) {
+            clear_idle();
+        }
+        return None;
+    }
+    if UNUSED_FRAMES.load(Relaxed) != 0 {
+        UNUSED_FRAMES.store(0, Relaxed);
+    }
+    if size[0] == 0 || size[1] == 0 {
         return None;
     }
     let surface = acquire_shared(&host.device, size, want_alpha_only)?;
@@ -397,5 +437,16 @@ mod tests {
         assert_eq!(extract([0.1, 0.1, 0.1, 1.0]), 1.0);
         // Additive glow pixel (alpha == 0, rgb > 0) -> non-zero protection.
         assert_eq!(extract([0.0, 0.4, 0.2, 0.0]), 0.4);
+    }
+
+    #[test]
+    fn idle_trim_triggers_only_after_limit_and_saturates() {
+        let unused = AtomicU32::new(0);
+        assert!(!should_trim_idle(&unused, 3));
+        assert!(!should_trim_idle(&unused, 3));
+        assert!(should_trim_idle(&unused, 3));
+        // Stays latched while an in-flight surface still keeps strong_count > 1.
+        assert!(should_trim_idle(&unused, 3));
+        assert_eq!(unused.load(Relaxed), 3);
     }
 }

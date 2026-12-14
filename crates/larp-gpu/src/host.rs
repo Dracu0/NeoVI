@@ -16465,9 +16465,13 @@ impl Host {
             // HUD/UI unwarped on top.
             let sl_warped = crate::dlssfg::take_streamline_warped();
             let sl_ui = crate::dlssfg::take_streamline_ui();
-            let direct_warped = if sl_warped.is_none() && !xefg && crate::framewarp::active() {
+            let want_capture = crate::capture::wanted(frame);
+            let (direct_warped, direct_box) = if sl_warped.is_none() && !xefg && crate::framewarp::active() {
                 crate::dlssfg::take_for_framewarp().and_then(|fw_in| {
-                    let mut work = crate::framewarp::WarpWork::default();
+                    let mut work = crate::framewarp::WarpWork {
+                        allow_direct_crop: !(want_capture && (!drawn || crate::capture::scene_only())),
+                        ..Default::default()
+                    };
                     let target = crate::framewarp::record_warp(
                         self,
                         list,
@@ -16478,17 +16482,16 @@ impl Host {
                         crate::framewarp::WarpPath::Direct,
                         &mut work,
                     );
-                    let res = target.and_then(|_| work.output.clone());
+                    let res = target.and_then(|_| work.output.clone().map(|r| (r, work.src_box)));
                     if target.is_some() || work.output.is_some() {
                         copy.hold(Box::new((fw_in.depth, fw_in.hold, work)));
                     }
                     res
-                })
+                }).map_or((None, None), |(r, b)| (Some(r), b))
             } else {
-                None
+                (None, None)
             };
             let copy_src = sl_warped.as_ref().or(direct_warped.as_ref()).unwrap_or(texture);
-            let want_capture = crate::capture::wanted(frame);
             let reads_shown = copy_src == texture
                 || xefg
                 || (want_capture && (!drawn || crate::capture::scene_only()))
@@ -16506,7 +16509,21 @@ impl Host {
                 }
             }
             crate::barriers::record_textures(list, &read);
-            list.CopyResource(&back, copy_src);
+            if sl_warped.is_none()
+                && let (Some(src), Some(src_box)) = (direct_warped.as_ref(), direct_box)
+            {
+                let loc = |r: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::ManuallyDrop::new(Some(r.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                let (dst_loc, src_loc) = (loc(&back), loc(src));
+                list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, Some(&src_box));
+                drop(std::mem::ManuallyDrop::into_inner(dst_loc.pResource));
+                drop(std::mem::ManuallyDrop::into_inner(src_loc.pResource));
+            } else {
+                list.CopyResource(&back, copy_src);
+            }
             if let Some(ref w) = sl_warped {
                 copy.hold(Box::new(w.clone()));
             }

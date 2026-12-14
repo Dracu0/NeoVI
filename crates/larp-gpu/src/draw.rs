@@ -4548,6 +4548,12 @@ impl State {
         self.mark_replay_needed(true);
     }
 
+    /// Compute-only foreign work (`mask_composite`): invalidates heaps, root
+    /// signatures, and pipelines without dirtying graphics render targets.
+    pub(crate) fn after_foreign_compute(&mut self, _list: &HostList) {
+        self.mark_replay_needed(false);
+    }
+
     /// Marks host pipeline/roots/heaps/inputs invalid and defers graphics
     /// fixed-function replay until [`Self::flush_replay`] before a graphics draw.
     fn mark_replay_needed(&mut self, dirty_targets: bool) {
