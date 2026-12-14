@@ -227,12 +227,14 @@ impl Module {
         let mut var = vec![false; count];
         let mut head: Vec<Option<usize>> = vec![None; n];
         let mut join: HashMap<usize, usize> = HashMap::new();
+        let mut joins: HashSet<usize> = HashSet::new();
         loop {
             let mut changed = false;
+            joins.clear();
+            joins.extend(join.values().copied());
             // values
             loop {
                 let mut more = false;
-                let joins: HashSet<usize> = join.values().copied().collect();
                 for &b in &rpo {
                     let regional = head[b].is_some();
                     let joined = joins.contains(&b);
@@ -319,11 +321,11 @@ impl Module {
         // write it; an atomic whose old value nothing uses only writes (a byte or a half of a
         // dword is written by two atomics on the lane's own dword)
         let mut region_access: HashMap<usize, (Vec<u32>, Vec<u32>)> = HashMap::new();
-        let mut used: HashSet<u32> = HashSet::new();
+        let mut used = vec![false; count];
         for inst in &self.insts {
             for_each_operand(&inst.op, |v| {
                 if let V::Inst(x) = v {
-                    used.insert(x);
+                    used[x as usize] = true;
                 }
             });
         }
@@ -341,7 +343,7 @@ impl Module {
                         && group
                     {
                         let (r, w) = region_access.entry(h).or_default();
-                        if reads && (matches!(inst.op, Op::Load(_)) || used.contains(&i)) {
+                        if reads && (matches!(inst.op, Op::Load(_)) || used[i as usize]) {
                             r.push(i);
                         }
                         if writes {
@@ -465,7 +467,6 @@ impl Module {
         let flat_a = self.make(&mut pro, i32t, Op::Bin(Bin::Add, base, lane_a));
         let flat_b = self.make(&mut pro, i32t, Op::Bin(Bin::Add, flat_a, k32));
 
-        let joins = join.values().copied().collect();
         let mut p = Pairing {
             m: self,
             var,
@@ -788,9 +789,8 @@ impl Pairing<'_> {
     /// One instruction where all 64 lanes are: once if it is uniform and has no effect, else
     /// once per lane of the thread; a wave operation as the 64-lane wave's.
     fn inst(&mut self, i: u32, out: &mut Vec<u32>) -> Result<(), Why> {
-        let inst = self.m.insts[i as usize].clone();
         let code = self.m.dx_code(i);
-        if let (Some(WAVE_LANE_INDEX | FLAT_THREAD_ID), _) = (code, &inst.op) {
+        if matches!(code, Some(WAVE_LANE_INDEX | FLAT_THREAD_ID)) {
             return Ok(()); // named before (`map`)
         }
         if code == Some(BARRIER) {
@@ -798,7 +798,7 @@ impl Pairing<'_> {
             out.push(i);
             return Ok(());
         }
-        if let Op::Extract(V::Inst(agg), k) = inst.op
+        if let Op::Extract(V::Inst(agg), k) = self.m.insts[i as usize].op
             && let Some(&halves) = self.ballots.get(&agg)
         {
             // dword 0 is the first lanes' ballot, dword 1 the second lanes'
@@ -806,27 +806,29 @@ impl Pairing<'_> {
             out.push(i);
             return Ok(());
         }
-        if let (Some(code @ WAVE_IS_FIRST_LANE..=WAVE_PREFIX_OP), Op::Call(f, args)) = (code, &inst.op) {
-            return self.wave_op(i, code, *f, args, inst.ty, out);
+        if let Some(code @ WAVE_IS_FIRST_LANE..=WAVE_PREFIX_OP) = code
+            && matches!(self.m.insts[i as usize].op, Op::Call(..))
+        {
+            let ty = self.m.insts[i as usize].ty;
+            let Op::Call(f, args) = std::mem::replace(&mut self.m.insts[i as usize].op, Op::Phi(Vec::new())) else {
+                unreachable!()
+            };
+            return self.wave_op(i, code, f, &args, ty, out);
         }
-        let (mut a, mut b) = (inst.op.clone(), inst.op);
-        map_operands(&mut a, |v| *v = self.at(*v, 0));
-        map_operands(&mut b, |v| *v = self.at(*v, 1));
-        let twice = self.m.effect(i) || {
-            let mut differ = false;
-            let mut second = Vec::new();
-            for_each_operand(&b, |v| second.push(v));
-            let mut k = 0;
-            for_each_operand(&a, |v| {
-                differ |= second[k] != v;
-                k += 1;
-            });
-            differ
-        };
-        self.m.insts[i as usize].op = a;
+        let mut differ = false;
+        for_each_operand(&self.m.insts[i as usize].op, |v| {
+            differ |= self.at(v, 0) != self.at(v, 1);
+        });
+        let twice = self.m.effect(i) || differ;
+        let ty = self.m.insts[i as usize].ty;
+        let b = twice.then(|| self.m.insts[i as usize].op.clone());
+        let mut op = std::mem::replace(&mut self.m.insts[i as usize].op, Op::Phi(Vec::new()));
+        map_operands(&mut op, |v| *v = self.at(*v, 0));
+        self.m.insts[i as usize].op = op;
         out.push(i);
-        if twice {
-            let second = self.m.make(out, inst.ty, b);
+        if let Some(mut b) = b {
+            map_operands(&mut b, |v| *v = self.at(*v, 1));
+            let second = self.m.make(out, ty, b);
             self.map.insert(i, [V::Inst(i), second]);
         }
         Ok(())
@@ -877,6 +879,13 @@ impl Pairing<'_> {
                 if xa == xb {
                     // every lane holds it
                     self.map.insert(i, [xa, xa]);
+                    return Ok(());
+                }
+                if let Some(k) = self.m.int_value(lane) {
+                    let within = self.m.i32((k & 31) as u32);
+                    let src = if k & 32 == 0 { xa } else { xb };
+                    self.m.insts[i as usize].op = Op::Call(f, vec![args[0], src, within]);
+                    out.push(i);
                     return Ok(());
                 }
                 let (i1t, i32t) = (self.m.int(1), self.m.int(32));
@@ -940,7 +949,7 @@ impl Pairing<'_> {
                 let (k, sum) = (self.m.i32(WAVE_ACTIVE_OP as u32), self.m.i8(0));
                 let sign = args.get(3).copied().ok_or(NOT_KNOWN)?;
                 let total = self.m.make(out, ty, Op::Call(g, vec![k, xa, sum, sign]));
-                let below = self.m.make(out, ty, with(xb));
+                let below = if xa == xb { V::Inst(i) } else { self.m.make(out, ty, with(xb)) };
                 let second = self.m.make(out, ty, Op::Bin(Bin::Add, total, below));
                 self.map.insert(i, [V::Inst(i), second]);
             }

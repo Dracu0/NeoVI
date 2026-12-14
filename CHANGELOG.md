@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.9 — larp-shader bit-exact DXIL codegen and optimizer wins
+
+> **Note:** Build and verification deferred until the Final Gate after Phase 6 (`v0.4.11`). Because Phases 4–6 ran in parallel by disjoint file groups, `lower.rs` and `bitcode/opt.rs` also include their Phase 5/6 items (noted below).
+
+- **R6 `H-3`, `H-4`, `H-5`, `H-6`, `H-7`, `H-8`:** `quad_lanes` / `first_lane` wave32 & constant shortcuts (`lower.rs`); `waveGetLaneIndex`/`waveGetLaneCount` classified `Effect::Pure` (`opt.rs`); `dedup_barriers` union-merging with `Effect::Lanes` break & `2` subsuming `4` (`opt.rs`); `f16_short`/`f16_emulated` shared `a13` and `exact || rtz` (`lower.rs`); `image_gather4_l*` `lod <= 0.5`, zero-offset elision, `dims0` cache, and finite-guarded `rounded_points` (`lower.rs`); `clamp_tmin`, `ray_valid` `SLE` bit trick + paired `ORD`, and reused opcode `209` (`rayquery.rs`).
+- **R6 `M-1`–`M-13`:** `canonical_cmp`, exact int/shift/compare identities, post-widening/FMad `FOLD|LOADS|DOM_LOADS` + ungated int `simplify_nextgen_idioms`, Wave32 `ballot.x == 0` -> `!waveAnyTrue`, `cur_mask & (cur_mask - 1)` (`opt.rs`); `wave_base` `Some(0)` + skipped 3-dword LDS for `group <= 32`, uniform `wave_base`/`wave_half`, partner-only reload, `add_halves`/`half_sum` masks, FTZ-safe normal/inf signed-zero bypass, redundant 16-bit masks, `v_permlanex16_b32` & `*ashrrev_i16` (`lower.rs`); `UMin`/`UMax` (`meshcounts.rs`).
+- **R6 `L-7` (excl. done `pairs.rs:902`), `L-8`:** `WAVE_PREFIX_OP`, constant-lane `WAVE_READ_LANE_AT`, deferred `local_geps`, zero-clone `demote_phis`/`one_exit` (`pairs.rs`, `loops.rs`); remove dead `postfx::active()`, gate `composite`, single decode per program, lazy `halves`, reused `fcmp oeq` (`rect.rs`), `emit_float_class` shortcut, `legacy_mul` `a == b` (`lower.rs`).
+- *Co-committed from parallel Phase 5/6 file ownership:* `lower.rs` (`H-1` seeds, `M-16`, `M-24`, `M-27`, `L-1`, `L-2`) and `bitcode/opt.rs` (`M-16`, `H-15`, `M-25`, `L-3`).
+
 ## 0.4.8 — Active HLSL replacement shader optimizations
 
 > **Note:** Build and verification deferred until the Final Gate after Phase 6 (`v0.4.11`).

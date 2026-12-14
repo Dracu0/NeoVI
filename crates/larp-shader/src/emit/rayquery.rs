@@ -72,12 +72,13 @@ pub(super) struct OpenQuery {
 /// reject. Decided on the bits: a float compare on a host that flushes denormals reads a
 /// positive denormal t min as <= 0, where `ray_valid` keeps it (larp #4550).
 pub(super) fn clamp_tmin(s: &mut super::Shader, c: usize, bits: V) -> V {
-    // Negative and not NaN: 0x8000_0000 <= bits <= 0xff80_0000 (unsigned).
+    // Negative and not NaN: 0x8000_0000 <= bits <= 0xff80_0000 (unsigned),
+    // equivalent mod 2^32 to (bits - 0x8000_0000) <= 0x7f80_0000.
+    s.m.note_class_input(bits);
     let sign = s.m.i32(0x8000_0000);
-    let inf = s.m.i32(0xff80_0000);
-    let from_sign = s.m.cmp(c, pred::IUGE, bits, sign);
-    let to_inf = s.m.cmp(c, pred::IULE, bits, inf);
-    let negative = s.m.bin(c, Bin::And, from_sign, to_inf);
+    let range = s.m.i32(0x7f80_0000);
+    let shifted = s.m.bin(c, Bin::Sub, bits, sign);
+    let negative = s.m.cmp(c, pred::IULE, shifted, range);
     let zero_bits = s.m.i32(0);
     s.m.select(c, negative, zero_bits, bits)
 }
@@ -132,13 +133,13 @@ impl<'a> Lower<'a> {
     /// The query of site `s` in the lanes `guard` lets through ([`Traced`]). Ends in a block
     /// of its own (`self.cur`).
     fn ray_query(&mut self, inst: &Inst, s: Synthetic, site: &sites::Site, guard: Option<V>) -> Result<Traced, Why> {
-        let Ray { handle, tmax, origin, direction, tmin, ray: _ } = self.site_ray(inst, s, site)?;
+        let Ray { handle, tmax, origin, direction, tmin, ray } = self.site_ray(inst, s, site)?;
         let (i1, i32t, f32t, void) = (self.s.t.i1, self.s.t.i32, self.s.t.f32, self.s.t.void);
         let fls = self.s.m.bool(false);
         let no_t = self.s.m.f32(0);
         let gate = self.begin_guarded(guard);
         let c = self.cur;
-        let valid = self.ray_valid(tmin, tmax, origin, direction);
+        let valid = self.ray_valid(tmin, tmax, ray[6], ray[7], origin, direction);
         let (trace, walk, done, join) =
             (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(c, Term::CondBr(valid, trace, join));
@@ -213,38 +214,28 @@ impl<'a> Lower<'a> {
     }
 
     /// Whether the ray is valid: every input ordered, t min <= t max (in `self.cur`).
-    /// t min <= t max is compared on the endpoints' bits (as ordered integers, -0 taken as +0),
-    /// so the guard agrees with the range the host traces even where the GPU's float compare
-    /// flushes subnormals to zero (SousaTrashBin/larp 188da6b, larp #4550).
-    fn ray_valid(&mut self, tmin: V, tmax: V, origin: [V; 3], direction: [V; 3]) -> V {
+    /// t min <= t max is compared on the endpoints' bits (two's-complement `SLE` with -0
+    /// mapped to +0; safe because every caller clamps `tmin` into `[+0.0, +inf]` when
+    /// `ORD(tmin, tmax)` holds), so the guard agrees with the range the host traces even
+    /// where the GPU's float compare flushes subnormals to zero (SousaTrashBin/larp 188da6b,
+    /// larp #4550).
+    fn ray_valid(&mut self, tmin: V, tmax: V, tmin_bits: V, tmax_bits: V, origin: [V; 3], direction: [V; 3]) -> V {
         let c = self.cur;
-        let lo = self.order_key(tmin);
-        let hi = self.order_key(tmax);
-        let in_order = self.s.m.cmp(c, pred::SLE, lo, hi);
-        let ordered = self.s.m.cmp(c, pred::ORD, tmin, tmax);
-        let mut valid = self.s.m.bin(c, Bin::And, ordered, in_order);
-        for &v in origin.iter().chain(&direction) {
-            let ordered = self.s.m.cmp(c, pred::ORD, v, v);
-            valid = self.s.m.bin(c, Bin::And, valid, ordered);
-        }
-        valid
-    }
-
-    /// `v`'s bits as an i32 that orders as the float does (in `self.cur`): -0 becomes +0, a
-    /// negative value's magnitude bits are flipped so it sorts below every positive one.
-    fn order_key(&mut self, v: V) -> V {
-        let c = self.cur;
-        let i32t = self.s.t.i32;
-        let bits = self.s.m.cast(c, Cast::Bitcast, v, i32t);
+        self.s.m.note_class_input(tmin_bits);
+        self.s.m.note_class_input(tmax_bits);
         let neg_zero = self.s.m.i32((-0.0_f32).to_bits());
         let zero = self.s.m.i32(0);
-        let is_neg_zero = self.s.m.cmp(c, pred::EQ, bits, neg_zero);
-        let bits = self.s.m.select(c, is_neg_zero, zero, bits);
-        let k31 = self.s.m.i32(31);
-        let sign = self.s.m.bin(c, Bin::AShr, bits, k31);
-        let low = self.s.m.i32(0x7fff_ffff);
-        let flip = self.s.m.bin(c, Bin::And, sign, low);
-        self.s.m.bin(c, Bin::Xor, bits, flip)
+        let is_neg_zero = self.s.m.cmp(c, pred::EQ, tmax_bits, neg_zero);
+        let hi = self.s.m.select(c, is_neg_zero, zero, tmax_bits);
+        let in_order = self.s.m.cmp(c, pred::SLE, tmin_bits, hi);
+        let ordered = self.s.m.cmp(c, pred::ORD, tmin, tmax);
+        let valid = self.s.m.bin(c, Bin::And, ordered, in_order);
+        let o01 = self.s.m.cmp(c, pred::ORD, origin[0], origin[1]);
+        let o2d0 = self.s.m.cmp(c, pred::ORD, origin[2], direction[0]);
+        let d12 = self.s.m.cmp(c, pred::ORD, direction[1], direction[2]);
+        let valid = self.s.m.bin(c, Bin::And, valid, o01);
+        let valid = self.s.m.bin(c, Bin::And, valid, o2d0);
+        self.s.m.bin(c, Bin::And, valid, d12)
     }
 
     /// The root parameter slot and table dword of the structure view the scalar load at
@@ -275,7 +266,7 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let flags = self.s.m.i32(site.flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
         let rq = self.s.op(c, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
-        let valid = self.ray_valid(tmin, tmax, origin, direction);
+        let valid = self.ray_valid(tmin, tmax, ray[6], ray[7], origin, direction);
         let traced = match guard {
             Some(g) => self.s.m.bin(c, Bin::And, g, valid),
             None => valid,
@@ -334,24 +325,27 @@ impl<'a> Lower<'a> {
     }
 
     /// The field registers' values from the query's getters (`committed`: the committed
-    /// hit's, else the candidate's), in [`sites::Field::slot`] order, in block `c`.
-    fn query_fields(&mut self, c: usize, rq: V, committed: bool) -> Vec<V> {
+    /// hit's, else the candidate's), in [`sites::Field::slot`] order, in block `c`,
+    /// together with the unshifted geometry index (opcode 203 or 209).
+    fn query_fields(&mut self, c: usize, rq: V, committed: bool) -> (Vec<V>, V) {
         let i32t = self.s.t.i32;
         // (Candidate / Committed InstanceID, InstanceContributionToHitGroupIndex,
         // InstanceIndex, GeometryIndex, PrimitiveIndex)
         let ops: [(u32, u32); 5] = [(202, 208), (214, 215), (201, 207), (203, 209), (204, 210)];
         let mut out = Vec::with_capacity(ops.len());
+        let mut geometry = None;
         for (slot, &(candidate, commit)) in ops.iter().enumerate() {
             let op = if committed { commit } else { candidate };
             let mut v = self.s.op(c, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, op, &[rq]);
             if slot == 3 {
+                geometry = Some(v);
                 // (the geometry's word holds its index from bit 8)
                 let eight = self.s.m.i32(8);
                 v = self.s.m.bin(c, Bin::Shl, v, eight);
             }
             out.push(v);
         }
-        out
+        (out, geometry.unwrap())
     }
 
     /// The triangle's barycentrics (`committed`: the committed hit's), in block `c`.
@@ -403,7 +397,7 @@ impl<'a> Lower<'a> {
             regs.push(Reg::V(reg));
             values.push((v, zero));
         }
-        for (reg, v) in s.candidate_fields().into_iter().zip(self.query_fields(c, rq, false)) {
+        for (reg, v) in s.candidate_fields().into_iter().zip(self.query_fields(c, rq, false).0) {
             regs.push(reg);
             values.push((v, zero));
         }
@@ -467,18 +461,29 @@ impl<'a> Lower<'a> {
         let front = self.s.op(d, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq]);
         let needs_bary = site.outputs.iter().any(|o| matches!(o.1, Meaning::BaryI | Meaning::BaryJ));
         let bary = needs_bary.then(|| self.query_barycentrics(d, rq, true));
-        let fields = self.query_fields(d, rq, true);
-        // (for the samples: the geometry index itself)
-        let geometry = self.s.op(d, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 209, &[rq]);
+        let (fields, geometry) = self.query_fields(d, rq, true);
+        let needs_sample = sites::counted() && s.site < SAMPLE_SITES;
         let (fls, zero, no_t) = (self.s.m.bool(false), self.s.m.i32(0), self.s.m.f32(0));
-        let mut values = vec![(hit, fls), (t, no_t), (front, fls), (geometry, zero)];
+        let mut values = vec![(hit, fls), (t, no_t), (front, fls)];
+        if needs_sample {
+            values.push((geometry, zero));
+        }
         values.extend(bary.iter().flatten().map(|&v| (v, no_t)));
         values.extend(fields.iter().map(|&v| (v, zero)));
         let out = self.end_guarded(gate, &values);
         let j = self.cur;
-        let (hit, t, front, geometry) = (out[0], self.as_int(out[1]), out[2], out[3]);
-        let bary: Vec<V> = out[4..4 + 2 * usize::from(needs_bary)].iter().map(|&v| self.as_int(v)).collect();
-        let fields: Vec<V> = out[4 + 2 * usize::from(needs_bary)..].iter().map(|&v| self.s.m.select(j, hit, v, zero)).collect();
+        let (hit, t, front) = (out[0], self.as_int(out[1]), out[2]);
+        let mut at = 3;
+        let geometry = if needs_sample {
+            let g = out[at];
+            at += 1;
+            Some(g)
+        } else {
+            None
+        };
+        let bary_end = at + 2 * usize::from(needs_bary);
+        let bary: Vec<V> = out[at..bary_end].iter().map(|&v| self.as_int(v)).collect();
+        let fields: Vec<V> = out[bary_end..].iter().map(|&v| self.s.m.select(j, hit, v, zero)).collect();
         let kind = self.hit_kind(j, front);
         let (mut regs, mut vals) = (Vec::new(), Vec::new());
         for &(reg, meaning) in site.outputs {
@@ -515,7 +520,7 @@ impl<'a> Lower<'a> {
             self.body_count(count, s, 3);
             self.s.m.terminate(count, Term::Br(after));
             self.cur = after;
-            if s.site < SAMPLE_SITES {
+            if let Some(geometry) = geometry {
                 let front = self.s.m.cast(after, Cast::ZExt, front, i32t);
                 let [index, id, primitive] = [fields[2], fields[0], fields[4]];
                 let geometry = self.s.m.select(after, hit, geometry, zero);

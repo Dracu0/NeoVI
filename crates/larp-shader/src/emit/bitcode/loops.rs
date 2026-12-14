@@ -238,8 +238,8 @@ impl Module {
             return 0;
         }
         // Exit phis can't carry pointers (dxil-spirv can't type a pointer
-        // phi), so first give every use of an address its own copy of it.
-        self.local_geps();
+        // phi), so localize addresses once a loop actually needs `one_exit`.
+        let mut localized_geps = false;
         let mut changes = 0;
         {
             // One return block where a loop has no exit edge (it is left by
@@ -289,8 +289,8 @@ impl Module {
                     self.one_latch(&l);
                     changed = true;
                 } else {
-                    changed =
-                        self.one_exit(&g, &l) || (!off("join") && self.join_latch_exits(&g, &l));
+                    changed = self.one_exit(&g, &l, &mut localized_geps)
+                        || (!off("join") && self.join_latch_exits(&g, &l));
                 }
                 if changed {
                     break;
@@ -357,12 +357,15 @@ impl Module {
                     let zero = self.i32(0);
                     value = self.cmp(b, super::pred::NE, value, zero);
                 }
-                let made: Vec<u32> = self.blocks[b].body.drain(before..).collect();
-                self.blocks[b].body.splice(0..0, made);
+                let added = self.blocks[b].body.len() - before;
+                self.blocks[b].body.rotate_right(added);
                 self.blocks[b].phis.retain(|&q| q != p);
                 replaced.push((p, value));
                 n += 1;
             }
+        }
+        if replaced.is_empty() {
+            return 0;
         }
         let mut by = vec![None; self.insts.len()];
         for (p, v) in replaced {
@@ -372,17 +375,13 @@ impl Module {
             V::Inst(i) if (i as usize) < by.len() => by[i as usize].unwrap_or(x),
             _ => x,
         };
-        for blk in 0..self.blocks.len() {
-            for i in self.blocks[blk]
-                .phis
-                .clone()
-                .into_iter()
-                .chain(self.blocks[blk].body.clone())
-            {
-                map_operands(&mut self.insts[i as usize].op, swap);
+        let insts = &mut self.insts;
+        for blk in &mut self.blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                map_operands(&mut insts[i as usize].op, swap);
             }
-            if let Some(Term::CondBr(c, t, f)) = self.blocks[blk].term {
-                self.blocks[blk].term = Some(Term::CondBr(swap(c), t, f));
+            if let Some(Term::CondBr(c, t, f)) = blk.term {
+                blk.term = Some(Term::CondBr(swap(c), t, f));
             }
         }
         n
@@ -401,9 +400,11 @@ impl Module {
         }
         for b in 0..self.blocks.len() {
             let mut copies: Vec<(u32, u32)> = Vec::new();
-            let mut body = Vec::new();
-            for i in self.blocks[b].body.clone() {
-                let mut op = self.insts[i as usize].op.clone();
+            let old = std::mem::take(&mut self.blocks[b].body);
+            let mut body = Vec::with_capacity(old.len());
+            for i in old {
+                let mut op =
+                    std::mem::replace(&mut self.insts[i as usize].op, Op::Phi(Vec::new()));
                 map_operands(&mut op, |v| {
                     self.local_gep(v, b, &def, &mut copies, &mut body)
                 });
@@ -497,7 +498,7 @@ impl Module {
     fn split_exit_tails(&mut self) -> usize {
         let g = Graph::of(self);
         let mut changes = 0;
-        for &d in &g.order.clone() {
+        for &d in &g.order {
             let blk = &self.blocks[d];
             let Some(Term::Br(r)) = blk.term else {
                 continue;
@@ -512,24 +513,31 @@ impl Module {
             {
                 continue;
             }
-            let defs = blk.body.clone();
+            let defs = &self.blocks[d].body;
             let mut read_elsewhere = false;
-            for (b, other) in self.blocks.iter().enumerate() {
+            'scan: for (b, other) in self.blocks.iter().enumerate() {
                 if b == d {
                     continue;
                 }
-                let mut note =
-                    |v: V| read_elsewhere |= matches!(v, V::Inst(i) if defs.contains(&i));
                 for &i in other.phis.iter().chain(&other.body) {
-                    for_each_operand(&self.insts[i as usize].op, &mut note);
+                    for_each_operand(&self.insts[i as usize].op, |v| {
+                        read_elsewhere |= matches!(v, V::Inst(j) if defs.contains(&j));
+                    });
+                    if read_elsewhere {
+                        break 'scan;
+                    }
                 }
-                if let Some(Term::CondBr(c, ..)) = other.term {
-                    note(c);
+                if let Some(Term::CondBr(c, ..)) = other.term
+                    && matches!(c, V::Inst(j) if defs.contains(&j))
+                {
+                    read_elsewhere = true;
+                    break 'scan;
                 }
             }
             if read_elsewhere {
                 continue;
             }
+            let defs = self.blocks[d].body.clone();
             for &p in &g.preds[d][1..] {
                 let c = self.new_block();
                 let mut map: Vec<(u32, V)> = Vec::new();
@@ -665,7 +673,7 @@ impl Module {
 
     /// The loop's exit edges go to one new block, if they went to more than
     /// one place. Whether anything changed.
-    fn one_exit(&mut self, g: &Graph, l: &Loop) -> bool {
+    fn one_exit(&mut self, g: &Graph, l: &Loop, localized_geps: &mut bool) -> bool {
         let body = &l.body;
         let (mut exiting, mut targets): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
         for &u in &g.order {
@@ -685,6 +693,10 @@ impl Module {
         }
         if targets.len() < 2 {
             return false;
+        }
+        if !*localized_geps {
+            self.local_geps();
+            *localized_geps = true;
         }
         let way = |t: usize| targets.iter().position(|&x| x == t).unwrap() as u32;
         let i32t = self.int(32);
@@ -809,37 +821,43 @@ impl Module {
                 note(c);
             }
         }
-        for d in escaping {
-            let ty = self.insts[d as usize].ty;
-            let undef = self.undef(ty);
-            let through = self.phi(exit, ty);
-            let values = exiting
-                .iter()
-                .map(|&u| {
-                    (
-                        if g.dominates(def[d as usize], u) {
-                            V::Inst(d)
-                        } else {
-                            undef
-                        },
-                        u,
-                    )
-                })
-                .collect();
-            self.set_phi(through, values);
-            let swap = |v: V| if v == V::Inst(d) { through } else { v };
-            for b in 0..self.blocks.len() {
+        if !escaping.is_empty() {
+            let mut by = vec![None; def.len()];
+            let first_phi = self.insts.len() as u32;
+            for d in escaping {
+                let ty = self.insts[d as usize].ty;
+                let undef = self.undef(ty);
+                let through = self.phi(exit, ty);
+                let values = exiting
+                    .iter()
+                    .map(|&u| {
+                        (
+                            if g.dominates(def[d as usize], u) {
+                                V::Inst(d)
+                            } else {
+                                undef
+                            },
+                            u,
+                        )
+                    })
+                    .collect();
+                self.set_phi(through, values);
+                by[d as usize] = Some(through);
+            }
+            let swap = |v: V| match v {
+                V::Inst(i) => by.get(i as usize).copied().flatten().unwrap_or(v),
+                _ => v,
+            };
+            let insts = &mut self.insts;
+            for (b, blk) in self.blocks.iter_mut().enumerate() {
                 if !outside(b) {
                     continue;
                 }
-                for i in self.blocks[b].phis.clone() {
-                    if i == match through {
-                        V::Inst(t) => t,
-                        _ => unreachable!(),
-                    } {
+                for &i in &blk.phis {
+                    if i >= first_phi {
                         continue;
                     }
-                    if let Op::Phi(incoming) = &mut self.insts[i as usize].op {
+                    if let Op::Phi(incoming) = &mut insts[i as usize].op {
                         for x in incoming.iter_mut() {
                             if outside(x.1) {
                                 x.0 = swap(x.0);
@@ -847,11 +865,11 @@ impl Module {
                         }
                     }
                 }
-                for i in self.blocks[b].body.clone() {
-                    map_operands(&mut self.insts[i as usize].op, swap);
+                for &i in &blk.body {
+                    map_operands(&mut insts[i as usize].op, swap);
                 }
-                if let Some(Term::CondBr(c, t, f)) = self.blocks[b].term {
-                    self.blocks[b].term = Some(Term::CondBr(swap(c), t, f));
+                if let Some(Term::CondBr(c, t, f)) = blk.term {
+                    blk.term = Some(Term::CondBr(swap(c), t, f));
                 }
             }
         }

@@ -19,12 +19,18 @@ use super::{Fields, Inst, Lower, Operand, Readers, Reg, Role, RootType, Source};
 use crate::ir::{Program, Value};
 
 pub(super) fn read_only_as_halves_with(p: &Program, readers: &Readers, value: Value) -> bool {
+    let root = value;
     let mut used = false;
-    let mut seen = HashSet::from([value]);
-    let mut todo = vec![value];
-    while let Some(value) = todo.pop() {
+    let mut seen: Option<HashSet<Value>> = None;
+    let mut todo: Vec<Value> = Vec::new();
+    let mut next = Some(value);
+    while let Some(value) = next {
         if let Some(phis) = readers.phis.get(&value) {
             for &phi_val in phis {
+                if phi_val == root {
+                    continue;
+                }
+                let seen = seen.get_or_insert_with(|| HashSet::from([root]));
                 if seen.insert(phi_val) {
                     todo.push(phi_val);
                 }
@@ -62,6 +68,7 @@ pub(super) fn read_only_as_halves_with(p: &Program, readers: &Readers, value: Va
                 }
             }
         }
+        next = todo.pop();
     }
     used
 }
@@ -151,19 +158,22 @@ impl<'a> Lower<'a> {
             let half =
                 matches!(d.source, Source::Loaded { .. }) && inst.is_some_and(|i| self.moves_halves(i));
             for leaf in d.source.leaves() {
-                let Source::Loaded { load, .. } = leaf else {
+                let Source::Loaded { load, first } = leaf else {
                     continue;
                 };
                 let Some(a) = self.scalar.get(load) else {
                     continue;
                 };
+                let Some(rp) = self.x.native.layout.get(a.param) else {
+                    continue;
+                };
+                if rp.root != RootType::Table {
+                    continue;
+                }
                 if a.dynamic.is_some() {
-                    if let Some(rp) = self.x.native.layout.get(a.param)
-                        && rp.root == RootType::Table
-                    {
-                        picked.insert(rp.slot);
-                    }
-                } else if let Some(place) = self.table_place(leaf) {
+                    picked.insert(rp.slot);
+                } else {
+                    let place = (rp.slot, a.offset / 4 + u32::from(*first));
                     if half {
                         halves.insert(place);
                     } else {

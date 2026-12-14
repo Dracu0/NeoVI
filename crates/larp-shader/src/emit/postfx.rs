@@ -72,11 +72,10 @@ pub fn with_postfx_strips<R>(strips: Strips, f: impl FnOnce() -> R) -> R {
 /// The vignette's guard (`PS_Composite*` and `PS_LateComposite` share an
 /// inline `ApplyVignette` block behind one constant): `s_buffer_load_dwordx4 s[d:d+3], _, 544` ; `s_waitcnt` ;
 /// `s_cmp_eq_u32 s[d+3], 0` ; `s_cbranch_scc1 +83`. The branch's byte offset.
-fn vignette_branch(native: &NativeProgram) -> Option<(usize, u32)> {
+fn vignette_branch(native: &NativeProgram, insns: &[gfx10::Instruction]) -> Option<(usize, u32)> {
     if native.stage != HwStage::Ps {
         return None;
     }
-    let insns = gfx10::decode(&native.code).ok()?;
     insns.windows(4).find_map(|w| {
         let [load, wait, cmp, branch] = w else {
             return None;
@@ -127,11 +126,13 @@ fn vignette_branch(native: &NativeProgram) -> Option<(usize, u32)> {
 /// instructions' byte offsets and their replacements, the same multiplies
 /// by 1.0 (`a = 1.0 * c`, `a' = 1.0 * a`), so the colour goes on unchanged.
 /// Anything else (not three of each, a product taken twice) is left alone.
-fn find_postfx_gradient_muls(native: &NativeProgram) -> Option<[(usize, u32); 6]> {
+fn find_postfx_gradient_muls(
+    native: &NativeProgram,
+    insns: &[gfx10::Instruction],
+) -> Option<[(usize, u32); 6]> {
     if native.stage != HwStage::Ps {
         return None;
     }
-    let insns = gfx10::decode(&native.code).ok()?;
     let load16 = |i: &gfx10::Instruction, at: i32| {
         i.name() == Some("s_buffer_load_dwordx16")
             && matches!(i.fields(native.wave64), Fields::Smem { data: Some(Operand::Scalar { dwords: 16, .. }), offset, .. } if offset == at)
@@ -212,11 +213,13 @@ fn find_postfx_gradient_muls(native: &NativeProgram) -> Option<[(usize, u32); 6]
 /// one of those products, `h` a lerp on another register) in the program,
 /// made multiplies by 1.0 as in [`find_postfx_gradient_muls`]. Anything else
 /// is left alone.
-fn find_grid_gradient_muls(native: &NativeProgram) -> Option<[(usize, u32); 6]> {
+fn find_grid_gradient_muls(
+    native: &NativeProgram,
+    insns: &[gfx10::Instruction],
+) -> Option<[(usize, u32); 6]> {
     if native.stage != HwStage::Cs {
         return None;
     }
-    let insns = gfx10::decode(&native.code).ok()?;
     let last_writer = |k: usize, r: u32| (0..k).rev().find(|&j| writes_vgpr(&insns[j], r));
     // The register a one-word `v_fmac_f32` that last wrote `r` lerps on.
     let lerp_on = |k: usize, r: u32| {
@@ -313,8 +316,8 @@ fn writes_vgpr(i: &gfx10::Instruction, r: u32) -> bool {
 
 /// The gradient multiplies [`apply`] makes into multiplies by 1.0
 /// in `native`: the composite's or the grid's.
-fn gradient_muls(native: &NativeProgram) -> Option<[(usize, u32); 6]> {
-    find_postfx_gradient_muls(native).or_else(|| find_grid_gradient_muls(native))
+fn gradient_muls(native: &NativeProgram, insns: &[gfx10::Instruction]) -> Option<[(usize, u32); 6]> {
+    find_postfx_gradient_muls(native, insns).or_else(|| find_grid_gradient_muls(native, insns))
 }
 
 /// Depth of field (`LARP_DEPTH_OF_FIELD=0`): the programs that need a pixel's
@@ -325,7 +328,7 @@ fn gradient_muls(native: &NativeProgram) -> Option<[(usize, u32); 6]> {
 /// in focus. The branches that skip the sum already give 0. Seen in
 /// `PS_CopyColorAndCoC`, `PS_DownsampleColorAndCoC`, the tile
 /// classifications, the `DOFAware` temporal resolves and some composites.
-fn dof_clamps(native: &NativeProgram) -> Vec<(usize, u32)> {
+fn dof_clamps(native: &NativeProgram, insns: &[gfx10::Instruction]) -> Vec<(usize, u32)> {
     const MAX: u32 = 0x41b8_0000; // 23.0
     const MIN: u32 = 0xc1b8_0000; // -23.0
     const LITERAL: u32 = 0xff;
@@ -334,12 +337,9 @@ fn dof_clamps(native: &NativeProgram) -> Vec<(usize, u32)> {
     if !matches!(native.stage, HwStage::Ps | HwStage::Cs) {
         return Vec::new();
     }
-    let Ok(insns) = gfx10::decode(&native.code) else {
-        return Vec::new();
-    };
     let mut lows: Vec<u32> = Vec::new();
     let mut out = Vec::new();
-    for i in &insns {
+    for i in insns {
         match *i.words.as_slice() {
             // s_mov_b32 s<d>, -23.0
             [w, MIN] if w & 0xff80_ffff == 0xbe80_03ff => lows.push((w >> 16) & 0x7f),
@@ -366,11 +366,13 @@ fn dof_clamps(native: &NativeProgram) -> Vec<(usize, u32)> {
 /// unconditional `s_branch +rel16` takes the shader's own built-in no-haze
 /// fast path, exporting clean undistorted UVs while leaving the rest of the
 /// early composite intact.
-fn early_composite_heat_haze_branch(native: &NativeProgram) -> Option<(usize, u32)> {
+fn early_composite_heat_haze_branch(
+    native: &NativeProgram,
+    insns: &[gfx10::Instruction],
+) -> Option<(usize, u32)> {
     if native.stage != HwStage::Ps {
         return None;
     }
-    let insns = gfx10::decode(&native.code).ok()?;
     insns.windows(11).find_map(|w| {
         let [load, wait, or, cmp, csel, mov_f, vcmp, mov_y, mov_x, andn2, branch] = w else {
             return None;
@@ -420,13 +422,15 @@ fn early_composite_heat_haze_branch(native: &NativeProgram) -> Option<(usize, u3
 /// zeros the haze factor, skips the entire heat-haze distortion & motion
 /// perturbation block, preserves `vcc`, and leaves sky/atmosphere scattering
 /// untouched.
-fn scattering_heat_haze_guard(native: &NativeProgram) -> Option<(usize, u32)> {
+fn scattering_heat_haze_guard(
+    native: &NativeProgram,
+    insns: &[gfx10::Instruction],
+) -> Option<(usize, u32)> {
     const THRESHOLD: u32 = 0x3727_c5ac; // 1e-5f heat-haze amplitude threshold
     const NOP: u32 = 0xbf80_0000;
     if native.stage != HwStage::Cs {
         return None;
     }
-    let insns = gfx10::decode(&native.code).ok()?;
     let has_threshold = insns.iter().any(|i| {
         i.name() == Some("v_cmpx_lt_f32") && matches!(i.words.as_slice(), [_, THRESHOLD])
     });
@@ -472,8 +476,9 @@ fn scattering_heat_haze_guard(native: &NativeProgram) -> Option<(usize, u32)> {
 
 /// Heat haze patch for either early-composite pixel shaders or atmospheric
 /// scattering compute shaders.
-fn heat_haze_patch(native: &NativeProgram) -> Option<(usize, u32)> {
-    early_composite_heat_haze_branch(native).or_else(|| scattering_heat_haze_guard(native))
+fn heat_haze_patch(native: &NativeProgram, insns: &[gfx10::Instruction]) -> Option<(usize, u32)> {
+    early_composite_heat_haze_branch(native, insns)
+        .or_else(|| scattering_heat_haze_guard(native, insns))
 }
 
 /// Whether a code rule by hash applies to `native` on this host
@@ -487,27 +492,25 @@ fn ruled(native: &NativeProgram) -> bool {
 /// All are found in the program as it was.
 fn patches(native: &NativeProgram, strips: Strips) -> Vec<(usize, u32)> {
     let mut out = Vec::new();
-    if !strips.any() || ruled(native) {
+    if !strips.any() || !matches!(native.stage, HwStage::Ps | HwStage::Cs) || ruled(native) {
         return out;
     }
+    let Ok(insns) = gfx10::decode(&native.code) else {
+        return out;
+    };
     if strips.vignette {
-        out.extend(vignette_branch(native));
+        out.extend(vignette_branch(native, &insns));
     }
     if strips.gradient {
-        out.extend(gradient_muls(native).into_iter().flatten());
+        out.extend(gradient_muls(native, &insns).into_iter().flatten());
     }
     if strips.dof {
-        out.extend(dof_clamps(native));
+        out.extend(dof_clamps(native, &insns));
     }
     if strips.heat_haze {
-        out.extend(heat_haze_patch(native));
+        out.extend(heat_haze_patch(native, &insns));
     }
     out
-}
-
-/// Whether any screen effect is left out on this thread.
-pub(super) fn active() -> bool {
-    STRIPS.get().any()
 }
 
 /// Patches `native` with what [`with_postfx_strips`] asks.
@@ -525,7 +528,9 @@ pub fn postfx_strips_for(container: &[u8], asked: Strips) -> Strips {
     const GRID: &[u8] = b"ComputeLuminanceBilateralGrid";
     let none = Strips::default();
     // (cheap tests first: this is asked of every shader while an effect is left out)
-    let composite = container.len() <= 16_384 && container.windows(9).any(|w| w == b"Composite");
+    let composite = (asked.vignette || asked.gradient)
+        && container.len() <= 16_384
+        && container.windows(9).any(|w| w == b"Composite");
     let grid = asked.gradient
         && container.len() <= 65_536
         && container.windows(GRID.len()).any(|w| w == GRID);
@@ -558,18 +563,41 @@ pub fn postfx_strips_for(container: &[u8], asked: Strips) -> Strips {
         return none;
     };
     // (a program a code rule applies to is left as it is: [`patches`])
-    let has =
-        |find: &dyn Fn(&NativeProgram) -> bool| programs.iter().filter(|p| !ruled(p)).any(find);
-    Strips {
-        vignette: asked.vignette && composite && has(&|p| vignette_branch(p).is_some()),
-        gradient: asked.gradient
-            && has(&|p| {
-                composite && find_postfx_gradient_muls(p).is_some()
-                    || grid && find_grid_gradient_muls(p).is_some()
-            }),
-        dof: dof && has(&|p| !dof_clamps(p).is_empty()),
-        heat_haze: heat_haze && has(&|p| heat_haze_patch(p).is_some()),
+    let mut found = Strips::default();
+    let want_vignette = asked.vignette && composite;
+    let want_post_grad = asked.gradient && composite;
+    let want_grid_grad = asked.gradient && grid;
+    for p in &programs {
+        if !matches!(p.stage, HwStage::Ps | HwStage::Cs) || ruled(p) {
+            continue;
+        }
+        let need_v = want_vignette && !found.vignette && p.stage == HwStage::Ps;
+        let need_pg = want_post_grad && !found.gradient && p.stage == HwStage::Ps;
+        let need_gg = want_grid_grad && !found.gradient && p.stage == HwStage::Cs;
+        let need_d = dof && !found.dof;
+        let need_h = heat_haze && !found.heat_haze;
+        if !(need_v || need_pg || need_gg || need_d || need_h) {
+            continue;
+        }
+        let Ok(insns) = gfx10::decode(&p.code) else {
+            continue;
+        };
+        if need_v && vignette_branch(p, &insns).is_some() {
+            found.vignette = true;
+        }
+        if (need_pg && find_postfx_gradient_muls(p, &insns).is_some())
+            || (need_gg && find_grid_gradient_muls(p, &insns).is_some())
+        {
+            found.gradient = true;
+        }
+        if need_d && !dof_clamps(p, &insns).is_empty() {
+            found.dof = true;
+        }
+        if need_h && heat_haze_patch(p, &insns).is_some() {
+            found.heat_haze = true;
+        }
     }
+    found
 }
 
 #[cfg(test)]

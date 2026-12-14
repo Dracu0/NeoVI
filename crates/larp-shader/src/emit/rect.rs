@@ -177,8 +177,14 @@ fn build(
         let one_w = same(&mut s, other, w[0]);
         plain = both(&mut s, plain, one_w);
     }
+    let mut sx = [[plain; 3]; 3];
+    let mut sy = [[plain; 3]; 3];
     for (i, j) in [(0, 1), (0, 2), (1, 2)] {
         let (same_x, same_y) = (same(&mut s, x[i], x[j]), same(&mut s, y[i], y[j]));
+        sx[i][j] = same_x;
+        sx[j][i] = same_x;
+        sy[i][j] = same_y;
+        sy[j][i] = same_y;
         let together = both(&mut s, same_x, same_y);
         let apart = not(&mut s, together);
         plain = both(&mut s, plain, apart);
@@ -188,8 +194,8 @@ fn build(
     let mut corner = [s.m.bool(false); 3];
     for i in 0..3 {
         let (a, c) = ((i + 1) % 3, (i + 2) % 3);
-        let (xa, yc) = (same(&mut s, x[i], x[a]), same(&mut s, y[i], y[c]));
-        let (xc, ya) = (same(&mut s, x[i], x[c]), same(&mut s, y[i], y[a]));
+        let (xa, yc) = (sx[i][a], sy[i][c]);
+        let (xc, ya) = (sx[i][c], sy[i][a]);
         let (one, other) = (both(&mut s, xa, yc), both(&mut s, xc, ya));
         let shares = either(&mut s, one, other);
         let mut here = both(&mut s, shares, plain);

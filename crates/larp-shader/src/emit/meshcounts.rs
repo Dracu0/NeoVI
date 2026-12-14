@@ -83,11 +83,10 @@ impl Lower<'_> {
             return Ok(());
         };
         let c = self.cur;
+        let i32t = self.s.t.i32;
         let (mv, mp) = (self.s.m.i32(mesh.max_vertices), self.s.m.i32(mesh.max_primitives));
-        let v_in = self.s.m.cmp(c, pred::IULT, vr, mv);
-        let v = self.s.m.select(c, v_in, vr, mv);
-        let p_in = self.s.m.cmp(c, pred::IULT, pr, mp);
-        let p = self.s.m.select(c, p_in, pr, mp);
+        let v = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[vr, mv]);
+        let p = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[pr, mp]);
         self.mesh_counts = Some((v, p));
         match self.mesh_mode {
             MeshExact::Live => {
@@ -167,11 +166,10 @@ impl Lower<'_> {
             return culled;
         }
         let c = self.cur;
-        let mut past = self.s.m.cmp(c, pred::IUGE, indices[0], v);
-        for &i in &indices[1..] {
-            let k = self.s.m.cmp(c, pred::IUGE, i, v);
-            past = self.s.m.bin(c, Bin::Or, past, k);
-        }
+        let i32t = self.s.t.i32;
+        let max01 = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[indices[0], indices[1]]);
+        let max_i = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[max01, indices[2]]);
+        let past = self.s.m.cmp(c, pred::IUGE, max_i, v);
         if self.mesh_mode == MeshExact::Live {
             return self.s.m.bin(c, Bin::Or, culled, past);
         }
