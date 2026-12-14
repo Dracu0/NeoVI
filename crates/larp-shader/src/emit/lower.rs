@@ -3911,7 +3911,12 @@ impl<'a> Lower<'a> {
                     s.lds_dwords += n_host_waves;
                 }
             }
-            if console_lanes || one_wave && s.lds_dwords > 0 {
+            let needs_first_lane_wave = (!host_uses_wave32() || wave == 32)
+                && insts().any(|i| {
+                    i.name() == "v_readfirstlane_b32"
+                        && !i.writes.first().is_some_and(|w| x.res.waterfall.reads.contains(&w.1))
+                });
+            if console_lanes || one_wave && s.lds_dwords > 0 || needs_first_lane_wave {
                 s.wave_size = Some(wave);
             }
         }
@@ -6025,6 +6030,12 @@ impl<'a> Lower<'a> {
                         return Err("a lane mask exchanged where not every lane runs");
                     }
                     xy = self.exchange_halves(at, xy.0);
+                } else if self.mask_data == MaskData::Host && !self.x.native.wave64 && !host_uses_wave32() {
+                    // On a 64-lane AMD host running a console wave32 shader, each half reads its own 32 ballot bits (Revive #146).
+                    let lane = self.s.op(at, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+                    let k32 = self.s.m.i32(32);
+                    let in_hi = self.s.m.cmp(at, pred::IUGE, lane, k32);
+                    xy.0 = self.s.m.select(at, in_hi, xy.1, xy.0);
                 }
                 self.ballots.insert(lo, xy);
                 xy
@@ -9428,18 +9439,18 @@ impl<'a> Lower<'a> {
             l.operand(inst, op)
         };
         let sext16 = |l: &mut Self| l.s.m.i32(i32::from(imm.unwrap_or(0) as i16) as u32);
-        // Dword `h` of 64-bit source `k` (inline constants sign-extend).
+        // Dword `h` of 64-bit source `k` (inline integer constants sign-extend; float constants use f64 bits).
         let half = |l: &mut Self, k: usize, h: u8| -> Result<V, Why> {
             match src.get(k) {
                 Some(&Operand::Scalar { code, .. }) if code != NULL => {
                     let v = inst.read(Reg::S(code + h)).ok_or("an unread operand")?;
                     l.i32_of(v)
                 }
-                Some(op) if h == 0 => l.operand(inst, op),
-                Some(Operand::Const(k)) => {
-                    let x = crate::resource::inline(*k).ok_or("a special operand")?;
-                    Ok(l.s.m.i32(if (x as i32) < 0 { u32::MAX } else { 0 }))
+                Some(&Operand::Const(c)) => {
+                    let bits = inline64(c)?;
+                    Ok(l.s.m.i32(if h == 0 { bits as u32 } else { (bits >> 32) as u32 }))
                 }
+                Some(op) if h == 0 => l.operand(inst, op),
                 _ => Ok(l.s.m.i32(0)),
             }
         };
@@ -14205,6 +14216,14 @@ impl<'a> Lower<'a> {
                     }
                     return int(self, r);
                 }
+                let lane = if self.mask_data == MaskData::Host && !self.x.native.wave64 && !host_uses_wave32() {
+                    let me = self.s.op(self.cur, "waveGetLaneIndex", Attr::ReadOnly, self.s.t.i32, 111, &[]);
+                    let k32 = self.s.m.i32(32);
+                    let base = self.s.m.bin(self.cur, Bin::And, me, k32);
+                    self.s.m.bin(self.cur, Bin::Or, lane, base)
+                } else {
+                    lane
+                };
                 let r = self.read_lane(a, lane);
                 int(self, r)
             }
@@ -14311,11 +14330,12 @@ impl<'a> Lower<'a> {
                         let has = self.s.m.cast(c, Cast::ZExt, any, i32t);
                         let ((lo_has, hi_has), (lo, hi)) = self.exchange_halves_2(c, has, mine);
                         let z = self.s.m.i32(0);
-                        let in_lo = self.s.m.cmp(c, pred::NE, lo_has, z);
                         let in_hi = self.s.m.cmp(c, pred::NE, hi_has, z);
-                        // neither half has a lane in EXEC: the console reads lane 0
-                        let hi = self.s.m.select(c, in_hi, hi, lo);
-                        self.s.m.select(c, in_lo, lo, hi)
+                        // neither half has a lane in EXEC: the console reads lane 0.
+                        // Single select avoids the NVIDIA 610.88 nested-select miscompile (clancy 69d6dba).
+                        let lo_none = self.s.m.cmp(c, pred::EQ, lo_has, z);
+                        let use_hi = self.s.m.bin(c, Bin::And, in_hi, lo_none);
+                        self.s.m.select(c, use_hi, hi, lo)
                     }
                 } else {
                     mine
@@ -14352,9 +14372,8 @@ impl<'a> Lower<'a> {
             Operand::Scalar { code, .. } if code != NULL => {
                 pair(self, Reg::S(code), Reg::S(code + 1))
             }
-            Operand::Const(k @ 128..=208) => {
-                let x = crate::resource::inline(k).ok_or("a special operand")?;
-                Ok(self.s.m.int_const(i64t, i64::from(x as i32)))
+            Operand::Const(k @ (128..=208 | 240..=248)) => {
+                Ok(self.s.m.int_const(i64t, inline64(k)? as i64))
             }
             _ => {
                 // Literals and the null register: zero-extended.
@@ -14386,18 +14405,7 @@ impl<'a> Lower<'a> {
             }
             Operand::Const(128) => (self.s.m.i32(0), self.s.m.i32(0)),
             Operand::Const(c @ 240..=248) => {
-                const INLINE_F64: [f64; 9] = [
-                    0.5,
-                    -0.5,
-                    1.0,
-                    -1.0,
-                    2.0,
-                    -2.0,
-                    4.0,
-                    -4.0,
-                    1.0 / std::f64::consts::TAU,
-                ];
-                let bits = INLINE_F64[(c - 240) as usize].to_bits();
+                let bits = inline64(c)?;
                 (self.s.m.i32(bits as u32), self.s.m.i32((bits >> 32) as u32))
             }
             // GFX10 places a 32-bit literal in the high 32 bits of a 64-bit float operand.
@@ -15474,6 +15482,11 @@ impl<'a> Lower<'a> {
                     self.cross_lane(false)?;
                 }
                 let lane = self.console_lane();
+                let lane = if self.mask_data == MaskData::Host && !self.x.native.wave64 && !host_uses_wave32() {
+                    m31(self, lane)
+                } else {
+                    lane
+                };
                 let below = if name == "v_mbcnt_lo_u32_b32" {
                     lane
                 } else {
@@ -16382,7 +16395,7 @@ impl<'a> Lower<'a> {
             let raw = (0..coord_regs)
                 .map(|j| addr_u32(self, coord_base + j))
                 .collect::<Result<Vec<_>, _>>()?;
-            let cs = make_coords(self, &raw);
+            let mut cs = make_coords(self, &raw);
             if op == 81 && shs.len() > 1 {
                 return Err("a level query with a sampler chosen by control flow");
             }
@@ -16446,6 +16459,57 @@ impl<'a> Lower<'a> {
                         let k26 = self.s.m.i32(26);
                         os[k] = self.s.m.bin(c, Bin::AShr, t, k26);
                     }
+                }
+            }
+            // For programs in `by_hash::ROUNDED_POINT_SAMPLES`, point samples through an
+            // immediate sampler with its truncation bit clear move coordinates up by 1/512 texel
+            // so NVIDIA reads the texel the console rounds to (larpcity/larp#4426).
+            if op == 62
+                && super::by_hash::current_lowering().rounded_points
+                && !*unorm
+                && kind != 5
+                && let Source::Constant(w) = ss
+                && let [w0, w1, w2, w3, ..] = w[..]
+                && point_rounds(w0, w2)
+            {
+                let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+                let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+                let zero = self.s.m.i32(0);
+                let sampler = super::StaticSampler::from_words([w0, w1, w2, w3]);
+                let named_level = name == "image_sample_l";
+                let mip = if sampler.max_lod == 0.0 && sampler.min_lod == 0.0
+                    || !named_level && sampler.mip_lod_bias <= 0.0 && sampler.min_lod == 0.0
+                {
+                    zero
+                } else {
+                    let bias = self.s.m.f32(sampler.mip_lod_bias.to_bits());
+                    let biased = if named_level {
+                        let lod = addr_packed(self, coord_base, coords)?;
+                        let lod = to_float(self, lod);
+                        self.s.m.bin(c, Bin::Add, lod, bias)
+                    } else {
+                        bias
+                    };
+                    let hi = self.s.m.f32(sampler.max_lod.to_bits());
+                    let lo = self.s.m.f32(sampler.min_lod.to_bits());
+                    let lod = self.binary(36, biased, hi); // min
+                    let lod = self.binary(35, lod, lo); // max
+                    let half = self.s.m.f32(0.5f32.to_bits());
+                    let lod = self.s.m.bin(c, Bin::Add, lod, half);
+                    let mip = self.s.m.cast(c, Cast::FpToUi, lod, i32t);
+                    let base = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, zero]);
+                    let levels = self.s.m.extract(c, base, 3);
+                    let one = self.s.m.i32(1);
+                    let last = self.s.m.bin(c, Bin::Sub, levels, one);
+                    self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[mip, last]) // UMin
+                };
+                let d = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
+                let step = self.s.m.f32((1.0f32 / 512.0).to_bits());
+                for (k, slot) in cs.iter_mut().enumerate().take(spatial) {
+                    let n = self.s.m.extract(c, d, k as u32);
+                    let n = self.s.m.cast(c, Cast::UiToFp, n, f32t);
+                    let by = self.s.m.bin(c, Bin::SDiv, step, n);
+                    *slot = self.s.m.bin(c, Bin::Add, *slot, by);
                 }
             }
             let mut args = vec![h, sh];
@@ -16514,7 +16578,8 @@ impl<'a> Lower<'a> {
                 // shortcut: such a sample reads level 0 (a bias: that level).
                 60 if !self.s.pixel => {
                     args.extend(&os);
-                    args.push(self.s.m.f32(0));
+                    let zero = self.s.m.f32(0);
+                    args.push(if has_cl { self.binary(35, zero, clamp) } else { zero });
                     Some(("sampleLevel.f32", 62))
                 }
                 60 => {
@@ -16530,7 +16595,7 @@ impl<'a> Lower<'a> {
                         Some(("sampleBias.f32", 61))
                     } else {
                         // As above: the bias is the level.
-                        args.push(bias);
+                        args.push(if has_cl { self.binary(35, bias, clamp) } else { bias });
                         Some(("sampleLevel.f32", 62))
                     }
                 }
@@ -18712,6 +18777,33 @@ const RCP_CARRIERS: &[&str] = &[
     "v_min_f32",
     "v_max_f32",
 ];
+
+/// 64-bit bits of an inline constant: integers (128..=208) sign-extended,
+/// floats (240..=248) as IEEE-754 binary64 (larpcity/larp#5918, clancy 22dbef3).
+fn inline64(c: u8) -> Result<u64, Why> {
+    if (240..=248).contains(&c) {
+        const INLINE_F64: [f64; 9] = [
+            0.5,
+            -0.5,
+            1.0,
+            -1.0,
+            2.0,
+            -2.0,
+            4.0,
+            -4.0,
+            1.0 / std::f64::consts::TAU,
+        ];
+        return Ok(INLINE_F64[(c - 240) as usize].to_bits());
+    }
+    let x = crate::resource::inline(c).ok_or("a special operand")?;
+    Ok(i64::from(x as i32) as u64)
+}
+
+/// Whether the console's immediate sampler with words 0 and 2 takes a point
+/// sample by rounding its scaled coordinate, from one level (larpcity/larp#4426).
+fn point_rounds(word0: u32, word2: u32) -> bool {
+    word0 & (1 << 27) == 0 && word2 >> 20 & 0xF == 0 && word2 >> 26 & 3 <= 1
+}
 
 #[cfg(test)]
 fn rcp_rounded_bits(a: u32, r: u32) -> u32 {

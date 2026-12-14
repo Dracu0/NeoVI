@@ -6990,6 +6990,7 @@ impl Module {
         if self.blocks.is_empty() {
             return false;
         }
+        let keep_int = crate::emit::by_hash::keep_integer_calls(crate::emit::by_hash::current_hash());
         let mut index_kinds = self.heap_index_kinds();
         let kinds_apart = |kinds: &[u8], i: u32, first: V| {
             let V::Inst(f) = first else { return false };
@@ -7194,7 +7195,12 @@ impl Module {
                 let class = self.class(&effects, i);
                 let unchanging = match class {
                     Effect::Pure => {
-                        (passes & REUSE != 0) || (fixed.is_some() && self.is_host_table_read(i))
+                        let int_call = keep_int
+                            && matches!(
+                                &self.insts[i as usize].op,
+                                Op::Call(f, _) if self.funcs[*f as usize].name == "dx.op.binary.i32"
+                            );
+                        ((passes & REUSE != 0) && !int_call) || (fixed.is_some() && self.is_host_table_read(i))
                     }
                     Effect::Reads => fixed.is_some_and(|every| {
                         let ff = fixed_funcs.as_ref().expect("fixed_funcs built for FIXED");
@@ -11606,6 +11612,7 @@ impl Module {
             let name = self.funcs[*f as usize].name.as_str();
             let short = name.strip_prefix("dx.op.").unwrap_or("");
             if short.starts_with("waveReadLaneFirst.")
+                && !self.keep_first_lane
                 && code == Some(118)
                 && let Some(&arg) = args.get(1)
                 && is_u(arg)
@@ -11614,6 +11621,7 @@ impl Module {
                 any_repl = true;
             } else if short == "createHandleFromHeap"
                 && !keep_nu[id]
+                && !self.keep_non_uniform
                 && let Some(&idx) = args.get(1)
                 && let Some(&nu) = args.get(3)
                 && self.int_k(nu) == Some((1, 1))

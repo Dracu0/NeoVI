@@ -205,6 +205,85 @@ pub fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)
 }
 
+/// When the last frame began, for even pacing ([`even_pacing`]).
+static LAST_BEGIN: Mutex<Option<Instant>> = Mutex::new(None);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EvenPacingMode {
+    Always,
+    Never,
+    WithFsr,
+}
+
+fn parse_even_pacing_mode(value: Option<&str>) -> EvenPacingMode {
+    let Some(v) = value.map(str::trim).filter(|s| !s.is_empty()) else {
+        return EvenPacingMode::WithFsr;
+    };
+    let lower = v.to_ascii_lowercase();
+    match lower.as_str() {
+        "1" | "on" | "true" | "yes" => EvenPacingMode::Always,
+        "0" | "off" | "false" | "no" => EvenPacingMode::Never,
+        _ => EvenPacingMode::WithFsr,
+    }
+}
+
+fn even_pacing_for(mode: EvenPacingMode, fsr_generating: bool) -> bool {
+    match mode {
+        EvenPacingMode::Always => true,
+        EvenPacingMode::Never => false,
+        EvenPacingMode::WithFsr => fsr_generating,
+    }
+}
+
+/// Even pacing: frames begin at least one interval apart, never sooner to catch up (see
+/// [`wait`]). `LARP_EVEN_PACING=1`/`on`/`true` always, `0`/`off`/`false` never; unset,
+/// while AMD's FSR frame generation generates (recovered from NeoVI main / clancy 0e56937).
+fn even_pacing() -> bool {
+    static MODE: std::sync::OnceLock<EvenPacingMode> = std::sync::OnceLock::new();
+    let mode = *MODE.get_or_init(|| {
+        let raw = std::env::var("LARP_EVEN_PACING").ok();
+        let mode = parse_even_pacing_mode(raw.as_deref());
+        match mode {
+            EvenPacingMode::Always => tracing::info!(
+                "frame pacing: even (a frame begins at least one interval after the last, never sooner to catch up; LARP_EVEN_PACING)"
+            ),
+            EvenPacingMode::Never => tracing::info!(
+                "frame pacing: grid (even pacing disabled by LARP_EVEN_PACING)"
+            ),
+            EvenPacingMode::WithFsr => {
+                if let Some(v) = raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    tracing::warn!(
+                        value = v,
+                        "frame pacing: unrecognized LARP_EVEN_PACING value; defaulting to even while FSR frame generation generates (1 always, 0/off/false never)"
+                    );
+                } else {
+                    tracing::info!(
+                        "frame pacing: even while AMD's frame generation generates (LARP_EVEN_PACING=1 always, 0/off/false never)"
+                    );
+                }
+            }
+        }
+        mode
+    });
+    even_pacing_for(mode, crate::dlssfg::fsr_generating())
+}
+
+fn even_wait_duration(last_begin: Option<Instant>, now: Instant, interval: Duration) -> Duration {
+    last_begin.map_or(Duration::ZERO, |b| {
+        b.checked_add(interval)
+            .map_or(Duration::ZERO, |target| target.saturating_duration_since(now))
+    })
+}
+
+fn even_next_begin(last_begin: Option<Instant>, now: Instant, interval: Duration) -> Instant {
+    let target = last_begin.and_then(|b| b.checked_add(interval)).unwrap_or(now);
+    if now.saturating_duration_since(target) < Duration::from_millis(2) {
+        target
+    } else {
+        now
+    }
+}
+
 /// Per event kind (origin, vblank, flip and later kinds): the last tick a
 /// wait for it ended on.
 static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
@@ -249,23 +328,28 @@ pub(crate) extern "system" fn wait(
     larp_tracy::title_thread_name("title: waits for frame events");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
     let origin = kind == ORIGIN;
+    let interval = clock_interval();
+    let even = origin && even_pacing();
     let (mut tick, mut wait) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
     // A poll: its time is up before the clock's next tick can come.
-    let poll = limit < clock_interval();
+    let poll = limit < interval;
     let _timed = crate::framewaits::call(if poll {
         crate::framewaits::Call::EventPoll
     } else {
         crate::framewaits::Call::EventWait
     });
-    // A blocking wait for an event that has happened since the last wait
-    // for it ended (a frame took longer than a tick) ends at once, on the
-    // tick that passed: sleeping on to the next one cost 17 ms of every
-    // 730 ms frame (one run: "2.0 frame waits sleeping 16.8 ms"). Polls (a
-    // time-out shorter than a tick) answer as before.
-    if limit >= wait
+    if even {
+        let begun = *LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
+        wait = even_wait_duration(begun, Instant::now(), interval);
+    } else if limit >= wait
         && tick > last(kind).load(Ordering::Relaxed) + 1
     {
+        // A blocking wait for an event that has happened since the last wait
+        // for it ended (a frame took longer than a tick) ends at once, on the
+        // tick that passed: sleeping on to the next one cost 17 ms of every
+        // 730 ms frame (one run: "2.0 frame waits sleeping 16.8 ms"). Polls (a
+        // time-out shorter than a tick) answer as before.
         tick -= 1;
         wait = Duration::ZERO;
     }
@@ -280,6 +364,13 @@ pub(crate) extern "system" fn wait(
     } else {
         sleep_then_spin(wait);
         last(kind).fetch_max(tick, Ordering::Relaxed);
+        if even {
+            // Keep the begin on the even schedule when on time (minor tail
+            // overshoot does not add up); move to now when late.
+            let now = Instant::now();
+            let mut begun = LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
+            *begun = Some(even_next_begin(*begun, now, interval));
+        }
         S_OK
     };
     #[cfg(feature = "diagnostics")]

@@ -357,6 +357,11 @@ pub fn answers() -> bool {
     upscaler_of(taken()) != OWN
 }
 
+/// Most 16-pixel tiles a side of the render size has: the title's tiled lighting lists a tile
+/// as `y << 8 | x`, unmasked, so tile 256 of a row aliases tile 0 of another and nothing past
+/// pixel 4096 is lit (larpcity/larp#6127, #6093).
+const MAX_TILES: i32 = 256;
+
 /// Ask the title for the active image size before it builds its render targets.
 /// NGX receives the actual dispatch rectangle, independent of context capacity.
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
@@ -379,6 +384,17 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
                  and verified render pools at a supported output up to 2560x1440."
             );
         }
+    }
+    let limit = (MAX_TILES * GRID) as f32 / width.max(height).max(1) as f32;
+    if scale > limit {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!(
+                width, height, scale, limit,
+                "upscaler: render size held to 4096 pixels a side, the most the title's tiled lighting reaches (said once)"
+            );
+        }
+        scale = limit;
     }
     let render = scaled_size(width, height, scale, upscaler_of(selected));
     // The size hook can be installed even if the mode hook failed.

@@ -3323,17 +3323,45 @@ fn refresh_root_srv(list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shad
     shadow.refresh(list, address, len, Ask::sizeless(Who::RootSrv));
 }
 
-/// Binds host address `gpu` as the root SRV at `param`, or with none the
+/// Binds host address `gpu` as the root descriptor `kind` at `param`, or with none the
 /// buffer of zeros (`crate::shadow::zeros`): what a null view reads. False
 /// if there is nothing to bind.
-fn root_srv_at(sent: &mut Sent, list: &HostList, gpu: Option<u64>, param: u32, compute: bool) -> bool {
+fn root_at(sent: &mut Sent, list: &HostList, kind: Arg, gpu: Option<u64>, param: u32, compute: bool) -> bool {
     let Some(gpu) = gpu.or_else(crate::shadow::zeros) else {
         return false;
     };
     // SAFETY: an open list; the address is in a buffer the list holds, or
     // in the buffer of zeros, which lives as long as the process.
-    unsafe { sent.set(list, compute, param, Arg::Srv, gpu) };
+    unsafe { sent.set(list, compute, param, kind, gpu) };
     true
+}
+
+#[inline]
+fn backed_view_size(size: u32, left: u64) -> u32 {
+    u32::try_from(left).map_or(size, |left| size.min(left))
+}
+
+#[inline]
+fn index_view_size(size: u32, left: u64) -> Option<u32> {
+    if left == 0 {
+        return None;
+    }
+    Some(backed_view_size(size, left))
+}
+
+/// Whether a list can be built from the list before it: same entries in the
+/// same order (index and class), and a record for each (larpcity/larp#3844).
+fn names_the_same(entries: &[u32], before: &[u32], records: usize) -> bool {
+    const SHAPE: u32 = crate::tablefill::INDEX | 3 << crate::tablefill::CLASS_SHIFT;
+    entries.len() == before.len()
+        && records == entries.len()
+        && entries.iter().zip(before).all(|(e, old)| (e ^ old) & SHAPE == 0)
+}
+
+/// The words and places of the list before are sized as a whole build sizes
+/// them for a table of `count` slots (one of each per slot, one for none).
+fn sized_for(count: u32, words: usize, at: usize) -> bool {
+    words == count.max(1) as usize && at == words
 }
 
 /// A kind of root argument a bind sends a host list ([`Sent`]).
@@ -4750,13 +4778,22 @@ impl State {
                     whole = false;
                     continue;
                 };
-                shadow.refresh(list, v.address, u64::from(v.size), Ask::sized(Who::Vertex, u64::from(v.size)));
+                let size = backed_view_size(v.size, shadow.left(v.address));
+                if size == 0 {
+                    once!("vertex buffer view: left unbound, its host copy has no bytes at the view's address");
+                    whole = false;
+                    continue;
+                }
+                if size < v.size {
+                    once!("vertex buffer view: cut to the bytes its host copy has");
+                }
+                shadow.refresh(list, v.address, u64::from(size), Ask::sized(Who::Vertex, u64::from(size)));
                 *view = D3D12_VERTEX_BUFFER_VIEW {
                     BufferLocation: shadow.gpu(v.address),
-                    SizeInBytes: v.size,
+                    SizeInBytes: size,
                     StrideInBytes: v.stride,
                 };
-                self.input_copies.push((false, shadow, v.address, u64::from(v.size)));
+                self.input_copies.push((false, shadow, v.address, u64::from(size)));
             }
             // SAFETY: an open list; the views name live host buffers.
             unsafe {
@@ -4775,15 +4812,22 @@ impl State {
             let Some(shadow) = self.memo.find(v.address, u64::from(v.size), Asker::Index) else {
                 return false;
             };
-            shadow.refresh(list, v.address, u64::from(v.size), Ask::sized(Who::Index, u64::from(v.size)));
+            let Some(size) = index_view_size(v.size, shadow.left(v.address)) else {
+                once!("index buffer view: dropped the draw, its host copy has no bytes at the view's address");
+                return false;
+            };
+            if size < v.size {
+                once!("index buffer view: cut to the bytes its host copy has");
+            }
+            shadow.refresh(list, v.address, u64::from(size), Ask::sized(Who::Index, u64::from(size)));
             let view = D3D12_INDEX_BUFFER_VIEW {
                 BufferLocation: shadow.gpu(v.address),
-                SizeInBytes: v.size,
+                SizeInBytes: size,
                 Format: DXGI_FORMAT(v.format as i32),
             };
             // SAFETY: an open list; the view names a live host buffer.
             unsafe { l.IASetIndexBuffer(Some(&view)) };
-            self.input_copies.push((true, shadow, v.address, u64::from(v.size)));
+            self.input_copies.push((true, shadow, v.address, u64::from(size)));
             self.input_index = Some(index_key);
         }
         true
@@ -5329,7 +5373,12 @@ impl State {
                             // SAFETY: an open list; the table lives as long
                             // as the heap the list holds.
                             Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
-                            None => once!("view heap: a shader picks buffers from one that is not set"),
+                            None => {
+                                once!("view heap: a shader picks buffers from one that is not set");
+                                if !self.bind_heap_table_zeros(list, param, compute) {
+                                    return false;
+                                }
+                            }
                         }
                         continue;
                     }
@@ -5340,7 +5389,12 @@ impl State {
                         match self.view_shifts(list) {
                             // SAFETY: an open list; the list holds the table.
                             Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
-                            None => once!("view heap: a shader reads buffers through one that is not set"),
+                            None => {
+                                once!("view heap: a shader reads buffers through one that is not set");
+                                if !self.bind_heap_table_zeros(list, param, compute) {
+                                    return false;
+                                }
+                            }
                         }
                         continue;
                     }
@@ -5348,7 +5402,8 @@ impl State {
                     else {
                         once!(slot, "root view: a shader reads one the title did not set");
                         // A root view left unset is undefined: zeros.
-                        if srv && !root_srv_at(&mut self.sent, list, None, param, compute) {
+                        let kind = if srv { Arg::Srv } else { Arg::Cbv };
+                        if !root_at(&mut self.sent, list, kind, None, param, compute) {
                             return false;
                         }
                         continue;
@@ -5360,7 +5415,7 @@ impl State {
                         let Ok(gpu) = self.root_srv(list, address, size, plan.biased(slot)) else {
                             return false;
                         };
-                        if !root_srv_at(&mut self.sent, list, gpu, param, compute) {
+                        if !root_at(&mut self.sent, list, Arg::Srv, gpu, param, compute) {
                             return false;
                         }
                         #[cfg(feature = "diagnostics")]
@@ -5375,15 +5430,18 @@ impl State {
                         .map(|(_, gpu)| gpu)
                         .filter(|gpu| gpu % 256 == 0);
                     let gpu = match block {
-                        Some(gpu) => gpu,
+                        Some(gpu) => Some(gpu),
                         None => match root_view(list, &mut self.memo, address, size) {
-                            Ok(Some(gpu)) => gpu,
-                            Ok(None) => continue,
+                            Ok(g) => g,
                             Err(_) => return false,
                         },
                     };
-                    // SAFETY: an open list; the address is in live memory.
-                    unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
+                    if gpu.is_none() {
+                        once!(slot, "root view: a constant buffer view reads memory with no host copy");
+                    }
+                    if !root_at(&mut self.sent, list, Arg::Cbv, gpu, param, compute) {
+                        return false;
+                    }
                 }
             }
             if !stage.promoted_cbvs.is_empty() {
@@ -5519,7 +5577,7 @@ impl State {
     }
 
     /// The host address a root SRV at `address` is bound at
-    /// ([`root_srv_at`]): of its bytes in a block the list handed out
+    /// ([`root_at`]): of its bytes in a block the list handed out
     /// (`UploadBlock`: the block's bytes in this host list's upload memory,
     /// no copy of title memory, nothing to bring up to date), or in the
     /// title buffer's host copy, brought up to date and held by the list
@@ -5615,6 +5673,15 @@ impl State {
     /// writes through a picked unordered access view stays in the host
     /// copy. A list refreshes them where it first runs such a shader;
     /// title writes recorded later in the same list are not seen.
+    fn bind_heap_table_zeros(&mut self, list: &HostList, param: u32, compute: bool) -> bool {
+        let Some(gpu) = crate::shadow::heap_table_zeros() else {
+            return false;
+        };
+        // SAFETY: an open list; the buffer of zeros lives as long as the process.
+        unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) };
+        true
+    }
+
     fn heap_buffers(&mut self, list: &HostList) -> Option<u64> {
         let _zone = larp_tracy::zone_fine!("draw: heap buffer views pass");
         let heap = self
@@ -8687,11 +8754,25 @@ impl State {
                 && built.live == self.live.serial()
                 && built.heap == heap_key
                 && built.counts.moved == now.moved;
-            const SHAPE: u32 = tablefill::INDEX | 3 << tablefill::CLASS_SHIFT;
+            if from_before
+                && built.entries.len() == built.before.len()
+                && (built.records.len() != built.entries.len()
+                    || !sized_for(count, built.words.len(), built.at.len()))
+            {
+                // (larpcity/larp#3844: such a build wrote a record past the end.)
+                once!(
+                    entries = built.entries.len(),
+                    records = built.records.len(),
+                    words = built.words.len(),
+                    at = built.at.len(),
+                    count,
+                    "descriptor tables: the list before is short of a record, a word or a place for some entry; built whole (said once)"
+                );
+            }
             let from_before = from_before
                 && count == built.count
-                && built.entries.len() == built.before.len()
-                && built.entries.iter().zip(&built.before).all(|(e, old)| (e ^ old) & SHAPE == 0);
+                && names_the_same(&built.entries, &built.before, built.records.len())
+                && sized_for(count, built.words.len(), built.at.len());
             if !from_before {
                 built.words.clear();
                 built.words.resize(count.max(1) as usize, host.title_null());

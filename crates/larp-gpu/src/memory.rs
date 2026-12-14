@@ -432,8 +432,10 @@ impl Memory {
                 };
                 let mut at = first.next_multiple_of(PAGE);
                 while at + PAGE <= first + len && at / PAGE < self.copies.directory_pages - 1 {
-                    if self.copies.entry(at / PAGE).0 == 0 {
-                        self.copies.fill(at / PAGE, n as u32 + 1, (at - first) as u32);
+                    if self.copies.entry(at / PAGE).0 == 0
+                        && let Some(off) = directory_offset(at - first)
+                    {
+                        self.copies.fill(at / PAGE, n as u32 + 1, off);
                         pages.push((at / PAGE) as u32);
                     }
                     at += PAGE;
@@ -449,8 +451,10 @@ impl Memory {
             }
         };
         let offset = shadow.offset_in(start).unwrap_or(0) - section.map_or(0, |s| s.0);
-        if self.copies.entry(page).0 == 0 {
-            self.copies.fill(page, n as u32 + 1, offset as u32);
+        if self.copies.entry(page).0 == 0
+            && let Some(off) = directory_offset(offset)
+        {
+            self.copies.fill(page, n as u32 + 1, off);
             if let Some(Some(c)) = self.copies.slots.get_mut(n) {
                 c.pages.push(page as u32);
             }
@@ -547,6 +551,11 @@ pub(crate) fn let_go_idle() {
 /// Drops the per-heap run record when a title descriptor heap's `HostHeap`
 /// is destroyed (`crate::descriptor::Heap::drop`). Rare enough that the
 /// lock is fine even when `MEMORY` was never made.
+/// A directory offset that fits the entry's 32 bits, or `None` if a copy exceeds 4 GiB (larpcity/larp#4974).
+fn directory_offset(offset: u64) -> Option<u32> {
+    u32::try_from(offset).ok()
+}
+
 pub(crate) fn forget_heap(host: &HostHeap) {
     let gone = memory()
         .as_mut()

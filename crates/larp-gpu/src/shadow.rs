@@ -4876,7 +4876,7 @@ pub(crate) fn try_find_with_span(
     len: u64,
 ) -> Result<Option<(Arc<Shadow>, u64, u64, u64)>, UploadUnavailable> {
     let Some(end) = address.checked_add(len.max(1)) else { return Ok(None) };
-    if crate::pieces::holds(address, len) {
+    if crate::pieces::meets(address, end) {
         return Ok(crate::pieces::answer(address)
             .map(|s| (s, address, address.saturating_add(1), end)));
     }
@@ -4938,7 +4938,7 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
 pub(crate) fn try_found(address: u64, len: u64) -> Result<Option<Found>, UploadUnavailable> {
     let Some(end) = address.checked_add(len.max(1)) else { return Ok(None) };
     // A piece's address (`crate::pieces`): its buffer's host copy object.
-    if crate::pieces::holds(address, len) {
+    if crate::pieces::meets(address, end) {
         return Ok(crate::pieces::answer(address).map(Found::Shared));
     }
     // An address of the streaming allocator's arena reaching the card with
@@ -4995,22 +4995,64 @@ pub(crate) fn in_null_page(address: u64) -> bool {
     address < NULL_PAGE
 }
 
+/// A committed buffer of `bytes` zeros in `pool`, named `what`.
+fn zeros_of(bytes: u64, pool: crate::hostmem::Pool, what: &'static str) -> Option<(ID3D12Resource, u64)> {
+    // A committed resource starts zeroed.
+    let (buffer, _) = host()?.shared_buffer(pool, bytes)?;
+    crate::host::name(&buffer, || what.into());
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    Some((buffer, gpu))
+}
+
+/// The value of `cell`, made at the first ask that succeeds. A failed make is not kept:
+/// a later ask tries again, but not within the `frame` it failed in (`failed` holds `frame + 1`).
+fn kept_once<'a, T>(
+    cell: &'a std::sync::OnceLock<T>,
+    failed: &AtomicU64,
+    frame: u64,
+    make: impl FnOnce() -> Option<T>,
+) -> Option<&'a T> {
+    if let Some(kept) = cell.get() {
+        return Some(kept);
+    }
+    if failed.load(Ordering::Relaxed) == frame.saturating_add(1) {
+        return None;
+    }
+    let Some(made) = make() else {
+        failed.store(frame.saturating_add(1), Ordering::Relaxed);
+        return None;
+    };
+    Some(cell.get_or_init(|| made))
+}
+
 /// A buffer of zeros of 64 KiB, made once, that nothing writes: what a
 /// root view at a null address reads ([`NULL_PAGE`]). Its GPU address,
-/// or `None` if it could not be made.
+/// or `None` if it could not be made (retried next frame).
 pub(crate) fn zeros() -> Option<u64> {
-    static ZEROS: std::sync::OnceLock<Option<(ID3D12Resource, u64)>> = std::sync::OnceLock::new();
-    ZEROS
-        .get_or_init(|| {
-            // A committed resource starts zeroed.
-            let (buffer, _) = host()?.shared_buffer(crate::hostmem::Pool::Copies, NULL_PAGE)?;
-            crate::host::name(&buffer, || "zeros for views at a null address".into());
-            // SAFETY: a live buffer.
-            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-            Some((buffer, gpu))
-        })
-        .as_ref()
-        .map(|z| z.1)
+    static ZEROS: std::sync::OnceLock<(ID3D12Resource, u64)> = std::sync::OnceLock::new();
+    static FAILED: AtomicU64 = AtomicU64::new(0);
+    kept_once(&ZEROS, &FAILED, crate::frame::current(), || {
+        zeros_of(NULL_PAGE, crate::hostmem::Pool::Copies, "zeros for views at a null address")
+    })
+    .map(|z| z.1)
+}
+
+const HEAP_TABLE_BYTES: u64 = larp_shader::emit::SLOT_STRIDES_COUNT as u64 * 4;
+
+/// A zero-filled buffer backing `SLOT_STRIDES` / `SLOT_SHIFTS` when a shader
+/// reads from a view heap that has not been bound (Revive #142 / larpcity/larp#6324).
+pub(crate) fn heap_table_zeros() -> Option<u64> {
+    static ZEROS: std::sync::OnceLock<(ID3D12Resource, u64)> = std::sync::OnceLock::new();
+    static FAILED: AtomicU64 = AtomicU64::new(0);
+    kept_once(&ZEROS, &FAILED, crate::frame::current(), || {
+        zeros_of(
+            HEAP_TABLE_BYTES,
+            crate::hostmem::Pool::Bind,
+            "zeros for the tables of a view heap that is not set",
+        )
+    })
+    .map(|z| z.1)
 }
 
 /// Diagnostics: asks in the first 64 KiB outside any buffer, by where in
@@ -5547,6 +5589,10 @@ fn lookup(address: u64, len: u64, end: u64) -> Result<Option<Arc<Shadow>>, Uploa
             if old.is_some() {
                 crate::descriptor::stage::changed(key.0, entry.end);
             }
+            if copy.card.is_some() {
+                // Register before publishing `entry.shadow` so concurrent sends cannot miss it (clancy 04766f2).
+                CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(copy));
+            }
             entry.shadow = Some(copy.clone());
             drop(map);
             match (direct, sends) {
@@ -5556,9 +5602,6 @@ fn lookup(address: u64, len: u64, end: u64) -> Result<Option<Arc<Shadow>>, Uploa
             }
             if let Some(old) = old {
                 crate::host::retire(old);
-            }
-            if copy.card.is_some() {
-                CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(copy));
             }
             crate::cardmem::placeline::note(copy);
             note_small(copy);

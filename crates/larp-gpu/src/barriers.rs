@@ -555,13 +555,19 @@ impl Global {
     /// alone, and NO_ACCESS is no global barrier's.
     fn global_takes(&self) -> bool {
         let [before, after] = self.access;
-        if before == ACCESS_COMMON || after == ACCESS_COMMON {
-            return after == ACCESS_COMMON && before != ACCESS_NO_ACCESS;
-        }
         if before == ACCESS_NO_ACCESS || after == ACCESS_NO_ACCESS {
             return false;
         }
-        let textures = (before | after) & LAYOUTS.iter().fold(0, |all, l| all | l);
+        if before == ACCESS_COMMON {
+            return after == ACCESS_COMMON;
+        }
+        let all = LAYOUTS.iter().fold(0, |all, l| all | l);
+        // To any access: from what the common layout holds (and a buffer's bits), not from
+        // another layout's: the debug layer refuses the others (id 1331; larpcity/larp#2911).
+        if after == ACCESS_COMMON {
+            return before & all & !LAYOUTS[0] == 0;
+        }
+        let textures = (before | after) & all;
         LAYOUTS.iter().any(|layout| textures & !layout == 0)
     }
 

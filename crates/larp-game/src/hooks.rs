@@ -368,6 +368,20 @@ pub struct RangeAllocator {
     pub head_b: usize,
 }
 
+/// Null-safe guard for `+0x56ed70(this, col_u16) -> u8` (72 bytes, `..+0x56edb8`): looks up three
+/// optional entity component columns and reads a flag byte at +0x10, +0x05 or +0x0e of the first
+/// non-null record; the last has no `test rax, rax` before `mov al, [rax+0Eh]` at +0x56edab.
+#[derive(Debug, Clone, Copy)]
+pub struct EntityColumnGuard {
+    pub func: Function,
+    /// The exact 72 bytes, verified before the detour is written.
+    pub full_bytes: &'static [u8; 72],
+    /// RVAs of the three lookup helpers (called as `(this, u32::from(col_u16))`).
+    pub lookups: [usize; 3],
+    /// Offsets read from the first non-null record.
+    pub field_offsets: [usize; 3],
+}
+
 /// The title's pick of its upscaler (`LARP_UPSCALER`, `larp_gpu::dlss`).
 #[derive(Debug, Clone, Copy)]
 pub struct UpscalerMode {
@@ -1202,6 +1216,7 @@ pub struct Hooks {
     pub upscaler_mode: Option<UpscalerMode>,
     pub capacities: Option<Capacities>,
     pub range_allocator: Option<RangeAllocator>,
+    pub entity_column_guard: Option<EntityColumnGuard>,
     /// More recording threads than the build's five (`crate::subrender`).
     pub subrender: Option<&'static crate::subrender::Subrender>,
     pub viewports: Option<Viewports>,
@@ -1680,6 +1695,24 @@ const HOOKS: &[Hooks] = &[Hooks {
         watermark: 0x908_F02E,
         head_a: 0x908_F030,
         head_b: 0x908_F032,
+    }),
+    entity_column_guard: Some(EntityColumnGuard {
+        // push rsi; push rdi; sub rsp, 28h.
+        func: Function { rva: 0x56_ED70, entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28], rip_relative: &[] },
+        full_bytes: &[
+            0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x0F, 0xB7, 0xF2, 0x48, 0x89, 0xCF, 0x89, 0xF2,
+            0xE8, 0x0D, 0x0D, 0x8D, 0x04,       // call +0x4e3fa90
+            0x48, 0x85, 0xC0, 0x74, 0x05, 0x8A, 0x40, 0x10, 0xEB, 0x21,
+            0x48, 0x89, 0xF9, 0x89, 0xF2,
+            0xE8, 0x49, 0x9D, 0xFF, 0x04,       // call +0x5568ae0
+            0x48, 0x85, 0xC0, 0x74, 0x05, 0x8A, 0x40, 0x05, 0xEB, 0x0D,
+            0x48, 0x89, 0xF9, 0x89, 0xF2,
+            0xE8, 0x75, 0xE4, 0x35, 0x02,       // call +0x28cd220
+            0x8A, 0x40, 0x0E,                   // mov al,[rax+0Eh]  <- the crash
+            0x0F, 0xB6, 0xC0, 0x48, 0x83, 0xC4, 0x28, 0x5F, 0x5E, 0xC3,
+        ],
+        lookups: [0x4E3_FA90, 0x556_8AE0, 0x28C_D220],
+        field_offsets: [0x10, 0x05, 0x0E],
     }),
     upscaler_mode: Some(UpscalerMode {
         pick: Function {
@@ -2460,5 +2493,30 @@ mod tests {
         assert_eq!(r.watermark, r.capacity + 0x12);
         assert_eq!(r.head_a, r.capacity + 0x14);
         assert_eq!(r.head_b, r.capacity + 0x16);
+    }
+
+    #[test]
+    fn entity_column_guard_verifies_72_byte_body_calls_branches_and_field_offsets() {
+        let g = retail().entity_column_guard.expect("1.0.2.1 entity_column_guard entry");
+        let b = g.full_bytes;
+        assert_eq!(g.func.rva, 0x56_ED70);
+        assert_eq!(b.len(), 72);
+        assert_eq!(&b[..g.func.entry.len()], g.func.entry);
+        assert_eq!(b[71], 0xC3);
+        assert_eq!(&b[62..65], &[0x0F, 0xB6, 0xC0]);
+        for (&call_at, &target) in [14usize, 34, 54].iter().zip(&g.lookups) {
+            assert_eq!(b[call_at], 0xE8);
+            let rel = i32::from_le_bytes(b[call_at + 1..call_at + 5].try_into().unwrap()) as isize;
+            assert_eq!((g.func.rva + call_at + 5).wrapping_add_signed(rel), target);
+        }
+        for (&mov_at, &off) in [24usize, 44, 59].iter().zip(&g.field_offsets) {
+            assert_eq!(&b[mov_at..mov_at + 2], &[0x8A, 0x40]);
+            assert_eq!(usize::from(b[mov_at + 2]), off);
+        }
+        for jmp_at in [27usize, 47] {
+            assert_eq!(b[jmp_at], 0xEB);
+            let rel = b[jmp_at + 1] as i8 as isize;
+            assert_eq!((jmp_at + 2).wrapping_add_signed(rel), 62);
+        }
     }
 }

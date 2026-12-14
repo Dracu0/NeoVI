@@ -55,7 +55,7 @@ impl Fields {
             // Tequila 94e3ef8: leave LARP_MIP_BIAS to the shared host policy.
             MipLODBias: self.bias,
             MaxAnisotropy: if aniso {
-                self.anisotropy.clamp(1, 16)
+                raised(self.anisotropy.clamp(1, 16), anisotropy_floor())
             } else {
                 1
             },
@@ -72,6 +72,50 @@ impl Fields {
     }
 }
 
+/// `LARP_SECONDARY_BIAS=0|off|false|no`: disable console sampler word 12 (secondary LOD bias).
+fn secondary_bias_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_SECONDARY_BIAS").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        })
+    })
+}
+
+/// `LARP_ANISOTROPY=<2..16>` (accepts optional `x` suffix): floor for anisotropic samplers.
+fn anisotropy_floor() -> Option<u32> {
+    static FLOOR: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        let raw = std::env::var("LARP_ANISOTROPY").ok()?;
+        let trimmed = raw.trim().trim_end_matches(['x', 'X']);
+        let n = trimmed.parse::<u32>().ok()?;
+        (2..=16).contains(&n).then_some(n)
+    })
+}
+
+#[inline]
+fn raised(level: u32, floor: Option<u32>) -> u32 {
+    match floor {
+        Some(n) if level > 1 => level.max(n).min(16),
+        _ => level,
+    }
+}
+
+/// Combines word 11 (primary bias) and word 12 (secondary bias, clamped to [-2, 1.9375]).
+/// Skips word 12 when `LARP_MIP_BIAS` is active so the two never double-count.
+pub(crate) fn title_bias(words: &[u32; 27]) -> f32 {
+    const SECOND: (f32, f32) = (-2.0, 31.0 / 16.0);
+    let number = |v: f32| if v.is_finite() { v } else { 0.0 };
+    let second = if secondary_bias_on() && !crate::mip_bias::active() {
+        number(f32::from_bits(words[12])).clamp(SECOND.0, SECOND.1)
+    } else {
+        0.0
+    };
+    let primary = number(f32::from_bits(words[11]));
+    let total = if second == 0.0 { primary } else { primary + second };
+    total.clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
+}
+
 /// The console's sampler description (27 words): flags, magnification,
 /// minification, mip and depth filters, filter mode, three address modes,
 /// minimum and maximum LOD, LOD bias, secondary bias, anisotropy, its bias
@@ -86,7 +130,7 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         address: [words[6], words[7], words[8]],
         min_lod: f(9),
         max_lod: f(10),
-        bias: f(11),
+        bias: title_bias(words),
         anisotropy: words[13],
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],

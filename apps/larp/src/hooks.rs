@@ -613,6 +613,93 @@ unsafe extern "system" fn slot_ensure_locked(this: usize, size: u32, slot: usize
 /// # Safety
 /// `base` must map the image identified by `blake3_hex` for the lifetime
 /// of the title. Install before any thread can execute the patched code.
+type EntityColumnLookupFn = extern "system" fn(usize, u32) -> *const u8;
+static ENTITY_COLUMN_LOOKUPS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+static ENTITY_COLUMN_OFFSETS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+static ENTITY_COLUMN_ORIG: AtomicUsize = AtomicUsize::new(0);
+static ENTITY_COLUMN_INSTALLED: AtomicBool = AtomicBool::new(false);
+static ENTITY_COLUMN_NULL_RESCUES: AtomicU64 = AtomicU64::new(0);
+
+/// `(flag, all_lookups_null)`: the first non-null record's byte at its offset, else 0.
+fn eval_entity_column_flag(
+    this: usize,
+    col: u16,
+    lookups: [EntityColumnLookupFn; 3],
+    offsets: [usize; 3],
+) -> (u32, bool) {
+    if this == 0 {
+        return (0, true);
+    }
+    for (lookup, offset) in lookups.into_iter().zip(offsets) {
+        let ptr = lookup(this, u32::from(col));
+        if !ptr.is_null() {
+            // SAFETY: a record the title's own lookup returned.
+            return (u32::from(unsafe { *ptr.add(offset) }), false);
+        }
+    }
+    (0, true)
+}
+
+extern "system" fn entity_column_flag_detour(this: usize, rdx: u64) -> u32 {
+    let lookups = [0, 1, 2].map(|i| {
+        // SAFETY: verified title helper addresses, stored before the detour was placed.
+        unsafe {
+            std::mem::transmute::<usize, EntityColumnLookupFn>(
+                ENTITY_COLUMN_LOOKUPS[i].load(Ordering::Acquire),
+            )
+        }
+    });
+    let offsets = [0, 1, 2].map(|i| ENTITY_COLUMN_OFFSETS[i].load(Ordering::Relaxed));
+    let (val, all_null) = eval_entity_column_flag(this, rdx as u16, lookups, offsets);
+    if all_null && ENTITY_COLUMN_NULL_RESCUES.fetch_add(1, Ordering::Relaxed) == 0 {
+        tracing::warn!(
+            this = format_args!("{this:#x}"),
+            "hook: rescued null entity component column lookup at title+0x56edab"
+        );
+    }
+    val
+}
+
+pub fn entity_column_null_guard(blake3_hex: &str, base: usize) {
+    let Some(g) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.entity_column_guard) else {
+        return;
+    };
+    if ENTITY_COLUMN_INSTALLED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    // SAFETY: `base` maps the image for this hash; read before anything is written.
+    let got = unsafe { std::slice::from_raw_parts((base + g.func.rva) as *const u8, g.full_bytes.len()) };
+    if got != g.full_bytes.as_slice() {
+        ENTITY_COLUMN_INSTALLED.store(false, Ordering::Release);
+        tracing::warn!(
+            rva = format_args!("{:#x}", g.func.rva),
+            "hook: entity column null guard skipped (72-byte signature mismatch)"
+        );
+        return;
+    }
+    for (i, (&rva, &off)) in g.lookups.iter().zip(&g.field_offsets).enumerate() {
+        ENTITY_COLUMN_LOOKUPS[i].store(base + rva, Ordering::Release);
+        ENTITY_COLUMN_OFFSETS[i].store(off, Ordering::Relaxed);
+    }
+    let f = g.func;
+    // SAFETY: whole instructions, no rip-relative operands; no title thread runs yet.
+    match unsafe {
+        larp_loader::detour(
+            base + f.rva,
+            f.entry,
+            f.rip_relative,
+            entity_column_flag_detour as *const () as usize,
+            &ENTITY_COLUMN_ORIG,
+        )
+    } {
+        Ok(()) => tracing::info!("hook: null-safe entity column lookup installed at title+{:#x}", f.rva),
+        Err(e) => {
+            ENTITY_COLUMN_INSTALLED.store(false, Ordering::Release);
+            tracing::warn!("hook: entity column null guard at title+{:#x} not placed: {e}", f.rva);
+        }
+    }
+}
+
 pub unsafe fn range_allocator(blake3_hex: &str, base: usize) {
     let Some(r) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.range_allocator) else {
         tracing::debug!("hook: range allocator unavailable for this build");

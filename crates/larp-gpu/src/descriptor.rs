@@ -547,6 +547,8 @@ struct Views {
     shapes: usize,
     /// Table entries that have no resource to release them, oldest first.
     ownerless: std::collections::VecDeque<(u32, u32)>,
+    /// Ownerless entries hit again since queued, given a second chance before eviction (clancy a9bd049).
+    asked_again: std::collections::BTreeSet<u32>,
 }
 
 /// Bound constant and placed views that do not fit in a compact record.
@@ -561,6 +563,7 @@ static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     free: Vec::new(),
     shapes: 0,
     ownerless: std::collections::VecDeque::new(),
+    asked_again: std::collections::BTreeSet::new(),
 });
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
@@ -900,8 +903,13 @@ impl Views {
     }
 
     fn entry_kept(&mut self, view: View, cap: usize) -> [u32; 2] {
-        let i = match self.index.get(&view) {
-            Some(&i) => i,
+        let (i, entry_gen) = match self.index.get(&view) {
+            Some(&i) => {
+                if matches!(view, View::Constant(..) | View::Placed(..)) {
+                    self.asked_again.insert(i);
+                }
+                (i, self.list[i as usize].1)
+            }
             None => {
                 let i = match self.free.pop() {
                     Some(i) => {
@@ -913,23 +921,30 @@ impl Views {
                         self.list.len() as u32 - 1
                     }
                 };
+                let entry_gen = self.list[i as usize].1;
                 for r in view.resources().into_iter().filter(|&r| r != 0) {
                     self.by_resource.entry(r).or_default().push(i);
                 }
                 let ownerless = matches!(view, View::Constant(..) | View::Placed(..));
                 self.index.insert(view, i);
                 if ownerless {
-                    self.ownerless.push_back((i, self.list[i as usize].1));
-                    if self.ownerless.len() > cap
+                    self.ownerless.push_back((i, entry_gen));
+                    while self.ownerless.len() > cap
                         && let Some((old, generation)) = self.ownerless.pop_front()
                     {
+                        if self.asked_again.remove(&old)
+                            && self.list[old as usize].1 == generation
+                        {
+                            self.ownerless.push_back((old, generation));
+                            continue;
+                        }
                         self.free_ownerless(old, generation);
                     }
                 }
-                i
+                (i, entry_gen)
             }
         };
-        [i, self.list[i as usize].1]
+        [i, entry_gen]
     }
 
     fn free_ownerless(&mut self, i: u32, generation: u32) {
@@ -2158,6 +2173,7 @@ mod placed_view_tests {
             free: Default::default(),
             shapes: 0,
             ownerless: Default::default(),
+            asked_again: Default::default(),
         }
     }
 
@@ -2192,12 +2208,15 @@ mod placed_view_tests {
         let c = View::Constant(48, 16);
         let first = views.entry_kept(a.clone(), 1);
         assert_eq!(views.entry_kept(a.clone(), 1), first);
-        views.entry_kept(b.clone(), 1);
+        // `a` was hit again, so second-chance LRU spares it when `b` arrives (clancy a9bd049).
+        let second = views.entry_kept(b.clone(), 1);
+        assert!(views.index.contains_key(&a) && !views.index.contains_key(&b));
+        // Without another hit, `a` is evicted when `c` arrives; `c` reuses `b`'s slot with a new generation.
         let third = views.entry_kept(c, 1);
         assert_eq!(views.list.len(), 2);
         assert_eq!(views.index.len(), 1);
         assert!(!views.index.contains_key(&a) && !views.index.contains_key(&b));
-        assert_eq!(first[0], third[0]);
-        assert_ne!(first[1], third[1]);
+        assert_eq!(second[0], third[0]);
+        assert_ne!(second[1], third[1]);
     }
 }

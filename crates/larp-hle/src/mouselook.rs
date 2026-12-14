@@ -487,6 +487,21 @@ pub fn captured() -> bool {
     CAPTURED.load(Ordering::Relaxed)
 }
 
+/// True between `WM_ENTERSIZEMOVE` and `WM_EXITSIZEMOVE`: the cursor belongs to the window frame.
+static SIZE_MOVE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn size_move_message(hwnd: *mut std::ffi::c_void, message: u32) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_NCDESTROY};
+    match message {
+        WM_ENTERSIZEMOVE => {
+            SIZE_MOVE.store(true, Ordering::Release);
+            set_captured(hwnd, false);
+        }
+        WM_EXITSIZEMOVE | WM_NCDESTROY => SIZE_MOVE.store(false, Ordering::Release),
+        _ => {}
+    }
+}
+
 /// Captures the mouse (`on`) for the look in `hwnd`, or lets it go: held in
 /// the client area while captured. Called every poll; the counts gathered
 /// while not captured are dropped.
@@ -494,6 +509,7 @@ pub fn set_captured(hwnd: *mut std::ffi::c_void, on: bool) {
     use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
     use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClientRect};
+    let on = on && !SIZE_MOVE.load(Ordering::Acquire);
     let was = CAPTURED.swap(on, Ordering::Relaxed);
     if !on {
         discard_raw();
@@ -517,6 +533,10 @@ pub fn set_captured(hwnd: *mut std::ffi::c_void, on: bool) {
         }
         let clip = RECT { left: tl.x + 1, top: tl.y + 1, right: br.x - 1, bottom: br.y - 1 };
         ClipCursor(&clip);
+        // A poll can be inside ClientToScreen when the drag starts and releases its clip.
+        if SIZE_MOVE.load(Ordering::Acquire) {
+            ClipCursor(std::ptr::null());
+        }
     }
 }
 

@@ -10651,13 +10651,27 @@ impl Host {
         submitted: &mut [u64; 2],
         queue: usize,
         lists: &[Option<ID3D12CommandList>],
+        ends_with_compare: bool,
     ) -> windows::core::Result<u64> {
         // (None where every list of the submission was left out: then only
         // the signal is sent.)
         if !lists.is_empty() {
             crate::cardzones::sending(self, queue);
+            // A buffer promoted to COPY_DEST must decay before the compare reads it
+            // through a root SRV: send the compare in its own call (larp-amd 3b762b7).
+            let (head, tail) = match lists.split_last() {
+                Some((last, rest)) if ends_with_compare && !rest.is_empty() => {
+                    (rest, std::slice::from_ref(last))
+                }
+                _ => (lists, &lists[..0]),
+            };
             // SAFETY: closed lists and our queue.
-            unsafe { crate::residency::execute(&self.queues[queue], lists) };
+            unsafe {
+                crate::residency::execute(&self.queues[queue], head);
+                if !tail.is_empty() {
+                    crate::residency::execute(&self.queues[queue], tail);
+                }
+            }
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -10686,6 +10700,7 @@ impl Host {
         queue: usize,
         lists: &[Option<ID3D12CommandList>],
         ends: &[usize],
+        ends_with_compare: bool,
     ) -> windows::core::Result<(Vec<u64>, u64)> {
         let actions = plan_group_actions(ends);
         let mut marks = Vec::with_capacity(ends.len());
@@ -10710,7 +10725,7 @@ impl Host {
                 }
             }
         }
-        let last = self.send_lists(submitted, queue, &lists[start..])?;
+        let last = self.send_lists(submitted, queue, &lists[start..], ends_with_compare)?;
         Ok((marks, last))
     }
 
@@ -11715,6 +11730,7 @@ impl Host {
         if let Some(tail) = tail {
             tail.close(this_submission, &mut lists);
         }
+        let ends_with_compare = card.as_ref().is_some_and(|c| c.check.is_some());
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
@@ -11794,7 +11810,7 @@ impl Host {
                 // Skipping this wait on `own` lets a 0.05 ms Present finish and
                 // reset/free copy-queue allocators & buffers mid-DMA (0x887A0006).
                 self.behind_copies(queue);
-                self.send_groups(&mut submitted, queue, &lists, &ends)
+                self.send_groups(&mut submitted, queue, &lists, &ends, ends_with_compare)
             });
             cut_executed.fire();
             self.card_sent(queue);
@@ -11896,7 +11912,10 @@ impl Host {
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
-                let waited = self.send_lists(&mut submitted, crate::queues::GRAPHICS, group).and_then(|value| {
+                let is_last_group = i + 1 == groups.len();
+                let waited = self
+                    .send_lists(&mut submitted, crate::queues::GRAPHICS, group, ends_with_compare && is_last_group)
+                    .and_then(|value| {
                     self.card_sent(crate::queues::GRAPHICS);
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)
                 });

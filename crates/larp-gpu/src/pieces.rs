@@ -177,6 +177,13 @@ pub fn holds(at: u64, len: u64) -> bool {
     at.wrapping_sub(base) < size
 }
 
+/// Whether `[start, end)` overlaps the range of pieces' addresses (clancy cfb21b3).
+#[inline]
+pub(crate) fn meets(start: u64, end: u64) -> bool {
+    let (base, size) = (RANGE[0].load(Relaxed), RANGE[1].load(Relaxed));
+    size != 0 && start < end && end > base && start < base.saturating_add(size)
+}
+
 /// The classes of buffer objects a piece is counted by: the vtables of a
 /// buffer placed in a streamed resource (`gbuf_place_from_resource`) and of
 /// a vertex buffer (`gbuf_vertex_buffer_create`; in the arena, a vertex

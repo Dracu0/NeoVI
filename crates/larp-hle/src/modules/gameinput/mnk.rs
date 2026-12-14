@@ -2841,6 +2841,9 @@ pub(super) fn update_pad_cursor(pad: bool, keyboard: bool) {
 /// the cursor hidden over the client area while the look holds it. Every
 /// message but a hidden cursor's goes on to the window as before.
 pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
+    if matches!(message, wm::WM_ENTERSIZEMOVE | wm::WM_EXITSIZEMOVE | wm::WM_NCDESTROY) {
+        crate::mouselook::size_move_message(hwnd, message);
+    }
     if message == wm::WM_KILLFOCUS {
         PAD_CURSOR_HIDDEN.store(false, Relaxed);
         super::menumouse::cancel();

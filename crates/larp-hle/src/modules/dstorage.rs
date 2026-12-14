@@ -1585,15 +1585,32 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     result.map_err(|(done, hr)| fail_with_read(request, hr, "reading the source", Some(done)))
 }
 
+const RETRY_WAITS_MS: [u64; 8] = [2, 5, 10, 20, 50, 100, 300, 1000];
+
+/// ERROR_NOT_ENOUGH_MEMORY (8), ERROR_OUTOFMEMORY (14), ERROR_NO_SYSTEM_RESOURCES (1450),
+/// 1451, 1452, ERROR_WORKING_SET_QUOTA (1453), ERROR_COMMITMENT_LIMIT (1455).
+fn transient_read_error(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(8 | 14 | 1450 | 1451 | 1452 | 1453 | 1455))
+}
+
 /// The range has already been checked against the file length. Report the
 /// actual prefix read on error, never the size of the allocated buffer.
 #[inline]
 fn read_exact_at(file: &std::fs::File, out: &mut [u8], offset: u64) -> Result<(), (usize, HRESULT)> {
     let mut done = 0;
+    let mut waited = 0;
     while done < out.len() {
         match file.seek_read(&mut out[done..], offset + done as u64) {
             Ok(0) => return Err((done, END_OF_FILE)),
             Ok(n) => done += n,
+            Err(error) if transient_read_error(&error) && waited < RETRY_WAITS_MS.len() => {
+                static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    tracing::warn!(%error, "dstorage: Windows refused a read for want of a resource; retrying (said once)");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(RETRY_WAITS_MS[waited]));
+                waited += 1;
+            }
             Err(error) => return Err((done, from_win32(&error))),
         }
     }

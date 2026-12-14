@@ -1046,6 +1046,9 @@ impl Shader {
                 }
             }
         }
+        let amd_heap_forms = super::lower::heap_first_lane_enabled();
+        self.m.set_keep_first_lane(amd_heap_forms && self.pixel);
+        self.m.set_keep_non_uniform(amd_heap_forms && self.pixel);
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);

@@ -77,6 +77,11 @@ fn mode() -> Mode {
     *MODE.get_or_init(|| std::env::var(SWITCH).map_or(Mode::Off, |v| parse(&v)))
 }
 
+/// True when `LARP_MIP_BIAS` is configured to apply an offset.
+pub(crate) fn active() -> bool {
+    mode() != Mode::Off
+}
+
 /// Updates the render-to-display width ratio used by `LARP_MIP_BIAS=auto`
 /// and `auto-soft`. Pass `Some(render_width / display_width)` while an
 /// upscaler is active, or `None` when off.

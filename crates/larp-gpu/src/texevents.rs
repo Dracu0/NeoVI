@@ -1243,7 +1243,10 @@ fn read_late(late: &Late, by_drain: bool) {
     let counted = if by_drain { 0 } else { f.total };
     let detiled = prepared.is_some();
     if !settle(Bytes::Read(prepared, counted)) {
-        // Released while it was read: the bytes may be anything.
+        // Released while it was read: the bytes may be anything; return the queued budget (clancy da609f0).
+        if counted != 0 {
+            with_queue(|q| q.bytes = q.bytes.saturating_sub(counted));
+        }
         add(READ_RELEASED, 1);
         return;
     }

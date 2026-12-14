@@ -329,6 +329,8 @@ pub(crate) struct Module {
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
     fast_fp: bool,
+    keep_first_lane: bool,
+    keep_non_uniform: bool,
     /// Output signature IDs whose arithmetic must stay strictly IEEE-exact
     /// (`SV_Position`, `SV_Depth*`, `SV_ClipDistance`, `SV_CullDistance`) so
     /// depth prepass and G-buffer passes match bit-for-bit (`DepthFunc = EQUAL`).
@@ -561,6 +563,14 @@ impl Module {
     /// strictly IEEE-exact (no LLVM `fast` flags and no `FMad` contraction).
     pub fn set_strict_outputs(&mut self, ids: Vec<u32>) {
         self.strict_outputs = ids;
+    }
+
+    pub(crate) fn set_keep_first_lane(&mut self, on: bool) {
+        self.keep_first_lane = on;
+    }
+
+    pub(crate) fn set_keep_non_uniform(&mut self, on: bool) {
+        self.keep_non_uniform = on;
     }
 
     /// `select` is the select of an exact legacy product whose factors pass

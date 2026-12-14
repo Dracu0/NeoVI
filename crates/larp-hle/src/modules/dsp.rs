@@ -365,6 +365,11 @@ pub mod conv {
         fft_im: Box<[f32; N]>,
     }
 
+    #[inline]
+    fn finite_or_zero(v: f32) -> f32 {
+        if v.is_finite() { v } else { 0.0 }
+    }
+
     impl Convolver {
         /// From the title's impulse response, excluding its trailing marker.
         pub fn new(ir_slice: &[f32]) -> Option<Self> {
@@ -380,8 +385,9 @@ pub mod conv {
             for p in 0..num_partitions {
                 let part = &ir_slice[p * N..(p + 1) * N];
                 for b in 0..BLOCK {
-                    ir_re.push(part[2 * b]);
-                    ir_im.push(part[2 * b + 1]);
+                    // Scrub non-finite IR coefficients after checking the raw marker bits above.
+                    ir_re.push(finite_or_zero(part[2 * b]));
+                    ir_im.push(finite_or_zero(part[2 * b + 1]));
                 }
             }
             Some(Self {
@@ -456,8 +462,8 @@ pub mod conv {
 
             fft(&mut self.fft_re, &mut self.fft_im, true);
 
-            let gain_start = gains[0];
-            let gain_step = (gains[1] - gains[0]) / (BLOCK as f32);
+            let gain_start = finite_or_zero(gains[0]);
+            let gain_step = (finite_or_zero(gains[1]) - gain_start) / (BLOCK as f32);
             for (i, (dst, &re)) in output[..BLOCK]
                 .iter_mut()
                 .zip(&self.fft_re[BLOCK..N])

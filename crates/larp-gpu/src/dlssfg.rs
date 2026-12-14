@@ -392,6 +392,11 @@ pub fn running() -> Option<Generator> {
     Generator::BOTH.into_iter().find(|g| g.index() as u32 + 1 == RUNNING.load(Relaxed))
 }
 
+/// Whether AMD FSR frame generation is currently generating frames (used by `frame::even_pacing`).
+pub(crate) fn fsr_generating() -> bool {
+    running() == Some(Generator::Fsr) && generated_each() != 0
+}
+
 fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -1057,6 +1062,10 @@ impl View {
             return None;
         }
         // The dispatch's planes and field of view come from this record.
+        // Check raw values first: min/max hide NaN, and relative tolerance accepts inf <= inf (larpcity-neo 183675df).
+        if !(inputs.planes[0].is_finite() && inputs.planes[1].is_finite() && inputs.fov.is_finite()) {
+            return None;
+        }
         let (least, most) = (f64::from(inputs.planes[0].min(inputs.planes[1])), f64::from(inputs.planes[0].max(inputs.planes[1])));
         let close = |a: f64, b: f64| (a - b).abs() <= 1e-3 * a.abs().max(b.abs());
         if !(close(near, least) && close(far, most) && close(fov, f64::from(inputs.fov))) {

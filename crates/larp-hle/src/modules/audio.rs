@@ -731,6 +731,18 @@ impl Context {
     fn sample_rate(self) -> u32 {
         SAMPLE_RATES[self.field(1, 27, 2) as usize]
     }
+
+    /// The title may refill an input as soon as its valid bit clears, and the last
+    /// frame can keep the ring full until then: pick the queued input now, before a
+    /// refill makes both valid again (larpcity-neo 7efded34).
+    fn finish_input(self, current: u32) {
+        let other = 1 - current;
+        if self.field(0, 20 + other, 1) != 0 {
+            self.set_field(4, 31, 1, other);
+        }
+        self.set_field(2, 0, 26, 0);
+        self.set_field(0, 20 + current, 1, 0);
+    }
 }
 
 impl Xma {
@@ -1057,8 +1069,7 @@ fn decode(context: Context, voice: &mut Voice, tuning: &Tuning) -> bool {
     };
     let Some(data) = heap_bytes(address & !0x7ff, packets as usize * xma::PACKET_BYTES) else {
         voice.frame_cursor = xma::PacketCursor::default();
-        context.set_field(0, 20 + current, 1, 0);
-        context.set_field(2, 0, 26, 0);
+        context.finish_input(current);
         return true;
     };
     let mut at = context.field(2, 0, 26) as usize;
@@ -1066,11 +1077,14 @@ fn decode(context: Context, voice: &mut Voice, tuning: &Tuning) -> bool {
         at = 32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize);
         voice.frame_cursor = xma::PacketCursor::default();
     }
-    let Some(frame) = xma::read_frame_into_with_cursor(data, at, &mut voice.encoded, &mut voice.frame_cursor) else {
+    let mut frame = xma::read_frame_into_with_cursor(data, at, &mut voice.encoded, &mut voice.frame_cursor);
+    if frame.is_none() {
+        frame = read_split_frame(context, current, data, at, &mut voice.encoded);
+    }
+    let Some(frame) = frame else {
         // This input is used up. A refill of the same slot starts from its first packet.
         voice.frame_cursor = xma::PacketCursor::default();
-        context.set_field(0, 20 + current, 1, 0);
-        context.set_field(2, 0, 26, 0);
+        context.finish_input(current);
         return true;
     };
     let decoder = voice.decoder.get_or_insert_with(|| xma::Decoder::new(channels, context.sample_rate()));
@@ -1114,10 +1128,53 @@ fn decode(context: Context, voice: &mut Voice, tuning: &Tuning) -> bool {
         voice.frame_cursor = xma::PacketCursor::default();
     }
     if next == 0 {
-        context.set_field(0, 20 + current, 1, 0);
+        voice.frame_cursor = xma::PacketCursor::default();
+        context.finish_input(current);
+    } else {
+        context.set_field(2, 0, 26, next as u32);
     }
-    context.set_field(2, 0, 26, next as u32);
     true
+}
+
+/// A frame can start in the last packet of one input and finish in the first
+/// packet of the other. Retry a failed read only when both inputs are valid and
+/// the second header accounts for the missing bits exactly (larpcity-neo b86eeab2).
+fn read_split_frame(
+    context: Context,
+    current: u32,
+    data: &[u8],
+    at: usize,
+    out: &mut Vec<u8>,
+) -> Option<xma::FrameMeta> {
+    const PACKET_BITS: usize = xma::PACKET_BYTES * 8;
+    let other = 1 - current;
+    let packets = context.field(other as usize, 0, 12) as usize;
+    if context.field(0, 20 + other, 1) == 0 || packets == 0 {
+        return None;
+    }
+    if data.len() < xma::PACKET_BYTES || at / PACKET_BITS + 1 != data.len() / xma::PACKET_BYTES {
+        return None;
+    }
+    let last = &data[data.len() - xma::PACKET_BYTES..];
+    let header = xma::packet(last, 0)?;
+    let start = at % PACKET_BITS;
+    if header.skip != 0 || header.frames == 0 || start < 32 + header.first_frame_bit as usize {
+        return None;
+    }
+    let next = heap_bytes(context.get(5 + other as usize) & !0x7ff, packets * xma::PACKET_BYTES)?;
+    let head = xma::packet(next, 0)?;
+    let first = head.first_frame_bit as usize;
+    if head.frames == 0 || first == 0 || 32 + first >= PACKET_BITS {
+        return None;
+    }
+    let mut joined = [0u8; 2 * xma::PACKET_BYTES];
+    joined[..xma::PACKET_BYTES].copy_from_slice(last);
+    joined[xma::PACKET_BYTES..].copy_from_slice(&next[..xma::PACKET_BYTES]);
+    let frame = xma::read_frame_into(&joined, start, out)?;
+    if frame.bits != PACKET_BITS - start + first || frame.next != Some(PACKET_BITS + 32 + first) {
+        return None;
+    }
+    Some(xma::FrameMeta { bits: frame.bits, start: at, next: None })
 }
 
 const XMA_WORKERS: usize = 2;

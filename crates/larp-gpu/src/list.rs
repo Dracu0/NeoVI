@@ -1017,7 +1017,12 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
     // layer's own (an object at a loaded handle) is named as it is.
     let host = |r: This| -> Option<This> {
         let (copy, _) = crate::resource::host_side(r)?;
-        Some(if copy.rest().is_some() { copy.texture.as_raw().cast_const().cast() } else { std::ptr::null() })
+        if copy.rest().is_none() {
+            return Some(std::ptr::null());
+        }
+        // Keep the host resource alive until the command list completes (larpcity/larp#4011, clancy df5c08d).
+        list.keep(&copy.texture);
+        Some(copy.texture.as_raw().cast_const().cast())
     };
     match b.kind {
         0 => {
@@ -1053,7 +1058,10 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
                 // (the host gives the depth texture none): the barrier is
                 // on the texture shaders write, one of the layer's own.
                 match crate::resource::twin_resource(b.first) {
-                    Some(twin) => twin.as_raw().cast_const().cast(),
+                    Some(twin) => {
+                        list.keep(twin);
+                        twin.as_raw().cast_const().cast()
+                    }
                     None => host(b.first)?,
                 }
             },
@@ -1310,6 +1318,7 @@ fn unlike(dst: This, src: This) -> bool {
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     let _zone = larp_tracy::zone_fine!("list: copy resource");
+    use windows::core::Interface;
     let Some(list) = host_list(this) else {
         return;
     };
@@ -1317,7 +1326,8 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         crate::resource::host_resource(dst),
         crate::resource::host_resource(src),
     ) {
-        if unlike(dst, src) {
+        // CopyResource of a resource onto itself is a D3D12 error (larpcity/larp#6533).
+        if to.as_raw() == from.as_raw() || unlike(dst, src) {
             return;
         }
         // A source the title fills holds what its statements put there
@@ -1684,10 +1694,22 @@ pub(crate) fn copy_into_block(
     // otherwise so prior GPU writes (and DCC on AMD) are visible to
     // `CopyTextureRegion`. Layer-owned textures (`rest().is_some()`) are
     // transitioned by `uses` via `own_use`.
+    // For title-managed textures (`rest().is_none()`), bracket with a layout
+    // transition to `COPY_SOURCE` (and back) when the texture's current layout
+    // does not allow copy reads, or emit a copy-before barrier otherwise so
+    // prior GPU writes (and DCC on AMD) are visible to `CopyTextureRegion`.
+    // Fail closed if `subresource` names no subresource of the texture (larpcity/larp#2259).
     let bracket = if copy.rest().is_none() {
-        list.layout_of_now(&copy, subresource)
-            .filter(|&l| !crate::barriers::holds(l, crate::barriers::ACCESS_COPY_SOURCE))
-            .map(|l| crate::barriers::around(texture, [subresource, 0, 0, 0, 0, 0], l, crate::barriers::ACCESS_COPY_SOURCE))
+        match copy_bracket(list.layout_of_now(&copy, subresource)) {
+            CopyBracket::Invalid => return false,
+            CopyBracket::Unbracketed => None,
+            CopyBracket::Around(l) => Some(crate::barriers::around(
+                texture,
+                [subresource, 0, 0, 0, 0, 0],
+                l,
+                crate::barriers::ACCESS_COPY_SOURCE,
+            )),
+        }
     } else {
         None
     };
@@ -1727,6 +1749,23 @@ pub(crate) fn copy_into_block(
     }
     list.keep(buffer);
     true
+}
+
+/// What a copy of a flattened subresource of a title-managed texture needs
+/// from the barriers, by the subresource's current host layout (`None` where
+/// the lookup found no such subresource; larpcity/larp#2259).
+enum CopyBracket {
+    Invalid,
+    Unbracketed,
+    Around(u32),
+}
+
+fn copy_bracket(layout: Option<u32>) -> CopyBracket {
+    match layout {
+        None => CopyBracket::Invalid,
+        Some(l) if crate::barriers::holds(l, crate::barriers::ACCESS_COPY_SOURCE) => CopyBracket::Unbracketed,
+        Some(l) => CopyBracket::Around(l),
+    }
 }
 
 #[allow(clippy::too_many_arguments)] // the method's own arguments
@@ -1886,6 +1925,10 @@ extern "system" fn clear_dsv(
     ) else {
         return;
     };
+    // Zero depth|stencil bits is a D3D12-invalid no-op drivers have faulted on (larpcity/larp#6533).
+    let Some(clear_flags) = dsv_clear_flags(flags) else {
+        return;
+    };
     let rects = (count > 0 && !rects.is_null()).then(|| {
         // SAFETY: the title passes `count` rectangles, laid out as the host's.
         unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
@@ -1914,8 +1957,22 @@ extern "system" fn clear_dsv(
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         list.list
-            .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
+            .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(clear_flags), depth, stencil, rects)
     };
+}
+
+fn dsv_clear_flags(flags: u32) -> Option<i32> {
+    let clear = (flags & 3) as i32;
+    (clear != 0).then_some(clear)
+}
+
+/// `AlignedDestinationBufferOffset` must be 8-byte aligned; `offset + count * elem <= size`, no overflow.
+fn resolve_range_fits(offset: u64, count: u64, elem_bytes: u64, size: u64) -> bool {
+    offset.is_multiple_of(8)
+        && count
+            .checked_mul(elem_bytes)
+            .and_then(|total| offset.checked_add(total))
+            .is_some_and(|end| end <= size)
 }
 
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
@@ -2090,7 +2147,7 @@ extern "system" fn resolve_queries(
         return;
     };
     if let Some((answers, at)) = crate::query::resolved(heap, kind, first, count) {
-        if offset + at.len() as u64 * 8 > size {
+        if !resolve_range_fits(offset, at.len() as u64, 8, size) {
             return;
         }
         if let Some(list) = host_list(this) {
@@ -2110,7 +2167,7 @@ extern "system" fn resolve_queries(
         PIPELINE_STATISTICS => (Written::Value(0), 88),
         _ => (Written::Value(0), 16),
     };
-    if offset + u64::from(count) * bytes > size {
+    if !resolve_range_fits(offset, u64::from(count), bytes, size) {
         return;
     }
     for i in 0..u64::from(count) {
