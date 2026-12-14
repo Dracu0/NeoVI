@@ -8331,15 +8331,50 @@ impl<'a> Lower<'a> {
         let lane = self.s.op(at, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
         let not3 = self.s.m.i32(!3);
         let first = self.s.m.bin(at, Bin::And, lane, not3);
+        // When reading inside a divergent compute block, inactive quad lanes
+        // have no valid value for `waveReadLaneAt`; guard with the active lane
+        // ballot so missing partners fall back to the quad base (or own lane)
+        // instead of leaking garbage/NaN into `sampleGrad` derivatives.
+        let ballot_word = if at == self.cur && !runs(self.cur_ir) {
+            let yes = self.s.m.bool(true);
+            let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+            let ballot = self
+                .s
+                .op(at, "waveActiveBallot", Attr::NoUnwind, four, 116, &[yes]);
+            let lo = self.s.m.extract(at, ballot, 0);
+            let hi = self.s.m.extract(at, ballot, 1);
+            let k32 = self.s.m.i32(32);
+            let zero = self.s.m.i32(0);
+            let in_hi = self.s.m.bin(at, Bin::And, first, k32);
+            let is_hi = self.s.m.cmp(at, pred::NE, in_hi, zero);
+            Some(self.s.m.select(at, is_hi, hi, lo))
+        } else {
+            None
+        };
         let mut r = [x; 3];
-        for (k, slot) in r.iter_mut().enumerate() {
+        for k in 0..3 {
             let src = if k == 0 {
                 first
             } else {
                 let kk = self.s.m.i32(k as u32);
                 self.s.m.bin(at, Bin::Or, first, kk)
             };
-            *slot = self.s.op(at, "waveReadLaneAt.i32", Attr::NoUnwind, i32t, 117, &[x, src]);
+            let read = self
+                .s
+                .op(at, "waveReadLaneAt.i32", Attr::NoUnwind, i32t, 117, &[x, src]);
+            r[k] = if let Some(word) = ballot_word {
+                let k31 = self.s.m.i32(31);
+                let bit = self.s.m.bin(at, Bin::And, src, k31);
+                let one = self.s.m.i32(1);
+                let zero = self.s.m.i32(0);
+                let shifted = self.s.m.bin(at, Bin::LShr, word, bit);
+                let active_bit = self.s.m.bin(at, Bin::And, shifted, one);
+                let active = self.s.m.cmp(at, pred::NE, active_bit, zero);
+                let fallback = if k == 0 { x } else { r[0] };
+                self.s.m.select(at, active, read, fallback)
+            } else {
+                read
+            };
         }
         r
     }
@@ -16477,6 +16512,34 @@ impl<'a> Lower<'a> {
                     for (o, f) in os.iter_mut().zip(fields) {
                         *o = self.s.m.i32(f as u32);
                     }
+                } else if matches!(name, "image_sample_lz_o" | "image_gather4_lz_o")
+                    && !*unorm
+                    && kind != 5
+                {
+                    // DXIL `sampleLevel` / `textureGather` require immediate constant
+                    // offsets in -8..=7. Both `_lz_o` forms always read mip 0, so a
+                    // dynamic or out-of-range texel offset converts exactly to a UV
+                    // shift at mip 0 with zero immediate offsets (`os` stays `zero`).
+                    let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+                    let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+                    let z = self.s.m.i32(0);
+                    let d = self
+                        .s
+                        .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, z]);
+                    let k26 = self.s.m.i32(26);
+                    for (k, at) in [(0, 26), (1, 18), (2, 10)]
+                        .into_iter()
+                        .take(offsets.min(spatial))
+                    {
+                        let left = self.s.m.i32(at);
+                        let t = self.s.m.bin(c, Bin::Shl, w, left);
+                        let off_i = self.s.m.bin(c, Bin::AShr, t, k26);
+                        let off_f = self.s.m.cast(c, Cast::SiToFp, off_i, f32t);
+                        let dim = self.s.m.extract(c, d, k as u32);
+                        let dim_f = self.s.m.cast(c, Cast::UiToFp, dim, f32t);
+                        let delta = self.s.m.bin(c, Bin::SDiv, off_f, dim_f);
+                        cs[k] = self.s.m.bin(c, Bin::Add, cs[k], delta);
+                    }
                 } else {
                     for (k, at) in [(0, 26), (1, 18), (2, 10)].into_iter().take(offsets) {
                         // Bits at..at+5 sign-extended: shift up, then down.
@@ -16731,11 +16794,26 @@ impl<'a> Lower<'a> {
                         let lod = addr_packed(self, coord_base, coords)?;
                         let lod = to_float(self, lod);
                         let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+                        let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+                        let zero_i = self.s.m.i32(0);
+                        let one_i = self.s.m.i32(1);
+                        let base = self
+                            .s
+                            .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, zero_i]);
+                        let levels = self.s.m.extract(c, base, 3);
+                        let safe_levels = self
+                            .s
+                            .op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[levels, one_i]); // UMax
+                        let last_mip = self.s.m.bin(c, Bin::Sub, safe_levels, one_i);
+                        let last_mip_f = self.s.m.cast(c, Cast::UiToFp, last_mip, f32t);
                         let zero = self.s.m.f32(0);
                         let lod = self.binary(35, lod, zero); // maximum
+                        let lod = self.binary(36, lod, last_mip_f); // minimum
                         let lod = self.unary(26, lod); // round to nearest
                         let mip = self.s.m.cast(c, Cast::FpToUi, lod, i32t);
-                        let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+                        let mip = self
+                            .s
+                            .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[mip, last_mip]); // UMin
                         let d = self
                             .s
                             .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);

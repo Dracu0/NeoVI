@@ -340,6 +340,11 @@ fn once_failed(what: &str, result: u32) {
 /// layer's sharpening ([`crate::sharpen`]; the title asks none).
 pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_list: This) -> u32 {
     let _zone = larp_tracy::zone!("upscaler: FSR dispatch");
+    if ffx::device_removed() {
+        SKIPPED.fetch_add(1, Relaxed);
+        crate::dlssfg::missed_upscale(None);
+        return ffx::ERROR;
+    }
     // SAFETY: the title's description of this type.
     let title = unsafe { desc.cast::<DispatchUpscale>().read_unaligned() };
     let mut code = ffx::ERROR;
@@ -357,31 +362,61 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             return;
         };
         let named = title.resources.map(|r| r.resource as This);
-        // Each resource stated as the title states it, where that holds
-        // the runtime's use; else moved for the dispatch (module comment).
-        let needs = |i: usize| if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
-        let moved: Vec<(usize, u32, u32)> = (0..7)
-            .filter(|&i| !named[i].is_null() && crate::resource::host_side(named[i]).is_some())
-            .filter(|&i| title.resources[i].state & needs(i) == 0)
-            .map(|i| (i, ffx::legacy_state(title.resources[i].state), ffx::legacy_state(needs(i))))
-            .collect();
-        for &(i, from, to) in &moved {
-            crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
-        }
-        let host: Vec<_> = (0..7)
-            .map(|i| match i {
+        // Resolve host resources (including any aliased-texture copies) first
+        // so we know which inputs exist before emitting any transitions.
+        let host: [Option<&windows::Win32::Graphics::Direct3D12::ID3D12Resource>; 7] =
+            std::array::from_fn(|i| match i {
                 OUTPUT => crate::dlss::output_resource(list, named[i]),
                 _ => crate::dlss::input_resource(list, named[i]),
-            })
-            .collect();
-        let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
+            });
+        let mut missing_mask: u8 = 0;
+        for i in REQUIRED.into_iter().chain([OUTPUT]) {
+            if host[i].is_none() {
+                missing_mask |= 1u8 << i;
+            }
+        }
+        // Each non-aliased resource stated as the title states it, where that
+        // holds the runtime's use; else moved for the dispatch using checked
+        // state conversion. Format aliases are untracked copies resting in COMMON.
+        let needs = |i: usize| if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
+        let mut moved = [(0usize, 0u32, 0u32); 7];
+        let mut moved_len = 0usize;
+        let mut moved_mask: u8 = 0;
         let mut result = None;
-        if missing.is_empty() {
+        if missing_mask == 0 {
+            for i in 0..7 {
+                if named[i].is_null()
+                    || host[i].is_none()
+                    || crate::resource::host_side(named[i]).is_none()
+                    || crate::resource::alias_of(named[i]).is_some()
+                {
+                    continue;
+                }
+                let need = needs(i);
+                if title.resources[i].state & need != 0 {
+                    continue;
+                }
+                let (Some(from), Some(to)) = (
+                    ffx::texture_legacy_state(title.resources[i].state),
+                    ffx::texture_legacy_state(need),
+                ) else {
+                    continue;
+                };
+                moved[moved_len] = (i, from, to);
+                moved_len += 1;
+                moved_mask |= 1u8 << i;
+            }
+            for &(i, from, to) in &moved[..moved_len] {
+                crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
+            }
+            // Flush queued transitions before AMD's runtime records straight
+            // onto the raw D3D12 command list.
+            list.flush_pending_barriers();
             let mut d = title;
             d.header.next = std::ptr::null_mut();
             d.command_list = list.list.as_raw();
             for (i, resource) in d.resources.iter_mut().enumerate() {
-                let stated = if moved.iter().any(|m| m.0 == i) { needs(i) } else { title.resources[i].state };
+                let stated = if moved_mask & (1u8 << i) != 0 { needs(i) } else { title.resources[i].state };
                 *resource = match host[i] {
                     Some(h) => ffx::resource(h, stated),
                     None => ffx::Resource::NONE,
@@ -396,20 +431,21 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 // SAFETY: the runtime's context, an open host list and live host resources.
                 unsafe { (api.dispatch)(handle, &d.header) }
             }));
+            for &(i, from, to) in &moved[..moved_len] {
+                crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
+            }
         } else {
             runtime.missed();
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
+                let missing: Vec<usize> = (0..7).filter(|&i| missing_mask & (1u8 << i) != 0).collect();
                 tracing::warn!(
                     missing = ?missing,
                     "FSR: a dispatch recorded nothing; a resource the title named (by its place: colour 0, depth 1, \
                      motion vectors 2, output 6) has no host copy, and the output keeps what it had (said once; counted)"
                 );
             }
-        }
-        for &(i, from, to) in &moved {
-            crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
         }
         let Some((result, reset)) = result else {
             crate::dlssfg::missed_upscale(Some(title_list));

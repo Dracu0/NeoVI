@@ -1063,18 +1063,31 @@ fn listed_within(w: u32, h: u32) -> (u32, u32) {
         .unwrap_or((1280, 720))
 }
 
+/// Whether to keep the title's separate UI plane enabled at 3840x2160 (`LARP_UI_PLANE`,
+/// on by default; set `0`/`off`/`false`/`no` to fall back to the stock 4K 1-plane path).
+/// Keeping the title's UI plane separate at 4K keeps HUD, minimap, menus, and subtitles
+/// off the scene back buffer for frame generation, Frame Warp, and neural rendering.
+pub fn separate_ui_plane_4k() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_ui_plane_env(std::env::var("LARP_UI_PLANE").ok().as_deref()))
+}
+
+fn parse_ui_plane_env(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
+}
+
 /// Retail b99f876b: the UI plane (the video settings' `uiOverlay` +0x638 and
 /// `uiResolution` +0x63C, +0x640). With it on, the title makes a second set
 /// of back buffers at that size, draws its interface into it and hands both
-/// planes over (`larp_gpu` planes stretches each over the window). With an
-/// output other than 4K it is on at 4K, as the back-buffer budget sized for
-/// that output expects (`apps/larp` hooks' `backbuffer_budget`), also for a
-/// size the title does not list (16:10): `larp-ultrawide` reads this layer's
+/// planes over (`larp_gpu` planes stretches each over the window). Enabled for
+/// every output (including 4K unless `LARP_UI_PLANE=0`), matching the
+/// back-buffer budget sized by `apps/larp` hooks' `backbuffer_budget`, also for
+/// sizes the title does not list (16:10): `larp-ultrawide` reads this layer's
 /// detour of the settings apply as a fork that forces 3840x2160 here, and
-/// maps its UI from that size; at 4K it is
-/// off, as the stock budget expects (a flag the title saved from a run at
-/// another size would otherwise stay on). The size is the run's, from its
-/// first apply: the title makes its back buffers once.
+/// maps its UI from that size. The size is the run's, from its first apply:
+/// the title makes its back buffers once.
 ///
 /// # Safety
 /// `block` must be the title's settings block, writable.
@@ -1092,12 +1105,13 @@ unsafe fn ui_layout(block: *mut u8, first: bool) {
         let run = &guard.size;
         if first {
             println!(
-                "ui layout      output {}x{}; the title's UI plane as it came: on {}, {}x{}",
+                "ui layout      output {}x{}; the title's UI plane as it came: on {}, {}x{} (separate 4K UI: {})",
                 run.0,
                 run.1,
                 read(block, 0x638, Kind::Bool),
                 read(block, 0x63C, Kind::U32),
-                read(block, 0x640, Kind::U32)
+                read(block, 0x640, Kind::U32),
+                separate_ui_plane_4k()
             );
             if let Some(f) = ON_OUTPUT.get() {
                 f(run.0, run.1);
@@ -1105,7 +1119,7 @@ unsafe fn ui_layout(block: *mut u8, first: bool) {
         }
         match *run {
             (0, _) | (_, 0) => {}
-            (3840, 2160) => write(block, 0x638, Kind::Bool, 0.0),
+            (3840, 2160) if !separate_ui_plane_4k() => write(block, 0x638, Kind::Bool, 0.0),
             _ => {
                 write(block, 0x638, Kind::Bool, 1.0);
                 write(block, 0x63C, Kind::U32, 3840.0);
@@ -1593,6 +1607,18 @@ mod tests {
         assert_eq!(parse(def, "off"), Some(Some(0)));
         assert_eq!(parse(def, "on"), Some(Some(1)));
         assert_eq!(parse(def, "unknown"), None);
+    }
+
+    #[test]
+    fn separate_4k_ui_plane_is_on_by_default_with_opt_out() {
+        assert!(parse_ui_plane_env(None));
+        assert!(parse_ui_plane_env(Some("")));
+        assert!(parse_ui_plane_env(Some("1")));
+        assert!(parse_ui_plane_env(Some("on")));
+        assert!(!parse_ui_plane_env(Some("0")));
+        assert!(!parse_ui_plane_env(Some("off")));
+        assert!(!parse_ui_plane_env(Some("FALSE")));
+        assert!(!parse_ui_plane_env(Some(" no ")));
     }
 
     #[test]

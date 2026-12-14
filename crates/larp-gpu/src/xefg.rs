@@ -13,9 +13,10 @@
 //! Ported from MrEikka/jaxe (GPL-3.0, as larp), `crates/jaxe-gpu/src/xefg.rs`. While its swap chain presents,
 //! FSR/DLSS frame generation ([`crate::dlssfg`]) and AMD's swap chain ([`crate::fsrfg`]) stay off: one generator.
 
+use std::collections::VecDeque;
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::HWND;
@@ -29,13 +30,18 @@ type LogFn = unsafe extern "C" fn(*const c_char, u32, *mut c_void);
 const SUCCESS: i32 = 0;
 // xefg_swapchain.h, xefg_swapchain_d3d12.h, xell.h (XeSS SDK 3.0).
 const INIT_INVERTED_DEPTH: u32 = 1 << 0;
-const INIT_HIGH_RES_MV: u32 = 1 << 2;
 const INIT_JITTERED_MV: u32 = 1 << 4;
 const RES_HUDLESS_COLOR: u32 = 0;
 const RES_DEPTH: u32 = 1;
 const RES_MOTION_VECTOR: u32 = 2;
+const RES_UI: u32 = 3;
 const RV_ONLY_NOW: u32 = 1;
-const UI_MODE_BACKBUFFER_HUDLESS: u32 = 4;
+/// `XEFG_SWAPCHAIN_UI_MODE_AUTO`: selects `HUDLESS_UITEXTURE` when both
+/// hudless color and UI texture are tagged, or `BACKBUFFER_HUDLESS` otherwise.
+const UI_MODE_AUTO: u32 = 0;
+/// `XEFG_SWAPCHAIN_UI_COMPOSITION_STATE_ENABLED`: required in XeSS 3.0+ for
+/// `uiMode` to take effect (defaults to DISABLED otherwise).
+const UI_COMPOSITION_ENABLED: u32 = 1;
 const LOG_WARNING: u32 = 2;
 const XELL_SIMULATION_START: u32 = 0;
 const XELL_SIMULATION_END: u32 = 1;
@@ -132,7 +138,10 @@ struct Api {
     tag_constants: unsafe extern "C" fn(Handle, u32, *const FrameConstants) -> i32,
     set_present_id: unsafe extern "C" fn(Handle, u32) -> i32,
     last_status: unsafe extern "C" fn(Handle, *mut PresentStatus) -> i32,
+    set_ui_composition: Option<unsafe extern "C" fn(Handle, u32) -> i32>,
+    destroy: Option<unsafe extern "C" fn(Handle) -> i32>,
     xell_create: unsafe extern "C" fn(*mut c_void, *mut Handle) -> i32,
+    xell_destroy: Option<unsafe extern "C" fn(Handle) -> i32>,
     xell_sleep_mode: unsafe extern "C" fn(Handle, *const SleepParams) -> i32,
     xell_sleep: unsafe extern "C" fn(Handle, u32) -> i32,
     xell_marker: unsafe extern "C" fn(Handle, u32, u32) -> i32,
@@ -227,6 +236,10 @@ fn load() -> Result<Api, String> {
         // SAFETY: a loaded module and a terminated name.
         unsafe { GetProcAddress(m, name.as_ptr().cast()) }.map(|f| f as usize).ok_or_else(|| format!("no {}", name.to_string_lossy()))
     };
+    let find_opt = |m, name: &CStr| -> Option<usize> {
+        // SAFETY: a loaded module and a terminated name.
+        unsafe { GetProcAddress(m, name.as_ptr().cast()) }.map(|f| f as usize)
+    };
     macro_rules! f {
         ($m:expr, $n:literal) => {
             // SAFETY: the SDK's export of the field's signature.
@@ -252,7 +265,12 @@ fn load() -> Result<Api, String> {
         tag_constants: f!(fg, c"xefgSwapChainTagFrameConstants"),
         set_present_id: f!(fg, c"xefgSwapChainSetPresentId"),
         last_status: f!(fg, c"xefgSwapChainGetLastPresentStatus"),
+        // SAFETY: optional XeSS 3.0+ / destroy exports matching `xefg_swapchain.h` and `xell.h`.
+        set_ui_composition: find_opt(fg, c"xefgSwapChainSetUiCompositionState")
+            .map(|p| unsafe { std::mem::transmute(p) }),
+        destroy: find_opt(fg, c"xefgSwapChainDestroy").map(|p| unsafe { std::mem::transmute(p) }),
         xell_create: f!(xell, c"xellD3D12CreateContext"),
+        xell_destroy: find_opt(xell, c"xellDestroyContext").map(|p| unsafe { std::mem::transmute(p) }),
         xell_sleep_mode: f!(xell, c"xellSetSleepMode"),
         xell_sleep: f!(xell, c"xellSleep"),
         xell_marker: f!(xell, c"xellAddMarkerData"),
@@ -285,15 +303,125 @@ unsafe extern "C" fn log(message: *const c_char, level: u32, _: *mut c_void) {
     }
 }
 
-/// The running context: XeSS FG's and XeLL's, the present id both carry, the flags it was made with.
+/// Live XeLL handle published once `swap_chain` succeeds so update/submit
+/// threads can invoke `xellSleep` and markers without holding `RUNNING`.
+static XELL_HANDLE: AtomicUsize = AtomicUsize::new(0);
+static XELL_NEXT_ID: AtomicU32 = AtomicU32::new(0);
+static XELL_TICK_ID: AtomicU32 = AtomicU32::new(0);
+static XELL_FLIPPED: AtomicU32 = AtomicU32::new(0);
+static XELL_BUILT: AtomicU32 = AtomicU32::new(0);
+static XELL_TICK_HOOKS_SEEN: AtomicBool = AtomicBool::new(false);
+static XELL_SLEEP_US_TOTAL: AtomicU64 = AtomicU64::new(0);
+static XELL_SLEEP_US_MAX: AtomicU32 = AtomicU32::new(0);
+
+#[derive(Default)]
+struct XellQueue {
+    posted: VecDeque<u32>,
+    current: Option<u32>,
+}
+
+const XELL_POSTED_MAX: usize = 4;
+
+fn xell_queue() -> std::sync::MutexGuard<'static, XellQueue> {
+    static QUEUE: OnceLock<Mutex<XellQueue>> = OnceLock::new();
+    QUEUE.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn xell_next_id() -> u32 {
+    loop {
+        let prev = XELL_NEXT_ID.fetch_add(1, Relaxed);
+        let next = prev.wrapping_add(1);
+        if next != 0 {
+            return next;
+        }
+    }
+}
+
+fn xell_handle() -> Option<Handle> {
+    let raw = XELL_HANDLE.load(Acquire);
+    (raw != 0).then_some(raw as Handle)
+}
+
+fn xell_sleep_unlocked(api: &Api, xell: Handle, id: u32) {
+    let started = std::time::Instant::now();
+    // SAFETY: live XeLL context that lives for the entire process; called without holding RUNNING.
+    unsafe { (api.xell_sleep)(xell, id) };
+    let us = started.elapsed().as_micros().min(u128::from(u32::MAX)) as u32;
+    XELL_SLEEP_US_TOTAL.fetch_add(u64::from(us), Relaxed);
+    XELL_SLEEP_US_MAX.fetch_max(us, Relaxed);
+}
+
+/// Called from `reflex::tick_begin` on the title's update thread while XeSS FG
+/// presents: runs `xellSleep` off the presenting thread and emits
+/// `XELL_SIMULATION_START` without holding `RUNNING`.
+pub(crate) fn tick_begin() {
+    let (Some(xell), Some(api)) = (xell_handle(), API.get().and_then(|r| r.as_ref().ok())) else {
+        return;
+    };
+    XELL_TICK_HOOKS_SEEN.store(true, Relaxed);
+    let id = xell_next_id();
+    xell_sleep_unlocked(api, xell, id);
+    XELL_TICK_ID.store(id, Relaxed);
+    // SAFETY: live XeLL context.
+    unsafe { (api.xell_marker)(xell, id, XELL_SIMULATION_START) };
+}
+
+pub(crate) fn tick_end() {
+    let id = XELL_TICK_ID.swap(0, Relaxed);
+    if id != 0
+        && let (Some(xell), Some(api)) = (xell_handle(), API.get().and_then(|r| r.as_ref().ok()))
+    {
+        // SAFETY: live XeLL context.
+        unsafe { (api.xell_marker)(xell, id, XELL_SIMULATION_END) };
+    }
+}
+
+pub(crate) fn frame_built() {
+    let id = XELL_TICK_ID.load(Relaxed);
+    if id != 0 && XELL_FLIPPED.swap(id, Relaxed) != id {
+        XELL_BUILT.store(id, Relaxed);
+    }
+}
+
+pub(crate) fn frame_posted(token: u64) {
+    let built = XELL_BUILT.swap(0, Relaxed);
+    if token != 0 || xell_handle().is_none() {
+        return;
+    }
+    let id = if built != 0 { built } else { xell_next_id() };
+    let mut q = xell_queue();
+    q.posted.push_back(id);
+    while q.posted.len() > XELL_POSTED_MAX {
+        q.posted.pop_front();
+    }
+}
+
+pub(crate) fn submit_begin() {
+    let (Some(xell), Some(api)) = (xell_handle(), API.get().and_then(|r| r.as_ref().ok())) else {
+        return;
+    };
+    let id = {
+        let mut q = xell_queue();
+        let id = q.posted.pop_front().unwrap_or_else(xell_next_id);
+        q.current = Some(id);
+        id
+    };
+    // SAFETY: live XeLL context.
+    unsafe { (api.xell_marker)(xell, id, XELL_RENDERSUBMIT_START) };
+}
+
+/// The running context: XeSS FG's and XeLL's, the active present id both carry,
+/// and the flags it was made with.
 struct Running {
     fg: Handle,
     xell: Handle,
     id: u32,
+    last_present_id: u32,
     flags: u32,
     enabled: bool,
     tagged: bool,
-    /// The frame id last given to `xellSleep`.
+    last_tag: Option<std::time::Instant>,
+    /// The frame id last given to fallback `xellSleep` when tick hooks are absent.
     slept: Option<u32>,
     meter: Meter,
 }
@@ -344,6 +472,8 @@ impl Meter {
         self.shown += u64::from(shown.max(1));
         let secs = now.duration_since(self.start).as_secs_f64();
         if secs >= 5.0 {
+            let sleep_ms = XELL_SLEEP_US_TOTAL.swap(0, Relaxed) as f64 / 1000.0;
+            let sleep_max_ms = XELL_SLEEP_US_MAX.swap(0, Relaxed) as f32 / 1000.0;
             tracing::info!(
                 "XeSS frame generation: {:.1} presents a second, {:.1} pictures shown; between presents longest {:.1} ms, {} over 50 ms, {} over 100 ms; {} without inputs, {} paused; XeLL waited {:.1} ms a present, longest {:.1}",
                 f64::from(self.presents) / secs,
@@ -353,8 +483,8 @@ impl Meter {
                 self.over_100,
                 self.untagged,
                 self.pauses,
-                self.sleep_ms / f64::from(self.presents.max(1)),
-                self.sleep_longest_ms,
+                (self.sleep_ms + sleep_ms) / f64::from(self.presents.max(1)),
+                self.sleep_longest_ms.max(sleep_max_ms),
             );
             let last = self.last;
             *self = Meter::new();
@@ -392,14 +522,32 @@ pub(crate) fn swap_chain(
         tracing::warn!("XeSS frame generation: XeLL could not be made; presenting without it");
         return None;
     }
+    let cleanup_xell = |xell: Handle| {
+        if !xell.is_null()
+            && let Some(destroy) = api.xell_destroy
+        {
+            // SAFETY: destroying a context we created on an error path.
+            unsafe { destroy(xell) };
+        }
+    };
+    let cleanup_all = |fg: Handle, xell: Handle| {
+        if !fg.is_null()
+            && let Some(destroy) = api.destroy
+        {
+            // SAFETY: destroying a context we created on an error path.
+            unsafe { destroy(fg) };
+        }
+        cleanup_xell(xell);
+    };
     // SAFETY: a made XeLL context. Latency reduction on (`bLowLatencyMode`, bit 0): Intel's swap chain generates
     // nothing while it is off ("Frame generation will be disabled if XeLL is not initialized and enabled",
-    // xess_fg_developer_guide); each frame id is first given to `xellSleep` ([`sleep`]).
+    // xess_fg_developer_guide).
     unsafe { (api.xell_sleep_mode)(xell, &SleepParams { minimum_interval_us: 0, bits: 1 }) };
     let mut fg = null_mut();
     // SAFETY: as above.
     if unsafe { (api.create)(device.as_raw(), &mut fg) } != SUCCESS || fg.is_null() {
         tracing::warn!("XeSS frame generation: not supported on this device; presenting without it");
+        cleanup_xell(xell);
         return None;
     }
     let flags = INIT_INVERTED_DEPTH;
@@ -416,7 +564,7 @@ pub(crate) fn swap_chain(
         temp_texture_heap: null_mut(),
         texture_heap_offset: 0,
         pipeline_library: null_mut(),
-        ui_mode: UI_MODE_BACKBUFFER_HUDLESS,
+        ui_mode: UI_MODE_AUTO,
     };
     let mut chain = null_mut();
     // SAFETY: live handles; the description, factory and queue outlive the call.
@@ -428,7 +576,15 @@ pub(crate) fn swap_chain(
     };
     if code != SUCCESS || chain.is_null() {
         tracing::warn!(code, "XeSS frame generation: its swap chain could not be made; presenting without it");
+        cleanup_all(fg, xell);
         return None;
+    }
+    if let Some(set_ui) = api.set_ui_composition {
+        // SAFETY: live initialized swap chain handle; enables `UI_MODE_AUTO` in XeSS 3.0+.
+        let ui_code = unsafe { set_ui(fg, UI_COMPOSITION_ENABLED) };
+        if ui_code != SUCCESS {
+            tracing::warn!(code = ui_code, "XeSS frame generation: xefgSwapChainSetUiCompositionState failed");
+        }
     }
     let mut props = Properties::default();
     // SAFETY: a made context and room for the answer.
@@ -456,6 +612,7 @@ pub(crate) fn swap_chain(
         Ok(sc) => sc,
         Err(e) => {
             tracing::warn!(error = %e, "XeSS frame generation: swap chain did not cast to IDXGISwapChain3; presenting without it");
+            cleanup_all(fg, xell);
             return None;
         }
     };
@@ -464,9 +621,22 @@ pub(crate) fn swap_chain(
         asked = asked(),
         most = props.max_supported_interpolations.saturating_add(1),
         multiplier = interpolated.saturating_add(1),
+        ui_composition = api.set_ui_composition.is_some(),
         "XeSS frame generation: its swap chain presents"
     );
-    *held() = Some(Running { fg, xell, id: 0, flags, enabled: false, tagged: false, slept: None, meter: Meter::new() });
+    XELL_HANDLE.store(xell as usize, Release);
+    *held() = Some(Running {
+        fg,
+        xell,
+        id: 0,
+        last_present_id: 0,
+        flags,
+        enabled: false,
+        tagged: false,
+        last_tag: None,
+        slept: None,
+        meter: Meter::new(),
+    });
     SHOWN_EACH.store(0, Relaxed);
     PRESENTS.store(true, Release);
     Some(swap_chain)
@@ -480,11 +650,15 @@ fn flat(m: [[f32; 4]; 4]) -> [f32; 16] {
     out
 }
 
+#[allow(dead_code)]
 const IDENTITY: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
 
-/// Tags the frame about to be presented, on `list` (the one that copies it into the back buffer): its depth and
-/// motion vectors, `hudless` (the picture before the interface planes, in `hudless_state`, `size`) and constants.
-/// Without inputs (no dispatch of the layer's upscaler this frame) generation pauses.
+/// Tags the frame about to be presented, on `list` (the one that copies it into
+/// the back buffer): its depth and motion vectors, `hudless` (the picture
+/// before the interface planes, in `hudless_state`, `size`), optional explicit
+/// premultiplied SDR `ui` texture (`RES_UI`, `ui_state`, `ui_size`), and
+/// constants. Without inputs (no dispatch of the layer's upscaler this frame)
+/// generation pauses.
 ///
 /// Returns the depth and motion vector copies tagged: the caller holds them on the list until it has run. Intel's
 /// swap chain records its reads of them into `list` (valid only now), and the copies' other holders (the layer's
@@ -497,27 +671,58 @@ pub(crate) fn tag(
     hudless: &ID3D12Resource,
     hudless_state: D3D12_RESOURCE_STATES,
     size: [u32; 2],
-) -> Option<[ID3D12Resource; 2]> {
-    let mut running = held();
-    let r = running.as_mut()?;
+    ui: Option<(&ID3D12Resource, D3D12_RESOURCE_STATES, [u32; 2])>,
+) -> Option<([ID3D12Resource; 2], Box<dyn std::any::Any + Send>)> {
     let api = api()?;
-    let id = r.id;
-    sleep(api, r);
-    // SAFETY: a live XeLL context; markers of the frame's id.
-    unsafe {
-        for marker in [XELL_SIMULATION_START, XELL_SIMULATION_END, XELL_RENDERSUBMIT_START] {
-            (api.xell_marker)(r.xell, id, marker);
+    // Choose a strictly monotonic present id. Prefer the tick/submit-threaded
+    // XeLL id when those hooks are active; otherwise synthesize one and run
+    // `xellSleep` without holding `RUNNING`.
+    let from_submit = xell_queue().current.take();
+    let (id, xell, need_fallback_markers, need_sleep) = {
+        let mut running = held();
+        let r = running.as_mut()?;
+        let (id, from_hook) = match from_submit {
+            Some(sub_id) if sub_id > r.last_present_id => (sub_id, true),
+            _ => {
+                let mut next = xell_next_id();
+                if next <= r.last_present_id {
+                    next = r.last_present_id.wrapping_add(1).max(1);
+                    XELL_NEXT_ID.store(next, Relaxed);
+                }
+                (next, false)
+            }
+        };
+        r.id = id;
+        r.last_present_id = id;
+        r.tagged = false;
+        let need_sleep = !from_hook && r.slept != Some(id);
+        if need_sleep {
+            r.slept = Some(id);
+        }
+        (id, r.xell, !from_hook, need_sleep)
+    };
+    if need_sleep {
+        xell_sleep_unlocked(api, xell, id);
+    }
+    if need_fallback_markers {
+        // SAFETY: live XeLL context; markers for a frame without tick/submit hooks.
+        unsafe {
+            for marker in [XELL_SIMULATION_START, XELL_SIMULATION_END, XELL_RENDERSUBMIT_START] {
+                (api.xell_marker)(xell, id, marker);
+            }
         }
     }
-    r.tagged = false;
+    let mut running = held();
+    let r = running.as_mut()?;
     let Some(input) = crate::dlssfg::take_for_xefg() else {
         r.meter.untagged += 1;
         set_enabled(api, r, false);
         return None;
     };
+    // `INIT_HIGH_RES_MV` is deprecated and ignored by XeSS 3.0 (`xefg_swapchain.h`);
+    // only check active flags that alter depth/MV interpretation.
     let want = (if input.depth_inverted { INIT_INVERTED_DEPTH } else { 0 })
-        | (if input.vectors_jittered { INIT_JITTERED_MV } else { 0 })
-        | (if input.vectors_at_output { INIT_HIGH_RES_MV } else { 0 });
+        | (if input.vectors_jittered { INIT_JITTERED_MV } else { 0 });
     if want != r.flags {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -526,7 +731,7 @@ pub(crate) fn tag(
         set_enabled(api, r, false);
         return None;
     }
-    let tag = |kind: u32, res: &ID3D12Resource, size: [u32; 2], state: D3D12_RESOURCE_STATES| ResourceData {
+    let tag_res = |kind: u32, res: &ID3D12Resource, size: [u32; 2], state: D3D12_RESOURCE_STATES| ResourceData {
         kind,
         validity: RV_ONLY_NOW,
         base: [0, 0],
@@ -535,25 +740,52 @@ pub(crate) fn tag(
         incoming_state: state.0,
     };
     let rest = crate::dlssfg::XEFG_INPUT_STATE;
-    let (view, projection) = input.camera.map_or((IDENTITY, IDENTITY), |(v, p)| (flat(v), flat(p)));
+    // Pause generation instead of feeding IDENTITY camera matrices or bad
+    // extents/scalars when a frame lacks valid upscaler camera metadata.
+    let bad_float = !input.jitter.iter().chain(&input.vectors_scale).all(|v| v.is_finite());
+    let bad_size = size.contains(&0) || input.render.contains(&0) || input.vectors_size.contains(&0);
+    let Some((v, p)) = input.camera else {
+        set_enabled(api, r, false);
+        return None;
+    };
+    if bad_float || bad_size {
+        set_enabled(api, r, false);
+        return None;
+    }
+    let now = std::time::Instant::now();
+    let frame_render_time = r
+        .last_tag
+        .replace(now)
+        .map_or(0.0, |prev| now.duration_since(prev).as_secs_f32() * 1000.0)
+        .clamp(0.0, 500.0);
+    let motion_scale = [
+        if input.vectors_scale[0] == 0.0 { 1.0 } else { input.vectors_scale[0] },
+        if input.vectors_scale[1] == 0.0 { 1.0 } else { input.vectors_scale[1] },
+    ];
+    let (view, projection) = (flat(v), flat(p));
     let constants = FrameConstants {
         view,
         projection,
         jitter: input.jitter,
-        motion_scale: input.vectors_scale,
+        motion_scale,
         reset_history: u32::from(input.reset || !r.enabled),
-        frame_render_time: 0.0,
+        frame_render_time,
     };
     let raw = list.as_raw();
     // SAFETY: a live context and an open list; the resources live until the list has run (the frame's copies are
     // kept by the next frame's dispatch only after this present).
     let code = unsafe {
-        let mut code = (api.tag_resource)(r.fg, raw, id, &tag(RES_DEPTH, &input.depth, input.render, rest));
+        let mut code = (api.tag_resource)(r.fg, raw, id, &tag_res(RES_DEPTH, &input.depth, input.render, rest));
         if code == SUCCESS {
-            code = (api.tag_resource)(r.fg, raw, id, &tag(RES_MOTION_VECTOR, &input.vectors, input.vectors_size, rest));
+            code = (api.tag_resource)(r.fg, raw, id, &tag_res(RES_MOTION_VECTOR, &input.vectors, input.vectors_size, rest));
         }
         if code == SUCCESS {
-            code = (api.tag_resource)(r.fg, raw, id, &tag(RES_HUDLESS_COLOR, hudless, size, hudless_state));
+            code = (api.tag_resource)(r.fg, raw, id, &tag_res(RES_HUDLESS_COLOR, hudless, size, hudless_state));
+        }
+        if code == SUCCESS
+            && let Some((ui_res, ui_state, ui_size)) = ui
+        {
+            code = (api.tag_resource)(r.fg, raw, id, &tag_res(RES_UI, ui_res, ui_size, ui_state));
         }
         if code == SUCCESS {
             code = (api.tag_constants)(r.fg, id, &constants);
@@ -567,24 +799,11 @@ pub(crate) fn tag(
         }
         set_enabled(api, r, false);
         // Some may have been tagged (recorded into the list) before the failure.
-        return Some([input.depth, input.vectors]);
+        return Some(([input.depth, input.vectors], input.hold));
     }
     r.tagged = true;
     set_enabled(api, r, true);
-    Some([input.depth, input.vectors])
-}
-
-/// XeLL's wait before the frame of `r.id`, once per id: the first XeLL call with a new id while latency reduction is on.
-fn sleep(api: &Api, r: &mut Running) {
-    if r.slept != Some(r.id) {
-        let started = std::time::Instant::now();
-        // SAFETY: a live XeLL context.
-        unsafe { (api.xell_sleep)(r.xell, r.id) };
-        let ms = started.elapsed().as_secs_f32() * 1000.0;
-        r.meter.sleep_ms += f64::from(ms);
-        r.meter.sleep_longest_ms = r.meter.sleep_longest_ms.max(ms);
-        r.slept = Some(r.id);
-    }
+    Some(([input.depth, input.vectors], input.hold))
 }
 
 fn set_enabled(api: &Api, r: &mut Running, on: bool) {
@@ -608,40 +827,53 @@ pub(crate) fn before_present() {
     // SAFETY: live contexts.
     unsafe {
         (api.xell_marker)(r.xell, r.id, XELL_RENDERSUBMIT_END);
-        (api.set_present_id)(r.fg, r.id);
+        if r.tagged {
+            (api.set_present_id)(r.fg, r.id);
+        }
         (api.xell_marker)(r.xell, r.id, XELL_PRESENT_START);
     }
 }
 
 /// Right after the present call: what the present showed.
 pub(crate) fn after_present() {
-    let mut running = held();
-    let Some(r) = running.as_mut() else { return };
     let Some(api) = api() else { return };
-    let mut status = PresentStatus::default();
-    // SAFETY: live contexts and room for the answer.
-    unsafe {
-        (api.xell_marker)(r.xell, r.id, XELL_PRESENT_END);
-        (api.last_status)(r.fg, &mut status);
-    }
-    r.id = r.id.wrapping_add(1);
-    r.meter.presented(status.frames_presented);
-    // The next frame starts here on the presenting thread: XeLL's wait for it.
-    sleep(api, r);
-    if r.enabled && status.frame_gen_result < 0 {
-        // Said for the first few: generation is enabled again at the next tagged frame, so a lasting failure would
-        // otherwise say it every other frame.
-        static SAID: AtomicU32 = AtomicU32::new(0);
-        if SAID.fetch_add(1, Relaxed) < 20 {
-            tracing::warn!(result = status.frame_gen_result, "XeSS frame generation: generating failed; paused for this frame");
+    let fallback_sleep = {
+        let mut running = held();
+        let Some(r) = running.as_mut() else { return };
+        let mut status = PresentStatus::default();
+        // SAFETY: live contexts and room for the answer.
+        unsafe {
+            (api.xell_marker)(r.xell, r.id, XELL_PRESENT_END);
+            (api.last_status)(r.fg, &mut status);
         }
-        set_enabled(api, r, false);
-        return;
-    }
-    if status.frames_presented > 1 {
-        if GENERATED.fetch_add(u64::from(status.frames_presented - 1), Relaxed) == 0 {
-            tracing::info!(shown = status.frames_presented, "XeSS frame generation: generating");
+        r.tagged = false;
+        r.meter.presented(status.frames_presented);
+        if r.enabled && status.frame_gen_result < 0 {
+            // Said for the first few: generation is enabled again at the next tagged frame, so a lasting failure would
+            // otherwise say it every other frame.
+            static SAID: AtomicU32 = AtomicU32::new(0);
+            if SAID.fetch_add(1, Relaxed) < 20 {
+                tracing::warn!(result = status.frame_gen_result, "XeSS frame generation: generating failed; paused for this frame");
+            }
+            set_enabled(api, r, false);
+        } else if status.frames_presented > 1 {
+            if GENERATED.fetch_add(u64::from(status.frames_presented - 1), Relaxed) == 0 {
+                tracing::info!(shown = status.frames_presented, "XeSS frame generation: generating");
+            }
+            SHOWN_EACH.store(status.frames_presented, Relaxed);
         }
-        SHOWN_EACH.store(status.frames_presented, Relaxed);
+        // Only run presenting-thread fallback XeLL sleep if update-thread tick
+        // hooks have not fired in this run; always release `RUNNING` first.
+        if !XELL_TICK_HOOKS_SEEN.load(Relaxed) {
+            let next = xell_next_id().max(r.last_present_id.wrapping_add(1)).max(1);
+            XELL_NEXT_ID.store(next, Relaxed);
+            r.slept = Some(next);
+            Some((r.xell, next))
+        } else {
+            None
+        }
+    };
+    if let Some((xell, next_id)) = fallback_sleep {
+        xell_sleep_unlocked(api, xell, next_id);
     }
 }

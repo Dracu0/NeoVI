@@ -178,10 +178,12 @@ fn hdr(picture: DXGI_FORMAT) -> bool {
 }
 
 fn transfer_and_luminance(picture: DXGI_FORMAT) -> (u32, [f32; 2]) {
+    let range = crate::hdr::display_info().map(|[min, max, _]| [min, max]);
     if picture == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active() {
-        (TRANSFER_PQ, [0.0, 10000.0])
+        (TRANSFER_PQ, range.unwrap_or([0.0, 10000.0]))
     } else if picture == DXGI_FORMAT_R16G16B16A16_FLOAT {
-        (TRANSFER_SCRGB, [0.0, 80.0])
+        // scRGB luminance is in nits (1.0 == 80 nits); never report 80 as HDR peak.
+        (TRANSFER_SCRGB, range.unwrap_or([0.0, 1000.0]))
     } else {
         (TRANSFER_SRGB, [0.0, 0.0])
     }

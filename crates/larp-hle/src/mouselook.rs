@@ -849,20 +849,65 @@ fn raw_input(lparam: isize) {
         if mouse.lLastX != 0 || mouse.lLastY != 0 {
             crate::vehicle::note_mouse_motion();
         }
-        // Require at least 4 raw counts in a single packet so nudging the desk
-        // does not switch live prompts back to keyboard/mouse.
-        if mouse.lLastX.saturating_abs().saturating_add(mouse.lLastY.saturating_abs()) >= 4 {
+        // Accumulate raw motion within a 250 ms window so a resting mouse sensor
+        // jitter or desk bump never steals live button prompts from a controller
+        // (`larp-amd` issue 1108).
+        if PROMPT_MOTION
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .moved(mouse.lLastX, mouse.lLastY, std::time::Instant::now())
+        {
             crate::modules::gameinput::note_input(crate::modules::gameinput::LastInput::KeyboardMouse);
         }
-        if STICK_ROUTED.load(Ordering::Relaxed) {
+        if STICK_ROUTED.load(Ordering::Relaxed) || RIGHT_STICK_OVERRIDE.load(Ordering::Relaxed) {
             STICK_DELTA.add(mouse.lLastX, mouse.lLastY);
         } else {
+            let warp_active = larp_gpu::framewarp::active();
             // Serialize the pair of writes with the drain in take_delta.
-            let _guard = larp_gpu::framewarp::active()
-                .then(|| LATCH.lock().unwrap_or_else(|e| e.into_inner()));
+            let _guard = warp_active.then(|| LATCH.lock().unwrap_or_else(|e| e.into_inner()));
             RAW_DELTA.add(mouse.lLastX, mouse.lLastY, now_us());
-            larp_gpu::framewarp::record_mouse_counts(mouse.lLastX, mouse.lLastY);
+            if warp_active {
+                larp_gpu::framewarp::record_mouse_counts(mouse.lLastX, mouse.lLastY);
+            }
         }
+    }
+}
+
+/// Accumulates relative raw mouse counts (`PROMPT_MOTION_COUNTS` within
+/// `PROMPT_MOTION_WINDOW`) before treating mouse motion as active input for
+/// live prompt switching (`larp-amd` issue 1108).
+struct PromptMotion {
+    since: Option<std::time::Instant>,
+    counts: u32,
+}
+
+const PROMPT_MOTION_COUNTS: u32 = 48;
+const PROMPT_MOTION_WINDOW: std::time::Duration = std::time::Duration::from_millis(250);
+
+static PROMPT_MOTION: std::sync::Mutex<PromptMotion> =
+    std::sync::Mutex::new(PromptMotion { since: None, counts: 0 });
+
+impl PromptMotion {
+    fn moved(&mut self, dx: i32, dy: i32, now: std::time::Instant) -> bool {
+        let step = dx.unsigned_abs().saturating_add(dy.unsigned_abs());
+        if step == 0 {
+            return false;
+        }
+        match self.since {
+            Some(since) if now.duration_since(since) <= PROMPT_MOTION_WINDOW => {
+                self.counts = self.counts.saturating_add(step);
+            }
+            _ => {
+                self.since = Some(now);
+                self.counts = step;
+            }
+        }
+        if self.counts < PROMPT_MOTION_COUNTS {
+            return false;
+        }
+        self.since = None;
+        self.counts = 0;
+        true
     }
 }
 

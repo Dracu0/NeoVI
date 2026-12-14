@@ -125,7 +125,22 @@ void main(uint3 id : SV_DispatchThreadID) {
     if ((flags & 1u) != 0u) {
         uint2 hit_size;
         hit_in.GetDimensions(hit_size.x, hit_size.y);
-        hit_out[id.xy] = hit_in[min(id.xy * hit_size / uint2(width, height), hit_size - 1)];
+        float hit_value;
+        if (hit_size.x == width && hit_size.y == height) {
+            hit_value = hit_in[id.xy];
+        } else {
+            float2 pos = ((float2(id.xy) + 0.5) * float2(hit_size) / float2(width, height)) - 0.5;
+            pos = clamp(pos, float2(0.0, 0.0), float2(hit_size) - 1.0);
+            uint2 p0 = (uint2)floor(pos);
+            uint2 p1 = min(p0 + uint2(1u, 1u), hit_size - 1u);
+            float2 f = pos - float2(p0);
+            float h00 = hit_in[p0];
+            float h10 = hit_in[uint2(p1.x, p0.y)];
+            float h01 = hit_in[uint2(p0.x, p1.y)];
+            float h11 = hit_in[p1];
+            hit_value = lerp(lerp(h00, h10, f.x), lerp(h01, h11, f.x), f.y);
+        }
+        hit_out[id.xy] = hit_value;
     }
     if ((flags & 2u) != 0u) {
         float3 c = color_in[id.xy].rgb;
@@ -136,7 +151,11 @@ void main(uint3 id : SV_DispatchThreadID) {
     float4 normal_texel = normals_in[id.xy];
     float3 albedo = albedo_in[id.xy].rgb;
     float3 specular = specular_in[id.xy].rgb;
+#if OCT24
+    if (!any(normal_texel) && !any(albedo) && !any(specular)) {
+#else
     if (!any(normal_texel.rgb) && !any(albedo) && !any(specular)) {
+#endif
         albedo_out[id.xy] = float4(UNWRITTEN, UNWRITTEN, UNWRITTEN, 1.0);
         specular_out[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
         normals_out[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
@@ -616,6 +635,14 @@ mod tests {
             assert_eq!(SOURCE.matches(write).count(), 1, "`{write}` once in the shader");
             assert!(block_after(flag).contains(write), "`{write}` sits under `{flag}`");
         }
+    }
+
+    #[test]
+    fn hit_upsample_uses_bilinear_and_oct24_empty_guard_checks_alpha() {
+        let hit_block = block_after("if ((flags & 1u) != 0u) {");
+        assert!(hit_block.contains("lerp(lerp(h00, h10, f.x), lerp(h01, h11, f.x), f.y)"));
+        assert!(!hit_block.contains("id.xy * hit_size / uint2(width, height)"));
+        assert!(SOURCE.contains("#if OCT24\n    if (!any(normal_texel) && !any(albedo) && !any(specular)) {"));
     }
 
     #[test]

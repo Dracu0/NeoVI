@@ -276,7 +276,7 @@ export const launchFields: LaunchFieldMeta[] = [
     label: 'Texture Mip Bias',
     description: 'Lower values sharpen textures but may cause shimmer.',
     control: 'decimal',
-    placeholder: 'Auto',
+    placeholder: 'Off',
   },
   {
     key: 'streamBudget',

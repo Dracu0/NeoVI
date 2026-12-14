@@ -56,6 +56,11 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+    DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+};
+use windows::core::{Error, HRESULT};
 
 /// The cache's folder for pipelines: the entries in `blobs/` under it, the
 /// lists of the title's creations (`super::created`) beside them.
@@ -776,12 +781,43 @@ impl Attempt<'_> {
     }
 }
 
+/// Errors that make further creation attempts on the same device futile.
+pub(super) fn device_lost(code: HRESULT) -> bool {
+    matches!(
+        code,
+        DXGI_ERROR_DEVICE_HUNG
+            | DXGI_ERROR_DEVICE_REMOVED
+            | DXGI_ERROR_DEVICE_RESET
+            | DXGI_ERROR_DRIVER_INTERNAL_ERROR
+    )
+}
+
+/// D3D12 can return a generic error from creation after removing its device.
+fn creation_failure(error: Error, removed_reason: impl FnOnce() -> windows::core::Result<()>) -> Error {
+    if device_lost(error.code()) {
+        return error;
+    }
+    match removed_reason() {
+        Ok(()) => error,
+        Err(reason) if device_lost(reason.code()) => reason,
+        Err(reason) => {
+            tracing::debug!(
+                creation_error = %error,
+                removal_reason = %reason,
+                "pipeline creation: unrecognized GetDeviceRemovedReason result, keeping creation error"
+            );
+            error
+        }
+    }
+}
+
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
 /// if there is one, else (or if the host refuses it) by a fresh attempt,
 /// its blob then queued for the writer. Returned once made; queuing waits
 /// only on a pipeline worker while the writers' queue is full ([`queue`]),
 /// at most [`ROOM_PATIENCE`], and never on a title thread.
 pub(super) fn pipeline(
+    device: &ID3D12Device,
     name: &str,
     kind: &str,
     create: impl Fn(Attempt<'_>) -> windows::core::Result<ID3D12PipelineState>,
@@ -813,6 +849,13 @@ pub(super) fn pipeline(
                     return Ok(pso);
                 }
                 Err(e) => {
+                    // Do not invalidate healthy cached blobs or retry fresh PSO
+                    // compilation once the D3D12 device is lost (larpcity/larp#4682).
+                    // SAFETY: plain device-status query on our live host device.
+                    let e = creation_failure(e, || unsafe { device.GetDeviceRemovedReason() });
+                    if device_lost(e.code()) {
+                        return Err(e);
+                    }
                     invalidate_indexed(name);
                     let first = {
                         let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());

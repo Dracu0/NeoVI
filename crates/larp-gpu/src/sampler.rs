@@ -59,7 +59,11 @@ impl Fields {
             } else {
                 1
             },
-            ComparisonFunc: D3D12_COMPARISON_FUNC(self.compare.max(1) as i32),
+            ComparisonFunc: if reduction == 1 {
+                D3D12_COMPARISON_FUNC(self.compare as i32)
+            } else {
+                D3D12_COMPARISON_FUNC_NEVER
+            },
             BorderColor: self.border,
             MinLOD: self.min_lod,
             // Without a mip filter the console samples mip 0 only.
@@ -102,11 +106,11 @@ fn raised(level: u32, floor: Option<u32>) -> u32 {
 }
 
 /// Combines word 11 (primary bias) and word 12 (secondary bias, clamped to [-2, 1.9375]).
-/// Skips word 12 when `LARP_MIP_BIAS` is active so the two never double-count.
+/// Skips word 12 when `LARP_MIP_BIAS` suppresses it (numeric overrides, or `auto`/`auto-soft` while upscaling) so the two never double-count.
 pub(crate) fn title_bias(words: &[u32; 27]) -> f32 {
     const SECOND: (f32, f32) = (-2.0, 31.0 / 16.0);
     let number = |v: f32| if v.is_finite() { v } else { 0.0 };
-    let second = if secondary_bias_on() && !crate::mip_bias::active() {
+    let second = if secondary_bias_on() && !crate::mip_bias::suppresses_secondary_bias() {
         number(f32::from_bits(words[12])).clamp(SECOND.0, SECOND.1)
     } else {
         0.0
@@ -153,5 +157,32 @@ mod tests {
                 assert_eq!(console(&words).MipLODBias.to_bits(), words[11]);
             }
         }
+    }
+
+    #[test]
+    fn non_comparison_samplers_clear_comparison_func_to_never() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_COMPARISON_FUNC_LESS_EQUAL, D3D12_COMPARISON_FUNC_NEVER,
+        };
+        let mut words = [0; 27];
+        words[1] = 1;
+        words[2] = 1;
+        words[3] = 2;
+        words[10] = 8.0f32.to_bits();
+        // ALWAYS (8) is a plain sampler, not a comparison sampler.
+        words[16] = 8;
+        let always = console(&words);
+        assert_eq!((always.Filter.0 >> 7) & 3, 0);
+        assert_eq!(always.ComparisonFunc, D3D12_COMPARISON_FUNC_NEVER);
+        // Real comparison func (LESS_EQUAL = 4) stays a comparison sampler.
+        words[16] = 4;
+        let cmp = console(&words);
+        assert_eq!((cmp.Filter.0 >> 7) & 3, 1);
+        assert_eq!(cmp.ComparisonFunc, D3D12_COMPARISON_FUNC_LESS_EQUAL);
+        // Min/max reduction overrides comparison filtering.
+        words[5] = 1;
+        let min_red = console(&words);
+        assert_eq!((min_red.Filter.0 >> 7) & 3, 2);
+        assert_eq!(min_red.ComparisonFunc, D3D12_COMPARISON_FUNC_NEVER);
     }
 }

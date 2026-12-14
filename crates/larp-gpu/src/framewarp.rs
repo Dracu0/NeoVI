@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -20,6 +20,7 @@ use crate::host::Host;
 
 pub(crate) mod field;
 mod margin;
+mod mask;
 
 /// NVIDIA NGX Feature ID 15 (`NVSDK_NGX_Feature_Reserved15` = Reflex 2 Latewarp).
 const NGX_FEATURE_LATEWARP: i32 = 15;
@@ -80,11 +81,93 @@ impl CameraTuning {
     }
 }
 
+/// `LARP_FRAME_WARP_MATRIX_BUFFER`:
+/// - `Off`: always pass the 4 CPU matrix pointers (Kernel D gather below 2 deg).
+/// - `Auto` (default): use CPU pointers below 2 deg for clean Kernel D output,
+///   and the 128-byte GPU `Latewarp.MatrixBuffer` at >= 2 deg (late-latched
+///   right before `ExecuteCommandLists`).
+/// - `On`: always use `Latewarp.MatrixBuffer` for GPU-execution-time camera
+///   updates even on small turns (selects scatter+resolve kernels A+B).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum MatrixMode {
+    Off = 0,
+    Auto = 1,
+    On = 2,
+}
+
+impl MatrixMode {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Off,
+            2 => Self::On,
+            _ => Self::Auto,
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" | "disabled" => Some(Self::Off),
+            "auto" | "default" | "" => Some(Self::Auto),
+            "1" | "on" | "true" | "yes" | "enabled" | "force" => Some(Self::On),
+            _ => None,
+        }
+    }
+
+    fn use_buffer(self, turn_deg: f64) -> bool {
+        match self {
+            Self::Off => false,
+            Self::Auto => turn_deg >= 2.0,
+            Self::On => true,
+        }
+    }
+}
+
+/// `LARP_FRAME_WARP_WEAPON_MASK`:
+/// - `Off` / `Auto` (default): never build a depth-based `Latewarp.NoWarpMask`
+///   because a depth-only threshold cannot distinguish first-person weapons
+///   from nearby foliage, trees, or water, and `nvngx_latewarp.dll` treats
+///   `NoWarpMask.r > 0` as a hard pin (producing blocky render-res halos).
+/// - `On`: explicitly mask foreground pixels closer than `WEAPON_DIST_M`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum WeaponMaskMode {
+    Off = 0,
+    Auto = 1,
+    On = 2,
+}
+
+impl WeaponMaskMode {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Off,
+            2 => Self::On,
+            _ => Self::Auto,
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" | "disabled" => Some(Self::Off),
+            "auto" | "default" | "" => Some(Self::Auto),
+            "1" | "on" | "true" | "yes" | "enabled" | "force" => Some(Self::On),
+            _ => None,
+        }
+    }
+
+    fn active(self, _first_person: bool) -> bool {
+        matches!(self, Self::On)
+    }
+}
+
 /// Tunables (initialized once from `LARP_FRAME_WARP_*`, live-updatable).
 static WITH_FG: AtomicBool = AtomicBool::new(false);
 /// Default 1.9 deg keeps `nvngx_latewarp.dll` on its clean single-pass gather kernel (<2.0 deg).
 static MAX_DEG_BITS: AtomicU32 = AtomicU32::new(1.9f32.to_bits());
 static INPUT_DELAY_MS_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
+static MATRIX_MODE: AtomicU8 = AtomicU8::new(MatrixMode::Auto as u8);
+static WEAPON_MASK_MODE: AtomicU8 = AtomicU8::new(WeaponMaskMode::Auto as u8);
+static WEAPON_DIST_M_BITS: AtomicU32 = AtomicU32::new(0.75f32.to_bits());
 
 /// Lock states:
 /// - `BLOCK_LOCKED`: set by `mouselook` when `LookInputBlock` locks camera look (cutscenes/minigames).
@@ -111,6 +194,8 @@ static LAST_AGE_MS_X10: AtomicU32 = AtomicU32::new(0);
 static LAST_WARP_DEG_X100: AtomicU32 = AtomicU32::new(0);
 /// `0` = idle/armed, `1` = NVIDIA Reflex 2 (NGX) active.
 static ACTIVE_BACKEND: AtomicU8 = AtomicU8::new(0);
+static LAST_USED_MATRIX_BUFFER: AtomicBool = AtomicBool::new(false);
+static LAST_USED_WEAPON_MASK: AtomicBool = AtomicBool::new(false);
 static TRUSTED_NOW: AtomicBool = AtomicBool::new(false);
 static WARPED_FRAMES: AtomicU64 = AtomicU64::new(0);
 static SKIPPED_FRAMES: AtomicU64 = AtomicU64::new(0);
@@ -122,6 +207,11 @@ pub fn init_from_env() {
 
 fn camera_tuning() -> &'static CameraTuning {
     ENV_INIT.get_or_init(|| {
+        if let Ok(v) = std::env::var("LARP_FRAME_WARP")
+            && let Some(m) = Mode::parse(&v)
+        {
+            MODE.store(m as u8, Ordering::Release);
+        }
         TRACE.store(std::env::var("LARP_FRAME_WARP_TRACE").as_deref() == Ok("1"), Ordering::Relaxed);
         if let Ok(v) = std::env::var("LARP_FRAME_WARP_WITH_FG") {
             let on = matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes");
@@ -139,6 +229,22 @@ fn camera_tuning() -> &'static CameraTuning {
         {
             INPUT_DELAY_MS_BITS.store(ms.clamp(0.0, 50.0).to_bits(), Ordering::Relaxed);
         }
+        if let Ok(v) = std::env::var("LARP_FRAME_WARP_MATRIX_BUFFER")
+            && let Some(m) = MatrixMode::parse(&v)
+        {
+            MATRIX_MODE.store(m as u8, Ordering::Relaxed);
+        }
+        if let Ok(v) = std::env::var("LARP_FRAME_WARP_WEAPON_MASK")
+            && let Some(m) = WeaponMaskMode::parse(&v)
+        {
+            WEAPON_MASK_MODE.store(m as u8, Ordering::Relaxed);
+        }
+        if let Ok(v) = std::env::var("LARP_FRAME_WARP_WEAPON_DIST")
+            && let Ok(d) = v.trim().parse::<f32>()
+            && d.is_finite()
+        {
+            WEAPON_DIST_M_BITS.store(d.clamp(0.1, 3.0).to_bits(), Ordering::Relaxed);
+        }
         let orbit = std::env::var("LARP_FRAME_WARP_ORBIT").ok();
         let pitch = std::env::var("LARP_FRAME_WARP_PITCH").ok();
         let tuning = CameraTuning::parse(orbit.as_deref(), pitch.as_deref());
@@ -149,7 +255,7 @@ fn camera_tuning() -> &'static CameraTuning {
     })
 }
 
-/// Selected only by the manual frame_warp entry in settings.ini.
+/// Selected by `settings.ini` `frame_warp` (overridden by `LARP_FRAME_WARP`).
 pub fn set_mode(mode: Mode) {
     init_from_env();
     let prev = MODE.swap(mode as u8, Ordering::AcqRel);
@@ -158,7 +264,17 @@ pub fn set_mode(mode: Mode) {
         tracing::info!(mode = mode.label(), "frame warp: mode changed");
         if mode == Mode::Off {
             ACTIVE_BACKEND.store(0, Ordering::Relaxed);
+            LAST_USED_MATRIX_BUFFER.store(false, Ordering::Relaxed);
+            LAST_USED_WEAPON_MASK.store(false, Ordering::Relaxed);
             TRUSTED_NOW.store(false, Ordering::Relaxed);
+            // Allow retry if the user supplies `nvngx_latewarp.dll` or toggles after failure.
+            if let Some(engine) = ENGINE.get()
+                && let Ok(mut eng) = engine.lock()
+                && eng.ngx.as_ref().is_none_or(|n| n.failed)
+            {
+                eng.ngx = None;
+                eng.ngx_tried = false;
+            }
         }
     }
 }
@@ -193,16 +309,18 @@ pub(crate) fn with_fg_active() -> bool {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum WarpPath {
     Direct,
+    #[allow(dead_code)]
     FrameGeneration,
     RotationField,
 }
 
 impl WarpPath {
     pub(crate) fn for_generation(field: bool, refused: bool) -> Option<Self> {
+        // Require the distortion-field path when warping into DLSS-G so color,
+        // depth, motion vectors, and camera matrices stay in the same space.
         match (field, refused) {
-            (false, _) => Some(Self::FrameGeneration),
             (true, false) => Some(Self::RotationField),
-            (true, true) => None,
+            _ => None,
         }
     }
 
@@ -276,10 +394,20 @@ pub fn status() -> String {
     let gpu_us = LAST_GPU_US.load(Ordering::Relaxed);
     let age = LAST_AGE_MS_X10.load(Ordering::Relaxed) as f32 / 10.0;
     let deg = LAST_WARP_DEG_X100.load(Ordering::Relaxed) as f32 / 100.0;
-    if gpu_us > 0 {
-        format!("NVIDIA Reflex 2 (NGX) | {gpu_us} us GPU | input age {age:.1} ms | {deg:.2} deg")
+    let mode_tag = if LAST_USED_MATRIX_BUFFER.load(Ordering::Relaxed) {
+        "MatrixBuf"
     } else {
-        "NVIDIA Reflex 2 (NGX)".to_owned()
+        "Gather"
+    };
+    let mask_tag = if LAST_USED_WEAPON_MASK.load(Ordering::Relaxed) {
+        " + mask"
+    } else {
+        ""
+    };
+    if gpu_us > 0 {
+        format!("NVIDIA Reflex 2 ({mode_tag}{mask_tag}) | {gpu_us} us GPU | input age {age:.1} ms | {deg:.2} deg")
+    } else {
+        format!("NVIDIA Reflex 2 ({mode_tag}{mask_tag})")
     }
 }
 
@@ -388,7 +516,14 @@ pub fn set_first_person(on: bool) {
 /// Called from `larp-hle::modules::gameinput` whenever a real controller state
 /// is polled (`rx`, `ry` in `-1.0..=1.0`, up positive).
 pub fn record_stick(rx: f32, ry: f32) {
-    if !active() || look_locked() {
+    if !active() {
+        return;
+    }
+    if look_locked() {
+        let mut tracker = POSE.lock().unwrap_or_else(|e| e.into_inner());
+        tracker.stick_rx = 0.0;
+        tracker.stick_ry = 0.0;
+        tracker.stick_last_ts_ns = 0;
         return;
     }
     let ts = now_ns();
@@ -749,6 +884,91 @@ impl PoseTracker {
         Prediction { turn: self.correction, radius: self.orbit.effective() * self.tuning.orbit, trusted,
             age_ms: if ts == 0 { 0.0 } else { (now.saturating_sub(ts) as f64 * 1e-6).min(100.0) },
             observed, error, raw, newer: newer.is_some() }
+    }
+
+    /// Side-effect-free prediction refresh for late-latching `Latewarp.MatrixBuffer`
+    /// right before `ExecuteCommandLists`. Never mutates `prev_view`, `prev_consumed`,
+    /// or calibrators, and starts from `prev_correction` (the pre-`predict` value)
+    /// so smoothing is never applied twice.
+    fn sample_prediction(
+        &self,
+        view: &View,
+        c: ConsumedInput,
+        now: u64,
+        delay: u64,
+        dt_ns: u64,
+        prev_correction: [f64; 2],
+        reset: bool,
+    ) -> Prediction {
+        if reset || dt_ns == 0 || dt_ns > 120_000_000 {
+            return Prediction::default();
+        }
+        let newer = self.latest.filter(|(n, b)| {
+            let (x, y, d) = observed_camera_delta(view, n);
+            delay == 0 && b.compatible(c) && b.frame_ns > c.frame_ns && b.frame_ns <= now
+                && b.frame_ns - c.frame_ns < 55_000_000 && (n.fov - view.fov).abs() < 0.015
+                && (b.mouse_x != c.mouse_x || b.mouse_y != c.mouse_y || b.stick_x != c.stick_x || b.stick_y != c.stick_y)
+                && x.hypot(y) < 0.15 && d < 0.6 && dot3(axis(n, 1), axis(view, 1)) > 0.99
+        });
+        let (base, b) = newer.unwrap_or((*view, c));
+        let (lx, ly, _) = observed_camera_delta(view, &base);
+        let (mx, my) = if delay == 0 { self.live_mouse } else { self.live_mouse_at(now.saturating_sub(delay), b) };
+        let remaining = [(mx - b.mouse_x) as f64, (my - b.mouse_y) as f64];
+        let mut pad = [
+            (self.consumed.stick_x - b.stick_x) as f64 / STICK_SCALE,
+            (self.consumed.stick_y - b.stick_y) as f64 / STICK_SCALE,
+        ];
+        let elapsed = now.saturating_sub(self.stick_last_ts_ns);
+        if self.stick_last_ts_ns != 0 && elapsed < 50_000_000 {
+            let (sx, sy) = stick_curve(self.stick_rx, self.stick_ry);
+            let seconds = elapsed.min(35_000_000) as f64 * 1e-9;
+            pad[0] += sx * seconds;
+            pad[1] += sy * seconds;
+        }
+        let use_mouse = remaining != [0.0; 2] || (pad == [0.0; 2] && b.mouse_ts >= b.stick_ts);
+        let (axes, units, ts) = if use_mouse {
+            ([&self.mouse_yaw, &self.mouse_pitch], remaining, b.mouse_ts)
+        } else {
+            pad[1] *= self.tuning.stick_pitch;
+            ([&self.stick_yaw, &self.stick_pitch], pad, b.stick_ts)
+        };
+        let mut raw = [lx, ly];
+        if ts > 0 && now.saturating_sub(ts) < 100_000_000 {
+            for i in 0..2 {
+                raw[i] += axes[i].weighted_scale() * units[i];
+            }
+        }
+        let profile = if c.first { 1.0 } else if c.vehicle { 0.36 } else { 0.68 };
+        let zoom = (view.fov as f64 / 0.95).clamp(0.45, 1.0);
+        let limit = (f32::from_bits(MAX_DEG_BITS.load(Ordering::Relaxed)) as f64).to_radians()
+            * profile * self.budget * zoom;
+        let goal = radial_clamp(raw, limit);
+        let seconds = dt_ns as f64 * 1e-9;
+        let response = if c.first { 0.006 } else if c.vehicle { 0.022 } else { 0.013 };
+        let alpha = 1.0 - (-seconds / response).exp();
+        let mut turn = prev_correction;
+        for i in 0..2 {
+            let old = turn[i];
+            let weight = if old * goal[i] < 0.0 || goal[i] == 0.0 { alpha.max(0.88) } else { alpha };
+            turn[i] += (goal[i] - old) * weight;
+        }
+        let mag = turn[0].hypot(turn[1]);
+        if mag > limit {
+            turn = turn.map(|x| x * limit / mag);
+        }
+        let trusted = newer.is_some()
+            || [&self.mouse_yaw, &self.mouse_pitch, &self.stick_yaw].iter().any(|a| a.weighted_scale() != 0.0)
+            || (self.tuning.stick_pitch > 0.0 && self.stick_pitch.weighted_scale() != 0.0);
+        Prediction {
+            turn,
+            radius: self.orbit.effective() * self.tuning.orbit,
+            trusted,
+            age_ms: if ts == 0 { 0.0 } else { (now.saturating_sub(ts) as f64 * 1e-6).min(100.0) },
+            observed: [0.0; 2],
+            error: [0.0; 2],
+            raw,
+            newer: newer.is_some(),
+        }
     }
 }
 
@@ -1122,6 +1342,8 @@ impl NgxLatewarpState {
         depth_inverted: bool,
         target: &View,
         rendered: &View,
+        matrix_buffer: Option<&ID3D12Resource>,
+        no_warp_mask: Option<(&ID3D12Resource, [u32; 2])>,
     ) -> bool {
         if self.failed {
             return false;
@@ -1169,33 +1391,45 @@ impl NgxLatewarpState {
             );
         }
 
-        // Populate the 4 row-major camera matrices and leave `Latewarp.MatrixBuffer`
-        // null so `nvngx_latewarp.dll` selects Kernel D (clean single-pass gather,
-        // no scatter holes or blue-noise dither) whenever rotation < 2.0 deg.
-        self.mats[0] = to_f32_16(&target.from_world);
-        self.mats[1] = to_f32_16(&target.to_clip);
-        self.mats[2] = to_f32_16(&rendered.from_world);
-        self.mats[3] = to_f32_16(&rendered.to_clip);
-
+        // Populate either the 128-byte GPU `Latewarp.MatrixBuffer` (dereferenced
+        // at GPU execution time, refreshed just before `ExecuteCommandLists`)
+        // or the 4 row-major CPU camera matrices (selects Kernel D clean gather
+        // when rotation < 2.0 deg). Note: `nvngx_latewarp.dll` v310.7.0 does
+        // not read `MotionVectors` or `FrameID` in any kernel (see
+        // `chasmlol/reflex2-warp-lab` docs/FINDINGS.md).
         map.set_resource(c"Latewarp.HudlessColor", hudless.as_raw());
         map.set_resource(c"Depth", depth.as_raw());
         map.set_resource(c"Output", output.as_raw());
         map.set_resource(c"Latewarp.Backbuffer", std::ptr::null_mut());
         map.set_resource(c"Latewarp.UIColorAlpha", std::ptr::null_mut());
         map.set_resource(c"MotionVectors", std::ptr::null_mut());
-        map.set_resource(c"Latewarp.NoWarpMask", std::ptr::null_mut());
-        map.set_resource(c"Latewarp.MatrixBuffer", std::ptr::null_mut());
-
-        map.set_pointer(c"Latewarp.WorldToViewMatrix", self.mats[0].as_ptr().cast());
-        map.set_pointer(c"Latewarp.ViewToClipMatrix", self.mats[1].as_ptr().cast());
-        map.set_pointer(
-            c"Latewarp.PrevRenderedWorldToViewMatrix",
-            self.mats[2].as_ptr().cast(),
+        map.set_resource(
+            c"Latewarp.NoWarpMask",
+            no_warp_mask.map_or(std::ptr::null_mut(), |(r, _)| r.as_raw()),
         );
-        map.set_pointer(
-            c"Latewarp.PrevRenderedViewToClipMatrix",
-            self.mats[3].as_ptr().cast(),
-        );
+        if let Some(buf) = matrix_buffer {
+            map.set_resource(c"Latewarp.MatrixBuffer", buf.as_raw());
+            map.set_pointer(c"Latewarp.WorldToViewMatrix", std::ptr::null());
+            map.set_pointer(c"Latewarp.ViewToClipMatrix", std::ptr::null());
+            map.set_pointer(c"Latewarp.PrevRenderedWorldToViewMatrix", std::ptr::null());
+            map.set_pointer(c"Latewarp.PrevRenderedViewToClipMatrix", std::ptr::null());
+        } else {
+            map.set_resource(c"Latewarp.MatrixBuffer", std::ptr::null_mut());
+            self.mats[0] = to_f32_16(&target.from_world);
+            self.mats[1] = to_f32_16(&target.to_clip);
+            self.mats[2] = to_f32_16(&rendered.from_world);
+            self.mats[3] = to_f32_16(&rendered.to_clip);
+            map.set_pointer(c"Latewarp.WorldToViewMatrix", self.mats[0].as_ptr().cast());
+            map.set_pointer(c"Latewarp.ViewToClipMatrix", self.mats[1].as_ptr().cast());
+            map.set_pointer(
+                c"Latewarp.PrevRenderedWorldToViewMatrix",
+                self.mats[2].as_ptr().cast(),
+            );
+            map.set_pointer(
+                c"Latewarp.PrevRenderedViewToClipMatrix",
+                self.mats[3].as_ptr().cast(),
+            );
+        }
 
         let set_rect = |bx: &std::ffi::CStr,
                         by: &std::ffi::CStr,
@@ -1231,6 +1465,15 @@ impl NgxLatewarpState {
             c"Latewarp.Depth.Subrect.Height",
             depth_size[0],
             depth_size[1],
+        );
+        let mask_sz = no_warp_mask.map_or([0, 0], |(_, s)| s);
+        set_rect(
+            c"Latewarp.NoWarpMask.Subrect.Base.X",
+            c"Latewarp.NoWarpMask.Subrect.Base.Y",
+            c"Latewarp.NoWarpMask.Subrect.Width",
+            c"Latewarp.NoWarpMask.Subrect.Height",
+            mask_sz[0],
+            mask_sz[1],
         );
 
         map.set_i32(c"Latewarp.DepthInverted", i32::from(depth_inverted));
@@ -1376,6 +1619,213 @@ impl GpuTimer {
     }
 }
 
+/// 128-byte `[M, invM]` payload for `Latewarp.MatrixBuffer` (row-major f32):
+/// `M = inv(VP_target) * VP_rendered` (`target.clip_to_clip_of(rendered)`),
+/// `invM = inv(VP_rendered) * VP_target` (`rendered.clip_to_clip_of(target)`).
+/// Non-finite entries fall back to `[IDENTITY, IDENTITY]` (safe no-op warp).
+const IDENTITY_F32: [f32; 16] = [
+    1.0, 0.0, 0.0, 0.0,
+    0.0, 1.0, 0.0, 0.0,
+    0.0, 0.0, 1.0, 0.0,
+    0.0, 0.0, 0.0, 1.0,
+];
+
+fn matrix_pair(target: &View, rendered: &View) -> [f32; 32] {
+    let m = to_f32_16(&target.clip_to_clip_of(rendered));
+    let inv_m = to_f32_16(&rendered.clip_to_clip_of(target));
+    if !m.iter().all(|v| v.is_finite()) || !inv_m.iter().all(|v| v.is_finite()) {
+        let mut out = [0.0; 32];
+        out[..16].copy_from_slice(&IDENTITY_F32);
+        out[16..].copy_from_slice(&IDENTITY_F32);
+        return out;
+    }
+    let mut out = [0.0; 32];
+    out[..16].copy_from_slice(&m);
+    out[16..].copy_from_slice(&inv_m);
+    out
+}
+
+fn scale_view_fov(view: &View, scale: [f64; 2]) -> View {
+    let mut wide = *view;
+    for i in 0..2 {
+        for j in 0..4 {
+            wide.to_clip[j][i] *= scale[i];
+            wide.from_clip[i][j] /= scale[i];
+        }
+    }
+    wide
+}
+
+struct MatrixSlot {
+    resource: ID3D12Resource,
+    ptr: *mut f32,
+}
+
+// SAFETY: `resource` is a persistently mapped 256-byte upload buffer; each slot
+// is exclusively owned for writes while `Arc::strong_count == 1` (ring allocation)
+// or by the single thread refreshing it before `ExecuteCommandLists`.
+unsafe impl Send for MatrixSlot {}
+unsafe impl Sync for MatrixSlot {}
+
+impl MatrixSlot {
+    fn new(device: &ID3D12Device) -> Option<Self> {
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_UPLOAD,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 256,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut resource: Option<ID3D12Resource> = None;
+        // SAFETY: 256-byte upload buffer resting in GENERIC_READ.
+        unsafe {
+            device
+                .CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                    None,
+                    &mut resource,
+                )
+                .ok()?;
+        }
+        let resource = resource?;
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        let read_range = D3D12_RANGE { Begin: 0, End: 0 };
+        // SAFETY: write-only persistent CPU mapping of the 256-byte upload resource.
+        unsafe { resource.Map(0, Some(&read_range), Some(&mut ptr)) }.ok()?;
+        let slot = Self { resource, ptr: ptr.cast::<f32>() };
+        let mut id = [0.0; 32];
+        id[..16].copy_from_slice(&IDENTITY_F32);
+        id[16..].copy_from_slice(&IDENTITY_F32);
+        slot.write(&id);
+        Some(slot)
+    }
+
+    fn write(&self, data: &[f32; 32]) {
+        // SAFETY: `ptr` points to a persistently mapped 256-byte upload buffer (128 bytes written).
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), self.ptr, 32);
+        }
+    }
+}
+
+#[derive(Default)]
+struct MatrixRing {
+    slots: Vec<Arc<MatrixSlot>>,
+}
+
+impl MatrixRing {
+    fn acquire(&mut self, device: &ID3D12Device) -> Option<Arc<MatrixSlot>> {
+        if let Some(slot) = self.slots.iter().find(|s| Arc::strong_count(s) == 1) {
+            return Some(slot.clone());
+        }
+        if self.slots.len() >= 8 {
+            return None;
+        }
+        let slot = Arc::new(MatrixSlot::new(device)?);
+        self.slots.push(slot.clone());
+        Some(slot)
+    }
+}
+
+/// Smoothly ramps tiny frame-warp turns across `0.002..=0.02` deg so slow
+/// pans do not snap visibly across a hard threshold while still skipping GPU
+/// work when the camera is stationary.
+const TURN_MIN_DEG: f64 = 0.002;
+const TURN_FULL_DEG: f64 = 0.02;
+
+fn warp_turn_fade(turn: [f64; 2]) -> Option<([f64; 2], f64)> {
+    let deg = turn[0].hypot(turn[1]).to_degrees();
+    if !deg.is_finite() || deg <= TURN_MIN_DEG {
+        return None;
+    }
+    if deg >= TURN_FULL_DEG {
+        return Some((turn, deg));
+    }
+    let t = (deg - TURN_MIN_DEG) / (TURN_FULL_DEG - TURN_MIN_DEG);
+    let w = t * t * (3.0 - 2.0 * t);
+    Some(([turn[0] * w, turn[1] * w], deg * w))
+}
+
+/// Refreshes a recorded `Latewarp.MatrixBuffer` right before `ExecuteCommandLists`
+/// so the GPU executes the warp with the freshest mouse/stick orientation.
+pub(crate) struct PendingMatrix {
+    slot: Arc<MatrixSlot>,
+    rendered: View,
+    consumed: ConsumedInput,
+    dt_ns: u64,
+    prev_correction: [f64; 2],
+    radius: f64,
+    delay_ns: u64,
+    reset: bool,
+    fov_scale: Option<[f64; 2]>,
+}
+
+impl PendingMatrix {
+    pub(crate) fn refresh(&self) {
+        if mode() == Mode::Off || self.reset {
+            return;
+        }
+        let now = now_ns();
+        let pred = {
+            let tracker = POSE.lock().unwrap_or_else(|e| e.into_inner());
+            let reset = look_locked()
+                || self.consumed.generation != GENERATION.load(Ordering::Acquire)
+                || self.consumed.first != FIRST_PERSON.load(Ordering::Relaxed)
+                || self.consumed.vehicle != VEHICLE.load(Ordering::Relaxed);
+            tracker.sample_prediction(
+                &self.rendered,
+                self.consumed,
+                now,
+                self.delay_ns,
+                self.dt_ns,
+                self.prev_correction,
+                reset,
+            )
+        };
+        let (turn, turn_deg) = warp_turn_fade(pred.turn).unwrap_or(([0.0; 2], 0.0));
+        let target = orbit_view(&self.rendered, turn[0], turn[1], self.radius);
+        let (t, r) = match self.fov_scale {
+            Some(scale) => (scale_view_fov(&target, scale), scale_view_fov(&self.rendered, scale)),
+            None => (target, self.rendered),
+        };
+        self.slot.write(&matrix_pair(&t, &r));
+        LAST_AGE_MS_X10.store((pred.age_ms * 10.0).round() as u32, Ordering::Relaxed);
+        LAST_WARP_DEG_X100.store((turn_deg * 100.0).round() as u32, Ordering::Relaxed);
+    }
+}
+
+thread_local! {
+    static PENDING_MATRIX: std::cell::RefCell<Option<PendingMatrix>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Refreshes and clears the calling thread's pending `Latewarp.MatrixBuffer`
+/// immediately before `ExecuteCommandLists`. Safe no-op when unset.
+pub(crate) fn refresh_pending_matrix() {
+    let pending = PENDING_MATRIX.with(|cell| cell.borrow_mut().take());
+    if let Some(p) = pending {
+        p.refresh();
+    }
+}
+
+/// Drops any queued `PendingMatrix` without running a refresh (used when list
+/// recording/closing fails before submission).
+pub(crate) fn clear_pending_matrix() {
+    PENDING_MATRIX.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
+}
+
 /// Inputs captured from `dlssfg` for a single presenting frame.
 pub(crate) struct WarpFrameInputs {
     pub(crate) depth: ID3D12Resource,
@@ -1384,6 +1834,8 @@ pub(crate) struct WarpFrameInputs {
     pub(crate) reset: bool,
     pub(crate) view: View,
     pub(crate) consumed: ConsumedInput,
+    /// Keeps the `dlssfg` `COPIES` slot alive until the command list finishes.
+    pub(crate) hold: Box<dyn std::any::Any + Send>,
 }
 
 /// Keep even a rejected warp's recorded resources until this list completes.
@@ -1391,10 +1843,14 @@ pub(crate) struct WarpFrameInputs {
 pub(crate) struct WarpWork {
     pub(crate) output: Option<ID3D12Resource>,
     margin: Option<margin::Hold>,
+    mask: Option<mask::Hold>,
+    matrix_slot: Option<Arc<MatrixSlot>>,
 }
 
 struct FrameWarpEngine {
     margin: margin::Margin,
+    mask: mask::WeaponMask,
+    matrices: MatrixRing,
     ngx: Option<NgxLatewarpState>,
     ngx_tried: bool,
     output: Option<ID3D12Resource>,
@@ -1412,6 +1868,8 @@ impl FrameWarpEngine {
     fn new() -> Self {
         Self {
             margin: margin::Margin::default(),
+            mask: mask::WeaponMask::default(),
+            matrices: MatrixRing::default(),
             ngx: None,
             ngx_tried: false,
             output: None,
@@ -1472,6 +1930,7 @@ impl FrameWarpEngine {
 
     fn before_resize(&mut self) {
         self.margin.before_resize();
+        self.mask.before_resize();
         if let Some(ref mut ngx) = self.ngx {
             ngx.release_feature();
         }
@@ -1533,6 +1992,9 @@ pub(crate) fn record_warp(
     path: WarpPath,
     work: &mut WarpWork,
 ) -> Option<View> {
+    PENDING_MATRIX.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
     if mode() == Mode::Off {
         return None;
     }
@@ -1546,26 +2008,28 @@ pub(crate) fn record_warp(
         (f32::from_bits(INPUT_DELAY_MS_BITS.load(Ordering::Relaxed)) as f64 * 1_000_000.0) as u64;
 
     let c = inputs.consumed;
-    let pred = {
+    let (pred, dt_ns, prev_correction) = {
         let mut tracker = POSE.lock().unwrap_or_else(|e| e.into_inner());
+        let dt_ns = tracker.prev_consumed.map_or(0, |p| c.frame_ns.saturating_sub(p.frame_ns));
+        let prev_correction = tracker.correction;
         let reset = inputs.reset || look_locked() || c.generation != GENERATION.load(Ordering::Acquire)
             || c.first != FIRST_PERSON.load(Ordering::Relaxed) || c.vehicle != VEHICLE.load(Ordering::Relaxed);
-        tracker.predict(&inputs.view, c, now, delay_ns, reset)
+        (tracker.predict(&inputs.view, c, now, delay_ns, reset), dt_ns, prev_correction)
     };
     TRUSTED_NOW.store(pred.trusted, Ordering::Relaxed);
-    let [dyaw, dpitch] = pred.turn;
-    let turn_deg = dyaw.hypot(dpitch).to_degrees();
     let age_ms = pred.age_ms;
     LAST_AGE_MS_X10.store((age_ms * 10.0).round() as u32, Ordering::Relaxed);
+    let faded = warp_turn_fade(pred.turn);
+    let ([dyaw, dpitch], turn_deg) = faded.unwrap_or(([0.0; 2], 0.0));
     LAST_WARP_DEG_X100.store((turn_deg * 100.0).round() as u32, Ordering::Relaxed);
     if TRACE.load(Ordering::Relaxed) {
         tracing::info!(frame_ns = c.frame_ns, mouse_ns = c.mouse_ts, pad_ns = c.stick_ts,
             first = c.first, vehicle = c.vehicle, observed = ?pred.observed, raw = ?pred.raw,
-            applied = ?pred.turn, next_frame_residual = ?pred.error, radius = path.radius(pred.radius),
+            applied = ?[dyaw, dpitch], next_frame_residual = ?pred.error, radius = path.radius(pred.radius),
             newer = pred.newer, age_ms, "frame warp: camera trace (radians)");
     }
 
-    if turn_deg < 0.02 {
+    if faded.is_none() {
         return None;
     }
 
@@ -1613,16 +2077,96 @@ pub(crate) fn record_warp(
     }
 
     let pad = edge_pad();
+    let use_matrix_buf = MatrixMode::from_u8(MATRIX_MODE.load(Ordering::Relaxed)).use_buffer(turn_deg);
+    let matrix_slot = use_matrix_buf.then(|| eng.matrices.acquire(&host.device)).flatten();
+    if let Some(ref slot) = matrix_slot {
+        let fov_scale = (pad > 0).then(|| {
+            let wide = out_size.map(|n| n + 2 * pad);
+            [f64::from(out_size[0]) / f64::from(wide[0]), f64::from(out_size[1]) / f64::from(wide[1])]
+        });
+        let (t, r) = match fov_scale {
+            Some(scale) => (scale_view_fov(&target_view, scale), scale_view_fov(&inputs.view, scale)),
+            None => (target_view, inputs.view),
+        };
+        slot.write(&matrix_pair(&t, &r));
+        work.matrix_slot = Some(slot.clone());
+        // Never refresh Latewarp.MatrixBuffer independently when DLSS-G's
+        // rotation field has already baked `target_view` for this frame.
+        if path != WarpPath::RotationField {
+            PENDING_MATRIX.with(|cell| {
+                *cell.borrow_mut() = Some(PendingMatrix {
+                    slot: slot.clone(),
+                    rendered: inputs.view,
+                    consumed: c,
+                    dt_ns,
+                    prev_correction,
+                    radius: path.radius(pred.radius),
+                    delay_ns,
+                    reset: inputs.reset,
+                    fov_scale,
+                });
+            });
+        } else {
+            PENDING_MATRIX.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
+        }
+    } else {
+        PENDING_MATRIX.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+    }
+    let matrix_res = matrix_slot.as_ref().map(|s| &s.resource);
+    let weapon_dist = WeaponMaskMode::from_u8(WEAPON_MASK_MODE.load(Ordering::Relaxed))
+        .active(c.first)
+        .then(|| f32::from_bits(WEAPON_DIST_M_BITS.load(Ordering::Relaxed)));
+    let eng = &mut *eng;
     let padded = if pad == 0 {
         None
     } else {
-        eng.margin.record(host, list, hudless_tex, &output, inputs, &target_view, pad)
+        eng.margin.record(
+            host,
+            list,
+            hudless_tex,
+            &output,
+            inputs,
+            &target_view,
+            pad,
+            matrix_res,
+            weapon_dist,
+            &mut eng.mask,
+        )
     };
-    let ok = if let Some((ok, hold)) = padded {
+    // If `margin.record` declined (unsupported format/extent) and we fell back
+    // to unpadded output, clear the padded FOV scale on the late-latch buffer.
+    if pad > 0 && padded.is_none() && let Some(ref slot) = matrix_slot {
+        slot.write(&matrix_pair(&target_view, &inputs.view));
+        PENDING_MATRIX.with(|cell| {
+            if let Some(p) = cell.borrow_mut().as_mut() {
+                p.fov_scale = None;
+            }
+        });
+    }
+    let (ok, used_mask) = if let Some((ok, hold, mask_hold)) = padded {
+        let used_mask = mask_hold.is_some();
         work.margin = Some(hold);
-        ok
+        work.mask = mask_hold;
+        (ok, used_mask)
     } else if let Some(ngx) = eng.ngx.as_mut() {
-        ngx.evaluate(
+        let mask_out = weapon_dist.and_then(|dist| {
+            eng.mask
+                .record(&host.device, list, &inputs.depth, inputs.depth_size, &inputs.view, dist)
+        });
+        let (mask_tex, mask_hold) = match mask_out {
+            Some((tex, hold)) => (Some(tex), Some(hold)),
+            None => (None, None),
+        };
+        let used_mask = mask_tex.is_some();
+        let no_warp_mask = mask_tex.as_ref().map(|tex| (tex, inputs.depth_size));
+        if mask_hold.is_some() {
+            work.mask = mask_hold;
+        }
+        let ok = ngx.evaluate(
             list,
             hudless_tex,
             &inputs.depth,
@@ -1632,9 +2176,12 @@ pub(crate) fn record_warp(
             inputs.depth_inverted,
             &target_view,
             &inputs.view,
-        )
+            matrix_res,
+            no_warp_mask,
+        );
+        (ok, used_mask)
     } else {
-        false
+        (false, false)
     };
 
     // SAFETY: restore the output to its resting copy state on either result.
@@ -1651,11 +2198,16 @@ pub(crate) fn record_warp(
     crate::barriers::record_textures(list, &unread);
 
     if !ok {
+        PENDING_MATRIX.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
         SKIPPED_FRAMES.fetch_add(1, Ordering::Relaxed);
         return None;
     }
 
     ACTIVE_BACKEND.store(1, Ordering::Relaxed);
+    LAST_USED_MATRIX_BUFFER.store(matrix_res.is_some(), Ordering::Relaxed);
+    LAST_USED_WEAPON_MASK.store(used_mask, Ordering::Relaxed);
     let warped = WARPED_FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     let should_log = eng
         .last_log
@@ -1684,7 +2236,7 @@ mod tests {
 
     #[test]
     fn experimental_paths_preserve_default_and_reject_failed_fields() {
-        assert_eq!(WarpPath::for_generation(false, false), Some(WarpPath::FrameGeneration));
+        assert_eq!(WarpPath::for_generation(false, false), None);
         assert_eq!(WarpPath::for_generation(true, false), Some(WarpPath::RotationField));
         assert_eq!(WarpPath::for_generation(true, true), None);
         assert_eq!(WarpPath::Direct.radius(2.0), 2.0);
@@ -1881,5 +2433,84 @@ mod tests {
         assert!((soft_clamp(0.01, lim) - 0.01).abs() < 1e-9);
         assert!(soft_clamp(0.5, lim) < lim);
         assert!(soft_clamp(-0.5, lim) > -lim);
+    }
+
+    #[test]
+    fn matrix_mode_and_weapon_mask_parse_and_select() {
+        assert_eq!(MatrixMode::parse("off"), Some(MatrixMode::Off));
+        assert_eq!(MatrixMode::parse("auto"), Some(MatrixMode::Auto));
+        assert_eq!(MatrixMode::parse("1"), Some(MatrixMode::On));
+        assert!(!MatrixMode::Off.use_buffer(5.0));
+        assert!(!MatrixMode::Auto.use_buffer(1.9));
+        assert!(MatrixMode::Auto.use_buffer(2.0));
+        assert!(MatrixMode::On.use_buffer(0.1));
+
+        assert_eq!(WeaponMaskMode::parse("0"), Some(WeaponMaskMode::Off));
+        assert_eq!(WeaponMaskMode::parse("auto"), Some(WeaponMaskMode::Auto));
+        assert_eq!(WeaponMaskMode::parse("on"), Some(WeaponMaskMode::On));
+        assert!(!WeaponMaskMode::Off.active(true));
+        assert!(!WeaponMaskMode::Auto.active(false));
+        assert!(!WeaponMaskMode::Auto.active(true));
+        assert!(WeaponMaskMode::On.active(false));
+        assert!(WeaponMaskMode::On.active(true));
+    }
+
+    #[test]
+    fn sample_prediction_does_not_double_smooth() {
+        let mut tracker = PoseTracker::new(CameraTuning::parse(None, None));
+        let v = test_view([0.0; 3], 0.0, 0.0);
+        let c0 = ConsumedInput {
+            first: true,
+            frame_ns: 10_000_000,
+            mouse_ts: 9_000_000,
+            scale: [0.001, -0.001],
+            ..Default::default()
+        };
+        tracker.predict(&v, c0, c0.frame_ns, 0, false);
+        for _ in 0..16 {
+            tracker.mouse_yaw.measure(10.0, 0.01);
+        }
+        let c1 = ConsumedInput { frame_ns: 26_000_000, mouse_ts: 25_000_000, ..c0 };
+        tracker.push_mouse(26_000_000, 15, 0);
+        let prev_correction = tracker.correction;
+        let dt_ns = c1.frame_ns - c0.frame_ns;
+        let predicted = tracker.predict(&v, c1, 27_000_000, 0, false);
+        let refreshed = tracker.sample_prediction(&v, c1, 27_000_000, 0, dt_ns, prev_correction, false);
+        assert!(predicted.turn[0] > 0.0);
+        assert!((refreshed.turn[0] - predicted.turn[0]).abs() < 1e-12);
+        assert!((refreshed.turn[1] - predicted.turn[1]).abs() < 1e-12);
+    }
+
+    #[test]
+    fn warp_turn_fade_ramps_smoothly_without_snapping() {
+        assert!(warp_turn_fade([0.0, 0.0]).is_none());
+        assert!(warp_turn_fade([TURN_MIN_DEG.to_radians(), 0.0]).is_none());
+        let (_, mid_deg) = warp_turn_fade([0.011_f64.to_radians(), 0.0]).unwrap();
+        assert!((mid_deg - 0.0055).abs() < 1e-6, "mid_deg={mid_deg}");
+        let (full_turn, full_deg) = warp_turn_fade([TURN_FULL_DEG.to_radians(), 0.0]).unwrap();
+        assert!((full_turn[0] - TURN_FULL_DEG.to_radians()).abs() < 1e-12);
+        assert!((full_deg - TURN_FULL_DEG).abs() < 1e-12);
+    }
+
+    #[test]
+    fn matrix_pair_produces_inverse_and_identity_fallback() {
+        let rendered = test_view([10.0, 20.0, 1.8], 0.0, 0.0);
+        let target = build_target_view(&rendered, 0.05, -0.02);
+        let pair = matrix_pair(&target, &rendered);
+        for r in 0..4 {
+            for c in 0..4 {
+                let mut sum = 0.0f32;
+                for k in 0..4 {
+                    sum += pair[r * 4 + k] * pair[16 + k * 4 + c];
+                }
+                let want = if r == c { 1.0 } else { 0.0 };
+                assert!((sum - want).abs() < 1e-4, "({r},{c}) got {sum}, want {want}");
+            }
+        }
+        let mut bad = target;
+        bad.to_clip[0][0] = f64::NAN;
+        let fallback = matrix_pair(&bad, &rendered);
+        assert_eq!(&fallback[..16], &IDENTITY_F32);
+        assert_eq!(&fallback[16..], &IDENTITY_F32);
     }
 }

@@ -122,6 +122,7 @@ impl FrameClock {
     fn restart(&mut self, interval: Duration) {
         // A new interval starts from now, after the last tick handed out.
         let first = LAST.iter().map(|t| t.load(Ordering::Relaxed)).max().unwrap_or(0);
+        *LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.timer = Some(Clock { start: Instant::now(), interval, first });
     }
 
@@ -357,19 +358,23 @@ pub(crate) extern "system" fn wait(
     let wait = diagnostic_wait(unpaced(), !poll, wait);
     let wait_us = wait.min(limit).as_micros() as u64;
     crate::framewaits::slept(wait_us);
-    crate::host::note_hitch_us(crate::host::HITCH_FRAME_WAIT, wait_us);
+    // Do not report intentional frame-pacing waits as hitch spikes.
+    if !even {
+        crate::host::note_hitch_us(crate::host::HITCH_FRAME_WAIT, wait_us);
+    }
     let hr = if wait > limit {
         sleep_then_spin(limit);
         TIMEOUT
     } else {
         sleep_then_spin(wait);
-        last(kind).fetch_max(tick, Ordering::Relaxed);
         if even {
             // Keep the begin on the even schedule when on time (minor tail
             // overshoot does not add up); move to now when late.
             let now = Instant::now();
             let mut begun = LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
             *begun = Some(even_next_begin(*begun, now, interval));
+        } else {
+            last(kind).fetch_max(tick, Ordering::Relaxed);
         }
         S_OK
     };
@@ -381,6 +386,11 @@ pub(crate) extern "system" fn wait(
     }
     // A frame begun on a time-out takes no tick: its flip still does.
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
+        if even && hr != S_OK {
+            let now = Instant::now();
+            let mut begun = LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
+            *begun = Some(even_next_begin(*begun, now, interval));
+        }
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
         // The title's frame as it begins one: the origin event's new token.

@@ -3006,6 +3006,15 @@ pub(crate) fn counters() -> Option<u64> {
 /// A listed program bound with its walks (its translation without queries).
 pub(crate) fn walks_bound(hash: &str) {
     count(hash, P_WALKS_BOUND);
+    thread_local! {
+        static SEEN_LOCAL: std::cell::RefCell<crate::host::FastSet<String>> = Default::default();
+    }
+    if SEEN_LOCAL.with(|s| s.borrow().contains(hash)) {
+        return;
+    }
+    SEEN_LOCAL.with(|s| {
+        s.borrow_mut().insert(hash.to_owned());
+    });
     static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if !said.iter().any(|h| h == hash) {
@@ -3031,14 +3040,22 @@ pub(crate) fn walks_unbuilt(hash: &str) -> bool {
     if !run {
         dropped_unbuilt(hash, 0, "its walks of the console's structures, which nothing builds");
     } else {
-        static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
-        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-        if !said.iter().any(|h| h == hash) {
-            said.push(hash.to_owned());
-            tracing::warn!(
-                hash,
-                "host ray tracing: a program runs with its walks of the console's structures, which nothing builds"
-            );
+        thread_local! {
+            static SEEN_LOCAL: std::cell::RefCell<crate::host::FastSet<String>> = Default::default();
+        }
+        if !SEEN_LOCAL.with(|s| s.borrow().contains(hash)) {
+            SEEN_LOCAL.with(|s| {
+                s.borrow_mut().insert(hash.to_owned());
+            });
+            static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+            let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+            if !said.iter().any(|h| h == hash) {
+                said.push(hash.to_owned());
+                tracing::warn!(
+                    hash,
+                    "host ray tracing: a program runs with its walks of the console's structures, which nothing builds"
+                );
+            }
         }
     }
     #[cfg(feature = "diagnostics")]
@@ -4553,8 +4570,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     for job in &mut jobs {
         let Some(kept) = job.kept.clone() else { continue };
         for &(g, at, ..) in &kept.at {
-            // SAFETY: `geometry()` produces only triangle descriptions.
-            unsafe { job.geometries[g].Anonymous.Triangles.IndexBuffer = at };
+            // `geometry()` produces only triangle descriptions.
+            job.geometries[g].Anonymous.Triangles.IndexBuffer = at;
         }
         l.keep(&kept.resource);
         #[cfg(feature = "diagnostics")]
@@ -5363,7 +5380,7 @@ fn give_sizes(
     if let Some(post) = post {
         l.keep(&post.resource);
     }
-    let mut copied = false;
+    let mut post_barriers = PostCopyBarriers::new(uav_barrier);
     for (_, k, slot) in descs {
         let job = &jobs[*k];
         if job.posts.is_empty() {
@@ -5405,14 +5422,58 @@ fn give_sizes(
             // kept by its refresh).
             let offset = 8 * u64::from(slot.index);
             unsafe { l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, offset, 8) };
+            // Replace the trailing global UAV barrier with resource-scoped barriers
+            // for up to 8 distinct destination buffers (larpcity/larp#6757).
+            post_barriers.push(copy.buffer.as_raw() as usize, || resource_uav_barrier(&copy.buffer));
             C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
-            copied = true;
         }
     }
-    if copied {
-        // Preserve the ordering after GPU copies into title memory.
-        // SAFETY: an open list.
-        unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+    let barriers = post_barriers.as_slice();
+    if !barriers.is_empty() {
+        // SAFETY: an open list; every destination buffer is held alive by `copy.refresh`
+        // / `copy.gpu_writes`, and `resource_uav_barrier` borrows its raw pointer.
+        unsafe { l.list.ResourceBarrier(barriers) };
+    }
+}
+
+struct PostCopyBarriers<B> {
+    inline_keys: [usize; 8],
+    inline_len: usize,
+    inline_barriers: [B; 8],
+    global: B,
+    overflow: bool,
+}
+
+impl<B> PostCopyBarriers<B> {
+    fn new(mut make_global: impl FnMut() -> B) -> Self {
+        Self {
+            inline_keys: [0; 8],
+            inline_len: 0,
+            inline_barriers: std::array::from_fn(|_| make_global()),
+            global: make_global(),
+            overflow: false,
+        }
+    }
+
+    fn push(&mut self, key: usize, make: impl FnOnce() -> B) {
+        if self.overflow || self.inline_keys[..self.inline_len].contains(&key) {
+            return;
+        }
+        if self.inline_len < self.inline_barriers.len() {
+            self.inline_keys[self.inline_len] = key;
+            self.inline_barriers[self.inline_len] = make();
+            self.inline_len += 1;
+        } else {
+            self.overflow = true;
+        }
+    }
+
+    fn as_slice(&self) -> &[B] {
+        if self.overflow {
+            std::slice::from_ref(&self.global)
+        } else {
+            &self.inline_barriers[..self.inline_len]
+        }
     }
 }
 

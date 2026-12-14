@@ -29,6 +29,7 @@ fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
 /// one is in use (`LARP_UPLOAD_ARENA_SHARED`, default on). Off: every
 /// thread short of room makes an arena of its own and all but one are let go.
 #[inline]
+#[allow(dead_code)]
 pub(crate) fn upload_arena_shared() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(&ON, "LARP_UPLOAD_ARENA_SHARED", "shared texture upload arenas")
@@ -59,6 +60,7 @@ pub(crate) fn async_resident() -> bool {
 
 /// Refill spares in the background once a quarter of the arena is used.
 #[inline]
+#[allow(dead_code)]
 pub(crate) fn upload_arena_ahead() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(&ON, "LARP_UPLOAD_ARENA_AHEAD", "background texture upload arena refill")

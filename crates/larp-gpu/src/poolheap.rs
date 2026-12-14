@@ -1234,7 +1234,9 @@ fn alias_overlap_limit() -> bool {
 /// R11G11B10_FLOAT RT+UAV pair (PR #443, rison1337; issues #295 / #322).
 fn is_shoreline_float_pair(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
     use windows::Win32::Graphics::Direct3D12::{
-        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE,
     };
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
@@ -1244,10 +1246,14 @@ fn is_shoreline_float_pair(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> 
         (DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT) => (b, a),
         _ => return false,
     };
+    let rt_uav = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    let excluded = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+    // Pooled UAVs may also carry ALLOW_RENDER_TARGET added by `clearable_desc` (#6604).
     storage.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
         && target.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-        && storage.Flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
-        && target.Flags == (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+        && (storage.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS).0 != 0
+        && (storage.Flags & excluded).0 == 0
+        && target.Flags == rt_uav
 }
 
 /// The shoreline pass writes an RGBA32F UAV (691c456b95e4519f) and later
@@ -1468,6 +1474,30 @@ mod overlap_tests {
         let part = 960 << 10;
         assert!(incompatible_float_alias((&storage, full), (&target, part), part));
         assert!(incompatible_float_alias((&target, part), (&storage, full), part));
+        // `clearable_desc` (#6604) adds ALLOW_RENDER_TARGET to pooled RGBA32F UAVs.
+        let clearable_storage = D3D12_RESOURCE_DESC {
+            Flags: storage.Flags | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..storage
+        };
+        assert!(incompatible_float_alias((&clearable_storage, full), (&target, part), part));
+        assert!(incompatible_float_alias((&target, part), (&clearable_storage, full), part));
+        assert!(!incompatible_float_alias((&clearable_storage, full), (&target, full), full));
+        // Unrelated flags (RT-only, DENY_SHADER_RESOURCE, depth) do not match.
+        let rt_only = D3D12_RESOURCE_DESC {
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..storage
+        };
+        let deny_srv = D3D12_RESOURCE_DESC {
+            Flags: storage.Flags | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE,
+            ..storage
+        };
+        let depth = D3D12_RESOURCE_DESC {
+            Flags: storage.Flags | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+            ..storage
+        };
+        for other in [rt_only, deny_srv, depth] {
+            assert!(!incompatible_float_alias((&other, full), (&target, part), part));
+        }
         assert!(!incompatible_float_alias((&storage, full), (&target, full), full));
         assert!(incompatible_tiled_2d_pair((&storage, full), (&target, part), || part));
         assert!(!incompatible_tiled_2d_pair((&storage, full), (&target, full), || full));

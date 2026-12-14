@@ -234,7 +234,7 @@ impl<S: CopyHandle> Copies<S> {
         }
         self.by_shadow.remove(&c.key());
         self.free.push(n as u32);
-        self.handed += 1;
+        bump_handed(&mut self.handed);
         GIVEN_BACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Some(c.shadow)
     }
@@ -288,6 +288,7 @@ unsafe impl Send for Memory {}
 static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
 
 /// What a draw binds.
+#[derive(Clone)]
 pub(crate) struct Ready {
     pub(crate) directory: u64,
     pub(crate) faults: u64,
@@ -419,7 +420,7 @@ impl Memory {
                 if let Some(evicted) = evicted {
                     dropped.push(evicted);
                 }
-                self.copies.handed += 1;
+                bump_handed(&mut self.copies.handed);
                 self.copies.by_shadow.insert(key, n as u32);
                 // Every page the copy holds whole, not only the one asked
                 // for: a structure is more than 64 KiB.
@@ -665,6 +666,74 @@ pub(crate) fn report(frames: f64) {
 /// has its view in `heap`'s run and is brought up to date when `list` is
 /// submitted (and, with `writes`, copied back after). None if the host
 /// cannot hold it; the draw is then dropped.
+/// Moves at each new frame and at every hand-out or give-back of a copy
+/// number (`Copies::handed`): `ready`'s answer for a list can change with
+/// either, so [`ready_cached`] may reuse an answer only while this has not moved.
+static MEMORY_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// One hand-out or give-back of a copy number: `handed` and [`MEMORY_GEN`].
+fn bump_handed(handed: &mut u64) {
+    *handed += 1;
+    MEMORY_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+/// Per-`State` cache for [`ready_cached`], cleared on `State::reset()`.
+#[derive(Clone)]
+pub(crate) struct ReadyCache {
+    list_id: u64,
+    frame: u64,
+    epoch: u64,
+    addr_hash: u64,
+    const_hash: u64,
+    writes: bool,
+    ready: Ready,
+}
+
+fn slice_hash<T: std::hash::Hash>(slice: &[T]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    slice.hash(&mut h);
+    h.finish()
+}
+
+/// Cached wrapper around [`ready`] that skips locking `memory()` when
+/// `(list.id(), frame, MEMORY_GEN, addresses, constants, writes)` is unchanged.
+pub(crate) fn ready_cached(
+    list: &HostList,
+    heap: &HostHeap,
+    addresses: &[u64],
+    constants: &[u32],
+    writes: bool,
+    cache: &mut Option<ReadyCache>,
+) -> Option<Ready> {
+    let list_id = list.id();
+    let frame = crate::frame::current();
+    let epoch = MEMORY_GEN.load(std::sync::atomic::Ordering::Acquire);
+    let addr_hash = slice_hash(addresses);
+    let const_hash = slice_hash(constants);
+    if let Some(c) = cache.as_ref()
+        && c.list_id == list_id
+        && c.frame == frame
+        && c.epoch == epoch
+        && c.addr_hash == addr_hash
+        && c.const_hash == const_hash
+        && c.writes == writes
+    {
+        return Some(c.ready.clone());
+    }
+    let r = ready(list, heap, addresses, constants, writes)?;
+    *cache = Some(ReadyCache {
+        list_id,
+        frame,
+        epoch,
+        addr_hash,
+        const_hash,
+        writes,
+        ready: r.clone(),
+    });
+    Some(r)
+}
+
 pub(crate) fn ready(
     list: &HostList,
     heap: &HostHeap,
@@ -684,6 +753,7 @@ pub(crate) fn ready(
         m.frame = frame;
         m.refused.clear();
         m.take_faults(&mut dropped);
+        MEMORY_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
     for &address in addresses {
         m.name(address, &mut dropped);

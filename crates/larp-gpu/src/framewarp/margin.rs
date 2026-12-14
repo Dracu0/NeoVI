@@ -39,8 +39,28 @@ void main(uint3 tid : SV_DispatchThreadID) {
     int2 p = int2(tid.xy);
     if (all(p < colorSize + 2 * colorPad))
         colorOut[p] = colorIn.Load(int3(mirrorPixel(p - colorPad, colorSize), 0));
-    if (all(p < depthSize + 2 * depthPad))
-        depthOut[p] = depthIn.Load(int3(mirrorPixel(p - depthPad, depthSize), 0));
+    if (all(p < depthSize + 2 * depthPad)) {
+        int2 wideColor = colorSize + 2 * colorPad;
+        int2 wideDepth = depthSize + 2 * depthPad;
+        // Match color's exact FOV ratio (wideColor / colorSize) when depth_pad
+        // had to round to a whole texel at non-integer upscaler ratios.
+        int2 src;
+        if (depthPad.x * colorSize.x == colorPad.x * depthSize.x) {
+            src.x = p.x - depthPad.x;
+        } else {
+            float u = (float(p.x) + 0.5) / float(wideDepth.x);
+            float su = 0.5 + (u - 0.5) * (float(wideColor.x) / float(colorSize.x));
+            src.x = int(floor(su * float(depthSize.x)));
+        }
+        if (depthPad.y * colorSize.y == colorPad.y * depthSize.y) {
+            src.y = p.y - depthPad.y;
+        } else {
+            float u = (float(p.y) + 0.5) / float(wideDepth.y);
+            float su = 0.5 + (u - 0.5) * (float(wideColor.y) / float(colorSize.y));
+            src.y = int(floor(su * float(depthSize.y)));
+        }
+        depthOut[p] = depthIn.Load(int3(clamp(mirrorPixel(src, depthSize), int2(0, 0), depthSize - 1), 0));
+    }
 }
 "#;
 
@@ -496,7 +516,10 @@ impl Margin {
         inputs: &WarpFrameInputs,
         target: &View,
         pad: u32,
-    ) -> Option<(bool, Hold)> {
+        matrix_buffer: Option<&ID3D12Resource>,
+        weapon_dist: Option<f32>,
+        weapon_mask: &mut super::mask::WeaponMask,
+    ) -> Option<(bool, Hold, Option<super::mask::Hold>)> {
         if pad == 0 || self.failed {
             return None;
         }
@@ -548,6 +571,16 @@ impl Margin {
             _resources: [color.clone(), inputs.depth.clone(), output.clone()],
         };
         pass.dispatch(&host.device, list, slot, color, &inputs.depth, targets);
+        let wide_rendered = layout.camera(&inputs.view);
+        let wide_depth = layout.wide_depth();
+        let mask_out = weapon_dist.and_then(|dist| {
+            weapon_mask.record(&host.device, list, &targets.depth, wide_depth, &wide_rendered, dist)
+        });
+        let (mask_tex, mask_hold) = match mask_out {
+            Some((tex, hold)) => (Some(tex), Some(hold)),
+            None => (None, None),
+        };
+        let no_warp_mask = mask_tex.as_ref().map(|tex| (tex, wide_depth));
         let ok = targets
             .ngx
             .lock()
@@ -558,19 +591,56 @@ impl Margin {
                 &targets.depth,
                 &targets.out,
                 layout.wide(),
-                layout.wide_depth(),
+                wide_depth,
                 inputs.depth_inverted,
                 &layout.camera(target),
-                &layout.camera(&inputs.view),
+                &wide_rendered,
+                matrix_buffer,
+                no_warp_mask,
             );
         if ok {
             targets.crop(list, output);
         } else {
             self.disable();
         }
-        Some((ok, hold))
+        Some((ok, hold, mask_hold))
     }
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod fov_tests {
+    fn map_depth_axis(p: i32, color_size: i32, color_pad: i32, depth_size: i32, depth_pad: i32) -> i32 {
+        let src = if depth_pad * color_size == color_pad * depth_size {
+            p - depth_pad
+        } else {
+            let wide_color = color_size + 2 * color_pad;
+            let wide_depth = depth_size + 2 * depth_pad;
+            let u = (p as f32 + 0.5) / wide_depth as f32;
+            let su = 0.5 + (u - 0.5) * (wide_color as f32 / color_size as f32);
+            (su * depth_size as f32).floor() as i32
+        };
+        let mirrored = src.max(-1 - src).min(2 * depth_size - 1 - src);
+        mirrored.clamp(0, depth_size - 1)
+    }
+
+    #[test]
+    fn depth_mapping_is_exact_for_integer_ratios_and_bounded_for_fractional() {
+        // Exact integer ratio: 1280x720 in 1920x1080 with pad 96 -> depth_pad 64.
+        for p in 0..1408 {
+            let raw = p - 64;
+            let expected = raw.max(-1 - raw).min(2 * 1280 - 1 - raw);
+            assert_eq!(map_depth_axis(p, 1920, 96, 1280, 64), expected);
+        }
+        // Non-integer ratio: 713 in 1080 with pad 96 -> rounded depth_pad 63 (wide_depth 839).
+        assert_eq!(map_depth_axis(419, 1080, 96, 713, 63), 356);
+        assert_eq!(map_depth_axis(63, 1080, 96, 713, 63), 0);
+        assert_eq!(map_depth_axis(775, 1080, 96, 713, 63), 712);
+        for p in 0..839 {
+            let mapped = map_depth_axis(p, 1080, 96, 713, 63);
+            assert!((0..713).contains(&mapped), "p={p} mapped={mapped}");
+        }
+    }
+}

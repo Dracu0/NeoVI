@@ -2322,6 +2322,43 @@ impl HostHeap {
         let _ = self.make_from(index, handle, by, true);
     }
 
+    /// Re-emits every populated sampler slot in this sampler heap using the
+    /// current `crate::mip_bias` offset and secondary-bias suppression state.
+    pub(crate) fn refresh_samplers(&self) {
+        if !self.sampler {
+            return;
+        }
+        let Some(host) = host() else { return };
+        let mut updated = 0u32;
+        for index in 0..self.count {
+            let made = self.made.lock(index);
+            let key = made.get();
+            if key == 0 || key == REMADE_AWAY {
+                continue;
+            }
+            let Some(view) = view_at(key as u32, (key >> 32) as u32) else {
+                continue;
+            };
+            let desc = match &view {
+                // SAFETY: 13 words in D3D12_SAMPLER_DESC layout.
+                View::Sampler(words) => crate::mip_bias::adjust(unsafe {
+                    std::ptr::from_ref(words).cast::<D3D12_SAMPLER_DESC>().read_unaligned()
+                }),
+                View::ConsoleSampler(words) => crate::mip_bias::adjust_console(words),
+                _ => continue,
+            };
+            let at = self.write_cpu(index);
+            // SAFETY: slot `index` of our sampler heap is synchronized via `self.made`.
+            unsafe { host.device.CreateSampler(&desc, at) };
+            self.publish_slot(index);
+            updated += 1;
+            drop(made);
+        }
+        if updated > 0 {
+            tracing::debug!(updated, "LARP_MIP_BIAS: refreshed pre-existing samplers for updated render ratio");
+        }
+    }
+
     /// [`HostHeap::mirror_by`] for a draw (`for_draw`), else as at the
     /// title's write of the record.
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {

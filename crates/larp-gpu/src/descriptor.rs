@@ -109,6 +109,10 @@ impl Heap {
             let mut heaps = VIEW_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
             heaps.retain(|(_, heap)| heap.strong_count() != 0);
             heaps.push((self.start, Arc::downgrade(&h)));
+        } else {
+            let mut heaps = SAMPLER_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+            heaps.retain(|heap| heap.strong_count() != 0);
+            heaps.push(Arc::downgrade(&h));
         }
         let _ = self.host.set(h);
         self.host.get().map(Arc::as_ref)
@@ -159,6 +163,22 @@ static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLo
 /// the host heap for the scan, without reading through a title pointer or
 /// holding a registry lock while waiting for individual slots.
 static VIEW_HEAPS: Mutex<Vec<(u64, Weak<host::HostHeap>)>> = Mutex::new(Vec::new());
+static SAMPLER_HEAPS: Mutex<Vec<Weak<host::HostHeap>>> = Mutex::new(Vec::new());
+
+/// Re-emits live sampler descriptors across all shader-visible sampler heaps
+/// when `LARP_MIP_BIAS=auto`/`auto-soft` observes a new render-to-display ratio
+/// so samplers created before the first upscaler dispatch stay up to date.
+pub(crate) fn refresh_samplers() {
+    let heaps: Vec<_> = SAMPLER_HEAPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter_map(Weak::upgrade)
+        .collect();
+    for heap in heaps {
+        heap.refresh_samplers();
+    }
+}
 
 pub(crate) fn unmake_reset_views(keys: &std::collections::HashSet<u64>) -> u32 {
     let heaps: Vec<_> = VIEW_HEAPS

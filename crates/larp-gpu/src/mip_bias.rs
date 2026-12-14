@@ -4,10 +4,11 @@
 //!
 //! - `auto`: NVIDIA's advice for DLSS (Programming Guide 3.5, `DlssMipLevelBias
 //!   = NativeBias + log2(render width / display width) - 1.0`): the title's
-//!   bias plus `log2(ratio) - 1`, only while an upscaler (DLSS/FSR) is active
-//!   (else nothing). At 720 to 1080, 1440, 2160: -1.585, -2.0, -2.585.
-//! - `auto-soft`: `log2(ratio)` only (the guide's bound when `auto` flickers;
-//!   Intel's XeSS / AMD FSR formula): -0.585, -1.0, -1.585.
+//!   bias plus `log2(ratio) - 1` while upscaling (`ratio < 1.0`), `0.0` at
+//!   native DLAA (`ratio >= 1.0`) or when the upscaler is off. At 720 to
+//!   1080, 1440, 2160: -1.585, -2.0, -2.585.
+//! - `auto-soft`: `min(log2(ratio), 0.0)` (the guide's bound when `auto`
+//!   flickers; Intel's XeSS / AMD FSR formula): -0.585, -1.0, -1.585.
 //! - a number (`-1.5`, `0.5`): that offset.
 //!
 //! The offset is added to the title's incoming `desc.MipLODBias` (so it stacks
@@ -77,17 +78,42 @@ fn mode() -> Mode {
     *MODE.get_or_init(|| std::env::var(SWITCH).map_or(Mode::Off, |v| parse(&v)))
 }
 
-/// True when `LARP_MIP_BIAS` is configured to apply an offset.
-pub(crate) fn active() -> bool {
-    mode() != Mode::Off
+fn should_suppress_secondary_bias(mode: Mode, ratio: Option<f32>) -> bool {
+    match mode {
+        Mode::Off => false,
+        Mode::Auto | Mode::AutoSoft => ratio.is_some_and(|r| r.is_finite() && r > 0.0 && r < 1.0),
+        Mode::Offset(_) => true,
+    }
+}
+
+/// True when `LARP_MIP_BIAS` is applying an offset (any explicit numeric
+/// override, or `auto`/`auto-soft` while upscaling with `ratio < 1.0`) and
+/// therefore supersedes the console's secondary LOD bias in `sampler::title_bias`.
+pub(crate) fn suppresses_secondary_bias() -> bool {
+    should_suppress_secondary_bias(mode(), render_ratio())
 }
 
 /// Updates the render-to-display width ratio used by `LARP_MIP_BIAS=auto`
 /// and `auto-soft`. Pass `Some(render_width / display_width)` while an
-/// upscaler is active, or `None` when off.
+/// upscaler is active, or `None` when off. Refreshes pre-existing sampler
+/// heaps whenever the effective offset or secondary-bias suppression changes.
 pub(crate) fn set_scale(ratio: Option<f32>) {
     let bits = ratio.filter(|r| r.is_finite() && *r > 0.0).map_or(0, f32::to_bits);
-    RENDER_RATIO.store(bits, Relaxed);
+    let prev = RENDER_RATIO.swap(bits, Relaxed);
+    if prev == bits {
+        return;
+    }
+    let mode = mode();
+    if !matches!(mode, Mode::Auto | Mode::AutoSoft) {
+        return;
+    }
+    let old_ratio = (prev != 0).then(|| f32::from_bits(prev));
+    let new_ratio = (bits != 0).then(|| f32::from_bits(bits));
+    if (offset(mode, old_ratio) - offset(mode, new_ratio)).abs() > 1e-4
+        || should_suppress_secondary_bias(mode, old_ratio) != should_suppress_secondary_bias(mode, new_ratio)
+    {
+        crate::descriptor::refresh_samplers();
+    }
 }
 
 fn render_ratio() -> Option<f32> {
@@ -98,8 +124,8 @@ fn render_ratio() -> Option<f32> {
 fn describe(mode: Mode) -> String {
     match mode {
         Mode::Off => "off, the title's own bias".into(),
-        Mode::Auto => "auto, log2(render/display) - 1 with upscaler on, else 0".into(),
-        Mode::AutoSoft => "auto-soft, log2(render/display) with upscaler on, else 0".into(),
+        Mode::Auto => "auto, log2(render/display) - 1 while upscaling, 0 at native DLAA or off".into(),
+        Mode::AutoSoft => "auto-soft, min(log2(render/display), 0) while upscaling, else 0".into(),
         Mode::Offset(v) => format!("offset {v:+.3}"),
     }
 }
@@ -107,11 +133,11 @@ fn describe(mode: Mode) -> String {
 /// The offset to add for `mode`, given the scene's width over the display's
 /// (`None`: upscaler off). Always finite.
 pub(crate) fn offset(mode: Mode, ratio: Option<f32>) -> f32 {
-    let log = |ratio: Option<f32>| ratio.filter(|r| r.is_finite() && *r > 0.0).map(f32::log2);
+    let valid = ratio.filter(|r| r.is_finite() && *r > 0.0);
     let v = match mode {
         Mode::Off => 0.0,
-        Mode::Auto => log(ratio).map_or(0.0, |l| l - 1.0),
-        Mode::AutoSoft => log(ratio).unwrap_or(0.0),
+        Mode::Auto => valid.filter(|&r| r < 1.0).map_or(0.0, |r| r.log2() - 1.0),
+        Mode::AutoSoft => valid.map_or(0.0, |r| r.log2().min(0.0)),
         Mode::Offset(v) => v,
     };
     if v.is_finite() {
@@ -284,14 +310,31 @@ mod tests {
         assert!(close(offset(Mode::AutoSoft, r(720.0, 1080.0)), -0.585));
         assert!(close(offset(Mode::AutoSoft, r(720.0, 1440.0)), -1.0));
         assert!(close(offset(Mode::AutoSoft, r(720.0, 2160.0)), -1.585));
-        // Without upscaler, or an unusable ratio: nothing.
-        for ratio in [None, Some(0.0), Some(-1.0), Some(f32::NAN), Some(f32::INFINITY)] {
+        // Native DLAA, supersampling, upscaler off, or an unusable ratio: nothing.
+        for ratio in [None, Some(0.0), Some(-1.0), Some(f32::NAN), Some(f32::INFINITY), Some(1.0), Some(1.25)] {
             assert_eq!(offset(Mode::Auto, ratio), 0.0, "{ratio:?}");
             assert_eq!(offset(Mode::AutoSoft, ratio), 0.0, "{ratio:?}");
         }
         assert_eq!(offset(Mode::Offset(0.5), None), 0.5);
         assert_eq!(offset(Mode::Offset(f32::NAN), None), 0.0);
         assert_eq!(offset(Mode::Off, r(720.0, 1080.0)), 0.0);
+    }
+
+    #[test]
+    fn suppresses_secondary_bias_for_numeric_overrides_and_upscaling_auto() {
+        assert!(!should_suppress_secondary_bias(Mode::Off, None));
+        assert!(!should_suppress_secondary_bias(Mode::Off, Some(0.5)));
+        for mode in [Mode::Auto, Mode::AutoSoft] {
+            assert!(!should_suppress_secondary_bias(mode, None));
+            assert!(!should_suppress_secondary_bias(mode, Some(0.0)));
+            assert!(!should_suppress_secondary_bias(mode, Some(f32::NAN)));
+            assert!(!should_suppress_secondary_bias(mode, Some(1.0)));
+            assert!(!should_suppress_secondary_bias(mode, Some(1.5)));
+            assert!(should_suppress_secondary_bias(mode, Some(0.6667)));
+        }
+        assert!(should_suppress_secondary_bias(Mode::Offset(-1.0), None));
+        assert!(should_suppress_secondary_bias(Mode::Offset(0.0), Some(1.0)));
+        assert!(should_suppress_secondary_bias(Mode::Offset(0.5), Some(0.5)));
     }
 
     #[test]

@@ -130,17 +130,52 @@ void encode_pass(uint2 tid) {
     if (tid.x >= g_work_w || tid.y >= g_work_h) {
         return;
     }
-    // Four taps across the pixel's footprint in the picture, averaged in
-    // the proxy's linear light; at the same size all four are the pixel.
-    float2 span = float2((float)g_src_w / (float)g_work_w, (float)g_src_h / (float)g_work_h);
-    float2 centre = (float2(tid) + 0.5) * span;
-    float3 sum = float3(0.0, 0.0, 0.0);
-    [unroll] for (int i = 0; i < 4; ++i) {
-        float2 offset = float2((i & 1) != 0 ? 0.25 : -0.25, (i & 2) != 0 ? 0.25 : -0.25) * span;
-        int2 at = int2(floor(centre + offset));
-        sum += to_proxy(decode(load_src(at).rgb));
+    if (g_same_size != 0) {
+        float3 p = to_proxy(decode(load_src(int2(tid)).rgb));
+        g_dst[tid] = float4(linear_to_srgb(p), 1.0);
+        return;
     }
-    g_dst[tid] = float4(linear_to_srgb(sum * 0.25), 1.0);
+    // Area-weighted box downsample over the output pixel's footprint in the
+    // picture, accumulated in linear light before re-encoding to sRGB so
+    // non-integer ratios (such as 75%) never skip or double-snap pixels.
+    float2 span = float2((float)g_src_w / (float)g_work_w, (float)g_src_h / (float)g_work_h);
+    float2 p0 = float2(tid) * span;
+    float2 p1 = float2(tid + 1u) * span;
+    int2 max_coord = int2((int)g_src_w - 1, (int)g_src_h - 1);
+    int2 i0 = clamp((int2)floor(p0), int2(0, 0), max_coord);
+    int2 i1 = clamp((int2)ceil(p1) - 1, i0, max_coord);
+    float3 sum = float3(0.0, 0.0, 0.0);
+    float wsum = 0.0;
+    for (int y = i0.y; y <= i1.y; ++y) {
+        float wy = max(0.0, min(p1.y, (float)(y + 1)) - max(p0.y, (float)y));
+        for (int x = i0.x; x <= i1.x; ++x) {
+            float wx = max(0.0, min(p1.x, (float)(x + 1)) - max(p0.x, (float)x));
+            float w = wx * wy;
+            if (w > 0.0) {
+                sum += to_proxy(decode(load_src(int2(x, y)).rgb)) * w;
+                wsum += w;
+            }
+        }
+    }
+    g_dst[tid] = float4(linear_to_srgb(sum / max(wsum, 1e-6)), 1.0);
+}
+
+// `PROXY_FORMAT` is `DXGI_FORMAT_R8G8B8A8_UNORM` holding sRGB values, so
+// hardware bilinear filtering would average in gamma space and darken thin
+// foliage and waterline edges. Decode each tap to linear before blending.
+float3 sample_proxy_linear(Texture2D<float4> tex, uint2 tid) {
+    float2 scale = float2((float)g_work_w / (float)g_src_w, (float)g_work_h / (float)g_src_h);
+    float2 max_pos = float2((float)(g_work_w - 1u), (float)(g_work_h - 1u));
+    float2 pos = clamp((float2(tid) + 0.5) * scale - 0.5, float2(0.0, 0.0), max_pos);
+    int2 max_coord = int2((int)g_work_w - 1, (int)g_work_h - 1);
+    int2 p0 = (int2)floor(pos);
+    int2 p1 = min(p0 + int2(1, 1), max_coord);
+    float2 f = pos - float2(p0);
+    float3 c00 = srgb_to_linear(tex.Load(int3(p0, 0)).rgb);
+    float3 c10 = srgb_to_linear(tex.Load(int3(p1.x, p0.y, 0)).rgb);
+    float3 c01 = srgb_to_linear(tex.Load(int3(p0.x, p1.y, 0)).rgb);
+    float3 c11 = srgb_to_linear(tex.Load(int3(p1, 0)).rgb);
+    return lerp(lerp(c00, c10, f.x), lerp(c01, c11, f.x), f.y);
 }
 
 void resolve_pass(uint2 tid) {
@@ -149,19 +184,18 @@ void resolve_pass(uint2 tid) {
     }
     float4 source = g_src.Load(int3(tid, 0));
     float3 original = decode(source.rgb);
-    float3 shown;
-    float3 given;
+    float3 shown_lin;
+    float3 given_lin;
     if (g_same_size != 0) {
-        shown = g_proxy.Load(int3(tid, 0)).rgb;
-        given = g_model.Load(int3(tid, 0)).rgb;
+        shown_lin = srgb_to_linear(g_proxy.Load(int3(tid, 0)).rgb);
+        given_lin = srgb_to_linear(g_model.Load(int3(tid, 0)).rgb);
     } else {
-        float2 uv = (float2(tid) + 0.5) / float2(g_src_w, g_src_h);
-        shown = g_proxy.SampleLevel(g_linear, uv, 0).rgb;
-        given = g_model.SampleLevel(g_linear, uv, 0).rgb;
+        shown_lin = sample_proxy_linear(g_proxy, tid);
+        given_lin = sample_proxy_linear(g_model, tid);
     }
     float3 before = max(original, 0.0);
     float3 result =
-        (before + K) * (srgb_to_linear(given) + K) / (srgb_to_linear(shown) + K) - K;
+        (before + K) * (given_lin + K) / (shown_lin + K) - K;
     if (g_hdr != 0) {
         // Brightening is held to `g_max_ratio` of the pixel's light (plus
         // a floor): a highlight in a part the model brightened as a whole.

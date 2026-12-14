@@ -4883,15 +4883,6 @@ impl Module {
                             return None;
                         }
                         (Bin::SDiv, _, Some(y)) if y == 1.0 => return Some(a),
-                        (Bin::SDiv, None, Some(y)) if y.is_normal() => {
-                            let inv = 1.0f32 / y;
-                            if inv.is_normal() {
-                                let inv_v = self.f32(inv.to_bits());
-                                self.insts[i as usize].op = Op::Bin(Bin::Mul, a, inv_v);
-                                *changed = true;
-                            }
-                            return None;
-                        }
                         _ => return None,
                     }
                 }
@@ -5999,6 +5990,27 @@ impl Module {
         }
     }
 
+    /// Whether `inst` is a DXIL screen-space derivative call
+    /// (`dx.op.unary.*` opcodes `83..=86`: `DerivCoarseX/Y`, `DerivFineX/Y`).
+    /// DXIL declares `dx.op.unary.f32` with `readnone`, so callers must inspect
+    /// the opcode rather than the function attribute alone.
+    fn is_deriv_op(inst: &Inst, funcs: &[Func], consts: &[(Ty, Const)]) -> bool {
+        match &inst.op {
+            Op::Call(f, args) => {
+                funcs[*f as usize].name.starts_with("dx.op.unary.")
+                    && args.first().is_some_and(|&v| match v {
+                        V::Const(c) => matches!(consts[c as usize].1, Const::Int(83..=86)),
+                        _ => false,
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    fn is_deriv_call(&self, i: u32) -> bool {
+        Self::is_deriv_op(&self.insts[i as usize], &self.funcs, &self.consts)
+    }
+
     /// What kind of instruction `i` is for merging.
     fn class(&self, effects: &[Effect], i: u32) -> Effect {
         match &self.insts[i as usize].op {
@@ -6027,6 +6039,8 @@ impl Module {
             Op::Call(f, _) => {
                 if self.is_host_table_read(i) {
                     Effect::Pure
+                } else if self.is_deriv_call(i) {
+                    Effect::Lanes
                 } else {
                     effects
                         .get(*f as usize)
@@ -10989,7 +11003,7 @@ impl Module {
             Op::Call(f, args) => {
                 let name = self.funcs[*f as usize].name.as_str();
                 let short = name.strip_prefix("dx.op.").unwrap_or(name);
-                if short.starts_with("deriv") {
+                if short.starts_with("deriv") || self.is_deriv_call(idx) {
                     return false;
                 }
                 if name == "dx.op.createHandleFromHeap" {
@@ -11183,29 +11197,35 @@ impl Module {
                 uses[u as usize] += 1;
             }
         }
-        let is_safe_passthrough = |id: u32, insts: &[Inst], funcs: &[Func]| -> bool {
-            let eff = match &insts[id as usize].op {
-                Op::Call(f, _) => effect(&funcs[*f as usize]),
-                _ => Effect::Pure,
+        let is_safe_passthrough =
+            |id: u32, insts: &[Inst], funcs: &[Func], consts: &[(Ty, Const)]| -> bool {
+                let eff = match &insts[id as usize].op {
+                    Op::Call(..) if Self::is_deriv_op(&insts[id as usize], funcs, consts) => {
+                        Effect::Lanes
+                    }
+                    Op::Call(f, _) => effect(&funcs[*f as usize]),
+                    _ => Effect::Pure,
+                };
+                if eff != Effect::Pure {
+                    return false;
+                }
+                matches!(
+                    insts[id as usize].op,
+                    Op::Bin(b, ..) if !matches!(b, Bin::SDiv | Bin::UDiv | Bin::URem)
+                ) || matches!(
+                    insts[id as usize].op,
+                    Op::Cast(..) | Op::Cmp(..) | Op::Extract(..) | Op::Select(..)
+                )
             };
-            if eff != Effect::Pure {
-                return false;
-            }
-            matches!(
-                insts[id as usize].op,
-                Op::Bin(b, ..) if !matches!(b, Bin::SDiv | Bin::UDiv | Bin::URem)
-            ) || matches!(
-                insts[id as usize].op,
-                Op::Cast(..) | Op::Cmp(..) | Op::Extract(..) | Op::Select(..)
-            )
-        };
         let mut dead_q = Vec::new();
         let drop_dead_uses = |dead_q: &mut Vec<u32>,
                               uses: &mut [u32],
                               insts: &[Inst],
-                              funcs: &[Func]| {
+                              funcs: &[Func],
+                              consts: &[(Ty, Const)]| {
             while let Some(d) = dead_q.pop() {
                 let is_pure = match &insts[d as usize].op {
+                    Op::Call(..) if Self::is_deriv_op(&insts[d as usize], funcs, consts) => false,
                     Op::Call(f, _) => effect(&funcs[*f as usize]) == Effect::Pure,
                     Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => false,
                     _ => true,
@@ -11235,7 +11255,7 @@ impl Module {
                 }
             }
         }
-        drop_dead_uses(&mut dead_q, &mut uses, &self.insts, &self.funcs);
+        drop_dead_uses(&mut dead_q, &mut uses, &self.insts, &self.funcs, &self.consts);
 
         let mut changed = false;
         let block_count = self.blocks.len();
@@ -11259,7 +11279,7 @@ impl Module {
                     };
                     if uses[u as usize] != 1
                         || !seen.insert(u)
-                        || !is_safe_passthrough(u, &self.insts, &self.funcs)
+                        || !is_safe_passthrough(u, &self.insts, &self.funcs, &self.consts)
                     {
                         continue;
                     }
@@ -11282,7 +11302,7 @@ impl Module {
                                 if let V::Inst(cn) = chosen {
                                     uses[cn as usize] += 1;
                                 }
-                                drop_dead_uses(&mut dead_q, &mut uses, &self.insts, &self.funcs);
+                                drop_dead_uses(&mut dead_q, &mut uses, &self.insts, &self.funcs, &self.consts);
                                 local_changed = true;
                                 next.push(chosen);
                                 return chosen;
@@ -13476,7 +13496,11 @@ impl Module {
                             DepCall::CrossLane => {
                                 d |= ctrl;
                             }
-                            DepCall::StoreOutput | DepCall::None => {}
+                            DepCall::StoreOutput => {}
+                            DepCall::None if self.is_deriv_call(i) => {
+                                d |= ctrl;
+                            }
+                            DepCall::None => {}
                         },
                         _ => {}
                     }
@@ -19419,5 +19443,109 @@ mod pr3145_tests {
             .collect();
         assert_eq!(rlfs.len(), 1, "uniform waveReadLaneFirst should fold, divergent must stay");
         assert_eq!(rlfs[0], rlf_div);
+    }
+
+    #[test]
+    fn derivatives_are_not_csed_across_branches_or_discard_and_not_hoisted() {
+        let mut s = crate::emit::shader::Shader::new(true);
+        let entry = s.entry;
+        let then_b = s.m.new_block();
+        let else_b = s.m.new_block();
+        let join = s.m.new_block();
+        let ptr_f = s.m.global("in_f", s.t.f32, 3);
+        let ptr_i = s.m.global("in_i", s.t.i32, 3);
+        let x = s.m.load(entry, ptr_f);
+        let flag = s.m.load(entry, ptr_i);
+        let zero = s.m.i32(0);
+        let cond = s.m.cmp(entry, pred::NE, flag, zero);
+        // Same-block discard between two identical derivatives must keep both.
+        let d_pre = s.op(entry, "unary.f32", Attr::ReadNone, s.t.f32, 83, &[x]);
+        s.op(entry, "discard", Attr::NoUnwind, s.t.void, 82, &[cond]);
+        let d_post = s.op(entry, "unary.f32", Attr::ReadNone, s.t.f32, 83, &[x]);
+        s.m.terminate(entry, Term::CondBr(cond, then_b, else_b));
+
+        let d_then = s.op(then_b, "unary.f32", Attr::ReadNone, s.t.f32, 85, &[x]);
+        s.m.terminate(then_b, Term::Br(join));
+        let d_else = s.op(else_b, "unary.f32", Attr::ReadNone, s.t.f32, 85, &[x]);
+        s.m.terminate(else_b, Term::Br(join));
+
+        let phi = s.m.phi(join, s.t.f32);
+        s.m.set_phi(phi, vec![(d_then, then_b), (d_else, else_b)]);
+        let d_join = s.op(join, "unary.f32", Attr::ReadNone, s.t.f32, 85, &[x]);
+        let sum0 = s.m.bin(join, Bin::Add, d_pre, d_post);
+        let sum1 = s.m.bin(join, Bin::Add, phi, d_join);
+        let total = s.m.bin(join, Bin::Add, sum0, sum1);
+        s.m.store(join, ptr_f, total);
+        s.m.terminate(join, Term::Ret);
+
+        s.m.optimise(DEAD | FOLD | REUSE | LOADS);
+        let count_deriv = |m: &Module, blk: usize, code: i64| {
+            m.blocks[blk]
+                .body
+                .iter()
+                .filter(|&&id| {
+                    matches!(&m.insts[id as usize].op, Op::Call(f, args)
+                        if m.funcs[*f as usize].name == "dx.op.unary.f32"
+                            && m.int_value(args[0]) == Some(code))
+                })
+                .count()
+        };
+        assert_eq!(count_deriv(&s.m, entry, 83), 2, "must not CSE across discard");
+        assert_eq!(count_deriv(&s.m, then_b, 85), 1);
+        assert_eq!(count_deriv(&s.m, else_b, 85), 1);
+        assert_eq!(count_deriv(&s.m, join, 85), 1, "must not CSE across divergent branch");
+
+        // Loop-invariant derivative must not be hoisted in Full or CappedHeader12 LICM.
+        for mode in [LicmMode::Full, LicmMode::CappedHeader12] {
+            let mut s = crate::emit::shader::Shader::new(true);
+            let pre = s.entry;
+            let hdr = s.m.new_block();
+            let exit = s.m.new_block();
+            let ptr_f = s.m.global("in_f", s.t.f32, 3);
+            let ptr_i = s.m.global("in_i", s.t.i32, 3);
+            let x = s.m.load(pre, ptr_f);
+            let flag = s.m.load(pre, ptr_i);
+            let zero = s.m.i32(0);
+            let cond = s.m.cmp(pre, pred::NE, flag, zero);
+            s.m.terminate(pre, Term::Br(hdr));
+            let d = s.op(hdr, "unary.f32", Attr::ReadNone, s.t.f32, 86, &[x]);
+            s.m.store(hdr, ptr_f, d);
+            s.m.terminate(hdr, Term::CondBr(cond, hdr, exit));
+            s.m.terminate(exit, Term::Ret);
+
+            assert!(!s.m.hoist_loop_invariant(mode));
+            assert_eq!(count_deriv(&s.m, pre, 86), 0);
+            assert_eq!(count_deriv(&s.m, hdr, 86), 1);
+        }
+    }
+
+    #[test]
+    fn fast_fp_does_not_fold_non_power_of_two_division_to_reciprocal_mul() {
+        let mut m = Module::default();
+        m.set_fast_fp(true);
+        let b = m.new_block();
+        let f32t = m.float();
+        let ptr_f = m.global("x", f32t, 3);
+        let x = m.load(b, ptr_f);
+        let three = m.f32(3.0f32.to_bits());
+        let four = m.f32(4.0f32.to_bits());
+        let div3 = m.bin(b, Bin::SDiv, x, three);
+        let div4 = m.bin(b, Bin::SDiv, x, four);
+        m.store(b, ptr_f, div3);
+        m.store(b, ptr_f, div4);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(DEAD | FOLD);
+
+        let V::Inst(i3) = div3 else { panic!("expected instruction") };
+        assert!(matches!(
+            m.insts[i3 as usize].op,
+            Op::Bin(Bin::SDiv, a, c) if a == x && m.f32_value(c) == Some(3.0)
+        ));
+        let V::Inst(i4) = div4 else { panic!("expected instruction") };
+        assert!(matches!(
+            m.insts[i4 as usize].op,
+            Op::Bin(Bin::Mul, a, c) if a == x && m.f32_value(c) == Some(0.25)
+        ));
     }
 }

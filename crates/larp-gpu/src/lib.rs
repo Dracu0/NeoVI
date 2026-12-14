@@ -136,6 +136,7 @@ mod texlevels;
 mod texture;
 mod titleviews;
 mod planes;
+mod ui_surface;
 mod stall;
 #[cfg(feature = "diagnostics")]
 pub use stall::ticks;
@@ -145,6 +146,7 @@ mod vmcalls;
 mod watch;
 pub mod wcheap;
 pub mod wcdemand;
+mod work_queue;
 #[cfg(feature = "diagnostics")]
 mod writers;
 

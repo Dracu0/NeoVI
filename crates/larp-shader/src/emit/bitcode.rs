@@ -1124,6 +1124,81 @@ impl Module {
         // The walk uses the strict bit as its visited marker. Setting it for
         // local guards first would stop the walk before their operands.
         let mut strict = self.strict_fp_cone();
+        // Propagate non-finite taint forward to a fixpoint so multi-hop chains
+        // from `fdiv`/`v_rcp_f32`, `log2`, `rsqrt`, `exp2`, or non-finite float
+        // constants stay IEEE-exact beyond 2 hops (e.g. ShallowWaterSim,
+        // PS_FoamIntensity, SSR).
+        let is_nf = |may_nf: Option<&[bool]>, v: V| match v {
+            V::Const(_) => self.f32_value(v).is_some_and(|x| !x.is_finite()),
+            V::Inst(idx) => may_nf.is_some_and(|nf| nf[idx as usize]),
+            _ => false,
+        };
+        let propagates_nf = |inst: &Inst, may_nf: Option<&[bool]>| -> bool {
+            match &inst.op {
+                Op::Bin(Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv, a, b)
+                    if matches!(self.types[inst.ty.0 as usize], TypeDef::Float) =>
+                {
+                    is_nf(may_nf, *a) || is_nf(may_nf, *b)
+                }
+                Op::Select(_, t, f) => is_nf(may_nf, *t) || is_nf(may_nf, *f),
+                Op::Phi(arms) => arms.iter().any(|&(a, _)| is_nf(may_nf, a)),
+                Op::Cast(Cast::Bitcast, x) => is_nf(may_nf, *x),
+                Op::Call(f, args) => match self.funcs[*f as usize].name.as_str() {
+                    // 6=FAbs, 12=Cos, 13=Sin, 21=Exp, 22=Frac, 23=Log, 24=Sqrt, 25=Rsqrt, 26..=29=Round*
+                    "dx.op.unary.f32" => {
+                        matches!(
+                            args.first().and_then(|&op| self.int_value(op)),
+                            Some(6 | 12 | 13 | 21..=29)
+                        ) && args.get(1).is_some_and(|&a| is_nf(may_nf, a))
+                    }
+                    // 35=FMax, 36=FMin
+                    "dx.op.binary.f32" => {
+                        matches!(
+                            args.first().and_then(|&op| self.int_value(op)),
+                            Some(35 | 36)
+                        ) && (args.get(1).is_some_and(|&a| is_nf(may_nf, a))
+                            || args.get(2).is_some_and(|&b| is_nf(may_nf, b)))
+                    }
+                    // 46=FMad
+                    "dx.op.tertiary.f32" => {
+                        args.first().and_then(|&op| self.int_value(op)) == Some(46)
+                            && args
+                                .get(1..)
+                                .is_some_and(|rest| rest.iter().any(|&a| is_nf(may_nf, a)))
+                    }
+                    _ => false,
+                },
+                _ => false,
+            }
+        };
+        let mut may_nf = vec![false; self.insts.len()];
+        let mut users: Vec<Vec<u32>> = vec![Vec::new(); self.insts.len()];
+        let mut work: Vec<u32> = Vec::new();
+        for blk in &self.blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                let inst = &self.insts[i as usize];
+                for_each_operand(&inst.op, |v| {
+                    if let V::Inst(src) = v {
+                        users[src as usize].push(i);
+                    }
+                });
+                let direct_producer = matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                    && !matches!(inst.op, Op::Phi(_))
+                    && self.may_be_non_finite(V::Inst(i), 2);
+                if direct_producer || propagates_nf(inst, None) {
+                    may_nf[i as usize] = true;
+                    work.push(i);
+                }
+            }
+        }
+        while let Some(src) = work.pop() {
+            for &u in &users[src as usize] {
+                if !may_nf[u as usize] && propagates_nf(&self.insts[u as usize], Some(&may_nf)) {
+                    may_nf[u as usize] = true;
+                    work.push(u);
+                }
+            }
+        }
         // Even outside the cone, keep expected infinities such as 1.0 / 0.0
         // in ShallowWaterSim and log2(0.0) * 0.25 in PS_FoamIntensity.
         for blk in &self.blocks {
@@ -1136,7 +1211,15 @@ impl Module {
                 strict[i as usize] = match &inst.op {
                     Op::Bin(Bin::SDiv, _, _) => true,
                     Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b) => {
-                        self.may_be_non_finite(*a, 2) || self.may_be_non_finite(*b, 2)
+                        is_nf(Some(&may_nf), *a) || is_nf(Some(&may_nf), *b)
+                    }
+                    Op::Call(f, args)
+                        if self.funcs[*f as usize].name == "dx.op.tertiary.f32"
+                            && args.first().and_then(|&op| self.int_value(op)) == Some(46) =>
+                    {
+                        args.get(1..).is_some_and(|rest| {
+                            rest.iter().any(|&a| is_nf(Some(&may_nf), a))
+                        })
                     }
                     _ => false,
                 };
@@ -1153,6 +1236,9 @@ impl Module {
     /// - The full backward dataflow cone of `dx.op.isSpecialFloat.*` and
     ///   `fcmp ord` / `uno` so `nnan`/`ninf` never eliminates NaN/Inf checks
     ///   in iterative simulations (`ShallowWaterSim`, `PS_InteractionFoam`).
+    /// - The backward dataflow cone of `dx.op.discard` conditions and of
+    ///   coordinate/gradient/bias/LOD/ref/clamp arguments to `dx.op.sample*`,
+    ///   `dx.op.textureGather.*`, and `dx.op.calculateLOD.*`.
     fn strict_fp_cone(&self) -> Vec<bool> {
         let mut strict = vec![false; self.insts.len()];
         let mut work: Vec<u32> = Vec::new();
@@ -1203,6 +1289,24 @@ impl Module {
                             && let Some(&val) = args.get(1)
                         {
                             mark(val, &mut strict, &mut work);
+                        } else if name == "dx.op.discard"
+                            && let Some(&val) = args.get(1)
+                        {
+                            mark(val, &mut strict, &mut work);
+                        } else if name.starts_with("dx.op.sample.")
+                            || name.starts_with("dx.op.sampleBias.")
+                            || name.starts_with("dx.op.sampleLevel.")
+                            || name.starts_with("dx.op.sampleGrad.")
+                            || name.starts_with("dx.op.sampleCmp.")
+                            || name.starts_with("dx.op.sampleCmpLevelZero.")
+                            || name.starts_with("dx.op.textureGather.")
+                            || name.starts_with("dx.op.calculateLOD.")
+                        {
+                            // Keep sampling coordinates, gradients, bias, LOD, ref,
+                            // and clamp strict; skip opcode (0), resource (1), sampler (2).
+                            for &arg in args.iter().skip(3) {
+                                mark(arg, &mut strict, &mut work);
+                            }
                         }
                     }
                     _ => {}
@@ -2652,6 +2756,71 @@ mod tests {
             assert!(!is_strict(&local, denominator));
             assert!(!is_strict(&local, scale));
         }
+    }
+
+    #[test]
+    fn strict_fp_propagates_non_finite_taint_beyond_two_hops() {
+        let mut s = crate::emit::shader::Shader::new(false);
+        let b = s.entry;
+        let ptr = s.m.global("in", s.t.f32, 3);
+        let x = s.m.load(b, ptr);
+        let zero = s.m.f32(0.0f32.to_bits());
+        let quarter = s.m.f32(0.25f32.to_bits());
+        let one = s.m.f32(1.0f32.to_bits());
+        let half = s.m.f32(0.5f32.to_bits());
+        let inf = s.m.f32(f32::INFINITY.to_bits());
+        let log0 = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 23, &[zero]);
+        let h1 = s.m.bin(b, Bin::Mul, log0, quarter);
+        let h2 = s.m.bin(b, Bin::Add, h1, one);
+        let h3 = s.m.bin(b, Bin::Mul, h2, half);
+        let h4 = s.m.bin(b, Bin::Mul, h3, zero);
+        let fmad = s.op(b, "tertiary.f32", Attr::ReadNone, s.t.f32, 46, &[h3, zero, x]);
+        let from_inf = s.m.bin(b, Bin::Add, x, inf);
+        let clean = s.m.bin(b, Bin::Mul, x, half);
+        // Integer exponent mask 0x7f80_0000 is Int(32), not Float +Inf.
+        let i32_mask = s.m.i32(0x7f80_0000);
+        let iptr = s.m.global("mask", s.t.i32, 3);
+        let iv = s.m.load(b, iptr);
+        let masked = s.m.bin(b, Bin::And, iv, i32_mask);
+        let cast_f = s.m.cast(b, Cast::Bitcast, masked, s.t.f32);
+        let after_mask = s.m.bin(b, Bin::Mul, cast_f, half);
+        let strict = s.m.strict_fp_insts();
+        for v in [h1, h2, h3, h4, fmad, from_inf] {
+            assert!(is_strict(&strict, v));
+        }
+        assert!(!is_strict(&strict, clean));
+        assert!(!is_strict(&strict, after_mask));
+    }
+
+    #[test]
+    fn strict_fp_protects_sample_lod_and_discard_cones() {
+        let mut s = crate::emit::shader::Shader::new(true);
+        let b = s.entry;
+        let ptr = s.m.global("in", s.t.f32, 3);
+        let [u, v, alpha, shade] = std::array::from_fn(|_| s.m.load(b, ptr));
+        let half = s.m.f32(0.5f32.to_bits());
+        let cutoff = s.m.f32(0.5f32.to_bits());
+        let uv_x = s.m.bin(b, Bin::Mul, u, half);
+        let uv_y = s.m.bin(b, Bin::Add, v, half);
+        let lod_x = s.m.bin(b, Bin::Mul, u, uv_x);
+        let alpha_bias = s.m.bin(b, Bin::Sub, alpha, cutoff);
+        let kill = s.m.cmp(b, pred::OLT, alpha_bias, cutoff);
+        let shading = s.m.bin(b, Bin::Mul, shade, half);
+        let tex = s.m.global("tex", s.t.handle, 0);
+        let samp = s.m.global("samp", s.t.handle, 0);
+        let h = s.m.load(b, tex);
+        let sh = s.m.load(b, samp);
+        let fu = s.m.undef(s.t.f32);
+        let iu = s.m.undef(s.t.i32);
+        let yes = s.m.bool(true);
+        s.op(b, "sample.f32", Attr::ReadOnly, s.t.res_ret, 60, &[h, sh, uv_x, uv_y, fu, fu, iu, iu, iu, fu]);
+        s.op(b, "calculateLOD.f32", Attr::ReadOnly, s.t.f32, 81, &[h, sh, lod_x, uv_y, fu, yes]);
+        s.op(b, "discard", Attr::NoUnwind, s.t.void, 82, &[kill]);
+        let strict = s.m.strict_fp_insts();
+        for v in [uv_x, uv_y, lod_x, alpha_bias] {
+            assert!(is_strict(&strict, v));
+        }
+        assert!(!is_strict(&strict, shading));
     }
 
     #[test]

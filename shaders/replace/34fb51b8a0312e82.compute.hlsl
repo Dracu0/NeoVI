@@ -313,7 +313,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
         float normalRejParam = asfloat(cbMain128.z);
 
         // Vectorized 4-tap bilateral reprojection weights (Gather order: .w=(0,0), .z=(1,0), .x=(0,1), .y=(1,1)).
-        int2 basePos = int2(prevPixF);
+        int2 basePos = int2(floor(prevPixF));
         int2 maxCoordI = int2(maxCoord);
         bool x0Ok = (basePos.x >= 0) & (basePos.x < maxCoordI.x);
         bool x1Ok = ((basePos.x + 1) >= 0) & ((basePos.x + 1) < maxCoordI.x);
@@ -566,7 +566,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
         if ((saturate(prevUV.x) == prevUV.x) & (saturate(prevUV.y) == prevUV.y))
         {
-            uint2 prevHalfPix = uint2(round(prevPixF * 0.5f));
+            int2 maxHalfPix = int2(maxCoord) >> 1;
+            int2 prevHalfPix = clamp(int2(round(prevPixF * 0.5f)), int2(0, 0), maxHalfPix);
             uint prev16 = asuint(prevHalfTex.Load(int3(prevHalfPix, 0)).x);
             float3 p = float3(
                 saturate((float)(prev16 & 63u) * 0.0158730168f),

@@ -2,7 +2,7 @@
 //! owns every byte used to produce the resident subresources. The Arc is a
 //! generation token, never an address supplied by the guest.
 
-use super::{Arc, AtomicU64, Cut, Late, MIP_HANDLE, OnceLock, Relaxed, Shape};
+use super::{Arc, AtomicU64, Late, MIP_HANDLE, OnceLock, Relaxed, Shape, UploadCut};
 
 const LIMIT: u64 = 64 << 20;
 static HELD: AtomicU64 = AtomicU64::new(0);
@@ -23,7 +23,7 @@ impl Drop for Version {
 }
 
 pub(super) struct Prepared {
-    pub(super) cut: Cut,
+    pub(super) cut: UploadCut,
     version: Option<Arc<Version>>,
     deferred: bool,
 }
@@ -34,7 +34,7 @@ fn enabled() -> bool {
 }
 
 impl Prepared {
-    pub(super) fn new(late: &Late, cut: Cut, tiled: &[u8]) -> Option<Self> {
+    pub(super) fn new(late: &Late, cut: UploadCut, tiled: &[u8]) -> Option<Self> {
         let mut next = Self { cut, version: None, deferred: false };
         let len = tiled.len() as u64;
         // Admit repeated placements only. Mip handles can be written by
@@ -59,13 +59,13 @@ impl Prepared {
             }
         }
         let f = late.shape.footprints.get()?.as_ref()?;
-        crate::texture::detile_into(&late.shape.layout, tiled, next.cut.2, &f.parts).then_some(next)
+        crate::texture::detile_into(&late.shape.layout, tiled, next.cut.data, &f.parts).then_some(next)
     }
 
     // Called under host submission ordering, never worker completion
     // ordering. A pending A -> B -> A must still restore A. The reserved
     // upload cut remains mapped and exclusively ours until this decision.
-    pub(super) fn submit(self, late: &Late) -> Option<(Cut, usize)> {
+    pub(super) fn submit(self, late: &Late) -> Option<(UploadCut, usize)> {
         if !enabled() { return Some((self.cut, 0)); }
         let mut resident = late.hosted.version.lock().unwrap_or_else(|e| e.into_inner());
         if self.deferred {
@@ -78,7 +78,7 @@ impl Prepared {
             }
             // This shape and byte sequence already detiled successfully.
             // An intervening event changed the destination, so replay it.
-            if !crate::texture::detile_into(&late.shape.layout, &old.tiled, self.cut.2, &f.parts) {
+            if !crate::texture::detile_into(&late.shape.layout, &old.tiled, self.cut.data, &f.parts) {
                 crate::host::fail(format_args!("failed to restore an earlier placed texture version"));
             }
             REPAIRED.fetch_add(1, Relaxed);

@@ -16,12 +16,12 @@
 //! premultiplied by its alpha when drawn into its cleared target, so the
 //! composition uses blend factors one and one minus source alpha.
 //!
-//! Not read in the title: the blend its own one-plane path uses for the
-//! same picture, and the order under an HDR output mode, where `frame_end`
-//! gives the interface first (the layer reports no such mode).
+//! Under HDR10 2-plane mode, `queue::present` puts the G2084_NONE_P2020 plane
+//! first and places remaining SDR UI planes in `over` (still unverified: the
+//! blend the title's own one-plane path uses for the same picture).
 
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -29,10 +29,13 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 const SOURCE: &str = r#"
 Texture2D<float4> plane : register(t0);
+Texture2D<float4> backdrop : register(t1);
 SamplerState stretch : register(s0);
 cbuffer Params : register(b0) {
     float paper_white_nits;
     uint flags;
+    uint dst_width;
+    uint dst_height;
 };
 struct Corner {
     float4 at : SV_Position;
@@ -46,31 +49,124 @@ Corner corner(uint i : SV_VertexID) {
 }
 float3 linear_to_pq(float3 nits) {
     float3 y = saturate(nits / 10000.0);
-    float3 p = pow(y, 0.1593017578125);
-    return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
+    float3 mask = step(1e-12, y);
+    float3 p = lerp(float3(0.0, 0.0, 0.0), pow(max(y, 1e-12), 0.1593017578125), mask);
+    float3 base = saturate((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p));
+    return pow(max(base, 1e-12), 78.84375) * mask;
+}
+float3 pq_to_linear(float3 pq) {
+    float3 e = saturate(pq);
+    float3 e_mask = step(1e-12, e);
+    float3 p = lerp(float3(0.0, 0.0, 0.0), pow(max(e, 1e-12), 1.0 / 78.84375), e_mask);
+    float3 num = max(p - 0.8359375, 0.0);
+    float3 den = max(18.8515625 - 18.6875 * p, 1e-6);
+    float3 ratio = num / den;
+    float3 r_mask = step(1e-12, ratio);
+    float3 y = lerp(float3(0.0, 0.0, 0.0), pow(max(ratio, 1e-12), 1.0 / 0.1593017578125), r_mask);
+    return y * 10000.0;
+}
+float3 srgb_to_linear(float3 v) {
+    float3 lo = v / 12.92;
+    float3 hi = pow(max((v + 0.055) / 1.055, 1e-12), 2.4);
+    return lerp(lo, hi, step(0.04045, v));
+}
+float3 bt709_to_bt2020(float3 lin709) {
+    return float3(
+        0.6274039 * lin709.r + 0.3292830 * lin709.g + 0.0433131 * lin709.b,
+        0.0690973 * lin709.r + 0.9195404 * lin709.g + 0.0113623 * lin709.b,
+        0.0163914 * lin709.r + 0.0880133 * lin709.g + 0.8955953 * lin709.b
+    );
+}
+float4 decode_ui_linear(float4 raw, bool is_linear) {
+    float alpha = saturate(raw.a);
+    float3 rgb = max(raw.rgb, 0.0);
+    if (is_linear) {
+        return float4(rgb, alpha);
+    }
+    // Split premultiplied sRGB into normal coverage and any additive glow excess
+    // (including alpha == 0, rgb > 0) before applying the sRGB EOTF.
+    float3 base_srgb = min(rgb, alpha);
+    float3 add_srgb = max(rgb - alpha, 0.0);
+    float3 base_lin = (alpha > 1e-4)
+        ? srgb_to_linear(saturate(base_srgb / alpha)) * alpha
+        : float3(0.0, 0.0, 0.0);
+    float3 add_lin = srgb_to_linear(saturate(add_srgb));
+    return float4(base_lin + add_lin, alpha);
+}
+float4 sample_plane(float2 uv, float2 src_size, float2 dst_size) {
+    float2 ratio = src_size / max(dst_size, 1.0);
+    if (ratio.x <= 1.05 && ratio.y <= 1.05) {
+        return plane.SampleLevel(stretch, uv, 0.0);
+    }
+    // 4-tap area/tent bilinear downscale: hits exact 2x2 texel centers at 4K->1080p
+    // and avoids skipped texels/shimmer at 4K->1440p and 4K->720p.
+    float2 off = saturate(ratio - 1.0) * (0.5 / src_size);
+    float4 s = plane.SampleLevel(stretch, uv + float2(-off.x, -off.y), 0.0);
+    s += plane.SampleLevel(stretch, uv + float2( off.x, -off.y), 0.0);
+    s += plane.SampleLevel(stretch, uv + float2(-off.x,  off.y), 0.0);
+    s += plane.SampleLevel(stretch, uv + float2( off.x,  off.y), 0.0);
+    return s * 0.25;
+}
+float4 sample_ui_linear(float2 uv, float2 src_size, float2 dst_size, bool is_linear) {
+    float2 ratio = src_size / max(dst_size, 1.0);
+    if (ratio.x <= 1.05 && ratio.y <= 1.05) {
+        return decode_ui_linear(plane.SampleLevel(stretch, uv, 0.0), is_linear);
+    }
+    float2 off = saturate(ratio - 1.0) * (0.5 / src_size);
+    float4 s = decode_ui_linear(plane.SampleLevel(stretch, uv + float2(-off.x, -off.y), 0.0), is_linear);
+    s += decode_ui_linear(plane.SampleLevel(stretch, uv + float2( off.x, -off.y), 0.0), is_linear);
+    s += decode_ui_linear(plane.SampleLevel(stretch, uv + float2(-off.x,  off.y), 0.0), is_linear);
+    s += decode_ui_linear(plane.SampleLevel(stretch, uv + float2( off.x,  off.y), 0.0), is_linear);
+    return s * 0.25;
 }
 float4 texel(Corner c) : SV_Target {
-    float4 col = plane.Sample(stretch, c.uv);
-    // flags & 2: SDR UI plane over HDR10 PQ back buffer (un-premultiply before sRGB->PQ, then re-premultiply)
+    uint sw, sh;
+    plane.GetDimensions(sw, sh);
+    float2 src_size = float2(sw, sh);
+    float2 dst_size = float2(dst_width, dst_height);
+    // flags & 2: composite SDR UI plane over HDR10 PQ backdrop in linear light (ST 2084 EOTF -> blend -> OETF).
+    // flags & 4: UI plane SRV is UNORM_SRGB (already linear).
     if ((flags & 2u) != 0u) {
-        float alpha = saturate(col.a);
-        float3 straight = col.rgb / max(alpha, 1e-4);
-        float3 lin709 = pow(saturate(straight), 2.2);
-        float3 lin2020 = float3(
-            0.6274039 * lin709.r + 0.3292830 * lin709.g + 0.0433131 * lin709.b,
-            0.0690973 * lin709.r + 0.9195404 * lin709.g + 0.0113623 * lin709.b,
-            0.0163914 * lin709.r + 0.0880133 * lin709.g + 0.8955953 * lin709.b
-        );
-        col.rgb = linear_to_pq(lin2020 * paper_white_nits) * alpha;
-        col.a = alpha;
+        bool is_linear = (flags & 4u) != 0u;
+        float4 ui = sample_ui_linear(c.uv, src_size, dst_size, is_linear);
+        float4 dst = backdrop.Load(int3(int2(c.at.xy), 0));
+        if (ui.a <= 0.0 && all(ui.rgb <= 0.0)) {
+            return dst;
+        }
+        float3 dst_nits = pq_to_linear(dst.rgb);
+        float3 ui_nits = bt709_to_bt2020(ui.rgb) * paper_white_nits;
+        float3 out_nits = ui_nits + dst_nits * (1.0 - ui.a);
+        float out_a = saturate(ui.a + dst.a * (1.0 - ui.a));
+        return float4(linear_to_pq(out_nits), out_a);
     }
-    return col;
+    return sample_plane(c.uv, src_size, dst_size);
 }
 "#;
 
-/// Views of planes, in a heap of ours used as a ring: a view lasts until
-/// its list has run, and a present records one for each plane it draws.
+/// Views of planes, in a heap of ours used as a ring: each slot holds
+/// `plane` (`t0`) and `backdrop` (`t1`) and lasts until its list has run.
 const VIEWS: u32 = 64;
+
+/// Copy of the HDR10 PQ back buffer so UI compositing can decode, blend, and
+/// re-encode in linear light instead of using non-linear PQ hardware blending.
+struct Backdrop {
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    texture: ID3D12Resource,
+}
+
+// SAFETY: D3D12 resources are free-threaded; queue barriers order writes/reads.
+unsafe impl Send for Backdrop {}
+// SAFETY: as above.
+unsafe impl Sync for Backdrop {}
+
+/// Keeps a plane draw's descriptor slot and optional HDR backdrop alive until
+/// the recorded command list retires.
+#[must_use]
+pub(crate) struct Lease {
+    _slot: Arc<()>,
+    _backdrop: Option<Arc<Backdrop>>,
+}
 
 /// What the planes are drawn with: the heap of their views, the root
 /// signature, and a pipeline for each back buffer format, blending or not
@@ -80,9 +176,11 @@ struct Pass {
     cpu: usize,
     gpu: u64,
     step: u32,
+    slots: Mutex<Vec<Arc<()>>>,
     next: AtomicU32,
     root: ID3D12RootSignature,
     made: Mutex<Vec<(i32, bool, Option<ID3D12PipelineState>)>>,
+    backdrop: Mutex<Option<Arc<Backdrop>>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -107,7 +205,7 @@ impl Pass {
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         let range = D3D12_DESCRIPTOR_RANGE {
             RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-            NumDescriptors: 1,
+            NumDescriptors: 2,
             BaseShaderRegister: 0,
             RegisterSpace: 0,
             OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
@@ -126,7 +224,7 @@ impl Pass {
                     Constants: D3D12_ROOT_CONSTANTS {
                         ShaderRegister: 0,
                         RegisterSpace: 0,
-                        Num32BitValues: 2,
+                        Num32BitValues: 4,
                     },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
@@ -162,7 +260,7 @@ impl Pass {
             let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
             let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: kind,
-                NumDescriptors: VIEWS,
+                NumDescriptors: VIEWS * 2,
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 NodeMask: 0,
             })?;
@@ -170,12 +268,61 @@ impl Pass {
                 cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
                 gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
                 step: device.GetDescriptorHandleIncrementSize(kind),
+                slots: Mutex::new((0..VIEWS).map(|_| Arc::new(())).collect()),
                 views,
                 next: AtomicU32::new(0),
                 root,
                 made: Mutex::default(),
+                backdrop: Mutex::default(),
             })
         }
+    }
+
+    fn backdrop(&self, device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> Option<Arc<Backdrop>> {
+        let mut current = self.backdrop.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref b) = *current
+            && b.size == size
+            && b.format == format
+        {
+            return Some(b.clone());
+        }
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(size[0]),
+            Height: size[1],
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+            ..Default::default()
+        };
+        let mut texture: Option<ID3D12Resource> = None;
+        // SAFETY: default-heap texture resting in PIXEL_SHADER_RESOURCE.
+        let created = unsafe {
+            device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                None,
+                &mut texture,
+            )
+        };
+        if let Err(error) = created {
+            tracing::warn!(%error, ?size, format = format.0, "present planes: HDR backdrop unavailable, skipping UI blend");
+            return None;
+        }
+        let texture = texture?;
+        crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, &texture);
+        let made = Arc::new(Backdrop { size, format, texture });
+        *current = Some(made.clone());
+        Some(made)
     }
 
     /// The pipeline that draws into a target of `format`, blending over it
@@ -241,12 +388,32 @@ impl Pass {
     }
 }
 
+fn transition(
+    res: &ID3D12Resource,
+    before: D3D12_RESOURCE_STATES,
+    after: D3D12_RESOURCE_STATES,
+) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                pResource: unsafe { std::mem::transmute_copy(res) },
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: before,
+                StateAfter: after,
+            }),
+        },
+    }
+}
+
 /// Records into `list`, a list of the layer's own, the draw of `plane`
 /// over all of `back`: `back` a render target of `size` and `format`,
 /// `plane` readable by pixel shaders and viewed as `viewed`; blended over
 /// what `back` holds (`blend`) or in place of it. The draw sets the list's
 /// descriptor heap, root signature, pipeline, target, viewport, scissor
-/// and topology and puts none of them back. False if nothing was drawn.
+/// and topology and puts none of them back. `None` if nothing was drawn.
+#[must_use]
 pub(crate) fn record(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
@@ -256,10 +423,29 @@ pub(crate) fn record(
     plane: &ID3D12Resource,
     viewed: DXGI_FORMAT,
     blend: bool,
-) -> bool {
-    let Some(pass) = pass(&host.device) else { return false };
-    let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
-    let slot = pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
+) -> Option<Lease> {
+    if size[0] == 0 || size[1] == 0 {
+        return None;
+    }
+    let pass = pass(&host.device)?;
+    let hdr_blend = crate::hdr::hdr_active() && blend && format == DXGI_FORMAT_R10G10B10A2_UNORM;
+    let backdrop = if hdr_blend {
+        Some(pass.backdrop(&host.device, size, format)?)
+    } else {
+        None
+    };
+    // HDR10 UI blending composites in linear light inside the pixel shader
+    // against `backdrop`, so hardware blend must be disabled there.
+    let hw_blend = blend && !hdr_blend;
+    let pipeline = pass.pipeline(&host.device, format, hw_blend)?;
+    let (slot, lease_slot) = {
+        let slots = pass.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let start = (pass.next.fetch_add(1, Ordering::Relaxed) as usize) % slots.len();
+        let (idx, lease) = (0..slots.len())
+            .map(|off| (start + off) % slots.len())
+            .find_map(|idx| (Arc::strong_count(&slots[idx]) == 1).then(|| (idx, slots[idx].clone())))?;
+        (idx as u32, lease)
+    };
     let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: viewed,
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -268,21 +454,56 @@ pub(crate) fn record(
             Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
         },
     };
-    let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + (slot * pass.step) as usize };
-    let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) };
+    let cpu0 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + (slot * 2 * pass.step) as usize };
+    let cpu1 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu0.ptr + pass.step as usize };
+    let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * 2 * pass.step) };
     let target = host.rtv(0, Some(back), None);
+    let is_srgb_view = matches!(
+        viewed,
+        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+    );
+    let flags: u32 = if hdr_blend {
+        2 | if is_srgb_view { 4 } else { 0 }
+    } else {
+        0
+    };
+    let constants = [crate::hdr::paper_white().to_bits(), flags, size[0], size[1]];
     // SAFETY: an open list; a slot of our heap; live resources and objects
-    // (the pass's own live as long as the process).
+    // (the pass's own live as long as the process). `back` enters and exits
+    // in RENDER_TARGET; `backdrop` rests in PIXEL_SHADER_RESOURCE.
     unsafe {
-        host.device.CreateShaderResourceView(plane, Some(&view), cpu);
-        crate::shows::wrote(cpu, Some(plane), "as a pass's view of a plane");
+        if let Some(ref bd) = backdrop {
+            list.ResourceBarrier(&[
+                transition(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition(&bd.texture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+            ]);
+            list.CopyResource(&bd.texture, back);
+            list.ResourceBarrier(&[
+                transition(back, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                transition(&bd.texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+            ]);
+        }
+        host.device.CreateShaderResourceView(plane, Some(&view), cpu0);
+        crate::shows::wrote(cpu0, Some(plane), "as a pass's view of a plane");
+        if let Some(ref bd) = backdrop {
+            let bd_view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: format,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+                },
+            };
+            host.device.CreateShaderResourceView(&bd.texture, Some(&bd_view), cpu1);
+            crate::shows::wrote(cpu1, Some(&bd.texture), "as a pass's view of the HDR backdrop");
+        } else {
+            host.device.CreateShaderResourceView(plane, Some(&view), cpu1);
+            crate::shows::wrote(cpu1, Some(plane), "as a pass's unused backdrop view");
+        }
         list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         list.SetGraphicsRootSignature(&pass.root);
         list.SetPipelineState(&pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);
-        let hdr = crate::hdr::hdr_active();
-        let flags: u32 = if hdr && blend { 2 } else if hdr { 1 } else { 0 };
-        let constants = [crate::hdr::paper_white().to_bits(), flags];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         list.OMSetRenderTargets(1, Some(&target), false, None);
         list.RSSetViewports(&[D3D12_VIEWPORT {
@@ -297,5 +518,82 @@ pub(crate) fn record(
         list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
         list.DrawInstanced(3, 1, 0, 0);
     }
-    true
+    Some(Lease {
+        _slot: lease_slot,
+        _backdrop: backdrop,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pq_encode_f64(nits: f64) -> f64 {
+        let y = (nits / 10000.0).clamp(0.0, 1.0);
+        if y <= 1e-12 {
+            return 0.0;
+        }
+        let p = y.powf(0.1593017578125);
+        ((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p)).powf(78.84375)
+    }
+
+    fn pq_decode_f64(pq: f64) -> f64 {
+        let e = pq.clamp(0.0, 1.0);
+        if e <= 1e-12 {
+            return 0.0;
+        }
+        let p = e.powf(1.0 / 78.84375);
+        let num = (p - 0.8359375).max(0.0);
+        let den = (18.8515625 - 18.6875 * p).max(1e-6);
+        let ratio = num / den;
+        if ratio <= 1e-12 {
+            return 0.0;
+        }
+        ratio.powf(1.0 / 0.1593017578125) * 10000.0
+    }
+
+    fn srgb_to_linear_f64(v: f64) -> f64 {
+        if v < 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    }
+
+    fn composite_gray_hdr(ui_srgb: f64, alpha: f64, dst_pq: f64, white_nits: f64) -> f64 {
+        let a = alpha.clamp(0.0, 1.0);
+        let rgb = ui_srgb.max(0.0);
+        let base_srgb = rgb.min(a);
+        let add_srgb = (rgb - a).max(0.0);
+        let base_lin = if a > 1e-4 { srgb_to_linear_f64((base_srgb / a).clamp(0.0, 1.0)) * a } else { 0.0 };
+        let add_lin = srgb_to_linear_f64(add_srgb.clamp(0.0, 1.0));
+        let dst_nits = pq_decode_f64(dst_pq);
+        pq_encode_f64((base_lin + add_lin) * white_nits + dst_nits * (1.0 - a))
+    }
+
+    #[test]
+    fn shader_compiles_for_vs_and_ps_5_1() {
+        use windows::core::s;
+        let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1")).unwrap();
+        let ps = crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1")).unwrap();
+        assert!(vs.starts_with(b"DXBC"));
+        assert!(ps.starts_with(b"DXBC"));
+    }
+
+    #[test]
+    fn pq_round_trip_and_linear_ui_blend_avoid_dark_fringes_and_glow_blowout() {
+        assert_eq!(pq_decode_f64(0.0), 0.0);
+        for nits in [0.01, 1.0, 20.0, 80.0, 150.0, 1000.0, 4000.0, 10000.0] {
+            let round = pq_decode_f64(pq_encode_f64(nits));
+            assert!((round - nits).abs() <= nits * 1e-6 + 1e-6, "nits={nits} round={round}");
+        }
+        // 50% opaque white UI (150 nits) over black must land at 75 nits, not ~8 nits (PQ blend).
+        let edge_nits = pq_decode_f64(composite_gray_hdr(0.5, 0.5, 0.0, 150.0));
+        assert!((edge_nits - 75.0).abs() < 1e-3, "edge_nits={edge_nits}");
+        // Dim additive glow (alpha == 0, sRGB 0.25 -> ~7.7 nits at 150 paper white) over 100 nits
+        // must yield ~107.7 nits rather than blowing out via raw PQ addition.
+        let glow_nits = pq_decode_f64(composite_gray_hdr(0.25, 0.0, pq_encode_f64(100.0), 150.0));
+        let expected = 100.0 + srgb_to_linear_f64(0.25) * 150.0;
+        assert!((glow_nits - expected).abs() < 1e-3, "glow_nits={glow_nits} expected={expected}");
+        // Mixed translucent white + additive glow preserves both coverage and glow excess.
+        let mixed_nits = pq_decode_f64(composite_gray_hdr(0.8, 0.2, pq_encode_f64(100.0), 150.0));
+        let expected_mixed = (0.2 + srgb_to_linear_f64(0.6)) * 150.0 + 80.0;
+        assert!((mixed_nits - expected_mixed).abs() < 1e-3, "mixed_nits={mixed_nits} expected={expected_mixed}");
+    }
 }

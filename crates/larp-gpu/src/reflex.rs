@@ -158,7 +158,7 @@ pub fn status() -> String {
             String::new()
         };
     }
-    if GIVEN.load(Relaxed) != wanted {
+    if GIVEN.load(Relaxed) != wanted_now() {
         return "Given to the driver at the title's next frame.".to_owned();
     }
     match API.get() {
@@ -262,7 +262,9 @@ fn give_streamline_into(
 ) -> bool {
     let is_active = apply_streamline_mode(wanted, set_mode);
     active.store(is_active, Relaxed);
-    given_mode.store(wanted, Relaxed);
+    if wanted == Mode::Off as u8 || is_active {
+        given_mode.store(wanted, Relaxed);
+    }
     is_active
 }
 
@@ -320,7 +322,9 @@ fn give(wanted: u8) {
         }
     };
     ACTIVE.store(active, Relaxed);
-    GIVEN.store(wanted, Relaxed);
+    if wanted == Mode::Off as u8 || active {
+        GIVEN.store(wanted, Relaxed);
+    }
 }
 
 /// NVAPI's one export, which takes a function's number and returns the
@@ -457,6 +461,9 @@ fn mark(api: Backend, frame: u64, kind: Kind) {
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
+    if crate::xefg::presents() {
+        crate::xefg::tick_begin();
+    }
     let Some(api) = api() else { return };
     // Numbered first: Streamline's sleep is for the frame about to begin.
     let frame = number();
@@ -483,6 +490,9 @@ pub fn tick_begin() {
 
 /// The game tick [`tick_begin`] opened has returned.
 pub fn tick_end() {
+    if crate::xefg::presents() {
+        crate::xefg::tick_end();
+    }
     let frame = TICK.swap(0, Relaxed);
     if frame != 0
         && let Some(api) = api()
@@ -495,6 +505,9 @@ pub fn tick_end() {
 /// for the render thread. Outside a tick (the title's start and end) and at
 /// a tick's second flip, nothing.
 pub fn frame_built() {
+    if crate::xefg::presents() {
+        crate::xefg::frame_built();
+    }
     let frame = TICK.load(Relaxed);
     if frame != 0 {
         if FLIPPED.swap(frame, Relaxed) != frame && BUILT.swap(frame, Relaxed) != 0 {
@@ -508,6 +521,9 @@ pub fn frame_built() {
 /// origin event. A record that has its token is shown again with no origin
 /// event; its present takes a number of its own.
 pub fn frame_posted(token: u64) {
+    if crate::xefg::presents() {
+        crate::xefg::frame_posted(token);
+    }
     let built = BUILT.swap(0, Relaxed);
     if token != 0 {
         NOT_BEGUN.fetch_add(u64::from(built != 0), Relaxed);
@@ -528,6 +544,9 @@ pub fn frame_posted(token: u64) {
 /// The title's submit thread begins a frame at the origin event: the oldest
 /// posted one, or with none posted one of its own.
 pub(crate) fn submit_begin() {
+    if crate::xefg::presents() {
+        crate::xefg::submit_begin();
+    }
     let Some(api) = api() else { return };
     let frame = {
         let mut submitting = submitting();
@@ -542,7 +561,15 @@ pub(crate) fn submit_begin() {
 /// begins with, for [`present_end`]; 0 without the mode.
 pub(crate) fn present_begin() -> u64 {
     let Some(api) = api() else { return 0 };
-    let (frame, ticked) = submitting().current.take().unwrap_or_else(|| (number(), false));
+    static LAST_PRESENTED: AtomicU64 = AtomicU64::new(0);
+    let (mut frame, ticked) = submitting().current.take().unwrap_or_else(|| (number(), false));
+    // Ensure presented Reflex frame IDs stay strictly monotonic even if an
+    // earlier ticked ID arrives after a synthetic one.
+    let last_presented = LAST_PRESENTED.load(Relaxed);
+    if frame <= last_presented {
+        frame = number().max(last_presented + 1);
+    }
+    LAST_PRESENTED.store(frame, Relaxed);
     if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
     mark(api, frame, Kind::SubmitEnd);
     mark(api, frame, Kind::PresentStart);

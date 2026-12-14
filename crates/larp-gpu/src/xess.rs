@@ -110,6 +110,7 @@ const SUCCESS: i32 = 0;
 const HIGH_RES_MV: u32 = 1 << 0;
 const INVERTED_DEPTH: u32 = 1 << 1;
 const EXPOSURE_SCALE_TEXTURE: u32 = 1 << 2;
+const RESPONSIVE_PIXEL_MASK: u32 = 1 << 3;
 const LDR_INPUT_COLOR: u32 = 1 << 6;
 const JITTERED_MV: u32 = 1 << 7;
 const ENABLE_AUTOEXPOSURE: u32 = 1 << 8;
@@ -316,6 +317,7 @@ unsafe extern "C" fn log(message: *const std::ffi::c_char, level: i32) {
 fn preset(ratio: f32) -> (i32, &'static str) {
     match ratio {
         r if r <= 1.01 => (106, "native anti-aliasing"),
+        r if r <= 1.35 => (105, "ultra quality plus"),
         r if r <= 1.51 => (104, "ultra quality"),
         r if r <= 1.71 => (103, "quality"),
         r if r <= 2.01 => (102, "balanced"),
@@ -341,6 +343,8 @@ struct State {
     /// A dispatch since the context was initialised: the first resets the
     /// history.
     evaluated: bool,
+    /// True after a skipped or failed dispatch so the next call resets history.
+    gap: bool,
 }
 
 // SAFETY: the runtime's context is used under `state`'s lock alone.
@@ -361,7 +365,11 @@ impl Drop for Runtime {
 /// The XeSS side of a context the title made: none where the runtime
 /// refused it.
 pub(crate) struct Context {
-    runtime: Option<Arc<Runtime>>,
+    /// Swapped only if a late-arriving responsive pixel mask requires a new
+    /// context; earlier command lists keep the previous `Arc<Runtime>` alive.
+    runtime: Mutex<Option<Arc<Runtime>>>,
+    /// Latched after a failed upgrade attempt so we never stall every frame.
+    responsive_upgrade_failed: AtomicBool,
     /// The title's create flags, largest render size and output size.
     flags: u32,
     max_render: [u32; 2],
@@ -369,9 +377,68 @@ pub(crate) struct Context {
     quality: i32,
 }
 
+fn init_params(ctx: &Context, flags: u32) -> InitParams {
+    InitParams {
+        output: ctx.output,
+        quality: ctx.quality,
+        flags,
+        creation_node_mask: 1,
+        visible_node_mask: 1,
+        temp_buffer_heap: std::ptr::null_mut(),
+        buffer_heap_offset: 0,
+        temp_texture_heap: std::ptr::null_mut(),
+        texture_heap_offset: 0,
+        pipeline_library: std::ptr::null_mut(),
+    }
+}
+
+fn should_upgrade_responsive(flags: u32, reactive_present: bool, upgrade_failed: bool) -> bool {
+    flags & RESPONSIVE_PIXEL_MASK == 0 && reactive_present && !upgrade_failed
+}
+
+fn create_and_init_runtime(api: &Api, ctx: &Context, flags: u32) -> Result<Arc<Runtime>, ()> {
+    let host = crate::host::host().ok_or(())?;
+    let mut handle: Handle = std::ptr::null_mut();
+    // SAFETY: the host device and an out pointer.
+    let result = unsafe { (api.create)(host.device.as_raw(), &mut handle) };
+    if result < SUCCESS || handle.is_null() {
+        tracing::warn!(
+            result = %result_name(result),
+            "XeSS: could not create replacement context for late responsive pixel mask; keeping existing context"
+        );
+        return Err(());
+    }
+    let mut runtime = Runtime { handle, state: Mutex::new(State::default()) };
+    // SAFETY: the context just made; a callback that lives for the program.
+    unsafe { (api.logging)(runtime.handle, 2, Some(log)) };
+    CREATED.fetch_add(1, Relaxed);
+    let params = init_params(ctx, flags);
+    host.log_video_memory("right before the XeSS context is re-created for responsive pixel mask");
+    // SAFETY: a context the runtime made and parameters alive for the call.
+    let result = unsafe { (api.init)(runtime.handle, &params) };
+    host.log_video_memory("right after the XeSS context is re-created for responsive pixel mask");
+    if result < SUCCESS {
+        tracing::warn!(
+            init_flags = format_args!("{flags:#x}"),
+            result = %result_name(result),
+            "XeSS: could not initialise replacement context for late responsive pixel mask; keeping existing context"
+        );
+        return Err(());
+    }
+    runtime.state.get_mut().unwrap_or_else(|e| e.into_inner()).initialised = Some(flags);
+    tracing::info!(
+        init_flags = format_args!("{flags:#x}"),
+        exposure_texture = flags & EXPOSURE_SCALE_TEXTURE != 0,
+        auto_exposure = flags & ENABLE_AUTOEXPOSURE != 0,
+        result = %result_name(result),
+        "XeSS: recreated context to enable late responsive pixel mask"
+    );
+    Ok(Arc::new(runtime))
+}
+
 /// The init flags for the title's create flags, with or without the
 /// title's exposure texture.
-fn init_flags(ffx_flags: u32, exposure_texture: bool) -> u32 {
+fn init_flags(ffx_flags: u32, exposure_texture: bool, responsive_mask: bool) -> u32 {
     let mut flags = 0;
     if ffx_flags & FFX_HDR == 0 {
         flags |= LDR_INPUT_COLOR;
@@ -390,6 +457,9 @@ fn init_flags(ffx_flags: u32, exposure_texture: bool) -> u32 {
     } else {
         flags |= ENABLE_AUTOEXPOSURE;
     }
+    if responsive_mask {
+        flags |= RESPONSIVE_PIXEL_MASK;
+    }
     flags
 }
 
@@ -406,7 +476,14 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     let output = [read(0x1C), read(0x20)];
     let ratio = (output[0] as f32 / max_render[0].max(1) as f32).max(output[1] as f32 / max_render[1].max(1) as f32);
     let (quality, quality_name) = preset(ratio);
-    let mut ctx = Context { runtime: None, flags, max_render, output, quality };
+    let mut ctx = Context {
+        runtime: Mutex::new(None),
+        responsive_upgrade_failed: AtomicBool::new(false),
+        flags,
+        max_render,
+        output,
+        quality,
+    };
     let refused = |why: String| {
         REFUSED.fetch_add(1, Relaxed);
         tracing::error!("XeSS: the title's upscaler context was not made: {why}; its dispatches record nothing");
@@ -429,7 +506,7 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     // The pipelines for the flags the first dispatch most likely asks (no
     // exposure texture where the title asks for auto exposure), built
     // before the title's first frame needs them.
-    let predicted = init_flags(flags, flags & FFX_AUTO_EXPOSURE == 0);
+    let predicted = init_flags(flags, flags & FFX_AUTO_EXPOSURE == 0, crate::dlss::uses_title_reactive_mask());
     let started = std::time::Instant::now();
     // SAFETY: a context the runtime made, no pipeline library.
     let built = unsafe { (api.build)(handle, std::ptr::null_mut(), true, predicted) };
@@ -442,7 +519,7 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
         build_ms = started.elapsed().as_millis() as u64,
         "XeSS: the title's upscaler context made"
     );
-    ctx.runtime = Some(runtime);
+    *ctx.runtime.get_mut().unwrap_or_else(|e| e.into_inner()) = Some(runtime);
     (ctx, FFX_OK)
 }
 
@@ -465,6 +542,7 @@ pub(crate) struct Dispatch {
     pub depth: This,
     pub vectors: This,
     pub exposure: This,
+    pub reactive: *mut std::ffi::c_void,
     pub output: This,
     pub jitter: [f32; 2],
     pub vectors_scale: [f32; 2],
@@ -490,11 +568,15 @@ pub(crate) fn dispatch(
     d: &Dispatch,
 ) -> Result<(), ()> {
     let _zone = larp_tracy::zone!("upscaler: XeSS execute");
-    let (Some(api), Some(runtime)) = (API.get(), ctx.runtime.as_ref()) else {
+    let (Some(api), Some(mut runtime)) = (
+        API.get(),
+        ctx.runtime.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+    ) else {
         SKIPPED.fetch_add(1, Relaxed);
         return Err(());
     };
     if d.upscale != ctx.output || d.render[0] > ctx.max_render[0] || d.render[1] > ctx.max_render[1] {
+        runtime.state.lock().unwrap_or_else(|e| e.into_inner()).gap = true;
         SKIPPED.fetch_add(1, Relaxed);
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -517,6 +599,7 @@ pub(crate) fn dispatch(
         crate::dlss::output_resource(list, d.output),
     );
     let (Some(color), Some(depth), Some(vectors), Some(output)) = found else {
+        runtime.state.lock().unwrap_or_else(|e| e.into_inner()).gap = true;
         SKIPPED.fetch_add(1, Relaxed);
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -532,51 +615,78 @@ pub(crate) fn dispatch(
         return Err(());
     };
     let exposure = crate::dlss::input_resource(list, d.exposure);
-    let mut s = runtime.state.lock().unwrap_or_else(|e| e.into_inner());
-    let flags = match s.initialised {
-        Some(flags) => flags,
-        None => {
-            let flags = init_flags(ctx.flags, exposure.is_some());
-            let params = InitParams {
-                output: ctx.output,
-                quality: ctx.quality,
-                flags,
-                creation_node_mask: 1,
-                visible_node_mask: 1,
-                temp_buffer_heap: std::ptr::null_mut(),
-                buffer_heap_offset: 0,
-                temp_texture_heap: std::ptr::null_mut(),
-                texture_heap_offset: 0,
-                pipeline_library: std::ptr::null_mut(),
-            };
-            let memory = |when| {
-                if let Some(host) = crate::host::host() {
-                    host.log_video_memory(when);
+    let hdr = ctx.flags & FFX_HDR != 0;
+    let sharpen_src = crate::sharpen::prepare_dlss_target(output.as_raw(), hdr);
+    let xess_out = sharpen_src.as_ref().map_or(output.as_raw(), |(r, _, _)| {
+        list.keep(r);
+        r.as_raw()
+    });
+    let mut flags = {
+        let mut s = runtime.state.lock().unwrap_or_else(|e| e.into_inner());
+        match s.initialised {
+            Some(flags) => flags,
+            None => {
+                let flags = init_flags(ctx.flags, exposure.is_some(), !d.reactive.is_null());
+                let params = init_params(ctx, flags);
+                let memory = |when| {
+                    if let Some(host) = crate::host::host() {
+                        host.log_video_memory(when);
+                    }
+                };
+                memory("right before the XeSS context is initialised");
+                // SAFETY: a context the runtime made and parameters alive for
+                // the call.
+                let result = unsafe { (api.init)(runtime.handle, &params) };
+                memory("right after the XeSS context is initialised");
+                if result < SUCCESS {
+                    once_failed("initialising", result);
+                    return Err(());
                 }
-            };
-            memory("right before the XeSS context is initialised");
-            // SAFETY: a context the runtime made and parameters alive for
-            // the call.
-            let result = unsafe { (api.init)(runtime.handle, &params) };
-            memory("right after the XeSS context is initialised");
-            if result < SUCCESS {
-                once_failed("initialising", result);
-                return Err(());
+                tracing::info!(
+                    init_flags = format_args!("{flags:#x}"),
+                    exposure_texture = flags & EXPOSURE_SCALE_TEXTURE != 0,
+                    auto_exposure = flags & ENABLE_AUTOEXPOSURE != 0,
+                    responsive_mask = flags & RESPONSIVE_PIXEL_MASK != 0,
+                    result = %result_name(result),
+                    "XeSS: context initialised"
+                );
+                s.initialised = Some(flags);
+                flags
             }
-            tracing::info!(
-                init_flags = format_args!("{flags:#x}"),
-                exposure_texture = flags & EXPOSURE_SCALE_TEXTURE != 0,
-                auto_exposure = flags & ENABLE_AUTOEXPOSURE != 0,
-                result = %result_name(result),
-                "XeSS: context initialised"
-            );
-            s.initialised = Some(flags);
-            flags
         }
     };
+    if should_upgrade_responsive(
+        flags,
+        !d.reactive.is_null(),
+        ctx.responsive_upgrade_failed.load(Relaxed),
+    ) {
+        // `runtime.state` is unlocked before taking `ctx.runtime` to preserve
+        // lock ordering (`ctx.runtime` -> `runtime.state`). Earlier command
+        // lists keep the old `Arc<Runtime>` alive until GPU completion.
+        let mut slot = ctx.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        let upgraded = match slot.as_ref() {
+            Some(cur) if !Arc::ptr_eq(cur, &runtime) => Some(cur.clone()),
+            _ => match create_and_init_runtime(api, ctx, flags | RESPONSIVE_PIXEL_MASK) {
+                Ok(new_rt) => {
+                    *slot = Some(new_rt.clone());
+                    Some(new_rt)
+                }
+                Err(()) => {
+                    ctx.responsive_upgrade_failed.store(true, Relaxed);
+                    None
+                }
+            },
+        };
+        drop(slot);
+        if let Some(new_rt) = upgraded {
+            runtime = new_rt;
+        }
+    }
+    let mut s = runtime.state.lock().unwrap_or_else(|e| e.into_inner());
+    flags = s.initialised.unwrap_or(flags);
     let scale = [
-        if d.vectors_scale[0] == 0.0 { 1.0 } else { d.vectors_scale[0] },
-        if d.vectors_scale[1] == 0.0 { 1.0 } else { d.vectors_scale[1] },
+        if d.vectors_scale[0].is_finite() && d.vectors_scale[0] != 0.0 { d.vectors_scale[0] } else { 1.0 },
+        if d.vectors_scale[1].is_finite() && d.vectors_scale[1] != 0.0 { d.vectors_scale[1] } else { 1.0 },
     ];
     if s.velocity_scale != scale {
         // SAFETY: an initialised context.
@@ -603,22 +713,24 @@ pub(crate) fn dispatch(
                          nothing (said once; counted)"
                     );
                 }
+                s.gap = true;
                 return Err(());
             }
         }
     } else {
         std::ptr::null_mut()
     };
+    let responsive_mask = if flags & RESPONSIVE_PIXEL_MASK != 0 { d.reactive } else { std::ptr::null_mut() };
     let params = ExecuteParams {
         color: color.as_raw(),
         velocity: vectors.as_raw(),
         depth: depth.as_raw(),
         exposure_scale: exposure_texture,
-        responsive_mask: std::ptr::null_mut(),
-        output: output.as_raw(),
+        responsive_mask,
+        output: xess_out,
         jitter,
         exposure: 1.0,
-        reset_history: u32::from(d.reset || !s.evaluated),
+        reset_history: u32::from(d.reset || !s.evaluated || s.gap),
         input: d.render,
         color_base: [0, 0],
         velocity_base: [0, 0],
@@ -630,6 +742,7 @@ pub(crate) fn dispatch(
         descriptor_heap_offset: 0,
     };
     crate::cardzones::own(list, "layer: upscaler (XeSS)");
+    list.flush_pending_barriers();
     // SAFETY: an initialised context, an open host list and live host
     // resources in the states the runtime asks.
     let result = unsafe { (api.execute)(runtime.handle, list.list.as_raw(), &params) };
@@ -640,9 +753,19 @@ pub(crate) fn dispatch(
     list.hold(Box::new(runtime.clone()));
     if result < SUCCESS {
         once_failed("executing", result);
+        runtime.state.lock().unwrap_or_else(|e| e.into_inner()).gap = true;
         return Err(());
     }
-    runtime.state.lock().unwrap_or_else(|e| e.into_inner()).evaluated = true;
+    if let Some((src, strength, mode)) = sharpen_src
+        && !crate::sharpen::record_from(list, state, &src, output.as_raw(), hdr, strength, mode)
+    {
+        crate::sharpen::copy_fallback(list, &src, output.as_raw());
+    }
+    {
+        let mut s = runtime.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.evaluated = true;
+        s.gap = false;
+    }
     EVALUATED.fetch_add(1, Relaxed);
     Ok(())
 }
@@ -670,17 +793,32 @@ mod tests {
     #[test]
     fn presets_hold_the_title_ratios() {
         assert_eq!(preset(1.0).0, 106);
-        assert_eq!(preset(1.5).0, 104); // quality, 2/3
+        assert_eq!(preset(1.0 / 0.77).0, 105); // ultra quality plus (0.77 -> 1.30x)
+        assert_eq!(preset(1.5).0, 104); // ultra quality, 2/3
         assert_eq!(preset(1.0 / 0.58).0, 102); // balanced
-        assert_eq!(preset(2.0).0, 102); // performance, 1/2
+        assert_eq!(preset(2.0).0, 102); // balanced/performance threshold, 1/2
         assert_eq!(preset(3.0).0, 100); // ultra performance, 1/3
     }
 
     #[test]
     fn flags_follow_the_title() {
         // The title's 0x29: HDR, inverted depth, auto exposure.
-        assert_eq!(init_flags(0x29, false), INVERTED_DEPTH | ENABLE_AUTOEXPOSURE);
-        assert_eq!(init_flags(0x29, true), INVERTED_DEPTH | ENABLE_AUTOEXPOSURE);
-        assert_eq!(init_flags(FFX_DEPTH_INVERTED, true), LDR_INPUT_COLOR | INVERTED_DEPTH | EXPOSURE_SCALE_TEXTURE);
+        assert_eq!(init_flags(0x29, false, false), INVERTED_DEPTH | ENABLE_AUTOEXPOSURE);
+        assert_eq!(init_flags(0x29, true, false), INVERTED_DEPTH | ENABLE_AUTOEXPOSURE);
+        assert_eq!(
+            init_flags(FFX_DEPTH_INVERTED, true, true),
+            LDR_INPUT_COLOR | INVERTED_DEPTH | EXPOSURE_SCALE_TEXTURE | RESPONSIVE_PIXEL_MASK
+        );
+    }
+
+    #[test]
+    fn responsive_mask_upgrade_triggers_only_for_late_arrival() {
+        let without = init_flags(0x29, false, false);
+        let with = init_flags(0x29, false, true);
+        assert!(!should_upgrade_responsive(without, false, false));
+        assert!(should_upgrade_responsive(without, true, false));
+        assert!(!should_upgrade_responsive(without, true, true));
+        assert!(!should_upgrade_responsive(with, true, false));
+        assert!(!should_upgrade_responsive(with, false, false));
     }
 }

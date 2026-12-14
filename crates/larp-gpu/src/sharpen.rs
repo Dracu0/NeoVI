@@ -220,9 +220,9 @@ float3 from_work(float3 t, float max_linear) {
     if (tm <= 1e-6) {
         return float3(0.0, 0.0, 0.0);
     }
-    float u = min(tm, 0.9999);
+    float u = min(tm, 0.99999);
     float u2 = u * u;
-    float m = u2 / max(1.0 - u2, 1e-4);
+    float m = u2 / max(1.0 - u2, 1e-5);
     // Bound linear peak relative to local neighborhood so highlights never
     // spike near the Reinhard asymptote into bloom blowups or fireflies.
     m = min(m, max_linear * 1.25 + 0.25);
@@ -404,6 +404,7 @@ struct Pass {
     cpu: usize,
     gpu: u64,
     step: u32,
+    slots: Mutex<Vec<std::sync::Arc<()>>>,
     next: AtomicU32,
     root: ID3D12RootSignature,
     pipelines: [OnceLock<Option<ID3D12PipelineState>>; 4],
@@ -473,6 +474,7 @@ impl Pass {
                 cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
                 gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
                 step: device.GetDescriptorHandleIncrementSize(kind),
+                slots: Mutex::new((0..(VIEWS / 2)).map(|_| std::sync::Arc::new(())).collect()),
                 views,
                 next: AtomicU32::new(0),
                 root,
@@ -541,11 +543,17 @@ impl Pass {
             }
         }
         if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1 {
-            give_up(format!("the output is no plain 2D texture ({desc:?})"));
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::warn!(?desc, "sharpening: skipped non-2D output texture (said once)");
+            }
             return None;
         }
         if !usable(device, desc.Format) {
-            give_up(format!("the output's format {} cannot be loaded and stored by shaders on this host", desc.Format.0));
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::warn!(format = desc.Format.0, "sharpening: skipped output format without typed UAV support (said once)");
+            }
             return None;
         }
         let made_desc = D3D12_RESOURCE_DESC {
@@ -629,9 +637,11 @@ pub(crate) fn prepare_dlss_target(output: *mut c_void, hdr: bool) -> Option<(ID3
     pass.copy(&host.device, &desc, mode, hdr).map(|src| (src, strength, mode))
 }
 
-/// Runs RCAS or CAS sharpening reading directly from `src` (which DLSS just
-/// wrote in `LAYOUT_UNORDERED_ACCESS`) and writing into the title's `output`
-/// (already in `LAYOUT_UNORDERED_ACCESS`), with zero full-frame copy.
+/// Runs RCAS or CAS sharpening reading directly from `src` (which DLSS/XeSS
+/// just wrote in `LAYOUT_UNORDERED_ACCESS`) and writing into the title's
+/// `output` (already in `LAYOUT_UNORDERED_ACCESS`), with zero full-frame copy.
+/// Returns `false` if the pass could not be recorded so the caller can fall
+/// back to [`copy_fallback`] instead of leaving `output` unwritten.
 pub(crate) fn record_from(
     list: &HostList,
     state: &mut crate::draw::State,
@@ -640,20 +650,33 @@ pub(crate) fn record_from(
     hdr: bool,
     strength: f32,
     mode: Mode,
-) {
+) -> bool {
     if GIVEN_UP.get().is_some() {
-        return;
+        return false;
     }
     // SAFETY: the host texture of the title's output, alive through this call.
-    let Some(output) = (unsafe { ID3D12Resource::from_raw_borrowed(&output) }) else { return };
-    let Some(host) = crate::host::host() else { return };
-    let Some(pass) = pass(&host.device) else { return };
-    let Some(pipeline) = pass.pipeline(&host.device, mode, hdr) else { return };
+    let Some(output) = (unsafe { ID3D12Resource::from_raw_borrowed(&output) }) else { return false };
+    let Some(host) = crate::host::host() else { return false };
+    let Some(pass) = pass(&host.device) else { return false };
+    let Some(pipeline) = pass.pipeline(&host.device, mode, hdr) else { return false };
     // SAFETY: a live resource.
     let desc = unsafe { output.GetDesc() };
     let (width, height) = (desc.Width as u32, desc.Height);
     let params = Params { width, height, strength, _pad: 0 };
-    let slot = pass.next.fetch_add(1, Relaxed) % (VIEWS / 2) * 2;
+    let (slot, slot_lease) = {
+        let slots = pass.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let pairs = slots.len();
+        let start = (pass.next.fetch_add(1, Relaxed) as usize) % pairs;
+        let Some((idx, lease)) = (0..pairs)
+            .map(|off| (start + off) % pairs)
+            .find_map(|idx| (std::sync::Arc::strong_count(&slots[idx]) == 1).then(|| (idx, slots[idx].clone())))
+        else {
+            tracing::debug!("sharpening: all descriptor slots are in flight; skipping sharpen pass for this frame");
+            return false;
+        };
+        ((idx * 2) as u32, lease)
+    };
+    list.hold(Box::new(slot_lease));
     #[cfg(feature = "replay")]
     let live = if mode == Mode::Rcas && hdr && !rcas_tile_enabled() {
         replay::live(pass, &host.device, pipeline)
@@ -703,6 +726,65 @@ pub(crate) fn record_from(
     list.keep(src);
     state.after_foreign(list);
     PASSES.fetch_add(1, Relaxed);
+    true
+}
+
+/// Copies the unsharpened upscaler output from `src` into `output` when
+/// [`record_from`] returns `false`. Both textures enter and exit in
+/// `LAYOUT_UNORDERED_ACCESS`.
+pub(crate) fn copy_fallback(list: &HostList, src: &ID3D12Resource, output: *mut c_void) {
+    // SAFETY: the host texture of the title's output, alive through this call.
+    let Some(output) = (unsafe { ID3D12Resource::from_raw_borrowed(&output) }) else { return };
+    // SAFETY: both `src` and `output` are live 2D resources in `LAYOUT_UNORDERED_ACCESS`.
+    let (src_desc, dst_desc) = unsafe { (src.GetDesc(), output.GetDesc()) };
+    if (src_desc.Width, src_desc.Height, src_desc.Format) != (dst_desc.Width, dst_desc.Height, dst_desc.Format) {
+        tracing::warn!(
+            src = format_args!("{}x{} ({})", src_desc.Width, src_desc.Height, src_desc.Format.0),
+            dst = format_args!("{}x{} ({})", dst_desc.Width, dst_desc.Height, dst_desc.Format.0),
+            "sharpening: cannot copy unsharpened fallback between mismatched textures"
+        );
+        return;
+    }
+    let [src_to_copy, src_to_uav] = crate::barriers::around(
+        src,
+        FIRST,
+        LAYOUT_UNORDERED_ACCESS,
+        crate::barriers::ACCESS_COPY_SOURCE,
+    );
+    let [dst_to_copy, dst_to_uav] = crate::barriers::around(
+        output,
+        FIRST,
+        LAYOUT_UNORDERED_ACCESS,
+        crate::barriers::ACCESS_COPY_DEST,
+    );
+    let l = &list.list;
+    list.flush_pending_barriers();
+    crate::cardzones::own(list, "layer: upscaler unsharpened copy fallback");
+    crate::barriers::record_textures(l, &[src_to_copy, dst_to_copy]);
+    // SAFETY: open command list, matching subresource 0 extents/formats in COPY_SOURCE/COPY_DEST.
+    unsafe {
+        if src_desc.MipLevels == 1
+            && dst_desc.MipLevels == 1
+            && src_desc.DepthOrArraySize == 1
+            && dst_desc.DepthOrArraySize == 1
+        {
+            l.CopyResource(output, src);
+        } else {
+            let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(output),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(src),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            l.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
+        }
+    }
+    crate::barriers::record_textures(l, &[src_to_uav, dst_to_uav]);
+    list.keep(src);
 }
 
 impl Pass {
@@ -781,6 +863,11 @@ pub fn status() -> String {
             format!("{} on DLSS's picture ({space}).", mode().label())
         }
         crate::dlss::DLSS => format!("{} on DLSS's picture.", mode().label()),
+        crate::dlss::XESS if LAST_DLSS.load(Relaxed) != 0 => {
+            let space = if HDR.load(Relaxed) { "linear HDR" } else { "SDR" };
+            format!("{} on XeSS's picture ({space}).", mode().label())
+        }
+        crate::dlss::XESS => format!("{} on XeSS's picture.", mode().label()),
         crate::dlss::FSR => "FSR's own sharpening (RCAS).".to_owned(),
         _ => "The title's own upscaler is not sharpened.".to_owned(),
     }
@@ -915,9 +1002,9 @@ mod tests {
         if tm <= 1e-6 {
             return [0.0, 0.0, 0.0];
         }
-        let u = tm.min(0.9999);
+        let u = tm.min(0.99999);
         let u2 = u * u;
-        let m = (u2 / (1.0 - u2).max(1e-4)).min(max_linear * 1.25 + 0.25);
+        let m = (u2 / (1.0 - u2).max(1e-5)).min(max_linear * 1.25 + 0.25);
         let scale = m / tm;
         [t[0] * scale, t[1] * scale, t[2] * scale]
     }
@@ -998,6 +1085,13 @@ mod tests {
             }
         }
         pixels
+    }
+
+    #[test]
+    fn from_work_hdr_cpu_reference_matches_shader_constants() {
+        assert!(SHADER_BODY.contains("float u = min(tm, 0.99999);"));
+        assert!(SHADER_BODY.contains("float m = u2 / max(1.0 - u2, 1e-5);"));
+        assert!(hlsl_from_work_hdr([0.99999, 0.0, 0.0], 65000.0)[0] > 40000.0);
     }
 
     #[test]

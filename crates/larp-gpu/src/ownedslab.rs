@@ -42,6 +42,9 @@ const LARGEST: u64 = 1 << 20;
 const ALIGN: u64 = 1 << 16;
 /// What the heaps kept may hold past twice the copies alive.
 const SLACK: u64 = 64 << 20;
+/// Tighter slack for small-VRAM cards (`cardmem::tight_budget`), avoiding
+/// pinning extra 16 MiB slab heaps when local VRAM is tight.
+const TIGHT_SLACK: u64 = 16 << 20;
 
 /// The bytes of copies placed and alive, and of the heaps that hold them
 /// (with the one placed in now).
@@ -91,13 +94,13 @@ fn fit(next: u64, size: u64) -> Option<(u64, u64)> {
 }
 
 /// Whether one more heap may be made for a copy of `size` bytes, with
-/// `live` bytes of copies alive and `kept` bytes of heaps kept.
-fn may_grow(live: u64, kept: u64, size: u64) -> bool {
+/// `live` bytes of copies alive, `kept` bytes of heaps kept, and `slack`.
+fn may_grow_with_slack(live: u64, kept: u64, size: u64, slack: u64) -> bool {
     kept.saturating_add(HEAP)
         <= live
             .saturating_add(size)
             .saturating_mul(2)
-            .saturating_add(SLACK)
+            .saturating_add(slack)
 }
 
 /// The heap placed in now, and its next free offset.
@@ -124,13 +127,19 @@ struct Placing<H> {
 impl<H: Clone> Slabs<H> {
     #[cfg(test)]
     fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
-        self.place_with_gone(size, make).placed
+        self.place_with_gone(size, true, SLACK, make).placed
     }
 
     /// A heap and an offset in it, never placed before, for a buffer of
     /// `size` bytes, made by `make` if the last does not hold it; `None`
     /// for a copy to commit on its own.
-    fn place_with_gone(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Placing<H> {
+    fn place_with_gone(
+        &mut self,
+        size: u64,
+        allow_grow: bool,
+        slack: u64,
+        make: impl FnOnce() -> Option<H>,
+    ) -> Placing<H> {
         let mut out = Placing { placed: None, gone: None };
         if size == 0 || size > LARGEST {
             return out;
@@ -152,7 +161,9 @@ impl<H: Clone> Slabs<H> {
         // Keep the existing slab tail when growth is refused or heap creation
         // fails so smaller subsequent buffers still place instead of spilling
         // to committed allocations. Drop any replaced heap outside the lock.
-        if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
+        if !allow_grow
+            || !may_grow_with_slack(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes, slack)
+        {
             return out;
         }
         let Some((at, end)) = fit(0, bytes) else { return out };
@@ -195,19 +206,27 @@ fn enabled() -> bool {
 
 /// A fresh range for an owned copy, or None to commit on its own.
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
-    place_owned(&SLABS, size, enabled(), || make(false))
+    let tight = crate::cardmem::tight_budget();
+    let allow_grow = !(tight && crate::cardmem::figures().is_some_and(|f| f.used >= f.target()));
+    let slack = if tight { TIGHT_SLACK } else { SLACK };
+    place_owned(&SLABS, size, enabled(), allow_grow, slack, || make(false))
 }
 
 fn place_owned<H: Clone>(
     slabs: &Mutex<Slabs<H>>,
     size: u64,
     enabled: bool,
+    allow_grow: bool,
+    slack: u64,
     make: impl FnOnce() -> Option<H>,
 ) -> Option<(H, u64, Placed)> {
     if !enabled {
         return None;
     }
-    let out = slabs.lock().unwrap_or_else(|e| e.into_inner()).place_with_gone(size, make);
+    let out = slabs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .place_with_gone(size, allow_grow, slack, make);
     drop(out.gone);
     out.placed
 }
@@ -221,7 +240,7 @@ pub(crate) fn shadow_buffer(size: u64, shared: bool) -> Option<(windows::Win32::
         return None;
     }
     let (heap, offset, placed) = if shared {
-        place_owned(&SHARED, size, true, || make(true))?
+        place_owned(&SHARED, size, true, true, SLACK, || make(true))?
     } else {
         place(size)?
     };
@@ -306,9 +325,9 @@ mod tests {
             let slabs = Arc::new(Mutex::new(Slabs { counts: c, now: None }));
             let released = Arc::new(AtomicU64::new(0));
             let make = || Arc::new(Probe(Arc::downgrade(&slabs), released.clone()));
-            drop(place_owned(&slabs, ALIGN, true, || Some(make())).unwrap());
+            drop(place_owned(&slabs, ALIGN, true, true, SLACK, || Some(make())).unwrap());
             slabs.lock().unwrap().now.as_mut().unwrap().next = HEAP;
-            let next = place_owned(&slabs, ALIGN, true, || grow.then(make));
+            let next = place_owned(&slabs, ALIGN, true, true, SLACK, || grow.then(make));
             assert_eq!(released.load(Relaxed), u64::from(grow));
             assert_eq!(next.is_some(), grow);
             assert!(slabs.lock().unwrap().now.is_some());
@@ -321,11 +340,11 @@ mod tests {
     fn failed_growth_preserves_outstanding_placements_and_allows_retry() {
         let c = counts();
         let slabs = Mutex::new(Slabs { counts: c, now: None });
-        let old = place_owned(&slabs, ALIGN, true, || Some(1)).unwrap();
+        let old = place_owned(&slabs, ALIGN, true, true, SLACK, || Some(1)).unwrap();
         slabs.lock().unwrap().now.as_mut().unwrap().next = HEAP;
-        assert!(place_owned(&slabs, ALIGN, true, || None).is_none());
+        assert!(place_owned(&slabs, ALIGN, true, true, SLACK, || None).is_none());
         assert_eq!((c.kept.load(Relaxed), c.live.load(Relaxed)), (HEAP, ALIGN));
-        let new = place_owned(&slabs, ALIGN, true, || Some(2)).unwrap();
+        let new = place_owned(&slabs, ALIGN, true, true, SLACK, || Some(2)).unwrap();
         assert_eq!((new.0, new.1), (2, 0));
         assert_eq!(c.kept.load(Relaxed), 2 * HEAP);
         drop(old);
@@ -336,11 +355,11 @@ mod tests {
     fn disabled_copy_slabs_fall_back_without_allocating_or_consuming_a_range() {
         let c = counts();
         let slabs = Mutex::new(Slabs { counts: c, now: None });
-        assert!(place_owned(&slabs, ALIGN, false, || unreachable!()).is_none());
-        assert!(place_owned(&slabs, ALIGN, true, || None).is_none());
-        let a = place_owned(&slabs, ALIGN, true, || Some(1u32)).unwrap();
-        assert!(place_owned(&slabs, ALIGN, false, || unreachable!()).is_none());
-        let b = place_owned(&slabs, ALIGN, true, || unreachable!()).unwrap();
+        assert!(place_owned(&slabs, ALIGN, false, true, SLACK, || unreachable!()).is_none());
+        assert!(place_owned(&slabs, ALIGN, true, true, SLACK, || None).is_none());
+        let a = place_owned(&slabs, ALIGN, true, true, SLACK, || Some(1u32)).unwrap();
+        assert!(place_owned(&slabs, ALIGN, false, true, SLACK, || unreachable!()).is_none());
+        let b = place_owned(&slabs, ALIGN, true, true, SLACK, || unreachable!()).unwrap();
         assert_eq!((a.0, a.1, b.0, b.1), (1, 0, 1, ALIGN));
         assert_eq!((c.live.load(Relaxed), c.kept.load(Relaxed)), (2 * ALIGN, HEAP));
     }
@@ -356,6 +375,20 @@ mod tests {
         assert!(!std::ptr::eq(&COUNTS, &SHARED_COUNTS));
         assert!(shadow_buffer(0, true).is_none());
         assert!(shadow_buffer(LARGEST + 1, false).is_none());
+    }
+
+    #[test]
+    fn tight_budget_uses_smaller_slack_and_blocks_new_slab_growth() {
+        assert!(!may_grow_with_slack(0, HEAP, ALIGN, TIGHT_SLACK));
+        assert!(may_grow_with_slack(0, 0, ALIGN, TIGHT_SLACK));
+        let c = counts();
+        let slabs = Mutex::new(Slabs { counts: c, now: None });
+        assert!(place_owned(&slabs, ALIGN, true, false, TIGHT_SLACK, || unreachable!()).is_none());
+        let a = place_owned(&slabs, ALIGN, true, true, TIGHT_SLACK, || Some(1u32)).unwrap();
+        let b = place_owned(&slabs, ALIGN, true, false, TIGHT_SLACK, || unreachable!()).unwrap();
+        assert_eq!((a.0, a.1, b.0, b.1), (1, 0, 1, ALIGN));
+        assert_eq!(c.kept.load(Relaxed), HEAP);
+        assert_eq!(c.live.load(Relaxed), 2 * ALIGN);
     }
 
     #[test]

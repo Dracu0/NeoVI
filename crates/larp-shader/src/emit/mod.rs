@@ -1903,7 +1903,7 @@ fn emit_program(
             .map(|(n, &w)| {
                 let mut s = StaticSampler::from_words(w);
                 if l.cmp_samplers >> n & 1 != 0 {
-                    s.filter |= 0x80;
+                    s.filter = comparison_filter(s.filter);
                 }
                 s
             })
@@ -1986,6 +1986,14 @@ fn psv_interps(
         out.insert(key, e[13]);
     }
     Some(out)
+}
+
+/// Sets a `D3D12_FILTER` value's reduction field (bits 7..=8, `0x180`) to
+/// comparison (`1` -> `0x80`) without leaving minimum (`0x100`) or maximum
+/// (`0x180`) bits set.
+#[inline]
+fn comparison_filter(filter: u32) -> u32 {
+    (filter & !0x180) | 0x80
 }
 
 /// The rows of an `ISG1`/`OSG1` part.
@@ -2363,6 +2371,18 @@ mod paired_retry_tests {
             }),
             "emit_forms must preserve the paired form data-only refusal for the measured retry",
         );
+    }
+
+    #[test]
+    fn comparison_filter_clears_reduction_bits_before_setting_cmp() {
+        assert_eq!(comparison_filter(0x00), 0x80);
+        assert_eq!(comparison_filter(0x15), 0x95);
+        assert_eq!(comparison_filter(0x55), 0xd5);
+        // Minimum reduction (0x100) must become comparison (0x080), not maximum (0x180).
+        assert_eq!(comparison_filter(0x115), 0x95);
+        assert_eq!(comparison_filter(0x155), 0xd5);
+        // Maximum reduction (0x180) also becomes comparison (0x080).
+        assert_eq!(comparison_filter(0x195), 0x95);
     }
 
     #[test]
