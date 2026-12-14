@@ -210,6 +210,7 @@ pub fn missing(upscaler: u32, why: &str) {
 
 /// Why `upscaler` cannot answer in this run, where [`missing`] was told.
 /// (larpcity/larp#4191.)
+#[cfg(test)]
 pub(crate) fn why_missing(upscaler: u32) -> Option<&'static str> {
     MISSING.get(upscaler.checked_sub(1)? as usize)?.get().map(String::as_str)
 }
@@ -337,9 +338,16 @@ fn dlss_mip_scale(selected: u64, measured: Option<f32>) -> Option<f32> {
 pub fn resetting() {
     SIZES.store(0, Relaxed);
     crate::slotfree::frame_reset();
-    crate::rr::reset_guides(None);
     let asked = asked_for();
+    if upscaler_of(asked) != DLSS {
+        crate::rr::release_guides();
+    } else {
+        crate::rr::reset_guides(None);
+    }
     let active = wanted() && NOT_USED.get().is_none() && upscaler_of(asked) != OWN;
+    if !active || !matches!(upscaler_of(asked), DLSS | XESS) {
+        crate::sharpen::release_scratch();
+    }
     crate::mip_bias::set_scale(active.then(|| f32::from_bits(asked as u32)));
     let was = TAKEN.swap(asked, Relaxed);
     if was != asked {
@@ -1237,7 +1245,16 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
         return FFX_PARAMETER;
     }
     // SAFETY: made by `create_context`; the title destroys it once.
-    drop(unsafe { Box::from_raw(ctx.cast::<Context>()) });
+    let ctx = unsafe { Box::from_raw(ctx.cast::<Context>()) };
+    let was_dlss = ctx.fsr.is_none() && ctx.xess.is_none();
+    let uses_sharpen = ctx.fsr.is_none();
+    drop(ctx);
+    if was_dlss {
+        crate::rr::release_guides();
+    }
+    if uses_sharpen {
+        crate::sharpen::release_scratch();
+    }
     // SAFETY: the title's slot.
     unsafe { context.write(std::ptr::null_mut()) };
     tracing::debug!("upscaler: the title destroyed its FidelityFX context");
@@ -1540,6 +1557,19 @@ impl<T> Default for FeatureSlot<T> {
     }
 }
 
+impl FeatureSlot {
+    fn matches(&self, render: [u32; 2], request: FeatureRequest) -> bool {
+        self.feature.as_ref().is_some_and(|f| {
+            f.output == request.output
+                && f.quality == request.quality
+                && render[0] <= f.render[0]
+                && render[1] <= f.render[1]
+                && f.auto_exposure == request.auto_exposure
+                && f.packed == request.packed
+        })
+    }
+}
+
 fn ensure_feature(
     ngx: &Ngx,
     ctx: &Context,
@@ -1549,14 +1579,7 @@ fn ensure_feature(
     request: FeatureRequest,
 ) -> (Option<Arc<Feature>>, bool) {
     let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
-    if slot.feature.as_ref().is_some_and(|f| {
-        f.output == request.output
-            && f.quality == request.quality
-            && render[0] <= f.render[0]
-            && render[1] <= f.render[1]
-            && f.auto_exposure == request.auto_exposure
-            && f.packed == request.packed
-    }) {
+    if slot.matches(render, request) {
         return (slot.feature.clone(), false);
     }
     // A refused request can coexist with a different, prewarmed SR
@@ -2394,7 +2417,26 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             r.as_raw()
         });
 
-        if let Some(guides) = crate::rr::gather(list, render, ctx.flags, color_res.as_ref()) {
+        let rr_ready = crate::rr::ready();
+        let rr_refused = rr_ready
+            && crate::rr::packed().is_some_and(|packed| {
+                let rr_req = FeatureRequest { packed: Some(packed), ..request };
+                let slot = ctx.rr_feature.lock().unwrap_or_else(|e| e.into_inner());
+                !slot.matches(render, rr_req) && slot.refused == Some(rr_req)
+            });
+        if rr_refused {
+            if crate::rr::has_targets() {
+                crate::rr::release_guides();
+            }
+            crate::rr::creation_failed();
+        } else if rr_ready
+            && let Some(guides) = crate::rr::gather(
+                list,
+                render,
+                ctx.flags,
+                color_res.as_ref().filter(|_| bias_mask::use_rr_fallback(reactive.is_some())),
+            )
+        {
             let request = FeatureRequest { packed: Some(guides.packed), ..request };
             list.flush_pending_barriers();
             let (feature, made) = ensure_feature(ngx, ctx, &ctx.rr_feature, raw, render, request);
@@ -2461,6 +2503,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     state.after_foreign(list);
                 }
                 crate::rr::creation_failed();
+                if made {
+                    crate::rr::release_guides();
+                }
             }
         }
 
@@ -2565,7 +2610,7 @@ unsafe impl Sync for Feature {}
 /// The report's line (diagnostics builds): what was counted since the last.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report(frames: f64) {
-    if NGX.get().is_none() && !crate::fsr::ready() && !crate::xess::ready() {
+    if NGX.get().is_none() && !crate::fsr::ready() && !crate::xess::loaded() {
         return;
     }
     let per = |v: &AtomicU64| v.swap(0, Relaxed) as f64 / frames;

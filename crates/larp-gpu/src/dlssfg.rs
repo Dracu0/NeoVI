@@ -548,6 +548,7 @@ struct Inputs {
 /// Sized with headroom for record-ahead lists, submitted inputs, and pacer/SL holds.
 const COPY_SLOTS: usize = 12;
 static COPIES: Mutex<Vec<Arc<InputCopies>>> = Mutex::new(Vec::new());
+static COPIES_ANY: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, PartialEq, Eq)]
 enum CopySlot {
@@ -682,6 +683,7 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
     } else {
         pool.push(made.clone());
     }
+    COPIES_ANY.store(true, Relaxed);
     Some(made)
 }
 
@@ -961,7 +963,9 @@ pub(crate) fn release_nr_inputs() {
         forget_inputs();
         // Other references on recorded or submitted lists still own their
         // resources until the corresponding fences pass.
-        held(&COPIES).clear();
+        let mut pool = held(&COPIES);
+        pool.clear();
+        COPIES_ANY.store(false, Relaxed);
     }
 }
 
@@ -1593,8 +1597,8 @@ fn give_up(generator: Generator, why: std::fmt::Arguments) {
 
 /// Inputs gathered so far are let go: no present takes them.
 fn forget_inputs() {
-    // Changing generators must not discard queued NR or shared warp guides.
-    if crate::dlss::nr::epoch() != 0 {
+    // Changing generators must not discard queued NR, XeSS FG, or shared warp guides.
+    if crate::dlss::nr::epoch() != 0 || crate::framewarp::wants_inputs() || crate::xefg::presents() {
         return;
     }
     {
@@ -1603,13 +1607,33 @@ fn forget_inputs() {
         PENDING_ANY.store(false, Relaxed);
         *held(&SUBMITTED) = None;
     }
-    held(&COPIES).retain(|copies| Arc::strong_count(copies) > 1);
+    let mut pool = held(&COPIES);
+    pool.retain(|copies| Arc::strong_count(copies) > 1);
+    COPIES_ANY.store(!pool.is_empty(), Relaxed);
 }
 
 /// Releases stopped FSR state only after its last submitted list finishes.
 fn drop_finished(presenting: &mut Option<Presenting>) {
     if presenting.as_mut().is_some_and(|p| p.reap() >= p.sent) {
         *presenting = None;
+    }
+}
+
+/// Reclaims idle input copies once both presenting sides are gone and no
+/// consumer (`dlssfg`, `xefg`, `framewarp`, or `dlss::nr`) wants inputs.
+/// Must be called with neither [`PRESENTING`] nor [`SL_SIDE`] held.
+fn forget_inputs_if_idle() {
+    if wants_inputs() || wanted().1 != 0 {
+        return;
+    }
+    if !COPIES_ANY.load(Relaxed) && !PENDING_ANY.load(Relaxed) {
+        return;
+    }
+    if held(&PRESENTING).is_some() || held(&SL_SIDE).is_some() {
+        return;
+    }
+    if !wants_inputs() && wanted().1 == 0 {
+        forget_inputs();
     }
 }
 
@@ -1742,8 +1766,11 @@ pub(crate) fn present(
         drop_finished(&mut held(&SL_SIDE));
     }
     if target.1 == 0 && generated_each() == 0 {
-        let mut presenting = held(&PRESENTING);
-        drop_finished(&mut presenting);
+        {
+            let mut presenting = held(&PRESENTING);
+            drop_finished(&mut presenting);
+        }
+        forget_inputs_if_idle();
         return false;
     }
     // Drain any waiting kept frame before taking `PRESENTING` so `Present()`
@@ -2138,6 +2165,7 @@ fn streamline_frame(
     }
     if count == 0 {
         drop_finished(&mut held(&SL_SIDE));
+        forget_inputs_if_idle();
         return false;
     }
     TITLE_FRAMES.fetch_add(1, Relaxed);

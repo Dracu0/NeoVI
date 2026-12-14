@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.6 — larp-gpu safe runtime skips and idle VRAM reclamation
+
+> **Note:** Build and verification deferred until the Final Gate after Phase 6 (`v0.4.11`).
+
+- **R5 `H1` (`dlss.rs`, `dlss/bias_mask.rs`):** Skip unreachable Ray Reconstruction luminance-fallback `reactive_out` pass when `bias_mask::use_rr_fallback(reactive.is_some())` is false (saves `31.64 MiB/frame` at 1440p / `71.19 MiB/frame` at 4K + `1.98–7.91 MiB` VRAM and 2 barriers).
+- **R5 `H2` (`dlss.rs`, `rr.rs`, `rr/convert.rs`):** Skip `rr::gather` / `convert::record` and release guides when `ctx.rr_feature` already refused the exact `(render, rr_req)` request (reuses extracted `FeatureSlot::matches` and `HAS_TARGETS` fast path).
+- **R5 `H6.1–H6.4` (`framewarp.rs`, `dlssfg.rs`, `sharpen.rs`, `rr.rs`, `dlss.rs`):** Reclaim idle VRAM safely — presenter-thread fence-retired Frame Warp teardown on `Mode::Off`, `dlssfg::forget_inputs_if_idle()` gated on `!wants_inputs()` (preserving Frame Warp / XeSS FG / DLSS-NR shared copies), `sharpen::release_scratch()` on `ask(0.0)` / upscaler switch away from DLSS/XeSS / `destroy_context`, and `rr::release_guides()` on switch away from DLSS / `destroy_context`.
+- **R5 `M4` (`rr/convert.rs`):** Add `ROUGH_SHARED` `#define` fast path when roughness shares the normals slot/format, reading `normal_texel[ROUGH_CHANNEL]` and writing a null `t2` SRV (bit-identical, removes 1 full render-res load/frame).
+- **R5 `M7` (`dlss.rs`):** Use `crate::xess::loaded()` instead of `crate::xess::ready()` in diagnostics reporting so XeSS is not loaded/probed when unused.
+- **R5 `L1` (`dlss.rs`):** Gate dead `why_missing` behind `#[cfg(test)]`.
+
 ## 0.4.5 — VODKA v0.7.3 parity, community fork optimizations & upscaler/FG/UI hardening
 
 > **Scope:** upgraded engine parity from `skuza-oss/vodka` `v0.7.2` to `v0.7.3` (preserving NeoVI branding, `fast-bcpack`, launcher structure, and existing fixes), ported targeted optimizations and large rewrites from `larpcity/larp`, `Praisser/DarlingLucia`, `VGLALALA/vodka-rdna`, and `iceboerg00/larp-amd`, fully decoupled UI/overlay rendering from motion vectors, upscalers, and frame generation (including 4K 2-plane UI and explicit DLSS-G / XeSS-FG UI planes), and fixed all issues found by a 4-way audit of upscalers, frame generation, UI/HDR composition, and Frame Warp.

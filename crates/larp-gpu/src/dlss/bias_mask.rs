@@ -55,6 +55,10 @@ pub(super) fn use_title() -> bool {
     policy().title_allowed()
 }
 
+pub(super) fn use_rr_fallback(has_title: bool) -> bool {
+    policy().select(true, has_title, true) == Source::Luminance
+}
+
 pub(super) fn for_dispatch(
     rr: bool,
     title: Option<*mut c_void>,

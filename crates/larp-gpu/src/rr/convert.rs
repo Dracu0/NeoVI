@@ -5,6 +5,7 @@
 //! - Normals + packed roughness (`RGBA16F`, `oct24` decoded + normalized, `1 - gloss`)
 //! - Optional hit distance (`R16F`, resampled from half-res reflection hit distance)
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use smallvec::SmallVec;
@@ -27,6 +28,7 @@ const GROUP: u32 = 8;
 pub(super) struct Kinds {
     pub oct24: bool,
     pub rough_channel: u32,
+    pub rough_shared: bool,
     pub gloss: bool,
     pub specular: u32,
 }
@@ -36,6 +38,7 @@ impl Kinds {
         Kinds {
             oct24: map.normals_kind == Normals::Oct24,
             rough_channel: if map.roughness == Roughness::Packed { 3 } else { 0 },
+            rough_shared: map.roughness_slot() == map.normals,
             gloss: matches!(map.roughness, Roughness::Gloss(_)),
             specular: match map.specular_kind {
                 Specular::Albedo => 0,
@@ -47,9 +50,10 @@ impl Kinds {
 
     fn defines(&self) -> String {
         format!(
-            "#define OCT24 {}\n#define ROUGH_CHANNEL {}\n#define GLOSS {}\n#define SPECULAR {}\n#define UNWRITTEN {:?}\n",
+            "#define OCT24 {}\n#define ROUGH_CHANNEL {}\n#define ROUGH_SHARED {}\n#define GLOSS {}\n#define SPECULAR {}\n#define UNWRITTEN {:?}\n",
             u32::from(self.oct24),
             self.rough_channel,
+            u32::from(self.rough_shared),
             u32::from(self.gloss),
             self.specular,
             UNWRITTEN
@@ -168,7 +172,11 @@ void main(uint3 id : SV_DispatchThreadID) {
 #endif
     float length_squared = dot(n, n);
     n = length_squared > 1e-12 ? n * rsqrt(length_squared) : float3(0.0, 0.0, 1.0);
+#if ROUGH_SHARED
+    float roughness = saturate(normal_texel[ROUGH_CHANNEL]);
+#else
     float roughness = saturate(rough_in[id.xy][ROUGH_CHANNEL]);
+#endif
 #if GLOSS
     roughness = 1.0 - roughness;
 #endif
@@ -346,6 +354,9 @@ fn views_slot(list: &HostList, device: &ID3D12Device) -> windows::core::Result<(
         grown = Some(slots);
         view_heap(device, ring_descriptors(slots))
     })?;
+    if ring.0.is_some() {
+        HAS_TARGETS.store(true, Ordering::Release);
+    }
     if let Some(slots) = grown {
         tracing::info!(slots, "Ray Reconstruction: a ring of {} guide views made", ring_descriptors(slots));
     }
@@ -437,12 +448,21 @@ struct HeldTargets(Option<Targets<ID3D12Resource>>);
 // SAFETY: D3D12 resources are free-threaded; reached under `TARGETS`' lock.
 unsafe impl Send for HeldTargets {}
 static TARGETS: Mutex<HeldTargets> = Mutex::new(HeldTargets(None));
+static HAS_TARGETS: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn has_targets() -> bool {
+    HAS_TARGETS.load(Ordering::Acquire)
+}
 
 pub(super) fn release_targets() {
-    let targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner()).0.take();
+    let (targets, ring) = {
+        let mut held = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut held_ring = RING.lock().unwrap_or_else(|e| e.into_inner());
+        HAS_TARGETS.store(false, Ordering::Release);
+        (held.0.take(), held_ring.0.take())
+    };
     drop(targets);
     // Lists that still name the ring's heap keep it.
-    let ring = RING.lock().unwrap_or_else(|e| e.into_inner()).0.take();
     drop(ring);
 }
 
@@ -485,14 +505,16 @@ fn create_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) ->
 
 fn targets(device: &ID3D12Device, size: [u32; 2], want: [bool; 2]) -> Result<Outputs, String> {
     let mut held = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
-    fill(&mut held.0, size, want, |guide| {
+    let made = fill(&mut held.0, size, want, |guide| {
         let made = create_texture(device, size, guide.format());
         if made.is_ok() {
             tracing::info!(?size, ?guide, "Ray Reconstruction: guide texture made");
         }
         made
     })
-    .map_err(|e| format!("failed creating {}x{} RR guide textures: {e}", size[0], size[1]))
+    .map_err(|e| format!("failed creating {}x{} RR guide textures: {e}", size[0], size[1]))?;
+    HAS_TARGETS.store(true, Ordering::Release);
+    Ok(made)
 }
 
 /// Writes the conversion's views into slot `slot` of `heap`, a null view
@@ -503,6 +525,7 @@ fn make_views(
     heap: &ID3D12DescriptorHeap,
     slot: usize,
     inputs: &[Input<'_>; 4],
+    rough_shared: bool,
     hit: Option<&ID3D12Resource>,
     color: Option<&ID3D12Resource>,
     outputs: &[Option<&ID3D12Resource>; 5],
@@ -520,7 +543,12 @@ fn make_views(
         let start = heap.GetCPUDescriptorHandleForHeapStart().ptr + offset;
         let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + i * step };
         for (i, input) in inputs.iter().enumerate() {
-            device.CreateShaderResourceView(input.texture, Some(&srv(view_format(input))), at(i));
+            let (tex, fmt) = if rough_shared && i == 2 {
+                (None, FORMAT)
+            } else {
+                (Some(input.texture), view_format(input))
+            };
+            device.CreateShaderResourceView(tex, Some(&srv(fmt)), at(i));
         }
         let hit_format = hit.map_or(DXGI_FORMAT_R32_FLOAT, |h| h.GetDesc().Format);
         device.CreateShaderResourceView(hit, Some(&srv(hit_format)), at(4));
@@ -571,12 +599,16 @@ pub(super) fn record(
     let Some(host) = crate::host::host() else {
         return Err("host device unavailable".to_owned());
     };
+    let rough_shared = kinds.rough_shared
+        && inputs[1].texture == inputs[2].texture
+        && inputs[1].view_format == inputs[2].view_format;
+    let kinds = Kinds { rough_shared, ..kinds };
     let made = made(&host.device, kinds)?;
     let outputs = targets(&host.device, render, [hit.is_some(), color.is_some()])?;
     let present = [Some(&outputs.albedo), Some(&outputs.specular), Some(&outputs.normals), outputs.hit.as_ref(), outputs.reactive.as_ref()];
     let (heap, slot) =
         views_slot(list, &host.device).map_err(|e| format!("failed creating RR guide descriptor heap: {e}"))?;
-    let table = make_views(&host.device, &heap, slot, inputs, hit, color, &present);
+    let table = make_views(&host.device, &heap, slot, inputs, rough_shared, hit, color, &present);
     let words = constants(render, view, hit.is_some(), color.is_some());
     for tex in present.iter().flatten() {
         list.keep(*tex);
@@ -606,10 +638,25 @@ mod tests {
     #[test]
     fn convert_hlsl_compiles_for_default_kinds() {
         let map = Map::parse(super::super::BUILT_IN).unwrap();
-        let source = format!("{}{SOURCE}", Kinds::of(&map).defines());
+        let kinds = Kinds::of(&map);
+        assert!(kinds.rough_shared);
+        let source = format!("{}{SOURCE}", kinds.defines());
         let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
             .expect("RR convert HLSL must compile under FXC cs_5_1");
         assert!(!code.is_empty());
+
+        let separate = Map::parse("pass:10/28/28/28,albedo:0,specular:2,normals:1oct24,roughness:3").unwrap();
+        let separate_kinds = Kinds::of(&separate);
+        assert!(!separate_kinds.rough_shared);
+        assert_ne!(kinds, separate_kinds);
+        let separate_source = format!("{}{SOURCE}", separate_kinds.defines());
+        let separate_code = crate::host::compile(&separate_source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+            .expect("RR convert HLSL with separate roughness must compile under FXC cs_5_1");
+        assert!(!separate_code.is_empty());
+
+        let packed = Map::parse("pass:10/28/28,albedo:0,specular:2,normals:1,roughness:1a").unwrap();
+        assert!(Kinds::of(&packed).rough_shared);
+        assert_eq!(Kinds::of(&packed).rough_channel, 3);
     }
 
     /// The body of the first block in [`SOURCE`] opened by `header`, braces matched.

@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -178,6 +178,8 @@ static FIRST_PERSON: AtomicBool = AtomicBool::new(false);
 static VEHICLE: AtomicBool = AtomicBool::new(false);
 static TRACE: AtomicBool = AtomicBool::new(false);
 static GENERATION: AtomicU64 = AtomicU64::new(1);
+static NEEDS_CLEANUP: AtomicBool = AtomicBool::new(false);
+static PENDING_NGX_RESET: AtomicBool = AtomicBool::new(false);
 
 pub fn set_vehicle(on: bool) {
     VEHICLE.store(on, Ordering::Relaxed);
@@ -267,14 +269,11 @@ pub fn set_mode(mode: Mode) {
             LAST_USED_MATRIX_BUFFER.store(false, Ordering::Relaxed);
             LAST_USED_WEAPON_MASK.store(false, Ordering::Relaxed);
             TRUSTED_NOW.store(false, Ordering::Relaxed);
-            // Allow retry if the user supplies `nvngx_latewarp.dll` or toggles after failure.
-            if let Some(engine) = ENGINE.get()
-                && let Ok(mut eng) = engine.lock()
-                && eng.ngx.as_ref().is_none_or(|n| n.failed)
-            {
-                eng.ngx = None;
-                eng.ngx_tried = false;
-            }
+            // Retire NGX and D3D12 allocations on the presenter thread after
+            // all in-flight WarpWork fence guards drop (mirroring dlss/nr.rs),
+            // and allow retry after failure on the next enable.
+            PENDING_NGX_RESET.store(true, Ordering::Release);
+            NEEDS_CLEANUP.store(true, Ordering::Release);
         }
     }
 }
@@ -1809,12 +1808,40 @@ thread_local! {
     static PENDING_MATRIX: std::cell::RefCell<Option<PendingMatrix>> = const { std::cell::RefCell::new(None) };
 }
 
+/// Retires idle Frame Warp allocations on the presenter thread once `Mode::Off`
+/// is active and every submitted `WarpWork` fence guard has dropped.
+fn cleanup_if_idle() {
+    let Some(engine) = ENGINE.get() else {
+        PENDING_NGX_RESET.store(false, Ordering::Release);
+        NEEDS_CLEANUP.store(false, Ordering::Release);
+        return;
+    };
+    let retired = {
+        let Ok(mut eng) = engine.lock() else {
+            return;
+        };
+        if MODE.load(Ordering::Acquire) != Mode::Off as u8 {
+            return;
+        }
+        let (fully_cleaned, done) = eng.release_if_idle();
+        if fully_cleaned {
+            PENDING_NGX_RESET.store(false, Ordering::Release);
+            NEEDS_CLEANUP.store(false, Ordering::Release);
+        }
+        done
+    };
+    drop(retired);
+}
+
 /// Refreshes and clears the calling thread's pending `Latewarp.MatrixBuffer`
 /// immediately before `ExecuteCommandLists`. Safe no-op when unset.
 pub(crate) fn refresh_pending_matrix() {
     let pending = PENDING_MATRIX.with(|cell| cell.borrow_mut().take());
     if let Some(p) = pending {
         p.refresh();
+    }
+    if NEEDS_CLEANUP.load(Ordering::Acquire) && MODE.load(Ordering::Acquire) == Mode::Off as u8 {
+        cleanup_if_idle();
     }
 }
 
@@ -1845,6 +1872,7 @@ pub(crate) struct WarpWork {
     margin: Option<margin::Hold>,
     mask: Option<mask::Hold>,
     matrix_slot: Option<Arc<MatrixSlot>>,
+    fence_token: Option<Arc<()>>,
 }
 
 struct FrameWarpEngine {
@@ -1859,6 +1887,8 @@ struct FrameWarpEngine {
     timer: Option<GpuTimer>,
     frame_counter: u64,
     last_log: Option<Instant>,
+    in_flight: Arc<()>,
+    retiring: Vec<(Weak<()>, Box<dyn std::any::Any + Send>)>,
 }
 
 // SAFETY: Accessed strictly under `ENGINE` mutex.
@@ -1878,7 +1908,62 @@ impl FrameWarpEngine {
             timer: None,
             frame_counter: 0,
             last_log: None,
+            in_flight: Arc::new(()),
+            retiring: Vec::new(),
         }
+    }
+
+    /// Moves `value` behind the current `in_flight` epoch token so it is only
+    /// dropped after every `WarpWork` recorded before this call has completed
+    /// its GPU fence and dropped.
+    fn retire_value(&mut self, value: Box<dyn std::any::Any + Send>) {
+        if Arc::strong_count(&self.in_flight) == 1 {
+            self.retiring.push((Weak::new(), value));
+            return;
+        }
+        let prev = std::mem::replace(&mut self.in_flight, Arc::new(()));
+        self.retiring.push((Arc::downgrade(&prev), value));
+    }
+
+    /// Drains retired objects whose `WarpWork` epoch has finished. The caller
+    /// must drop the returned `Vec` after releasing `ENGINE`.
+    fn take_finished_retiring(&mut self) -> Vec<Box<dyn std::any::Any + Send>> {
+        let mut done = Vec::new();
+        let mut i = 0;
+        while i < self.retiring.len() {
+            if self.retiring[i].0.strong_count() == 0 {
+                done.push(self.retiring.swap_remove(i).1);
+            } else {
+                i += 1;
+            }
+        }
+        done
+    }
+
+    /// Releases idle Frame Warp allocations once no `WarpWork` remains live on
+    /// either the direct `host::present` or `dlssfg::Presenting` fence.
+    /// Returns `(fully_cleaned, to_drop_outside_lock)`.
+    fn release_if_idle(&mut self) -> (bool, Vec<Box<dyn std::any::Any + Send>>) {
+        let mut done = self.take_finished_retiring();
+        if Arc::strong_count(&self.in_flight) > 1 {
+            return (false, done);
+        }
+        self.margin.before_resize();
+        self.mask.before_resize();
+        if let Some(ngx) = self.ngx.take() {
+            done.push(Box::new(ngx));
+        }
+        self.ngx_tried = false;
+        if let Some(output) = self.output.take() {
+            done.push(Box::new(output));
+        }
+        self.out_size = [0, 0];
+        self.out_fmt = DXGI_FORMAT_UNKNOWN;
+        let matrices = std::mem::take(&mut self.matrices.slots);
+        if !matrices.is_empty() {
+            done.push(Box::new(matrices));
+        }
+        (self.retiring.is_empty(), done)
     }
 
     fn ensure_output(&mut self, device: &ID3D12Device, size: [u32; 2], fmt: DXGI_FORMAT) -> bool {
@@ -2033,7 +2118,20 @@ pub(crate) fn record_warp(
         return None;
     }
 
+    let _retired: Vec<Box<dyn std::any::Any + Send>>;
     let mut eng = ENGINE.get_or_init(|| Mutex::new(FrameWarpEngine::new())).lock().unwrap_or_else(|e| e.into_inner());
+    if MODE.load(Ordering::Acquire) == Mode::Off as u8 {
+        return None;
+    }
+    if PENDING_NGX_RESET.swap(false, Ordering::AcqRel)
+        && eng.ngx.as_ref().is_none_or(|n| n.failed)
+    {
+        if let Some(failed_ngx) = eng.ngx.take() {
+            eng.retire_value(Box::new(failed_ngx));
+        }
+        eng.ngx_tried = false;
+    }
+    _retired = eng.take_finished_retiring();
     if !eng.ngx_tried {
         eng.ngx_tried = true;
         eng.ngx = NgxLatewarpState::new();
@@ -2048,6 +2146,7 @@ pub(crate) fn record_warp(
 
     let target_view = orbit_view(&inputs.view, dyaw, dpitch, path.radius(pred.radius));
     work.output = Some(output.clone());
+    work.fence_token = Some(eng.in_flight.clone());
 
     eng.frame_counter = eng.frame_counter.wrapping_add(1);
     if eng.timer.is_none() {
@@ -2512,5 +2611,59 @@ mod tests {
         let fallback = matrix_pair(&bad, &rendered);
         assert_eq!(&fallback[..16], &IDENTITY_F32);
         assert_eq!(&fallback[16..], &IDENTITY_F32);
+    }
+
+    #[test]
+    fn idle_release_and_retire_wait_for_fence_token_drop() {
+        let mut eng = FrameWarpEngine::new();
+        eng.ngx_tried = true;
+        eng.out_size = [1920, 1080];
+        eng.out_fmt = DXGI_FORMAT_R16G16B16A16_FLOAT;
+
+        let old_dropped = Arc::new(AtomicBool::new(false));
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let work1 = WarpWork {
+            fence_token: Some(eng.in_flight.clone()),
+            ..Default::default()
+        };
+
+        let (cleaned, done) = eng.release_if_idle();
+        assert!(!cleaned);
+        assert!(done.is_empty());
+        assert!(eng.ngx_tried);
+        assert_eq!(eng.out_size, [1920, 1080]);
+        assert_eq!(eng.out_fmt, DXGI_FORMAT_R16G16B16A16_FLOAT);
+
+        eng.retire_value(Box::new(DropFlag(old_dropped.clone())));
+        let work2 = WarpWork {
+            fence_token: Some(eng.in_flight.clone()),
+            ..Default::default()
+        };
+        assert!(eng.take_finished_retiring().is_empty());
+        assert!(!old_dropped.load(Ordering::Relaxed));
+
+        drop(work1);
+        let finished = eng.take_finished_retiring();
+        assert_eq!(finished.len(), 1);
+        assert!(!old_dropped.load(Ordering::Relaxed));
+        drop(finished);
+        assert!(old_dropped.load(Ordering::Relaxed));
+
+        let (cleaned, _) = eng.release_if_idle();
+        assert!(!cleaned);
+        assert!(eng.ngx_tried);
+
+        drop(work2);
+        let (cleaned, _) = eng.release_if_idle();
+        assert!(cleaned);
+        assert!(!eng.ngx_tried);
+        assert_eq!(eng.out_size, [0, 0]);
+        assert_eq!(eng.out_fmt, DXGI_FORMAT_UNKNOWN);
     }
 }

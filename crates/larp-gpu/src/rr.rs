@@ -429,6 +429,14 @@ pub(crate) fn reset_guides(keep_frame: Option<u64>) {
     let _ = VIEW.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
 }
 
+pub(crate) fn packed() -> Option<bool> {
+    map()?.ok().map(|m| m.converts() || m.roughness == Roughness::Packed)
+}
+
+pub(crate) fn has_targets() -> bool {
+    convert::has_targets()
+}
+
 pub(crate) fn release_guides() {
     reset_guides(None);
     convert::release_targets();

@@ -24,7 +24,7 @@
 //! title's `output` (`UAV`) with zero full-frame copy.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -78,6 +78,9 @@ static MODE: AtomicU32 = AtomicU32::new(Mode::Rcas as u32);
 pub fn ask(strength: f64) {
     let s = if strength.is_finite() { strength.clamp(0.0, 1.0) as f32 } else { 0.0 };
     ASKED.store(s.to_bits(), Relaxed);
+    if s <= 0.0 {
+        release_scratch();
+    }
 }
 
 /// The strength asked for, 0 (off) to 1.
@@ -143,6 +146,8 @@ static HDR: AtomicBool = AtomicBool::new(false);
 /// Passes recorded since the last report; scratch textures made since start.
 static PASSES: AtomicU64 = AtomicU64::new(0);
 static MADE: AtomicU64 = AtomicU64::new(0);
+/// Whether `PASS.copy` currently holds a cached scratch UAV texture.
+static HAS_COPY: AtomicBool = AtomicBool::new(false);
 
 fn give_up(why: String) {
     if GIVEN_UP.set(why.clone()).is_ok() {
@@ -416,10 +421,29 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
+static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+
 fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
-    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| Pass::new(device).map_err(|e| give_up(format!("its heap or root signature ({e})"))).ok())
         .as_ref()
+}
+
+/// Releases the cached scratch UAV texture so idle VRAM is returned when
+/// sharpening is turned off or the active upscaler no longer uses this pass.
+/// In-flight command lists retain their COM reference via `list.keep(src)`.
+pub(crate) fn release_scratch() {
+    if !HAS_COPY.load(Acquire) {
+        return;
+    }
+    if let Some(Some(pass)) = PASS.get() {
+        let dropped = {
+            let mut copy = pass.copy.lock().unwrap_or_else(|e| e.into_inner());
+            let old = copy.take();
+            HAS_COPY.store(false, Release);
+            old
+        };
+        drop(dropped);
+    }
 }
 
 impl Pass {
@@ -596,6 +620,7 @@ impl Pass {
             mode.label(),
         );
         *copy = Some(made.clone());
+        HAS_COPY.store(true, Release);
         Some(made)
     }
 }
@@ -624,6 +649,7 @@ pub(crate) fn prepare_dlss_target(output: *mut c_void, hdr: bool) -> Option<(ID3
     HDR.store(hdr, Relaxed);
     let strength = strength();
     if strength <= 0.0 || GIVEN_UP.get().is_some() {
+        release_scratch();
         return None;
     }
     let mode = mode();
