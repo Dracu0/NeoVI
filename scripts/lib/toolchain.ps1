@@ -82,6 +82,33 @@ function Find-Sccache {
     return $null
 }
 
+function Find-Pnpm {
+    $command = Get-Command -Name pnpm -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    if ($command) { return @($command.Source) }
+
+    # Corepack's shim can fail against native pnpm v12 layouts; prefer the cached binary directly.
+    if ($env:LOCALAPPDATA) {
+        $corepackPnpm = Join-Path $env:LOCALAPPDATA 'node\corepack\v1\pnpm'
+        if (Test-Path -LiteralPath $corepackPnpm -PathType Container) {
+            $versions = @(Get-ChildItem -LiteralPath $corepackPnpm -Directory -ErrorAction SilentlyContinue |
+                Sort-Object {
+                    $parsed = $null
+                    if ([version]::TryParse($_.Name, [ref]$parsed)) { $parsed } else { [version]'0.0' }
+                } -Descending)
+            foreach ($version in $versions) {
+                $candidate = Join-Path $version.FullName 'pnpm.cmd'
+                if (Test-Path -LiteralPath $candidate -PathType Leaf) { return @($candidate) }
+            }
+        }
+    }
+
+    $corepack = Get-Command -Name corepack -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    if ($corepack) { return @($corepack.Source, 'pnpm') }
+    return $null
+}
+
 function Invoke-PnpmInstallIfNeeded([string]$LauncherDir, [string]$Program, [string[]]$PrefixArgs, [switch]$Force) {
     $lockFile = Join-Path $LauncherDir 'pnpm-lock.yaml'
     if (-not (Test-Path -LiteralPath $lockFile -PathType Leaf)) {

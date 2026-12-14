@@ -177,13 +177,10 @@ if ($SkipBuild) {
 
     # pnpm builds the launcher's web UI: check for it (or corepack's) before the long release
     # build rather than failing after it (#128).
-    $pnpm = @(if (Get-Command pnpm -ErrorAction SilentlyContinue) {
-        'pnpm'
-    } elseif (Get-Command corepack -ErrorAction SilentlyContinue) {
-        'corepack', 'pnpm'
-    } else {
+    $pnpm = @(Find-Pnpm)
+    if (-not $pnpm -or -not $pnpm[0]) {
         throw "pnpm not found on PATH, and corepack is unavailable. Install pnpm or run 'corepack enable' before building a release."
-    })
+    }
     $pnpmArgs = @($pnpm | Select-Object -Skip 1)
     # (judged by the exit code alone, as Invoke-Build does: corepack's pnpm writes a download
     # notice to stderr on first use)

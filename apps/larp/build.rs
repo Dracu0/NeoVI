@@ -162,7 +162,7 @@ fn compile_pending(jobs: Vec<(&Path, PathBuf, &str, &str)>, failed: &mut Vec<Str
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(1)
-        .clamp(1, 4)
+        .clamp(1, 8)
         .min(jobs.len());
     let queue = std::sync::Mutex::new(jobs.into_iter());
     let worker = || {

@@ -107,24 +107,21 @@ try {
     if ($Scope -ne 'Runtime') {
         $launcherDir = Join-Path $repo 'launcher'
         Set-Location -LiteralPath $launcherDir
-        $pnpm = Get-Command pnpm -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-        $prefix = @()
-        if (-not $pnpm) {
-            $pnpm = Get-Command corepack -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-            if (-not $pnpm) { throw 'Launcher checks require pnpm or Corepack on PATH.' }
-            $prefix = @('pnpm')
-        }
+        $pnpm = @(Find-Pnpm)
+        if (-not $pnpm -or -not $pnpm[0]) { throw 'Launcher checks require pnpm or Corepack on PATH.' }
+        $pnpmExe = $pnpm[0]
+        $prefix = @($pnpm | Select-Object -Skip 1)
 
         # Corepack shims can otherwise add packageManager to package.json.
         $autoPin = [Environment]::GetEnvironmentVariable('COREPACK_ENABLE_AUTO_PIN', 'Process')
         try {
             Set-ProcessEnvironmentVariable 'COREPACK_ENABLE_AUTO_PIN' '0'
-            Invoke-PnpmInstallIfNeeded $launcherDir $pnpm.Source $prefix -Force:$ForcePnpmInstall
-            Invoke-Check $pnpm.Source ($prefix + @('run', 'test'))
+            Invoke-PnpmInstallIfNeeded $launcherDir $pnpmExe $prefix -Force:$ForcePnpmInstall
+            Invoke-Check $pnpmExe ($prefix + @('run', 'test'))
             # Tauri embeds this output. Reject a skipped build even on a warm checkout.
             $index = Join-Path $PWD 'dist\index.html'
             $previous = [IO.File]::GetLastWriteTimeUtc($index)
-            Invoke-Check $pnpm.Source ($prefix + @('run', 'build'))
+            Invoke-Check $pnpmExe ($prefix + @('run', 'build'))
             $built = Get-Item -LiteralPath $index
             if ($built.PSIsContainer -or $built.Length -eq 0 -or $built.LastWriteTimeUtc -eq $previous) {
                 throw "The frontend build did not regenerate $index."

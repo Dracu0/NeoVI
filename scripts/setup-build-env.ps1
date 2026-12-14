@@ -175,7 +175,7 @@ function Save-ReleaseAsset([string]$OwnerRepo, [string]$TagName, [hashtable]$Ass
 
 function Assert-Sha256Match([string]$ArchivePath, [string]$ShaFilePath, [string]$AssetName) {
     $actual = (Get-FileHash -LiteralPath $ArchivePath -Algorithm SHA256).Hash.ToLowerInvariant()
-    $lines = (Get-Content -LiteralPath $ShaFilePath -Raw) -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 }
+    $lines = @((Get-Content -LiteralPath $ShaFilePath -Raw) -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 })
     $matchedLine = $lines | Where-Object { $_ -match [regex]::Escape($AssetName) } | Select-Object -First 1
     if (-not $matchedLine -and $lines.Count -eq 1) {
         $matchedLine = $lines[0]

@@ -22,6 +22,9 @@ jobs:
     defaults:
       run:
         shell: powershell
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}\target
+      pnpm_config_store_dir: ${{ github.workspace }}\launcher\.pnpm-store
     steps:
       - uses: actions/checkout@v4
         with:
@@ -30,12 +33,21 @@ jobs:
         run: .\scripts\set-version.ps1 -Check
       - name: Check packaging with temporary release files
         run: .\scripts\tests\build-release.ps1
+      - uses: pnpm/action-setup@v4
+        with:
+          version: '12.29.0'
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
+          cache: 'pnpm'
+          cache-dependency-path: 'launcher/pnpm-lock.yaml'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            launcher/src-tauri
+      - uses: taiki-e/install-action@nextest
       - name: Check issue attachment handling offline
         run: node --test scripts/tests/issue-logs.test.mjs
-      - name: Install pnpm
-        run: npm install --global pnpm@12.29.0
       - name: Check runtime and launcher
         run: .\scripts\check.ps1

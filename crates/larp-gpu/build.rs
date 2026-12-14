@@ -4,7 +4,6 @@
 fn main() {
     println!("cargo:rerun-if-changed=d3d12ma");
     println!("cargo:rerun-if-env-changed=RUSTC");
-    println!("cargo:rerun-if-changed=../../Cargo.lock");
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     let rustc_ver = std::process::Command::new(rustc)
         .args(["--version", "--verbose"])
