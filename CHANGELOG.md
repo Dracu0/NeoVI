@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.10 — larp-shader strict-FP cone precision and dead class-check cleanup
+
+> **Note:** Build and verification deferred until the Final Gate after Phase 6 (`v0.4.11`). Because Phases 4–6 ran in parallel by disjoint file groups, `bitcode.rs` also carries Phase 4 `M-17` (safe subset) and Phase 6 `L-4`; `lower.rs` and `bitcode/opt.rs` Phase 5 items (`H-1` seeds, `M-16`) were committed with `v0.4.9`.
+
+- **R6 `H-2` (`bitcode.rs`):** Resolve `root_global(ptr)` walking `Op::Gep` chains via lazy `StoreIndex` (skipping non-private constant tables, scoping stores per global with fallback for unresolvable pointers), raise `may_be_non_finite` depth `2 → 4`, and recognize `Exp(FMin(x, k))` for finite `k <= 120.0`.
+- **R6 `H-1` narrowed safe design (`bitcode.rs`, `intersect.rs`, plus `lower.rs`/`rayquery.rs`):** Keep `note_class_input` seeding all `larp-shader` bit-level float checks and narrow `OWN-3`'s integer `Op::Cmp` rule to IEEE special constants / masked exponent checks (allowing `0` only after `& 0x7fff_ffff` / `& 0x7f80_0000` / `& 0x8000_0000`, so bare `asuint(packed) == 0` stops tainting). Added targeted strict-FP unit tests.
+- **R6 `M-16` (`bitcode.rs`, plus `lower.rs`/`opt.rs`):** Remove uncalled `note_class_product` (keeping `class_inputs`/`note_class_input` active for safe `H-1`; `has_class_check` and `relax_class_products` removed in `v0.4.9`).
+- *Co-committed from parallel Phase 4/6 file ownership:* `bitcode.rs` `M-17` safe subset (`FAbs`, `Exp`, sign-clear `FMin`/`FMax`, bounded `Op::Phi`; `Sqrt`/`Saturate`/`Frac` excluded) and `L-4` (CSR `strict_fp_insts`, `FxHashMap` `coalesce_exchanges`, shared `rpo_and_preds`).
+
 ## 0.4.9 — larp-shader bit-exact DXIL codegen and optimizer wins
 
 > **Note:** Build and verification deferred until the Final Gate after Phase 6 (`v0.4.11`). Because Phases 4–6 ran in parallel by disjoint file groups, `lower.rs` and `bitcode/opt.rs` also include their Phase 5/6 items (noted below).
