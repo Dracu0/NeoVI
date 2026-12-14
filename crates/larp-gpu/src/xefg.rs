@@ -177,7 +177,14 @@ pub(crate) fn presents() -> bool {
     PRESENTS.load(Acquire)
 }
 
+/// Whether [`swap_chain`] attempted creation for XeSS FG and failed. Cleared
+/// only if a subsequent call succeeds.
+pub(crate) fn failed() -> bool {
+    CREATE_FAILED.load(Acquire)
+}
+
 static PRESENTS: AtomicBool = AtomicBool::new(false);
+static CREATE_FAILED: AtomicBool = AtomicBool::new(false);
 
 /// The frames shown to each of the title's while XeSS FG generates now (0: not generating).
 static SHOWN_EACH: AtomicU32 = AtomicU32::new(0);
@@ -515,11 +522,15 @@ pub(crate) fn swap_chain(
     if !on() {
         return None;
     }
-    let api = api()?;
+    let Some(api) = api() else {
+        CREATE_FAILED.store(true, Release);
+        return None;
+    };
     let mut xell = null_mut();
     // SAFETY: the host device and room for the handle.
     if unsafe { (api.xell_create)(device.as_raw(), &mut xell) } != SUCCESS || xell.is_null() {
         tracing::warn!("XeSS frame generation: XeLL could not be made; presenting without it");
+        CREATE_FAILED.store(true, Release);
         return None;
     }
     let cleanup_xell = |xell: Handle| {
@@ -547,6 +558,7 @@ pub(crate) fn swap_chain(
     // SAFETY: as above.
     if unsafe { (api.create)(device.as_raw(), &mut fg) } != SUCCESS || fg.is_null() {
         tracing::warn!("XeSS frame generation: not supported on this device; presenting without it");
+        CREATE_FAILED.store(true, Release);
         cleanup_xell(xell);
         return None;
     }
@@ -576,6 +588,7 @@ pub(crate) fn swap_chain(
     };
     if code != SUCCESS || chain.is_null() {
         tracing::warn!(code, "XeSS frame generation: its swap chain could not be made; presenting without it");
+        CREATE_FAILED.store(true, Release);
         cleanup_all(fg, xell);
         return None;
     }
@@ -612,6 +625,7 @@ pub(crate) fn swap_chain(
         Ok(sc) => sc,
         Err(e) => {
             tracing::warn!(error = %e, "XeSS frame generation: swap chain did not cast to IDXGISwapChain3; presenting without it");
+            CREATE_FAILED.store(true, Release);
             cleanup_all(fg, xell);
             return None;
         }
@@ -638,6 +652,7 @@ pub(crate) fn swap_chain(
         meter: Meter::new(),
     });
     SHOWN_EACH.store(0, Relaxed);
+    CREATE_FAILED.store(false, Release);
     PRESENTS.store(true, Release);
     Some(swap_chain)
 }

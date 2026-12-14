@@ -94,7 +94,7 @@ void comp_main()
         float _157 = _156.x;
         uint _159 = _126 + 20u;
         uint _165 = _113;
-        uint _173 = asuint(asfloat(view_shifts.Load<uint>((min((min(_165, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
+        uint _173 = _125;
         uint _174 = _159 + _173;
         uint _177 = min(_165, 999999u);
         uint _180 = min(((_174 < _173) ? _159 : _174), 2147483584u) >> 2u;

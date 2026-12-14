@@ -64,8 +64,8 @@
 //! bits 0-2, one more when the class key is 0x10000000 or above); a count of
 //! `k` levels starts at entry `E - k`. Branch labels are the title's addresses.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
 use larp_game::hooks::Function;
@@ -1809,8 +1809,20 @@ extern "system" fn release(texture: u64) -> u64 {
         put::<u64>(tex + 0x20, 0);
         if layer::is_loaded(memory) {
             layer::field_names(memory, false);
-            RAMP_IMAGES.write().unwrap_or_else(|e| e.into_inner()).remove(&memory);
-            ROWS_MISSING.lock().unwrap_or_else(|e| e.into_inner()).remove(&memory);
+            if RAMP_IMAGES_COUNT.load(Ordering::Acquire) != 0 {
+                let mut images = RAMP_IMAGES.write().unwrap_or_else(|e| e.into_inner());
+                if let Some(removed) = images.remove(&memory) {
+                    RAMP_IMAGES_COUNT.store(images.len(), Ordering::Release);
+                    drop(images);
+                    retire_ramp(removed);
+                }
+            }
+            if ROWS_MISSING_COUNT.load(Ordering::Acquire) != 0 {
+                let mut missing = ROWS_MISSING.lock().unwrap_or_else(|e| e.into_inner());
+                if missing.remove(&memory) {
+                    ROWS_MISSING_COUNT.store(missing.len(), Ordering::Release);
+                }
+            }
         }
     }
     0
@@ -2185,6 +2197,27 @@ unsafe fn loaded_view(texture: usize, handle: u64, title_layout: usize, function
 /// The colour ramp's plain images, by handle, from the first sample of a
 /// texture to its release ([`release`]).
 static RAMP_IMAGES: LazyLock<std::sync::RwLock<HashMap<u64, Box<[u8]>>>> = LazyLock::new(Default::default);
+/// Entry count of [`RAMP_IMAGES`], maintained under its write lock so
+/// non-ramp texture releases skip locking.
+static RAMP_IMAGES_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Retired colour-ramp buffers moved out of [`RAMP_IMAGES`] by [`release`].
+///
+/// `ramp_address` returns a raw pointer without holding the map lock, so a
+/// concurrent `tex_colour_ramp_sample_cpu_q` call may still read the buffer
+/// briefly after `release` removes its handle. Retaining the most recently
+/// retired buffers in FIFO order keeps in-flight pointers valid while
+/// bounding memory during long sessions (colour ramps are small 4-byte-per-
+/// texel LUTs, typically a few KiB each).
+const MAX_RETIRED_RAMPS: usize = 128;
+static RETIRED_RAMPS: LazyLock<Mutex<VecDeque<Box<[u8]>>>> = LazyLock::new(Default::default);
+
+fn retire_ramp(buf: Box<[u8]>) {
+    let mut retired = RETIRED_RAMPS.lock().unwrap_or_else(|e| e.into_inner());
+    if retired.len() >= MAX_RETIRED_RAMPS {
+        retired.pop_front();
+    }
+    retired.push_back(buf);
+}
 
 /// The format the colour ramp reads (it leaves any other alone,
 /// 0x14077A770): four bytes a texel.
@@ -2230,7 +2263,9 @@ extern "system" fn ramp_address(memory: u64, resource: u64) -> u64 {
     // SAFETY: `plain`'s bytes.
     unsafe { lay_out(&image, m, plain.as_mut_ptr(), plain.len(), "the colour ramp") };
     let mut images = RAMP_IMAGES.write().unwrap_or_else(|e| e.into_inner());
-    images.entry(handle).or_insert(plain).as_ptr() as u64
+    let ptr = images.entry(handle).or_insert(plain).as_ptr() as u64;
+    RAMP_IMAGES_COUNT.store(images.len(), Ordering::Release);
+    ptr
 }
 
 /// At the call of `tex_xg_layout_create_q(description block)` in
@@ -2391,12 +2426,21 @@ extern "system" fn rows_from_memory(object: u64) {
 
 /// Warn once per handle until [`release`], but retry on each object.
 static ROWS_MISSING: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+/// Entry count of [`ROWS_MISSING`], maintained under its mutex so ordinary
+/// texture releases skip locking.
+static ROWS_MISSING_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 fn rows_memory(handle: u64, len: usize) -> Option<std::sync::Arc<[u8]>> {
     match layer::memory_start(handle, len) {
         Ok(bytes) => Some(bytes),
         Err(why) => {
-            if ROWS_MISSING.lock().unwrap_or_else(|e| e.into_inner()).insert(handle) {
+            let mut missing = ROWS_MISSING.lock().unwrap_or_else(|e| e.into_inner());
+            let inserted = missing.insert(handle);
+            if inserted {
+                ROWS_MISSING_COUNT.store(missing.len(), Ordering::Release);
+            }
+            drop(missing);
+            if inserted {
                 tracing::warn!(
                     "mips: cannot read {len} bytes of loaded handle {handle:#x} at 0x14404d956 ({why}), \
                      leaving the object with no rows (said once per handle)"
@@ -2753,7 +2797,9 @@ mod row_tests {
         // More than the saved prefix needs a host image, which is missing.
         assert!(rows_memory(handle, 36).is_none());
         assert_eq!(&*rows_memory(handle, 32).unwrap(), &[1; 32]);
-        assert!(ROWS_MISSING.lock().unwrap().remove(&handle));
+        let mut missing = ROWS_MISSING.lock().unwrap();
+        assert!(missing.remove(&handle));
+        ROWS_MISSING_COUNT.store(missing.len(), Ordering::Release);
         layer::field_names(handle, false);
     }
 }

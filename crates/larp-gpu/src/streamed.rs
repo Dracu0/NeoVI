@@ -165,7 +165,7 @@ pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {
     let _zone = larp_tracy::zone_fine!("streamed: chunks placed");
     note_windows(windows);
     #[cfg(feature = "diagnostics")]
-    TOLD[0].fetch_add(1, Relaxed);
+    TOLD[0].fetch_add(1, Ordering::Relaxed);
     let began = crate::cut_trace().then(std::time::Instant::now);
     let chunks = placement_chunks(chunks);
     // In window A, where the title's memory is.
@@ -251,7 +251,7 @@ pub fn released(windows: Windows, title: usize, size: usize, how: Release) {
     crate::texevents::released(windows.bound(title), size.max(1));
     note_windows(windows);
     #[cfg(feature = "diagnostics")]
-    TOLD[1].fetch_add(1, Relaxed);
+    TOLD[1].fetch_add(1, Ordering::Relaxed);
     let start = windows.bound(title);
     crate::finals::end(
         start,
@@ -269,7 +269,7 @@ pub(crate) fn report(frames: f64) {
     use crate::finals::Reader;
     use crate::finals::counts::*;
     let c = take(Class::Streamed);
-    let told: [u64; 2] = std::array::from_fn(|i| TOLD[i].swap(0, Relaxed));
+    let told: [u64; 2] = std::array::from_fn(|i| TOLD[i].swap(0, Ordering::Relaxed));
     let per = |i: usize| c[i] as f64 / frames;
     let mb = |i: usize| c[i] as f64 / 1e6 / frames;
     let (now, now_bytes) = now(Class::Streamed);

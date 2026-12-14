@@ -441,15 +441,15 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<bool> {
         not_used("none of DLSS, FSR and XeSS is there");
         return Ok(false);
     }
-    // The imports first: only the FidelityFX path calls them, and it is not
-    // taken until the pick is detoured. The console's FidelityFX code is
-    // never called.
-    for (symbol, entry) in imports {
-        image.hook_import(DLL, symbol, entry)?;
-        tracing::debug!("hook: {symbol} (LARP_UPSCALER)");
-    }
     let hooked = crate::hooks::upscaler_mode(image.base(), &mode);
     if hooked {
+        // The imports only after the pick and render-size detours succeed:
+        // only the FidelityFX path calls them, and the console's FidelityFX
+        // code is never called.
+        for (symbol, entry) in imports {
+            image.hook_import(DLL, symbol, entry)?;
+            tracing::debug!("hook: {symbol} (LARP_UPSCALER)");
+        }
         // Frame generation goes by the upscaler dispatch's inputs.
         crate::hooks::camera_source(hash, image.base());
         // Each generator's answer: DLSS's where Streamline is set up,
@@ -606,22 +606,26 @@ struct LoaderLock {
 
 impl LoaderLock {
     fn hold<T>(&self, f: impl FnOnce() -> T) -> T {
+        struct Guard<'a>(&'a LoaderLock);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                let mut owner = self.0.owner.lock().unwrap_or_else(|e| e.into_inner());
+                owner.1 -= 1;
+                if owner.1 == 0 {
+                    owner.0 = None;
+                    self.0.free.notify_one();
+                }
+            }
+        }
         let me = std::thread::current().id();
-        let lock = || self.owner.lock().unwrap_or_else(|e| e.into_inner());
-        {
-            let mut owner = lock();
+        let _guard = {
+            let mut owner = self.owner.lock().unwrap_or_else(|e| e.into_inner());
             while owner.0.is_some_and(|o| o != me) {
                 owner = self.free.wait(owner).unwrap_or_else(|e| e.into_inner());
             }
             *owner = (Some(me), owner.1 + 1);
-        }
-        let result = f();
-        let mut owner = lock();
-        owner.1 -= 1;
-        if owner.1 == 0 {
-            owner.0 = None;
-            self.free.notify_one();
-        }
-        result
+            Guard(self)
+        };
+        f()
     }
 }

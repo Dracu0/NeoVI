@@ -926,44 +926,168 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
     };
     let sites: u32 = s.tables.iter().map(|t| t.sites).sum();
     tracing::debug!("hook: recording threads: {} arrays moved, {sites} instructions aimed at them", s.tables.len());
-    let live = LIVE.get_or_init(|| Live { table: s, base, homes, added });
-    for (i, t) in s.tables.iter().enumerate() {
-        if t.fill == Fill::Ones {
-            // SAFETY: elements of an array of ours.
-            live.added_elements(i, |element, _| unsafe { std::ptr::write_bytes(element as *mut u8, 0xFF, t.stride) });
+    let live = Live { table: s, base, homes, added };
+    match place(s, base, tls, threads, live.homes[s.dirty_words]) {
+        Ok(replayed) => {
+            for (i, t) in s.tables.iter().enumerate() {
+                if t.fill == Fill::Ones {
+                    // SAFETY: elements of an array of ours.
+                    live.added_elements(i, |element, _| unsafe { std::ptr::write_bytes(element as *mut u8, 0xFF, t.stride) });
+                }
+            }
+            // Publish `LIVE` only after every step in `place()` succeeds so
+            // callbacks stay inactive on rollback; the moved arrays remain
+            // allocated for the title's built-in five threads.
+            let _ = LIVE.set(live);
+            tracing::info!(
+                "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
+            );
         }
-    }
-
-    match place(s, base, tls, threads) {
-        Ok(replayed) => tracing::info!(
-            "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
-        ),
         Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
     }
 }
 
-/// Steps 3 to 5, the count last: with any of them missing the title keeps
-/// its five threads.
-fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result<usize, String> {
-    // SAFETY (every call below): the table is for this exact image (its
-    // hash), mapped at `base`; each patch compares the bytes it replaces,
-    // each detour decodes the function it is placed in, and no title code
-    // runs yet.
-    let patch = |what: &str, rva: usize, old: &[u8], new: &[u8]| unsafe {
-        larp_loader::patch(base + rva, old, new).map_err(|e| format!("{what} at title+{rva:#x} not patched: {e}"))
-    };
-    let ends = |starts: &[usize]| -> Result<Vec<(usize, usize)>, String> {
-        let rvas: Vec<u32> = starts.iter().map(|&f| f as u32).collect();
-        unsafe { larp_loader::function_ends(base, &rvas) }
+/// Matches `larp_loader::detour::MAX_DISPLACED`.
+const MAX_DETOUR_BYTES: usize = 19;
+
+/// Restores original instructions over a patched/detoured site during rollback.
+unsafe fn restore_code_bytes(target: usize, orig: &[u8]) {
+    if orig.is_empty() {
+        return;
+    }
+    let mut current = vec![0u8; orig.len()];
+    // SAFETY: mapped code verified readable at `target`; reading current bytes
+    // lets `larp_loader::patch` restore `orig` through `VirtualProtect` + `FlushInstructionCache`.
+    unsafe { std::ptr::copy_nonoverlapping(target as *const u8, current.as_mut_ptr(), orig.len()) };
+    if current != orig {
+        if let Err(e) = unsafe { larp_loader::patch(target, &current, orig) } {
+            tracing::error!("recording threads: rollback at {target:#x} failed: {e}");
+        }
+    }
+}
+
+fn ends(base: usize, starts: &[usize]) -> Result<Vec<(usize, usize)>, String> {
+    let rvas: Vec<u32> = starts.iter().map(|&f| f as u32).collect();
+    unsafe { larp_loader::function_ends(base, &rvas) }
+        .iter()
+        .zip(starts)
+        .map(|(end, &start)| end.map(|end| (base + start, base + end as usize)).ok_or(format!("title+{start:#x} is no function of the image")))
+        .collect()
+}
+
+/// Tracks every code mutation made by [`place`] and restores them in reverse
+/// order if [`Self::commit`] is not called (on any `Err` or unwind).
+struct Rollback {
+    base: usize,
+    entries: Vec<(usize, Vec<u8>, Option<&'static AtomicUsize>)>,
+    committed: bool,
+}
+
+impl Rollback {
+    fn new(base: usize) -> Self {
+        Self { base, entries: Vec::new(), committed: false }
+    }
+
+    fn patch(&mut self, what: &str, rva: usize, old: &[u8], new: &[u8]) -> Result<(), String> {
+        let target = self.base + rva;
+        // SAFETY: table matches this exact mapped image; `patch` compares `old` before writing.
+        unsafe { larp_loader::patch(target, old, new) }
+            .map_err(|e| format!("{what} at title+{rva:#x} not patched: {e}"))?;
+        self.entries.push((target, old.to_vec(), None));
+        Ok(())
+    }
+
+    fn detour(&mut self, what: &str, rva: usize, hook: usize, original: &'static AtomicUsize) -> Result<(), String> {
+        let (start, end) = ends(self.base, &[rva])?[0];
+        let snap_len = end.saturating_sub(start).min(MAX_DETOUR_BYTES);
+        // SAFETY: `[start, end)` is a function range in the mapped image.
+        let orig = unsafe { std::slice::from_raw_parts(start as *const u8, snap_len) }.to_vec();
+        // SAFETY: table matches this exact mapped image; no title code runs yet.
+        match unsafe { larp_loader::detour_found(start, end, hook, original) } {
+            Ok(()) => {
+                self.entries.push((start, orig, Some(original)));
+                Ok(())
+            }
+            Err(e) => {
+                // `larp_loader::detour` stores the trampoline before `VirtualProtect(target)`.
+                original.store(0, Ordering::Release);
+                Err(format!("{what} at title+{rva:#x} not placed: {e}"))
+            }
+        }
+    }
+
+    fn replay_install(&mut self, functions: &[(usize, usize, u32)], total: usize) -> Result<(), String> {
+        let snapshots: Vec<(usize, Vec<u8>)> = functions
             .iter()
-            .zip(starts)
-            .map(|(end, &start)| end.map(|end| (base + start, base + end as usize)).ok_or(format!("title+{start:#x} is no function of the image")))
-            .collect()
-    };
-    let detour = |what: &str, rva: usize, hook: usize, original: &AtomicUsize| -> Result<(), String> {
-        let (start, end) = ends(&[rva])?[0];
-        unsafe { larp_loader::detour_found(start, end, hook, original) }.map_err(|e| format!("{what} at title+{rva:#x} not placed: {e}"))
-    };
+            .map(|&(start, end, _)| {
+                let snap_len = end.saturating_sub(start).min(MAX_DETOUR_BYTES);
+                // SAFETY: `[start, end)` is a function range in the mapped image.
+                let orig = unsafe { std::slice::from_raw_parts(start as *const u8, snap_len) }.to_vec();
+                (start, orig)
+            })
+            .collect();
+        // SAFETY: each range is a whole function of mapped title code; no title code runs yet.
+        let failed = unsafe { larp_loader::replay_install(functions) };
+        for (start, orig) in snapshots {
+            self.entries.push((start, orig, None));
+        }
+        if let Some((at, e)) = failed.first() {
+            return Err(format!("{} of {total} setters not detoured, the first at {at:#x}: {e}", failed.len()));
+        }
+        Ok(())
+    }
+
+    fn call_site(&mut self, what: &str, rva: usize, old: &[u8; 5], hook: usize) -> Result<(), String> {
+        let target = self.base + rva;
+        // SAFETY: direct call in mapped title code matching `old`; no title code runs yet.
+        unsafe { larp_loader::call_site(target, old, hook) }
+            .map_err(|e| format!("{what} at title+{rva:#x} not replaced: {e}"))?;
+        self.entries.push((target, old.to_vec(), None));
+        Ok(())
+    }
+
+    fn call_after(&mut self, what: &str, rva: usize, old: &[u8; 5], after: fn(usize, usize), cookie: usize) -> Result<(), String> {
+        let target = self.base + rva;
+        // SAFETY: direct call in mapped title code matching `old`; no title code runs yet.
+        unsafe { larp_loader::call_after(target, old, after, cookie) }
+            .map_err(|e| format!("{what} at title+{rva:#x} not replaced: {e}"))?;
+        self.entries.push((target, old.to_vec(), None));
+        Ok(())
+    }
+
+    fn call_stub(&mut self, what: &str, rva: usize, old: &[u8], stub: &[u8]) -> Result<(), String> {
+        let target = self.base + rva;
+        // SAFETY: mapped title code matching `old`; no title code runs yet.
+        unsafe { larp_loader::call_stub(target, old, stub) }
+            .map_err(|e| format!("{what} at title+{rva:#x} not patched: {e}"))?;
+        self.entries.push((target, old.to_vec(), None));
+        Ok(())
+    }
+
+    fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for Rollback {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        for (addr, orig, tramp) in self.entries.drain(..).rev() {
+            // SAFETY: `addr` was patched/detoured earlier in this `place()` call.
+            unsafe { restore_code_bytes(addr, &orig) };
+            if let Some(tramp) = tramp {
+                tramp.store(0, Ordering::Release);
+            }
+        }
+    }
+}
+
+/// Steps 3 to 5, the count last: with any of them missing every patch and
+/// detour is rolled back so the title keeps its five threads.
+fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize, dirty: usize) -> Result<usize, String> {
+    let mut rollback = Rollback::new(base);
     let with_last = |site: &larp_game::subrender::Site, last: &[u8]| -> Vec<u8> {
         let mut new = site.old.to_vec();
         let at = new.len() - last.len();
@@ -973,51 +1097,43 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
 
     // 3. The setters.
     larp_loader::replay_bytes(tls, s.flag_at, s.index_at);
-    let dirty = LIVE.get().map_or(0, |live| live.homes[s.dirty_words]);
     larp_loader::replay_dirty(std::array::from_fn(|row| dirty + s.tables[s.dirty_words].rows[row]));
     let starts: Vec<usize> = s.replay.iter().map(|&(start, _)| start).collect();
-    let functions: Vec<(usize, usize, u32)> = ends(&starts)?.iter().zip(s.replay).map(|(&(start, end), &(_, dirty))| (start, end, dirty)).collect();
-    let failed = unsafe { larp_loader::replay_install(&functions) };
-    if let Some((at, e)) = failed.first() {
-        return Err(format!("{} of {} setters not detoured, the first at {at:#x}: {e}", failed.len(), s.replay.len()));
-    }
+    let functions: Vec<(usize, usize, u32)> = ends(base, &starts)?.iter().zip(s.replay).map(|(&(start, end), &(_, dirty))| (start, end, dirty)).collect();
+    rollback.replay_install(&functions, s.replay.len())?;
 
     // 5. Arrays inside objects, and elements the title constructs.
     let p = &s.particles;
     let (arrays, size) = particle_arrays(s);
-    patch("the particle manager's size", p.alloc.rva, p.alloc.old, &with_last(&p.alloc, &(size as u32).to_le_bytes()))?;
-    patch("the particle manager's size", p.free.rva, p.free.old, &with_last(&p.free, &(size as u32).to_le_bytes()))?;
-    detour("the particle manager's constructor", p.constructor, particles as *const () as usize, &PARTICLES)?;
+    rollback.patch("the particle manager's size", p.alloc.rva, p.alloc.old, &with_last(&p.alloc, &(size as u32).to_le_bytes()))?;
+    rollback.patch("the particle manager's size", p.free.rva, p.free.old, &with_last(&p.free, &(size as u32).to_le_bytes()))?;
+    rollback.detour("the particle manager's constructor", p.constructor, particles as *const () as usize, &PARTICLES)?;
     for &(rva, array) in p.uses {
-        patch("a particle array's offset", rva, &(p.arrays[array].0 as u32).to_le_bytes(), &(arrays[array].0 as u32).to_le_bytes())?;
+        rollback.patch("a particle array's offset", rva, &(p.arrays[array].0 as u32).to_le_bytes(), &(arrays[array].0 as u32).to_le_bytes())?;
     }
     let q = &s.async_queue;
     let size = (async_queue_size(s) as u32).to_le_bytes();
-    patch("the async queue's size", q.alloc.rva, q.alloc.old, &with_last(&q.alloc, &size))?;
-    patch("the async queue's size", q.free.rva, q.free.old, &with_last(&q.free, &size))?;
-    unsafe { larp_loader::call_site(base + q.construct.rva, &q.construct.bytes, async_queue as *const () as usize) }
-        .map_err(|e| format!("the async queue's constructor call not replaced: {e}"))?;
+    rollback.patch("the async queue's size", q.alloc.rva, q.alloc.old, &with_last(&q.alloc, &size))?;
+    rollback.patch("the async queue's size", q.free.rva, q.free.old, &with_last(&q.free, &size))?;
+    rollback.call_site("the async queue's constructor call", q.construct.rva, &q.construct.bytes, async_queue as *const () as usize)?;
     for (k, b) in s.built.iter().enumerate() {
-        unsafe { larp_loader::call_after(base + b.call.rva, &b.call.bytes, built, k) }
-            .map_err(|e| format!("the call at title+{:#x} not replaced: {e}", b.call.rva))?;
+        rollback.call_after("the call", b.call.rva, &b.call.bytes, built, k)?;
     }
     for (site, size) in s.grown {
-        patch("an object's size", site.rva, site.old, &with_last(site, &size.to_le_bytes()))?;
+        rollback.patch("an object's size", site.rva, site.old, &with_last(site, &size.to_le_bytes()))?;
     }
-    detour("the slot viewports' maker", s.slot_viewports.create, viewports_create as *const () as usize, &VIEWPORTS_CREATE)?;
-    detour("the slot viewports' refresh", s.slot_viewports.refresh, viewports_refresh as *const () as usize, &VIEWPORTS_REFRESH)?;
-    detour("the reset of an array", s.reset.0, reset as *const () as usize, &RESET)?;
+    rollback.detour("the slot viewports' maker", s.slot_viewports.create, viewports_create as *const () as usize, &VIEWPORTS_CREATE)?;
+    rollback.detour("the slot viewports' refresh", s.slot_viewports.refresh, viewports_refresh as *const () as usize, &VIEWPORTS_REFRESH)?;
+    rollback.detour("the reset of an array", s.reset.0, reset as *const () as usize, &RESET)?;
 
     // 4. Counted or encoded by thread.
-    unsafe { larp_loader::call_stub(base + s.tag_index.rva, s.tag_index.old, &tag_stub(s)) }
-        .map_err(|e| format!("the waiter's tag at title+{:#x} not patched: {e}", s.tag_index.rva))?;
-    unsafe { larp_loader::call_stub(base + s.index_store.rva, s.index_store.old, &index_store_stub(s)) }
-        .map_err(|e| format!("the index byte's store at title+{:#x} not patched: {e}", s.index_store.rva))?;
+    rollback.call_stub("the waiter's tag", s.tag_index.rva, s.tag_index.old, &tag_stub(s))?;
+    rollback.call_stub("the index byte's store", s.index_store.rva, s.index_store.old, &index_store_stub(s))?;
     // Every rank the table of ours has an entry for; the title fills as
     // many as it has threads and the rest stay 0, which is what a rank
     // without an entry gets.
     for bound in &s.rank_bounds {
-        patch("a rank bound", bound.rva, bound.old, &with_last(bound, &[(BUILT + s.added.len() - 1) as u8]))?;
+        rollback.patch("a rank bound", bound.rva, bound.old, &with_last(bound, &[(BUILT + s.added.len() - 1) as u8]))?;
     }
     let routines: [unsafe extern "C" fn(); 6] = [
         larp_track_load_first,
@@ -1032,21 +1148,19 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
         // stub goes on into the routine, which returns to the title.
         let mut stub = vec![0xFF, 0x25, 0, 0, 0, 0];
         stub.extend((routine as usize as u64).to_le_bytes());
-        unsafe { larp_loader::call_stub(base + site.rva, site.old, &stub) }
-            .map_err(|e| format!("a state record's slot at title+{:#x} not patched: {e}", site.rva))?;
+        rollback.call_stub("a state record's slot", site.rva, site.old, &stub)?;
     }
     let views: [unsafe extern "C" fn(); 2] = [larp_shadow_view_r12, larp_shadow_view_r15];
     for (site, routine) in s.shadow_views.iter().zip(views) {
         let mut stub = vec![0xFF, 0x25, 0, 0, 0, 0];
         stub.extend((routine as usize as u64).to_le_bytes());
-        unsafe { larp_loader::call_stub(base + site.rva, site.old, &stub) }
-            .map_err(|e| format!("a shadow map's view at title+{:#x} not patched: {e}", site.rva))?;
+        rollback.call_stub("a shadow map's view", site.rva, site.old, &stub)?;
     }
-    unsafe { larp_loader::call_after(base + s.track_made.rva, &s.track_made.bytes, track_made, 0) }
-        .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
-    patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
-    detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
-    patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
-    patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
+    rollback.call_after("the state record's clearing", s.track_made.rva, &s.track_made.bytes, track_made, 0)?;
+    rollback.patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
+    rollback.detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
+    rollback.patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
+    rollback.patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
+    rollback.commit();
     Ok(s.replay.len())
 }

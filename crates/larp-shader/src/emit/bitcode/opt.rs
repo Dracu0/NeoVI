@@ -3865,7 +3865,7 @@ impl Module {
             Op::Bin(Bin::Mul, a, b)
                 if *a == *b
                     && matches!(self.types[self.insts[idx as usize].ty.0 as usize], TypeDef::Float)
-                    && !self.may_be_non_finite(*a, 4) =>
+                    && self.is_provably_finite(*a, 4) =>
             {
                 if !terms.contains(a) {
                     terms.push(*a);
@@ -3883,7 +3883,7 @@ impl Module {
                     && args.first().and_then(|&op| self.int_value(op)) == Some(46) =>
             {
                 let [_, a, b, c] = args.as_slice() else { return false };
-                if a == b && !self.may_be_non_finite(*a, 4) {
+                if a == b && self.is_provably_finite(*a, 4) {
                     if !terms.contains(a) {
                         terms.push(*a);
                     }
@@ -3904,7 +3904,7 @@ impl Module {
                     for k in 0..n {
                         let a = args[1 + k];
                         let b = args[1 + n + k];
-                        if a != b || self.may_be_non_finite(a, 4) {
+                        if a != b || !self.is_provably_finite(a, 4) {
                             ok = false;
                             break;
                         }
@@ -12247,7 +12247,21 @@ impl Module {
                     && code == Some(115)
                     && args.len() == 2
                 {
-                    all_equal.push(id);
+                    let arg_ty = self.type_of(arg);
+                    let suffix = short.strip_prefix("waveActiveAllEqual.").unwrap_or("");
+                    let safe = match suffix {
+                        "i1" | "i16" | "i32" | "i64" => {
+                            matches!(self.types[arg_ty.0 as usize], TypeDef::Int(_))
+                        }
+                        "f32" => {
+                            matches!(self.types[arg_ty.0 as usize], TypeDef::Float)
+                                && self.is_provably_finite(arg, 6)
+                        }
+                        _ => false,
+                    };
+                    if safe {
+                        all_equal.push(id);
+                    }
                 }
             }
         }
@@ -20090,5 +20104,89 @@ mod pr3145_tests {
             m.insts[i4 as usize].op,
             Op::Bin(Bin::Mul, a, c) if a == x && m.f32_value(c) == Some(0.25)
         ));
+    }
+
+    #[test]
+    fn simplify_legacy_muls_skips_rsqrt_clamp_on_unbounded_loads() {
+        let mut s = crate::emit::shader::Shader::new(false);
+        let b = s.entry;
+        let ptr_f = s.m.global("in", s.t.f32, 3);
+        let x = s.m.load(b, ptr_f);
+        let y = s.m.load(b, ptr_f);
+        let xx = s.m.bin(b, Bin::Mul, x, x);
+        let yy = s.m.bin(b, Bin::Mul, y, y);
+        let dot = s.m.bin(b, Bin::Add, xx, yy);
+        let rsq = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 25, &[dot]);
+        let nx = s.m.bin(b, Bin::Mul, x, rsq);
+        let ny = s.m.bin(b, Bin::Mul, y, rsq);
+        s.m.store(b, ptr_f, nx);
+        s.m.store(b, ptr_f, ny);
+
+        let sx = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 7, &[x]);
+        let sy = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 7, &[y]);
+        let sxx = s.m.bin(b, Bin::Mul, sx, sx);
+        let syy = s.m.bin(b, Bin::Mul, sy, sy);
+        let sdot = s.m.bin(b, Bin::Add, sxx, syy);
+        let srsq = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 25, &[sdot]);
+        let snx = s.m.bin(b, Bin::Mul, sx, srsq);
+        let sny = s.m.bin(b, Bin::Mul, sy, srsq);
+        s.m.store(b, ptr_f, snx);
+        s.m.store(b, ptr_f, sny);
+        s.m.terminate(b, Term::Ret);
+
+        let mut terms = Vec::new();
+        assert!(!s.m.collect_finite_square_terms(dot, &mut terms, 6));
+        let mut sterms = Vec::new();
+        assert!(s.m.collect_finite_square_terms(sdot, &mut sterms, 6));
+        assert_eq!(sterms, vec![sx, sy]);
+
+        assert!(s.m.simplify_legacy_muls());
+        assert_eq!(s.m.unary_arg(rsq, "dx.op.unary.f32", 25), Some(dot));
+        let sarg = s
+            .m
+            .unary_arg(srsq, "dx.op.unary.f32", 25)
+            .expect("rsqrt arg");
+        assert_ne!(sarg, sdot);
+        let V::Inst(ci) = sarg else {
+            panic!("expected FMax clamp inst")
+        };
+        assert!(matches!(
+            &s.m.insts[ci as usize].op,
+            Op::Call(f, args)
+                if s.m.funcs[*f as usize].name == "dx.op.binary.f32"
+                    && s.m.int_value(args[0]) == Some(35)
+                    && args[1] == sdot
+                    && s.m.f32_value(args[2]) == Some(f32::MIN_POSITIVE)
+        ));
+    }
+
+    #[test]
+    fn fold_uniform_wave_active_all_equal_skips_unbounded_float() {
+        let mut s = crate::emit::shader::Shader::new(false);
+        let b = s.entry;
+        let i1t = s.m.int(1);
+        let k0 = s.m.i32(0);
+        let h = s.root_cbv_handle(0);
+        let cb = s.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[h, k0]);
+        let uni_f_bits = s.m.extract(b, cb, 0);
+        let uni_f = s.m.cast(b, Cast::Bitcast, uni_f_bits, s.t.f32);
+        let sat_f = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 7, &[uni_f]);
+        let uni_i = s.op(b, "groupId.i32", Attr::ReadNone, s.t.i32, 94, &[k0]);
+        let eq_f = s.op(b, "waveActiveAllEqual.f32", Attr::NoUnwind, i1t, 115, &[uni_f]);
+        let eq_sat = s.op(b, "waveActiveAllEqual.f32", Attr::NoUnwind, i1t, 115, &[sat_f]);
+        let eq_i = s.op(b, "waveActiveAllEqual.i32", Attr::NoUnwind, i1t, 115, &[uni_i]);
+        let ptr_i = s.m.global("out", i1t, 3);
+        let store_i = s.m.store_id(b, ptr_i, eq_i);
+        let store_sat = s.m.store_id(b, ptr_i, eq_sat);
+        let store_f = s.m.store_id(b, ptr_i, eq_f);
+        s.m.terminate(b, Term::Ret);
+
+        s.m.set_wave_uniform(true, false);
+        assert!(s.m.fold_uniform_wave_reads());
+
+        let yes = s.m.bool(true);
+        assert!(matches!(s.m.insts[store_i as usize].op, Op::Store(_, v) if v == yes));
+        assert!(matches!(s.m.insts[store_sat as usize].op, Op::Store(_, v) if v == yes));
+        assert!(matches!(s.m.insts[store_f as usize].op, Op::Store(_, v) if v == eq_f));
     }
 }

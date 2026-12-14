@@ -2592,6 +2592,14 @@ impl Shadow {
         self.lines.is_some()
     }
 
+    /// Whether this copy already has materialized off-grid alias buffers
+    /// ([`Shadow::on_element`]).
+    fn has_element_aliases(&self) -> bool {
+        self.lines
+            .as_ref()
+            .is_some_and(|l| !l.made.lock().unwrap_or_else(|e| e.into_inner()).is_empty())
+    }
+
     /// A host buffer showing the copy's bytes in which title address
     /// `address` lies a whole number of `element`s from the buffer's first
     /// byte: the buffer, the offset of `address` in it, and its bytes.
@@ -6249,11 +6257,44 @@ fn window_mirror(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
     Some(shadow)
 }
 
+/// Swap a loose window entry only if it is still the exact copy, remains
+/// eligible for promotion, and has no materialized off-grid alias buffers.
+/// `lock_aliases` runs under `loose.write()` and keeps its guard held across
+/// `std::mem::replace`, so a concurrent `Shadow::on_element` cannot insert an
+/// alias between the emptiness check and the swap. Lock order is
+/// `LOOSE -> lines.made` (matching `let_go_idle`; `Shadow::on_element` never
+/// locks `LOOSE`).
+fn replace_loose_window<'a, T, G>(
+    loose: &RwLock<BTreeMap<(u64, u64), Arc<T>>>,
+    key: (u64, u64),
+    copy: &'a Arc<T>,
+    replacement: Arc<T>,
+    recent: impl FnOnce(&T) -> bool,
+    lock_aliases: impl FnOnce(&'a T) -> Option<G>,
+    on_replaced: impl FnOnce(),
+) -> Option<Arc<T>> {
+    let mut map = loose.write().unwrap_or_else(|e| e.into_inner());
+    let entry = map.get_mut(&key).filter(|s| Arc::ptr_eq(s, copy))?;
+    if !recent(copy) {
+        return None;
+    }
+    let alias_guard = lock_aliases(copy.as_ref())?;
+    let old = std::mem::replace(entry, replacement);
+    drop(alias_guard);
+    on_replaced();
+    Some(old)
+}
+
 /// Build the replacement before swapping the table entry. New bindings
 /// refresh it normally; recorded lists retain the copy they bound.
 pub(crate) fn place_move(copy: &Arc<Shadow>, bytes: u64, frame: u64) -> bool {
     let (start, len) = copy.span();
     let replacement = if copy.window {
+        // Avoid allocating a ReBAR replacement when off-grid aliases already
+        // exist; re-checked atomically under `LOOSE.write()` before swapping.
+        if copy.has_element_aliases() {
+            return false;
+        }
         if MAPPED[0].load(Ordering::Relaxed) + bytes > WINDOW_MAPPED_MOST {
             return false;
         }
@@ -6267,16 +6308,28 @@ pub(crate) fn place_move(copy: &Arc<Shadow>, bytes: u64, frame: u64) -> bool {
     let Some(replacement) = replacement else { return false };
     let replacement = Arc::new(replacement);
     let old = if copy.window {
-        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = map.get_mut(&(start, len)).filter(|s| Arc::ptr_eq(s, copy)) else {
-            return false;
-        };
-        if !copy.place.recent(frame) {
-            return false;
+        match replace_loose_window(
+            &LOOSE,
+            (start, len),
+            copy,
+            replacement,
+            |c| c.place.recent(frame),
+            |c| {
+                let Some(lines) = c.lines.as_ref() else {
+                    return Some(None);
+                };
+                let made = lines.made.lock().unwrap_or_else(|e| e.into_inner());
+                if made.is_empty() {
+                    Some(Some(made))
+                } else {
+                    None
+                }
+            },
+            || crate::descriptor::stage::changed(start, start + len),
+        ) {
+            Some(old) => old,
+            None => return false,
         }
-        let old = std::mem::replace(entry, replacement);
-        crate::descriptor::stage::changed(start, start + len);
-        old
     } else {
         let mut map = buffers_mut();
         let Some(entry) = map.range_mut((start, 0)..=(start, usize::MAX))
@@ -6329,6 +6382,149 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+#[cfg(test)]
+mod place_move_tests {
+    use super::*;
+
+    struct FakeWindow {
+        made: Option<Mutex<Vec<u64>>>,
+    }
+
+    impl FakeWindow {
+        fn lock_empty_aliases(&self) -> Option<Option<std::sync::MutexGuard<'_, Vec<u64>>>> {
+            let Some(made) = self.made.as_ref() else {
+                return Some(None);
+            };
+            let guard = made.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_empty() {
+                Some(Some(guard))
+            } else {
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn refuses_promotion_when_alias_exists() {
+        let key = (0x1000, 0x10000);
+        let copy = Arc::new(FakeWindow {
+            made: Some(Mutex::new(vec![0x10000])),
+        });
+        let replacement = Arc::new(FakeWindow { made: None });
+        let loose = RwLock::new(BTreeMap::from([(key, copy.clone())]));
+        let mut changed = false;
+
+        let old = replace_loose_window(
+            &loose,
+            key,
+            &copy,
+            replacement,
+            |_| true,
+            FakeWindow::lock_empty_aliases,
+            || changed = true,
+        );
+
+        assert!(old.is_none());
+        assert!(!changed);
+        assert!(Arc::ptr_eq(&loose.read().unwrap()[&key], &copy));
+    }
+
+    #[test]
+    fn promotes_without_aliases_and_drops_alias_lock_before_callback() {
+        let key = (0x2000, 0x10000);
+        let copy = Arc::new(FakeWindow {
+            made: Some(Mutex::new(Vec::new())),
+        });
+        let replacement = Arc::new(FakeWindow { made: None });
+        let loose = RwLock::new(BTreeMap::from([(key, copy.clone())]));
+        let mut changed = false;
+
+        let old = replace_loose_window(
+            &loose,
+            key,
+            &copy,
+            replacement.clone(),
+            |_| true,
+            FakeWindow::lock_empty_aliases,
+            || {
+                assert!(loose.try_read().is_err());
+                assert!(copy.made.as_ref().unwrap().try_lock().is_ok());
+                changed = true;
+            },
+        );
+
+        assert!(Arc::ptr_eq(&old.expect("promoted"), &copy));
+        assert!(changed);
+        assert!(Arc::ptr_eq(&loose.read().unwrap()[&key], &replacement));
+    }
+
+    #[test]
+    fn promotes_window_without_alias_heap() {
+        let key = (0x3000, 0x10000);
+        let copy = Arc::new(FakeWindow { made: None });
+        let replacement = Arc::new(FakeWindow { made: None });
+        let loose = RwLock::new(BTreeMap::from([(key, copy.clone())]));
+        let mut changed = false;
+
+        let old = replace_loose_window(
+            &loose,
+            key,
+            &copy,
+            replacement.clone(),
+            |_| true,
+            FakeWindow::lock_empty_aliases,
+            || changed = true,
+        );
+
+        assert!(Arc::ptr_eq(&old.expect("promoted"), &copy));
+        assert!(changed);
+        assert!(Arc::ptr_eq(&loose.read().unwrap()[&key], &replacement));
+    }
+
+    #[test]
+    fn skips_alias_lock_for_stale_entry_or_non_recent_copy() {
+        let key = (0x4000, 0x10000);
+        let copy = Arc::new(FakeWindow {
+            made: Some(Mutex::new(Vec::new())),
+        });
+        let replacement = Arc::new(FakeWindow { made: None });
+        let other = Arc::new(FakeWindow { made: None });
+        let loose = RwLock::new(BTreeMap::from([(key, other)]));
+        let mut locked = false;
+
+        assert!(replace_loose_window(
+            &loose,
+            key,
+            &copy,
+            replacement.clone(),
+            |_| panic!("checked recency on stale entry"),
+            |_| {
+                locked = true;
+                Some(None::<()>)
+            },
+            || panic!("changed stale entry"),
+        )
+        .is_none());
+        assert!(!locked);
+
+        let loose = RwLock::new(BTreeMap::from([(key, copy.clone())]));
+        assert!(replace_loose_window(
+            &loose,
+            key,
+            &copy,
+            replacement,
+            |_| false,
+            |_| {
+                locked = true;
+                Some(None::<()>)
+            },
+            || panic!("changed non-recent entry"),
+        )
+        .is_none());
+        assert!(!locked);
+    }
 }
 
 #[cfg(test)]

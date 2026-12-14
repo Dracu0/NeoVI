@@ -542,6 +542,7 @@ impl Replacements {
             hash.update(&[u8::from(file.heap)]);
             hash.update(&(file.views.len() as u64).to_le_bytes());
             for v in &file.views {
+                hash.update(&[v.k]);
                 hash.update(&v.slot.to_le_bytes());
                 hash.update(&v.dword.to_le_bytes());
                 hash.update(&[u8::from(v.positions)]);
@@ -2025,6 +2026,22 @@ mod tests {
         assert!(!retired("adc5c689b0552cc2.meshx.dxil"));
         assert!(!retired("adc5c689b0552cc2.pixel.dxil"));
         assert!(!retired("0000caed66eea3b1.compute.dxil"));
+    }
+
+    #[test]
+    fn view_slot_index_changes_replacement_identity() {
+        let key = (ReplacementHash(42), "compute");
+        let with_k = |k| {
+            let mut file = test_file(1);
+            file.views.push(super::View { k, slot: 1, dword: 8, positions: false });
+            Replacements {
+                files: std::collections::HashMap::from([(key, file)]),
+                shadow_od: OnceLock::new(),
+            }
+            .identity(false)
+        };
+        assert_ne!(with_k(0), with_k(1));
+        assert_eq!(with_k(1), with_k(1));
     }
 
     #[test]

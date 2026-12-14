@@ -664,7 +664,7 @@ void comp_main()
                     float _1283 = (_759 == 0.0f) ? 0.0f : _1281;
                     uint _1288 = _393;
                     uint _1289 = min(_1288, 999999u);
-                    uint _1298 = asuint(asfloat(view_shifts.Load<uint>((min((min(_1288, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
+                    uint _1298 = _403;
                     uint _1299 = 1992u + _1298;
                     float _1307 = asfloat(heap_ByteAddressBuffer(_1289).Load<uint>((min(((_1299 < _1298) ? 1992u : _1299), 2147483584u) >> 2u) * 4 + 0));
                     // The walks' iteration cap: dword +0x78 of the buffer at table +0x160 (console 0x940, s66), read as
@@ -1667,7 +1667,7 @@ void comp_main()
                         float4 _2337 = heap_Texture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_129 + 2080u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u)).SampleLevel(_45, float2(_2225, _2226), 0.0f);
                         uint _2345 = _227;
                         uint _2346 = min(_2345, 999999u);
-                        uint _2355 = asuint(asfloat(view_shifts.Load<uint>((min((min(_2345, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
+                        uint _2355 = _238;
                         uint _2356 = 76u + _2355;
                         uint _2364 = 80u + _2355;
                         float _2372 = mad(asfloat(heap_ByteAddressBuffer(_2346).Load<uint>((min(((_2356 < _2355) ? 76u : _2356), 2147483584u) >> 2u) * 4 + 0)), _2337.x, _2225);

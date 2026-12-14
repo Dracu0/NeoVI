@@ -288,9 +288,10 @@ fn info_from_desc(d: &DXGI_OUTPUT_DESC1) -> Option<[f32; 3]> {
     Some([min, max, max_full])
 }
 
-/// Cached `(monitor_key, timestamp, luminance_info)` refreshed when the window
-/// moves monitors, on swap-chain color-space updates, or after [`CACHE_TTL`]
-/// so live Windows HDR toggles (`Win+Alt+B`) are picked up without restart.
+/// Cached `(monitor_key, timestamp, luminance_info)` refreshed on swap-chain
+/// color-space updates or after [`CACHE_TTL`] so monitor moves and live
+/// Windows HDR toggles (`Win+Alt+B`) are picked up without enumerating windows
+/// every frame.
 const CACHE_TTL: Duration = Duration::from_secs(1);
 static DISPLAY_CACHE: Mutex<Option<(usize, Instant, Option<[f32; 3]>)>> = Mutex::new(None);
 
@@ -300,15 +301,14 @@ pub fn display_info() -> Option<[f32; 3]> {
     if !hdr_enabled() {
         return None;
     }
-    let monitor = game_window().and_then(monitor_for_window);
-    let key = monitor.map_or(0, |m| m.0 as usize);
     let now = Instant::now();
-    if let Some((cached_key, cached_at, cached)) = *DISPLAY_CACHE.lock().unwrap_or_else(|e| e.into_inner())
-        && cached_key == key
+    if let Some((_, cached_at, cached)) = *DISPLAY_CACHE.lock().unwrap_or_else(|e| e.into_inner())
         && now.duration_since(cached_at) < CACHE_TTL
     {
         return cached;
     }
+    let monitor = game_window().and_then(monitor_for_window);
+    let key = monitor.map_or(0, |m| m.0 as usize);
     let Some(d) = output_desc_for_monitor(monitor) else {
         tracing::warn!("HDR: could not query DXGI output; falling back to SDR");
         *DISPLAY_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, now, None));

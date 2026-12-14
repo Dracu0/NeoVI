@@ -488,33 +488,45 @@ fn install_wc_demand(c: &larp_game::hooks::Capacities, base: usize) {
 }
 
 /// Only a complete set of checked patches qualifies for Series S DLAA.
-/// Back buffers still need their own budget if any of these steps fail.
+/// Back buffers still need their own budget if any of these steps fail,
+/// and any partial pool patches are rolled back so the title stays at the
+/// console's sizes.
 fn enlarge_render_pools(c: &larp_game::hooks::Capacities, base: usize) -> bool {
     // SAFETY (every patch below): the table is for this exact image (its
     // hash), mapped at `base`; each patch replaces bytes it compares
     // first with as many, and no title code runs yet.
-    let heap = c
-        .wc_heap
-        .iter()
-        .filter(|&&(rva, size)| match unsafe {
-            larp_loader::patch(base + rva, &size.to_le_bytes(), &WC_HEAP.to_le_bytes())
-        } {
-            Ok(()) => true,
+    let mut patched_heap: Vec<(usize, u64)> = Vec::with_capacity(c.wc_heap.len());
+    for &(rva, size) in c.wc_heap.iter() {
+        match unsafe { larp_loader::patch(base + rva, &size.to_le_bytes(), &WC_HEAP.to_le_bytes()) } {
+            Ok(()) => patched_heap.push((rva, size)),
             Err(e) => {
                 tracing::warn!("hook: write-combined heap size at title+{rva:#x} not patched: {e}");
-                false
             }
-        })
-        .count();
+        }
+    }
+    let heap = patched_heap.len();
+    let restore_heap = |patched: &[(usize, u64)]| {
+        for &(rva, size) in patched.iter().rev() {
+            // SAFETY: as above; restores bytes patched earlier in this call.
+            if let Err(e) = unsafe { larp_loader::patch(base + rva, &WC_HEAP.to_le_bytes(), &size.to_le_bytes()) } {
+                tracing::error!("hook: write-combined heap size rollback at title+{rva:#x} failed: {e}");
+            }
+        }
+    };
     tracing::debug!(
         "hook: write-combined heap of {WC_HEAP:#x} bytes in {heap} of {} rows of the title's sizes",
         c.wc_heap.len()
     );
+    if heap < c.wc_heap.len() {
+        restore_heap(&patched_heap);
+        return false;
+    }
 
     let table = match larp_loader::near_data(base + c.alias_page_table, ALIAS_PAGES as usize * 8) {
         Ok(table) => table,
         Err(e) => {
             tracing::warn!("hook: alias pool not enlarged: {e}");
+            restore_heap(&patched_heap);
             return false;
         }
     };
@@ -527,6 +539,17 @@ fn enlarge_render_pools(c: &larp_game::hooks::Capacities, base: usize) -> bool {
         Some(code)
     };
     let image = base + c.alias_page_table;
+    let restore_table_uses = |moved: usize| {
+        // All four or none: the page allocation fills the table the placer reads.
+        for &(rva, head) in c.alias_page_table_uses[..moved].iter().rev() {
+            if let (Some(old), Some(new)) = (lea(rva, head, image), lea(rva, head, table)) {
+                // SAFETY: as above; the bytes written a moment ago.
+                if let Err(e) = unsafe { larp_loader::patch(base + rva, &new, &old) } {
+                    tracing::error!("hook: alias pool page table rollback at title+{rva:#x} failed: {e}");
+                }
+            }
+        }
+    };
     let mut moved = 0;
     for &(rva, head) in &c.alias_page_table_uses {
         let done = match (lea(rva, head, image), lea(rva, head, table)) {
@@ -540,33 +563,40 @@ fn enlarge_render_pools(c: &larp_game::hooks::Capacities, base: usize) -> bool {
         moved += 1;
     }
     if moved < c.alias_page_table_uses.len() {
-        // All four or none: the page allocation fills the table the placer reads.
-        for &(rva, head) in &c.alias_page_table_uses[..moved] {
-            if let (Some(old), Some(new)) = (lea(rva, head, image), lea(rva, head, table)) {
-                // SAFETY: as above; the bytes written a moment ago.
-                let _ = unsafe { larp_loader::patch(base + rva, &new, &old) };
-            }
-        }
+        restore_table_uses(moved);
+        restore_heap(&patched_heap);
         return false;
     }
-    let pages = c
-        .alias_pages
-        .iter()
-        .filter(|&&(rva, opcode, count)| {
-            let code = |n: u32| {
-                let mut code = [opcode; 5];
-                code[1..].copy_from_slice(&n.to_le_bytes());
-                code
-            };
-            match unsafe { larp_loader::patch(base + rva, &code(count), &code(ALIAS_PAGES)) } {
-                Ok(()) => true,
-                Err(e) => {
-                    tracing::warn!("hook: alias pool page count at title+{rva:#x} not patched: {e}");
-                    false
-                }
+    let page_code = |opcode: u8, n: u32| {
+        let mut code = [opcode; 5];
+        code[1..].copy_from_slice(&n.to_le_bytes());
+        code
+    };
+    let mut patched_pages: Vec<(usize, u8, u32)> = Vec::with_capacity(c.alias_pages.len());
+    for &(rva, opcode, count) in c.alias_pages.iter() {
+        match unsafe { larp_loader::patch(base + rva, &page_code(opcode, count), &page_code(opcode, ALIAS_PAGES)) } {
+            Ok(()) => patched_pages.push((rva, opcode, count)),
+            Err(e) => {
+                tracing::warn!("hook: alias pool page count at title+{rva:#x} not patched: {e}");
             }
-        })
-        .count();
+        }
+    }
+    let pages = patched_pages.len();
+    if pages < c.alias_pages.len() {
+        for &(rva, opcode, count) in patched_pages.iter().rev() {
+            // SAFETY: as above; restores bytes patched earlier in this call.
+            if let Err(e) = unsafe { larp_loader::patch(base + rva, &page_code(opcode, ALIAS_PAGES), &page_code(opcode, count)) } {
+                tracing::error!("hook: alias pool page count rollback at title+{rva:#x} failed: {e}");
+            }
+        }
+        restore_table_uses(moved);
+        restore_heap(&patched_heap);
+        tracing::warn!(
+            "hook: alias pool not enlarged: only {pages} of {} console models' counts patched; rolled back render pool patches",
+            c.alias_pages.len()
+        );
+        return false;
+    }
     if pages > 0 {
         larp_hle::alias_pool_pages(ALIAS_PAGES as usize);
     }
@@ -575,7 +605,7 @@ fn enlarge_render_pools(c: &larp_game::hooks::Capacities, base: usize) -> bool {
         ALIAS_PAGES as usize >> 4,
         c.alias_pages.len()
     );
-    heap == c.wc_heap.len() && pages == c.alias_pages.len()
+    true
 }
 
 /// The budget of the block the title's back buffers are carved from, sized
@@ -2173,10 +2203,25 @@ extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32
     h
 }
 
+/// Restores original instructions over a detoured site during rollback.
+unsafe fn restore_code_bytes(target: usize, orig: &[u8]) {
+    let mut current = vec![0u8; orig.len()];
+    // SAFETY: mapped code verified readable at `target`; reading current bytes
+    // lets `larp_loader::patch` restore `orig` through `VirtualProtect` + `FlushInstructionCache`.
+    unsafe { std::ptr::copy_nonoverlapping(target as *const u8, current.as_mut_ptr(), orig.len()) };
+    if current != orig {
+        if let Err(e) = unsafe { larp_loader::patch(target, &current, orig) } {
+            tracing::error!("upscaler: rollback at {target:#x} failed: {e}");
+        }
+    }
+}
+
 /// Detours the title's upscaler pick in the image at `base` so that the
 /// FidelityFX path is taken (`LARP_UPSCALER`), and that path's render size;
-/// false if not placed, which leaves the pick as it was. Call before the
-/// title runs.
+/// false if not placed. If `mode.render_size` fails, falls back via
+/// [`upscaler_fallback`] so Series S still uses native TAAU (6). If
+/// `mode.pick` fails, restores `mode.render_size` and leaves `mode.pick`
+/// untouched. Call before the title runs.
 pub fn upscaler_mode(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool {
     UPSCALER_CAPS.store(base + mode.caps, Ordering::Relaxed);
     // The render size first: the path is not taken without it.
@@ -2190,8 +2235,11 @@ pub fn upscaler_mode(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool
             f.rva
         ),
         Err(e) => {
+            FSR_RENDER_SIZE.store(0, Ordering::Release);
             println!("dlss           not used: frame_upscaler_fsr_render_size at title+{:#x} not placed: {e}", f.rva);
             larp_hle::dlss::not_used("a hook of the title's upscaler was not placed");
+            // `mode.pick` was not attempted, so Series S can still fall back to native TAAU (6).
+            upscaler_fallback(base, mode);
             return false;
         }
     }
@@ -2219,15 +2267,24 @@ pub fn upscaler_mode(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool
                         f.rva
                     );
                 }
-                Err(e) => tracing::warn!(
-                    "upscaler: frame_reset_cb_output_render_size at title+{:#x} not placed: {e}; a change of upscaler \
-                     or its render size waits for the next start",
-                    f.rva
-                ),
+                Err(e) => {
+                    RESET_SIZES.store(0, Ordering::Release);
+                    tracing::warn!(
+                        "upscaler: frame_reset_cb_output_render_size at title+{:#x} not placed: {e}; a change of upscaler \
+                         or its render size waits for the next start",
+                        f.rva
+                    );
+                }
             }
             true
         }
         Err(e) => {
+            // `larp_loader::detour` stores the trampoline before `VirtualProtect(target)`.
+            PICK_MODE.store(0, Ordering::Release);
+            let rs = &mode.render_size;
+            // SAFETY: `mode.render_size` was detoured above; restore its original entry bytes.
+            unsafe { restore_code_bytes(base + rs.rva, rs.entry) };
+            FSR_RENDER_SIZE.store(0, Ordering::Release);
             println!("dlss           not used: frame_upscaler_pick_mode at title+{:#x} not placed: {e}", f.rva);
             larp_hle::dlss::not_used("a hook of the title's upscaler was not placed");
             false
@@ -2249,10 +2306,13 @@ pub fn upscaler_fallback(base: usize, mode: &larp_game::hooks::UpscalerMode) {
             "hook: frame_upscaler_pick_mode at title+{:#x} (Series S TAAU fallback)",
             f.rva
         ),
-        Err(e) => tracing::warn!(
-            "upscaler: frame_upscaler_pick_mode at title+{:#x} not placed: {e}",
-            f.rva
-        ),
+        Err(e) => {
+            PICK_MODE.store(0, Ordering::Release);
+            tracing::warn!(
+                "upscaler: frame_upscaler_pick_mode at title+{:#x} not placed: {e}",
+                f.rva
+            );
+        }
     }
 }
 

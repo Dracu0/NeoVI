@@ -407,6 +407,12 @@ fn transition(
     }
 }
 
+/// Whether `record` / `record_with_backdrop` will take the linear-light HDR10
+/// backdrop compositing path for a draw targeting `format` with `blend`.
+pub(crate) fn uses_hdr_backdrop(format: DXGI_FORMAT, blend: bool) -> bool {
+    crate::hdr::hdr_active() && blend && format == DXGI_FORMAT_R10G10B10A2_UNORM
+}
+
 /// Records into `list`, a list of the layer's own, the draw of `plane`
 /// over all of `back`: `back` a render target of `size` and `format`,
 /// `plane` readable by pixel shaders and viewed as `viewed`; blended over
@@ -424,12 +430,33 @@ pub(crate) fn record(
     viewed: DXGI_FORMAT,
     blend: bool,
 ) -> Option<Lease> {
+    record_with_backdrop(host, list, back, size, format, plane, viewed, blend, None)
+}
+
+/// Same as [`record`], except when HDR10 linear-light blending is active and
+/// `backdrop_src` is `Some((src, src_fmt))`, `src` (already readable by pixel
+/// shaders, matching `size`, and distinct from `back`) is bound directly at
+/// `t1` instead of allocating and copying `back` into an internal backdrop.
+/// The caller must keep `src` alive until `list` retires.
+#[must_use]
+pub(crate) fn record_with_backdrop(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    plane: &ID3D12Resource,
+    viewed: DXGI_FORMAT,
+    blend: bool,
+    backdrop_src: Option<(&ID3D12Resource, DXGI_FORMAT)>,
+) -> Option<Lease> {
     if size[0] == 0 || size[1] == 0 {
         return None;
     }
     let pass = pass(&host.device)?;
-    let hdr_blend = crate::hdr::hdr_active() && blend && format == DXGI_FORMAT_R10G10B10A2_UNORM;
-    let backdrop = if hdr_blend {
+    let hdr_blend = uses_hdr_backdrop(format, blend);
+    let direct_backdrop = if hdr_blend { backdrop_src } else { None };
+    let backdrop = if hdr_blend && direct_backdrop.is_none() {
         Some(pass.backdrop(&host.device, size, format)?)
     } else {
         None
@@ -485,7 +512,18 @@ pub(crate) fn record(
         }
         host.device.CreateShaderResourceView(plane, Some(&view), cpu0);
         crate::shows::wrote(cpu0, Some(plane), "as a pass's view of a plane");
-        if let Some(ref bd) = backdrop {
+        if let Some((src, src_fmt)) = direct_backdrop {
+            let bd_view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: src_fmt,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+                },
+            };
+            host.device.CreateShaderResourceView(src, Some(&bd_view), cpu1);
+            crate::shows::wrote(cpu1, Some(src), "as a pass's view of the HDR backdrop");
+        } else if let Some(ref bd) = backdrop {
             let bd_view = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: format,
                 ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,

@@ -246,6 +246,7 @@ fn allowed_update_url(url: &str) -> bool {
 
 fn http_client(timeout: Duration) -> Result<Client> {
     Client::builder()
+        .https_only(true)
         .connect_timeout(Duration::from_secs(15))
         .timeout(timeout)
         .user_agent(format!("NeoVI-Launcher/{CURRENT_VERSION}"))
@@ -441,6 +442,8 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
     let first = iter.next()?.as_os_str().to_str()?;
     let second = iter.next();
     match (first, second) {
+        // Keep legacy vodka*.exe names recognized so unpack() can detect and reject
+        // mixed pre-NeoVI archives during rollback (and still extract them if present).
         (
             "neovi.exe" | "vodka.exe" | "larp.exe" | "neovi-launcher.exe"
             | "vodka-launcher.exe" | "LICENSE" | "README.md" | "CHANGELOG.md",

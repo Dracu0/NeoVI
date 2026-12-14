@@ -806,9 +806,38 @@ fn check_overlays(procs: &[String]) -> Option<Check> {
 
 #[cfg(windows)]
 fn free_gb(path: &Path) -> Option<f64> {
-    let drive = path.components().next()?.as_os_str().to_string_lossy().into_owned();
-    let text = run("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", &format!("(Get-PSDrive '{}').Free", drive.trim_end_matches(':'))])?;
-    text.trim().parse::<f64>().ok().map(|b| b / (1u64 << 30) as f64)
+    use std::path::Component;
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    use windows::core::HSTRING;
+
+    let query = |target: &Path| -> Option<f64> {
+        let mut free_bytes = 0u64;
+        let wide = HSTRING::from(target.as_os_str());
+        // SAFETY: `wide` is NUL-terminated and `free_bytes` is a valid writable u64.
+        unsafe { GetDiskFreeSpaceExW(&wide, Some(&mut free_bytes), None, None).ok()? };
+        Some(free_bytes as f64 / (1u64 << 30) as f64)
+    };
+
+    if let Some(free) = query(path) {
+        return Some(free);
+    }
+
+    // Fall back to the drive or UNC root when `path` does not exist yet.
+    let mut components = path.components();
+    let root = match (components.next(), components.next()) {
+        (Some(Component::Prefix(prefix)), Some(Component::RootDir)) => {
+            let mut root = PathBuf::from(prefix.as_os_str());
+            root.push(Component::RootDir.as_os_str());
+            root
+        }
+        (Some(Component::Prefix(prefix)), _) => {
+            let mut root = PathBuf::from(prefix.as_os_str());
+            root.push("\\");
+            root
+        }
+        _ => return None,
+    };
+    (root != path).then(|| query(&root)).flatten()
 }
 
 #[cfg(not(windows))]

@@ -52,7 +52,7 @@
 //! uses an `SFENCE` on x86-64 (cheaper than a full `SeqCst` fence); other
 //! architectures keep the `SeqCst` fence.
 
-use std::sync::{OnceLock, RwLock};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 
 /// Bytes of a stripe: the heap's title range is cut into stripes of this
@@ -224,23 +224,19 @@ static CUT: AtomicU64 = AtomicU64::new(0);
 /// every write falls back to its queued copy instead.
 static EXECUTED: AtomicU64 = AtomicU64::new(0);
 
-/// Serializes the card-buffer memcpys of writes decided in place, in
-/// announcement order. P1 (#5707): concurrent `written` calls otherwise race
-/// each other's write-combining stores over overlapping ranges. Taken while
-/// the feed's lock is still held (so memcpy order matches decision order)
-/// and released after the bytes land and drain; never the reverse order
-/// (the feed's lock is never acquired while this is held).
-static WRITE_ORDER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Monotonic ticket counter ordering the card-buffer memcpys of writes decided
+/// in place in announcement order (P1, #5707). Tickets are assigned while the
+/// feed's lock is still held (so memcpy order matches decision order) without
+/// blocking inside the lock; each holder waits outside the lock for
+/// `WRITE_TURN` to reach its ticket, performs its memcpys and `SFENCE`, and
+/// advances `WRITE_TURN` on drop (even if a panic unwinds).
+static WRITE_TICKET: AtomicU64 = AtomicU64::new(0);
+static WRITE_TURN: AtomicU64 = AtomicU64::new(0);
 
 /// Raised at each cut, under the feed's lock; writes in place decided under
 /// it are counted in [`WRITING`] by its parity until their bytes are written.
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 static WRITING: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-
-/// Shared-reader / exclusive-writer gate coordinating lock-free direct fast
-/// writes (shared read across atomic stripe checks and writing-epoch entry)
-/// against copy-queue fallback stamps (`queued`) and submission cuts (`cut_locked`).
-static QUEUE_GATE: RwLock<()> = RwLock::new(());
 
 /// Writes in place and bytes; announcements queued instead because of a
 /// mark (copy pending, submission in flight) and bytes; since the last line.
@@ -257,18 +253,6 @@ fn count_pair(base: usize, bytes: u64) {
 #[cfg(not(feature = "diagnostics"))]
 #[inline(always)]
 fn count_pair(_base: usize, _bytes: u64) {}
-
-/// Shared lock held briefly by lock-free fast-path writes while checking
-/// `post_cut` + `may` + `wrote` + `writing`.
-pub(super) fn queue_gate_read() -> std::sync::RwLockReadGuard<'static, ()> {
-    QUEUE_GATE.read().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Exclusive lock held by copy-queue fallback queueing (`queued`) and
-/// `cut_locked` (always acquired *after* `feed()`, never before).
-pub(super) fn queue_gate_write() -> std::sync::RwLockWriteGuard<'static, ()> {
-    QUEUE_GATE.write().unwrap_or_else(|e| e.into_inner())
-}
 
 /// Whether writes in place are in use (the heap is in card memory the CPU
 /// maps and was filled): one load.
@@ -309,7 +293,7 @@ pub(super) fn may(from: usize, to: usize) -> bool {
 }
 
 /// Heap offsets `[from, to)` are to be written in place: marked, under the
-/// feed's lock (or `QUEUE_GATE` read lock).
+/// feed's lock.
 pub(super) fn wrote(from: usize, to: usize) {
     count_pair(0, (to - from) as u64);
     if let Some(m) = MARKS.get() {
@@ -397,27 +381,17 @@ pub(super) fn bump_epoch_locked() -> u64 {
     EPOCH.fetch_add(1, Relaxed)
 }
 
-/// The card-buffer memcpy order of writes decided in place (P1, #5707):
-/// take while the feed's lock is still held, hold across the bytes landing
-/// and draining. Never acquire the feed's lock while this is held.
-pub(super) fn write_order() -> std::sync::MutexGuard<'static, ()> {
-    WRITE_ORDER.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Waits until the writes in place of `epoch` (decided before its cut) have
-/// their bytes in the card buffer: a short spin, then yields, then 1 ms sleep
-/// backoff to avoid Windows priority-inversion starvation. The feed's lock is
-/// not held.
-pub(super) fn wait_written(epoch: u64) {
-    let writing = &WRITING[(epoch & 1) as usize];
+/// Waits until `slot` equals `want`: a short spin, then yields, then 1 ms
+/// sleep backoff to avoid Windows priority-inversion starvation.
+fn wait_for(slot: &AtomicU64, want: u64) {
     for _ in 0..2_000 {
-        if writing.load(Acquire) == 0 {
+        if slot.load(Acquire) == want {
             return;
         }
         std::hint::spin_loop();
     }
     let mut yields = 0u32;
-    while writing.load(Acquire) != 0 {
+    while slot.load(Acquire) != want {
         if yields < 256 {
             yields += 1;
             std::thread::yield_now();
@@ -425,6 +399,40 @@ pub(super) fn wait_written(epoch: u64) {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
+}
+
+/// RAII guard releasing a [`take_write_ticket`] turn once its card-buffer
+/// memcpys and `SFENCE` have finished (or on unwind, so a panic cannot stall
+/// subsequent tickets).
+pub(super) struct WriteTurn(u64);
+
+impl Drop for WriteTurn {
+    fn drop(&mut self) {
+        WRITE_TURN.store(self.0.wrapping_add(1), Release);
+    }
+}
+
+/// Assigns the next monotonic card-buffer memcpy ticket (P1, #5707).
+/// Call while the feed's lock is still held so ticket order matches decision
+/// order; wait on it outside the lock via [`wait_write_ticket`].
+pub(super) fn take_write_ticket() -> u64 {
+    WRITE_TICKET.fetch_add(1, Relaxed)
+}
+
+/// Waits until `ticket` is at the head of the write-order queue, outside the
+/// feed's lock. Holds no locks, never re-acquires `FEED`, and never waits on
+/// `cut_locked`/`wait_written`.
+pub(super) fn wait_write_ticket(ticket: u64) -> WriteTurn {
+    wait_for(&WRITE_TURN, ticket);
+    WriteTurn(ticket)
+}
+
+/// Waits until the writes in place of `epoch` (decided before its cut) have
+/// their bytes in the card buffer: a short spin, then yields, then 1 ms sleep
+/// backoff to avoid Windows priority-inversion starvation. The feed's lock is
+/// not held.
+pub(super) fn wait_written(epoch: u64) {
+    wait_for(&WRITING[(epoch & 1) as usize], 0);
 }
 
 /// The meter's line (`heapfeed::line`), when in use.

@@ -506,7 +506,7 @@ fn download(
     dir: &Path,
     url: &str,
     name: &str,
-) -> Result<NamedTempFile> {
+) -> Result<(NamedTempFile, String)> {
     let problem = |error: &(dyn std::error::Error + 'static)| {
         anyhow::anyhow!("Could not download {}. {}", package.title, transfer_problem(error))
     };
@@ -522,6 +522,7 @@ fn download(
         "{name} exceeds the download size limit"
     );
     let mut file = NamedTempFile::new_in(dir)?;
+    let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 128 * 1024];
     let mut bytes = 0;
     let mut last = Instant::now();
@@ -533,6 +534,7 @@ fn download(
         }
         bytes += read as u64;
         ensure!(bytes <= limit, "{name} exceeds the download size limit");
+        hasher.update(&buffer[..read]);
         file.write_all(&buffer[..read])?;
         if last.elapsed() >= Duration::from_millis(100) {
             progress(app, package, name, bytes, total);
@@ -541,21 +543,34 @@ fn download(
     }
     progress(app, package, name, bytes, total);
     file.seek(SeekFrom::Start(0))?;
-    Ok(file)
+    Ok((file, format!("{:x}", hasher.finalize())))
 }
 
-fn stage(mut source: impl Read, parent: &Path, member: &Member) -> Result<NamedTempFile> {
+fn stage(source: impl Read, parent: &Path, member: &Member) -> Result<NamedTempFile> {
     // Stage on the runtime filesystem so persisting into a subdirectory is atomic.
     let mut output = NamedTempFile::new_in(parent)?;
     let limit = member.size_limit();
-    let bytes = std::io::copy(&mut source.by_ref().take(limit + 1), &mut output)?;
-    ensure!(
-        bytes <= limit,
-        "{} exceeds the file size limit",
-        member.name
-    );
-    output.seek(SeekFrom::Start(0))?;
-    verify(&hash(&mut output, limit)?, member.sha256, member.name)?;
+    let mut hasher = Sha256::new();
+    let mut limited = source.take(limit + 1);
+    let mut buffer = vec![0u8; 128 * 1024];
+    let mut bytes = 0u64;
+    loop {
+        let read = match limited.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.into()),
+        };
+        bytes += read as u64;
+        ensure!(
+            bytes <= limit,
+            "{} exceeds the file size limit",
+            member.name
+        );
+        hasher.update(&buffer[..read]);
+        output.write_all(&buffer[..read])?;
+    }
+    verify(&format!("{:x}", hasher.finalize()), member.sha256, member.name)?;
     output.as_file().sync_all()?;
     Ok(output)
 }
@@ -563,17 +578,13 @@ fn stage(mut source: impl Read, parent: &Path, member: &Member) -> Result<NamedT
 type Staged<'a> = Vec<(&'a Member, NamedTempFile)>;
 
 fn extract<'a>(
-    mut archive: impl Read + Seek,
+    archive: impl Read + Seek,
     parent: &Path,
     package: &'a Package,
+    archive_sha256: &str,
 ) -> Result<Staged<'a>> {
     if let Source::Archive { pin: Some(pin), .. } = package.source {
-        verify(
-            &hash(&mut archive, package.download_limit())?,
-            pin,
-            "the runtime archive",
-        )?;
-        archive.seek(SeekFrom::Start(0))?;
+        verify(archive_sha256, pin, "the runtime archive")?;
     }
     let mut archive = ZipArchive::new(archive).context("Opening the runtime archive")?;
     package
@@ -671,7 +682,7 @@ fn install_one(
     let (dir, _guard) = prepare_dir(root, package)?;
     let staged = match package.source {
         Source::Archive { url, .. } => {
-            let file = download(
+            let (file, digest) = download(
                 app,
                 client,
                 package,
@@ -684,14 +695,14 @@ fn install_one(
                 },
             )?;
             progress(app, package, "Verifying archive files", 0, None);
-            extract(file, &dir, package)?
+            extract(file, &dir, package, &digest)?
         }
         Source::Files { base } => {
             let mut staged = Vec::new();
             for member in package.members.iter().filter(|member| {
                 current.missing.contains(&member.name) || current.mismatched.contains(&member.name)
             }) {
-                let file = download(
+                let (file, digest) = download(
                     app,
                     client,
                     package,
@@ -699,7 +710,15 @@ fn install_one(
                     &format!("{base}/{}", member.name),
                     member.name,
                 )?;
-                staged.push((member, stage(file, &dir, member)?));
+                let bytes = file.as_file().metadata()?.len();
+                ensure!(
+                    bytes <= member.size_limit(),
+                    "{} exceeds the file size limit",
+                    member.name
+                );
+                verify(&digest, member.sha256, member.name)?;
+                file.as_file().sync_all()?;
+                staged.push((member, file));
             }
             staged
         }
@@ -757,7 +776,7 @@ pub fn import(app: &AppHandle, root: &Path, id: &str, files: &[PathBuf]) -> Resu
         {
             staged.push((member, stage(source, &dir, member)?));
         } else if matches!(package.source, Source::Archive { .. }) {
-            staged.extend(extract(source, &dir, package).with_context(|| {
+            staged.extend(extract(source, &dir, package, &actual).with_context(|| {
                 format!(
                     "{} is not a verified file or archive for {}",
                     display, package.title

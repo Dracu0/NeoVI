@@ -1452,6 +1452,7 @@ struct Lower<'a> {
     /// handed to host waves (`wave_base`), and the base / half bit made in the entry block.
     halves: Option<u32>,
     wave_base: Option<V>,
+    wave_base_site: Option<(V, u32, V)>,
     wave_half: Option<V>,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword, and the row packed after it.
@@ -4246,6 +4247,7 @@ impl<'a> Lower<'a> {
             exchange_sites: Vec::new(),
             halves,
             wave_base: None,
+            wave_base_site: None,
             wave_half: None,
             flat: None,
             no_barrier,
@@ -5128,6 +5130,11 @@ impl<'a> Lower<'a> {
         }
         if LANE_PAIRS.get() {
             self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
+        }
+        if let Some((first, old_id, zero)) = self.wave_base_site.take() {
+            self.s
+                .m
+                .guard_atomic_on_cond(self.s.entry, first, old_id, zero);
         }
         // LarpCity #6131. When lanes leave a loop independently, the two halves can
         // wait for each other forever, including at an exchange in the loop test itself.
@@ -7178,8 +7185,9 @@ impl<'a> Lower<'a> {
     /// A console wave64 program in host waves of 32: the first console thread of this host wave
     /// (0, 32, 64, ...). A GPU need not give a host wave consecutive thread indices (NVIDIA's
     /// 8 x 8 groups), so each wave takes the next 32 from an LDS counter instead: every thread
-    /// zeroes it, the group meets, each wave's first lane adds 32 and the wave takes what it
-    /// found. Branch-free, in the entry block, which every thread runs.
+    /// zeroes it, the group meets, lane 0 adds 32 (split into an `if (lane == 0)` diamond
+    /// post-lowering via `guard_atomic_on_cond` so `self.block[order[0]]` and `self.s.entry`
+    /// emitters stay valid during lowering), and a phi feeds `waveReadLaneFirst.i32`.
     fn wave_base(&mut self) -> Option<V> {
         let Some(slot) = self.halves else {
             if self.s.wave_size == Some(32)
@@ -7203,12 +7211,14 @@ impl<'a> Lower<'a> {
         let lane = self.s.op(e, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
         let first = self.s.m.cmp(e, pred::EQ, lane, zero);
         let k32 = self.s.m.i32(32);
-        let add = self.s.m.select(e, first, k32, zero);
         let ptr = self.s.m.element(e, lds, k);
-        let old = self.s.m.atomic(e, Rmw::Add, ptr, add);
+        let old = self.s.m.atomic(e, Rmw::Add, ptr, k32);
         let base = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[old]);
         self.s.flags |= flags::WAVE_OPS;
         self.wave_base = Some(base);
+        if let V::Inst(old_id) = old {
+            self.wave_base_site = Some((first, old_id, zero));
+        }
         Some(base)
     }
 

@@ -909,7 +909,9 @@ struct Structure {
 /// update's indices are its build's (D3D12 lets an update change positions, transforms and
 /// instances only), so an update reads these instead of decoding the same indices again.
 struct Kept {
-    resource: ID3D12Resource,
+    /// Held for `Drop`: keeps the slab range alive until the last owning BLAS frees.
+    #[allow(dead_code)]
+    lease: KeptLease,
     /// Each decoded geometry: (geometry, card address of its indices, triangles, corner swap).
     at: Vec<(usize, u64, u32, bool)>,
 }
@@ -1939,26 +1941,77 @@ unsafe impl Sync for Live {}
 /// [`Live`]s made, for the report.
 static TABLES: AtomicU64 = AtomicU64::new(0);
 
-/// The last [`Live`] made and the count of [`BOTTOMS`] it was made at.
-static LIVE: std::sync::RwLock<Option<(u64, Arc<Live>)>> = std::sync::RwLock::new(None);
+/// Maximum number of per-list scoped [`Live`] snapshots cached at the current [`BOTTOMS`] count.
+const LIVE_CACHE_CAP: usize = 32;
 
-/// The bottom levels alive now ([`Live`]): the one made last while no bottom level changed
-/// since, else made here (the map is locked for the reading of its entries only).
+/// Cached [`Live`] snapshots for one [`BOTTOMS`] count: an unscoped snapshot shared by every
+/// list, or up to [`LIVE_CACHE_CAP`] per-list scoped snapshots evicted FIFO.
+struct LiveCache {
+    at: u64,
+    unscoped: Option<Arc<Live>>,
+    by_list: std::collections::VecDeque<(u64, Arc<Live>)>,
+}
+
+impl LiveCache {
+    const fn new() -> Self {
+        Self { at: 0, unscoped: None, by_list: std::collections::VecDeque::new() }
+    }
+
+    fn get(&self, at: u64, list: u64) -> Option<Arc<Live>> {
+        if self.at != at {
+            return None;
+        }
+        if let Some(live) = &self.unscoped {
+            return Some(live.clone());
+        }
+        self.by_list.iter().find(|(id, _)| *id == list).map(|(_, live)| live.clone())
+    }
+
+    /// Inserts `live` for `at`, clearing both `unscoped` and `by_list` when `at` changed and
+    /// returning any evicted entries to drop outside the cache lock.
+    fn insert(&mut self, at: u64, list: u64, live: Arc<Live>) -> Vec<Arc<Live>> {
+        let mut evicted = Vec::new();
+        if self.at != at {
+            evicted.extend(self.unscoped.take());
+            evicted.extend(self.by_list.drain(..).map(|(_, old)| old));
+            self.at = at;
+        }
+        if live.list.is_none() {
+            evicted.extend(self.unscoped.replace(live));
+            evicted.extend(self.by_list.drain(..).map(|(_, old)| old));
+        } else {
+            if let Some(pos) = self.by_list.iter().position(|(id, _)| *id == list)
+                && let Some((_, old)) = self.by_list.remove(pos)
+            {
+                evicted.push(old);
+            }
+            while self.by_list.len() >= LIVE_CACHE_CAP {
+                if let Some((_, old)) = self.by_list.pop_front() {
+                    evicted.push(old);
+                }
+            }
+            self.by_list.push_back((list, live));
+        }
+        evicted
+    }
+}
+
+/// The cached [`Live`] snapshots at the current count of [`BOTTOMS`].
+static LIVE: std::sync::RwLock<LiveCache> = std::sync::RwLock::new(LiveCache::new());
+
+/// The bottom levels alive now ([`Live`]): the cached unscoped or per-list entry while no
+/// bottom level changed since, else made here (the map is locked for the reading of its entries only).
 fn live(list: u64) -> Arc<Live> {
     let current = BOTTOMS.load(Ordering::Acquire);
-    if let Some((made_at, live)) = LIVE.read().unwrap_or_else(|e| e.into_inner()).as_ref()
-        && *made_at == current && live.list.is_none_or(|id| id == list)
-    {
-        return live.clone();
+    if let Some(found) = LIVE.read().unwrap_or_else(|e| e.into_inner()).get(current, list) {
+        return found;
     }
     let mut kept = LIVE.write().unwrap_or_else(|e| e.into_inner());
     let (at, scoped, table, offsets, buffers, ranges, leases, spans) = {
         let m = map_read();
         let at = BOTTOMS.load(Ordering::Acquire);
-        if let Some((made_at, live)) = kept.as_ref()
-            && *made_at == at && live.list.is_none_or(|id| id == list)
-        {
-            return live.clone();
+        if let Some(found) = kept.get(at, list) {
+            return found;
         }
         let mut scoped = false;
         let cap = m.as_ref().map_or(0, BTreeMap::len);
@@ -2012,7 +2065,7 @@ fn live(list: u64) -> Arc<Live> {
         holds: Arc::new(Holds { buffers, leases, spans }),
     });
     TABLES.fetch_add(1, Ordering::Relaxed);
-    let old = kept.replace((at, live.clone()));
+    let old = kept.insert(at, list, live.clone());
     drop(kept);
     drop(old);
     live
@@ -2426,6 +2479,125 @@ fn slab_counts() -> (u64, u64, usize, u64, usize) {
     let s = slabs();
     let own = s.by_id.values().filter(|b| b.len != SLAB).count();
     (s.leases, s.leased, s.by_id.len(), s.by_id.values().map(|b| b.len).sum(), own)
+}
+
+// ---- kept packed-index buffers ----
+
+/// Size of a [`KeptSlab`] holding decoded packed index buffers on 256-byte boundaries.
+const KEPT_SLAB: u64 = 4 << 20;
+
+/// Kept-index allocations larger than half a slab receive a dedicated slab.
+const KEPT_SLAB_OWN: u64 = KEPT_SLAB / 2;
+
+/// A buffer resting in `D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE` suballocated into
+/// 256-byte-aligned ranges for bottom levels' kept decoded packed indices ([`KeptLease`]).
+struct KeptSlab {
+    resource: ID3D12Resource,
+    gpu: u64,
+    free: Runs,
+    used: u64,
+}
+
+struct KeptSlabs {
+    by_id: BTreeMap<u64, KeptSlab>,
+    next: u64,
+}
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for KeptSlabs {}
+
+static KEPT_SLABS: Mutex<KeptSlabs> = Mutex::new(KeptSlabs { by_id: BTreeMap::new(), next: 0 });
+
+fn kept_slabs() -> std::sync::MutexGuard<'static, KeptSlabs> {
+    KEPT_SLABS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// One bottom level's suballocated range inside a [`KeptSlab`]. Dropping the last holder
+/// returns the range to [`KEPT_SLABS`]; emptied slabs leave the pool and are retired
+/// outside the lock via `crate::host::retire`.
+struct KeptLease {
+    slab: u64,
+    at: u64,
+    len: u64,
+    resource: ID3D12Resource,
+    gpu: u64,
+}
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for KeptLease {}
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Sync for KeptLease {}
+
+impl KeptLease {
+    /// Allocates a 256-byte-aligned range of `size` bytes without holding [`KEPT_SLABS`]
+    /// across device buffer creation or `crate::host::retire`.
+    fn take(size: u64) -> Option<KeptLease> {
+        let len = size.max(1).next_multiple_of(256);
+        if len <= KEPT_SLAB_OWN {
+            let mut s = kept_slabs();
+            if let Some((id, at)) =
+                s.by_id.iter_mut().find_map(|(&id, b)| b.free.take(len).map(|at| (id, at)))
+            {
+                let b = s.by_id.get_mut(&id)?;
+                b.used += len;
+                return Some(KeptLease {
+                    slab: id,
+                    at,
+                    len,
+                    resource: b.resource.clone(),
+                    gpu: b.gpu + at,
+                });
+            }
+        }
+        let whole = if len > KEPT_SLAB_OWN { len } else { KEPT_SLAB };
+        let resource = buffer(whole, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "ray tracing kept indices")?;
+        crate::host::name(&resource, || "host ray tracing: kept packed indices slab".into());
+        // SAFETY: a live buffer.
+        let gpu = unsafe { resource.GetGPUVirtualAddress() };
+        let mut s = kept_slabs();
+        if len <= KEPT_SLAB_OWN
+            && let Some((id, at)) =
+                s.by_id.iter_mut().find_map(|(&id, b)| b.free.take(len).map(|at| (id, at)))
+        {
+            let b = s.by_id.get_mut(&id)?;
+            b.used += len;
+            let lease = KeptLease {
+                slab: id,
+                at,
+                len,
+                resource: b.resource.clone(),
+                gpu: b.gpu + at,
+            };
+            drop(s);
+            crate::host::retire(resource);
+            return Some(lease);
+        }
+        let mut free = Runs::new(whole);
+        let at = free.take(len)?;
+        let id = s.next;
+        s.next += 1;
+        s.by_id.insert(id, KeptSlab { resource: resource.clone(), gpu, free, used: len });
+        Some(KeptLease { slab: id, at, len, resource, gpu: gpu + at })
+    }
+}
+
+impl Drop for KeptLease {
+    fn drop(&mut self) {
+        let emptied = {
+            let mut s = kept_slabs();
+            match s.by_id.get_mut(&self.slab) {
+                Some(b) => {
+                    b.free.give(self.at, self.len);
+                    b.used -= self.len;
+                    if b.used == 0 { s.by_id.remove(&self.slab) } else { None }
+                }
+                None => None,
+            }
+        };
+        if let Some(b) = emptied {
+            crate::host::retire(b.resource);
+        }
+    }
 }
 
 // ---- the title's structure memory ----
@@ -3161,12 +3333,14 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let scratches: Vec<u64> = (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
     let ordered_scratches = ordered_scratch_addresses(&scratches);
     let amd = larp_shader::emit::host_is_amd();
-    let mut jobs = Vec::new();
+    let mut jobs: Vec<Job> = Vec::new();
+    let mut seen_dests: crate::host::FastSet<u64> = crate::host::FastSet::default();
     for i in 0..count {
         let d = descs as u64 + i * 80;
         let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else { continue };
         let posts = post_asks(d);
-        if let Some(mut job) = job(dest, d + 8) {
+        let allow_kept = !seen_dests.contains(&dest);
+        if let Some(mut job) = job(dest, d + 8, allow_kept) {
             job.posts = posts;
             size_job(ready, &mut job);
             // An update writes where its source stands and needs the source's bytes (D3D12: "the
@@ -3196,6 +3370,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             let Some(placement) = placed(dest, need, job.top, what) else { continue };
             job.placement = placement;
             job.scratch = Some(scratch);
+            seen_dests.insert(dest);
             jobs.push(job);
         }
     }
@@ -3362,7 +3537,7 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     for (i, d, dest) in dests {
         #[cfg(not(feature = "diagnostics"))]
         let _ = i;
-        if let Some(mut job) = job(dest, d + 8) {
+        if let Some(mut job) = job(dest, d + 8, false) {
             job.flags &= !PERFORM_UPDATE;
             size_job(ready, &mut job);
             #[cfg(feature = "diagnostics")]
@@ -3612,7 +3787,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
 
 /// The host form of the D3D12 inputs at `inputs` (type, flags, count, layout, pointer) for a
 /// structure at `dest`; `None` (the structure loses any host structure it had) when refused.
-fn job(dest: u64, inputs: u64) -> Option<Job> {
+fn job(dest: u64, inputs: u64, allow_kept: bool) -> Option<Job> {
     let refuse = |r: Refusal| -> Option<Job> {
         r.count();
         discard(dest);
@@ -3673,11 +3848,35 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         COPIES.with(|c| c.borrow_mut().push((copy, at, len)));
         return Some(job);
     }
+    let amd = larp_shader::emit::host_is_amd();
+    let existing = if allow_kept && flags & PERFORM_UPDATE != 0 {
+        let mask = !(PERFORM_UPDATE | ALLOW_COMPACTION);
+        current(dest)
+            .filter(|s| {
+                !s.top
+                    && s.updatable
+                    && (s.build_flags & mask) == (flags & mask)
+                    && (!amd || (s.build_flags ^ flags) & ALLOW_COMPACTION == 0)
+            })
+            .and_then(|s| s.indices.clone().map(|k| (s, k)))
+    } else {
+        None
+    };
     let mut copies = Vec::new();
+    let mut skipped_ibs: Vec<(usize, u64)> = Vec::new();
     for i in 0..u64::from(count.min(MOST_GEOMETRIES)) {
-        match geometry(at + i * 56, &mut copies) {
+        let kept_entry = existing.as_ref().and_then(|(_, k)| {
+            k.at.get(job.decodes.len())
+                .filter(|e| e.0 == job.geometries.len())
+                .copied()
+        });
+        let mut skipped_ib = None;
+        match geometry(at + i * 56, &mut copies, kept_entry, &mut skipped_ib) {
             Ok((g, decode, positions, transform, seen)) => {
                 if let Some((source, triangles, swap, ib_bytes)) = decode {
+                    if let Some(ib) = skipped_ib {
+                        skipped_ibs.push((job.decodes.len(), ib));
+                    }
                     job.decodes.push((job.geometries.len(), source, triangles, swap, ib_bytes));
                 }
                 if let Some((source, stride)) = positions {
@@ -3695,6 +3894,31 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
                 let () = seen;
             }
             Err(r) => return refuse(r),
+        }
+    }
+    if let Some((prev_gen, kept)) = existing
+        && !skipped_ibs.is_empty()
+    {
+        for &(g, _, _) in &job.transforms {
+            job.geometries[g].Anonymous.Triangles.Transform3x4 = 1;
+        }
+        let sig = geom_signature(false, job.count, &job.geometries);
+        for &(g, _, _) in &job.transforms {
+            job.geometries[g].Anonymous.Triangles.Transform3x4 = 0;
+        }
+        let still_update =
+            resolved_build_flags(flags, Some(prev_gen.update_source()), false, sig, amd) & PERFORM_UPDATE != 0;
+        if still_update && kept.takes(&job.decodes) {
+            job.kept = Some(kept);
+        } else {
+            for (decode_idx, ib) in skipped_ibs {
+                let (src, ib_bytes) = match packed_index_source(ib, &mut copies) {
+                    Ok(v) => v,
+                    Err(r) => return refuse(r),
+                };
+                job.decodes[decode_idx].1 = src;
+                job.decodes[decode_idx].4 = ib_bytes;
+            }
         }
     }
     COPIES.with(|c| c.borrow_mut().extend(copies));
@@ -4213,15 +4437,45 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
     }
 }
 
+/// Reads and validates a packed index buffer (format 53) at `ib`, recording its shadow copy
+/// in `copies` and returning `((aligned_gpu, bias), byte_len)`.
+fn packed_index_source(
+    ib: u64,
+    copies: &mut Vec<(Arc<crate::shadow::Shadow>, u64, u64)>,
+) -> Result<((u64, u64), u32), Refusal> {
+    let len = crate::bvh::packed_indices(ib);
+    if len == 0 {
+        return Err(Refusal::Unreadable);
+    }
+    let ib_bytes = u32::try_from(len)
+        .ok()
+        .filter(|&n| n <= u32::MAX - 16)
+        .ok_or(Refusal::Unreadable)?;
+    let c = crate::shadow::find(ib, len).ok_or(Refusal::NoCopy)?;
+    if c.left(ib) < len {
+        return Err(Refusal::NoCopy);
+    }
+    let gpu = c.gpu(ib);
+    if gpu % 4 != 0 {
+        return Err(Refusal::Alignment);
+    }
+    copies.push((c, ib, len));
+    Ok(((gpu & !15, gpu & 15), ib_bytes))
+}
+
 /// A geometry description (56 bytes) at `g` in host form ([`describe`], with the build's
 /// addresses), the packed index buffer to decode for it: (host address and bias, triangles,
 /// corner swap), the quantised positions to decode for it: (host address and bias of the
 /// header, stride), its transform (title address, the 48 bytes there now; the description's
-/// `Transform3x4` is set by [`place_transforms`]), and its title side.
+/// `Transform3x4` is set by [`place_transforms`]), and its title side. When `kept_entry`
+/// matches a packed index geometry, `packed_indices` and its shadow lookup are skipped and
+/// `skipped_ib` receives `ib` so `job()` can validate or backfill.
 #[allow(clippy::type_complexity)]
 fn geometry(
     g: u64,
     copies: &mut Vec<(Arc<crate::shadow::Shadow>, u64, u64)>,
+    kept_entry: Option<(usize, u64, u32, bool)>,
+    skipped_ib: &mut Option<u64>,
 ) -> Result<
     (
         D3D12_RAYTRACING_GEOMETRY_DESC,
@@ -4295,20 +4549,16 @@ fn geometry(
         }
         // 53 ([`describe`] takes no other)
         _ => {
-            let len = crate::bvh::packed_indices(ib);
-            if len == 0 {
-                return Err(Refusal::Unreadable);
+            let triangles = indices / 3;
+            if kept_entry.is_some_and(|(_, _, kt, ks)| kt == triangles && ks == swap) {
+                *skipped_ib = Some(ib);
+                // (the kept decoded buffer's address is bound in `record_jobs`)
+                (0, Some(((0, 0), triangles, swap, 0)))
+            } else {
+                let (source, ib_bytes) = packed_index_source(ib, copies)?;
+                // (the decoded buffer's address is set when it is made)
+                (0, Some((source, triangles, swap, ib_bytes)))
             }
-            let ib_bytes = u32::try_from(len)
-                .ok()
-                .filter(|&n| n <= u32::MAX - 16)
-                .ok_or(Refusal::Unreadable)?;
-            let gpu = copy_of(ib, len)?;
-            if gpu % 4 != 0 {
-                return Err(Refusal::Alignment);
-            }
-            // (the decoded buffer's address is set when it is made)
-            (0, Some(((gpu & !15, gpu & 15), indices / 3, swap, ib_bytes)))
         }
     };
     // SAFETY: triangle descriptions (`describe` makes only those).
@@ -4558,14 +4808,26 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     // An update in place of a bottom level whose full build kept its decoded indices takes them
     // ([`Kept`], LarpCity #6364) and skips re-decoding them.
-    for i in 0..jobs.len() {
+    let mut i = 0;
+    while i < jobs.len() {
         let earlier_same = jobs[..i].iter().any(|e| e.dest == jobs[i].dest);
+        jobs[i].kept = None;
         if !earlier_same && jobs[i].flags & PERFORM_UPDATE != 0 && !jobs[i].decodes.is_empty() {
             jobs[i].kept = current(jobs[i].dest)
                 .filter(|s| update_compatible(s.update_source(), jobs[i].top, jobs[i].flags, jobs[i].geom_sig))
                 .and_then(|s| s.indices.clone())
                 .filter(|k| k.takes(&jobs[i].decodes));
         }
+        if jobs[i].kept.is_none() && jobs[i].decodes.iter().any(|d| d.4 == 0) {
+            // Index read was skipped in `job()` for a standing `Kept` that changed concurrently;
+            // drop this job rather than dispatching DECODE with a null SRV.
+            jobs.remove(i);
+            continue;
+        }
+        i += 1;
+    }
+    if jobs.is_empty() {
+        return false;
     }
     for job in &mut jobs {
         let Some(kept) = job.kept.clone() else { continue };
@@ -4573,25 +4835,28 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // `geometry()` produces only triangle descriptions.
             job.geometries[g].Anonymous.Triangles.IndexBuffer = at;
         }
-        l.keep(&kept.resource);
+        if l.first(Arc::as_ptr(&kept) as usize) {
+            l.hold(Box::new(kept.clone()));
+        }
         #[cfg(feature = "diagnostics")]
         DECODES_REUSED.fetch_add(kept.at.len() as u64, Ordering::Relaxed);
     }
-    // A full build of a bottom level that takes updates decodes its indices into a buffer of
-    // their own kept with the structure for those updates; the rest of the call's decoded
-    // indices ([`decoded_indices`]) and positions (12 bytes a vertex) share one buffer for the
-    // call, held only by the list.
+    // A full build of a bottom level that takes updates suballocates its decoded indices from
+    // [`KEPT_SLABS`] so freeing one BLAS returns only its own range; the rest of the call's
+    // decoded indices ([`decoded_indices`]) and positions (12 bytes a vertex) share one buffer
+    // for the call, held only by the list.
     let index_len = |j: &Job| j.decodes.iter().map(|d| decoded_indices(d.2)).sum::<u64>();
     let keeps = |j: &Job| j.kept.is_none() && !j.top && j.flags & ALLOW_UPDATE != 0 && !j.decodes.is_empty();
-    let keeping: u64 = jobs.iter().filter(|j| keeps(j)).map(index_len).sum();
-    let kept_out =
-        (keeping > 0).then(|| buffer(keeping, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing kept indices")).flatten();
-    // Without `kept_out`, fall back to the call's buffer without retaining `Kept`.
-    let in_call = |j: &Job| j.kept.is_none() && !(kept_out.is_some() && keeps(j));
+    let mut kept_leases: Vec<Option<KeptLease>> = jobs
+        .iter()
+        .map(|j| keeps(j).then(|| KeptLease::take(index_len(j))).flatten())
+        .collect();
+    // Without a `KeptLease`, fall back to the call's buffer without retaining `Kept`.
     let decoded: u64 = jobs
         .iter()
-        .map(|j| {
-            let indices = if in_call(j) { index_len(j) } else { 0 };
+        .enumerate()
+        .map(|(i, j)| {
+            let indices = if j.kept.is_none() && kept_leases[i].is_none() { index_len(j) } else { 0 };
             indices + j.positions.iter().map(|p| (u64::from(p.2) * 12).next_multiple_of(256)).sum::<u64>()
         })
         .sum();
@@ -4600,24 +4865,42 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let mut written: Vec<ID3D12Resource> = Vec::new();
     if decoded > 0 && out.is_none() {
         // No buffer: the structures with packed indices or quantised positions to decode in it get none.
-        jobs.retain(|j| {
-            if (!in_call(j) || j.decodes.is_empty()) && j.positions.is_empty() {
-                return true;
+        let mut i = 0;
+        while i < jobs.len() {
+            let keep_job = (kept_leases[i].is_some() || jobs[i].kept.is_some() || jobs[i].decodes.is_empty())
+                && jobs[i].positions.is_empty();
+            if keep_job {
+                i += 1;
+            } else {
+                discard(jobs[i].dest);
+                jobs.remove(i);
+                kept_leases.remove(i);
             }
-            discard(j.dest);
-            false
-        });
+        }
     }
-    if out.is_some() || kept_out.is_some() {
-        // Prior title writes to vertex and index inputs are unknown.
-        // SAFETY: an open list.
-        unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+    let mut kept_written: Vec<ID3D12Resource> = Vec::new();
+    let mut kept_seen: crate::host::FastSet<usize> = crate::host::FastSet::default();
+    for lease in kept_leases.iter().flatten() {
+        if kept_seen.insert(lease.resource.as_raw() as usize) {
+            kept_written.push(lease.resource.clone());
+        }
+    }
+    if out.is_some() || !kept_written.is_empty() {
+        // Prior title writes to vertex and index inputs are unknown; kept-index slabs rest in
+        // NON_PIXEL_SHADER_RESOURCE and transition to UNORDERED_ACCESS for DECODE.
+        let mut pre = Vec::with_capacity(1 + kept_written.len());
+        pre.push(uav_barrier());
+        for res in &kept_written {
+            pre.push(transition(
+                res,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            ));
+        }
+        // SAFETY: an open list; live slab resources resting in NON_PIXEL_SHADER_RESOURCE.
+        unsafe { l.list.ResourceBarrier(&pre) };
     }
     let mut call = out.as_ref().map(|o| {
-        // SAFETY: a live buffer.
-        (unsafe { o.GetGPUVirtualAddress() }, 0u64)
-    });
-    let mut own = kept_out.as_ref().map(|o| {
         // SAFETY: a live buffer.
         (unsafe { o.GetGPUVirtualAddress() }, 0u64)
     });
@@ -4626,16 +4909,18 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         passes = true;
     }
     let mut indices = LastDecode::default();
-    let mut indices_kept = LastDecode::default();
+    let mut kept_leases_iter = kept_leases.into_iter();
     for job in &mut jobs {
+        let lease = kept_leases_iter.next().flatten();
         if job.kept.is_some() {
             continue;
         }
-        let keep = kept_out.is_some() && keeps(job);
         let mut at_kept = Vec::new();
+        let mut indices_kept = LastDecode::default();
+        let mut own = lease.as_ref().map(|kl| (kl.gpu, 0u64));
+        let is_kept = own.is_some();
         for &(g, (source, bias), triangles, swap, ib_bytes) in &job.decodes {
-            let (base, at, dedup) = if keep {
-                let Some((base, at)) = own.as_mut() else { break };
+            let (base, at, dedup) = if let Some((base, at)) = own.as_mut() {
                 (base, at, &mut indices_kept)
             } else {
                 let Some((base, at)) = call.as_mut() else { break };
@@ -4657,12 +4942,18 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             });
             job.geometries[g].Anonymous.Triangles.IndexBuffer = gpu;
             *at += decoded_indices(triangles);
-            if keep {
+            if is_kept {
                 at_kept.push((g, gpu, triangles, swap));
             }
         }
-        if keep && let Some(resource) = &kept_out {
-            job.kept = Some(Arc::new(Kept { resource: resource.clone(), at: at_kept }));
+        if let Some(lease) = lease
+            && !at_kept.is_empty()
+        {
+            let kept = Arc::new(Kept { lease, at: at_kept });
+            if l.first(Arc::as_ptr(&kept) as usize) {
+                l.hold(Box::new(kept.clone()));
+            }
+            job.kept = Some(kept);
         }
     }
     if let Some((base, at)) = call.as_mut() {
@@ -4691,7 +4982,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             }
         }
     }
-    written.extend(out.into_iter().chain(kept_out));
+    written.extend(out.into_iter().chain(kept_written.iter().cloned()));
     // Snapshot only earlier BLAS commands. Defer writes to persistent instance
     // arrays until every accepted build has scratch and a destination.
     struct InstanceTable {
@@ -4973,6 +5264,20 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let post = post.into_inner().flatten().filter(|_| slots != 0);
     // Failed batches can only have dispatched decoders into private buffers.
     let finish_preparation = || {
+        if !kept_written.is_empty() {
+            let barriers: Vec<_> = kept_written
+                .iter()
+                .map(|w| {
+                    transition(
+                        w,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    )
+                })
+                .collect();
+            // SAFETY: an open list; kept-index slabs were transitioned to UNORDERED_ACCESS above.
+            unsafe { l.list.ResourceBarrier(&barriers) };
+        }
         for w in &written {
             l.keep(w);
         }
@@ -7708,5 +8013,64 @@ mod triangles_shader_tests {
         let tlas_sig_11 = geom_signature(true, 11, &[]);
         assert!(update_compatible((true, true, 0x01, tlas_sig_10), true, 0x21, tlas_sig_10));
         assert!(!update_compatible((true, true, 0x01, tlas_sig_10), true, 0x21, tlas_sig_11));
+    }
+
+    #[test]
+    fn live_cache_tracks_unscoped_and_bounded_per_list_entries() {
+        use super::{Holds, LIVE_CACHE_CAP, Live, LiveCache};
+        use std::sync::Arc;
+
+        let make = |list| {
+            Arc::new(Live {
+                list,
+                table: Vec::new(),
+                offsets: Vec::new(),
+                entries: 0,
+                gpu: None,
+                holds: Arc::new(Holds { buffers: Vec::new(), leases: Vec::new(), spans: Vec::new() }),
+                ranges: Arc::new(Vec::new()),
+            })
+        };
+
+        let mut cache = LiveCache::new();
+        let a = make(Some(1));
+        let b = make(Some(2));
+        assert!(cache.insert(10, 1, a.clone()).is_empty());
+        assert!(cache.insert(10, 2, b.clone()).is_empty());
+        assert!(Arc::ptr_eq(&cache.get(10, 1).unwrap(), &a));
+        assert!(Arc::ptr_eq(&cache.get(10, 2).unwrap(), &b));
+        assert!(cache.get(10, 3).is_none());
+        assert!(cache.get(11, 1).is_none());
+
+        // Bounded FIFO eviction for scoped entries at the same `at`.
+        let mut first = None;
+        for id in 100..(100 + LIVE_CACHE_CAP as u64) {
+            let entry = make(Some(id));
+            if first.is_none() {
+                first = Some(entry.clone());
+            }
+            let _ = cache.insert(20, id, entry);
+        }
+        assert!(cache.get(20, 100).is_some());
+        let evicted = cache.insert(20, 999, make(Some(999)));
+        assert_eq!(evicted.len(), 1);
+        assert!(Arc::ptr_eq(&evicted[0], first.as_ref().unwrap()));
+        assert!(cache.get(20, 100).is_none());
+        assert!(cache.get(20, 999).is_some());
+
+        // An unscoped entry serves every list and drains scoped entries for that `at`.
+        let unscoped = make(None);
+        let evicted = cache.insert(20, 1, unscoped.clone());
+        assert_eq!(evicted.len(), LIVE_CACHE_CAP);
+        assert!(Arc::ptr_eq(&cache.get(20, 42).unwrap(), &unscoped));
+        assert!(Arc::ptr_eq(&cache.get(20, 999).unwrap(), &unscoped));
+
+        // Advancing `at` clears both unscoped and scoped entries.
+        let next = make(Some(7));
+        let evicted = cache.insert(21, 7, next.clone());
+        assert_eq!(evicted.len(), 1);
+        assert!(Arc::ptr_eq(&evicted[0], &unscoped));
+        assert!(cache.get(20, 42).is_none());
+        assert!(Arc::ptr_eq(&cache.get(21, 7).unwrap(), &next));
     }
 }

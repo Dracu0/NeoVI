@@ -333,6 +333,53 @@ fn once_failed(what: &str, result: u32) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResourcePlan {
+    /// Omit the resource (`ffx::Resource::NONE`).
+    Omit,
+    /// Pass the host resource in `stated`, with an optional `(from, to)` legacy transition.
+    Use { stated: u32, transition: Option<(u32, u32)> },
+    /// A required input or the output has an unsupported state; skip the dispatch.
+    InvalidState,
+}
+
+fn is_required_or_output(index: usize) -> bool {
+    index == OUTPUT || REQUIRED.contains(&index)
+}
+
+fn plan_resource(index: usize, has_host: bool, aliased: bool, title_state: u32) -> ResourcePlan {
+    if !has_host {
+        return if is_required_or_output(index) {
+            ResourcePlan::InvalidState
+        } else {
+            ResourcePlan::Omit
+        };
+    }
+    // Format aliases are untracked copies left in LAYOUT_COMMON by texture::alias.
+    if aliased {
+        return ResourcePlan::Use { stated: ffx::STATE_COMMON, transition: None };
+    }
+    let Some(from) = ffx::texture_legacy_state(title_state) else {
+        return if is_required_or_output(index) {
+            ResourcePlan::InvalidState
+        } else {
+            ResourcePlan::Omit
+        };
+    };
+    let need = if index == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
+    if title_state & need != 0 {
+        return ResourcePlan::Use { stated: title_state, transition: None };
+    }
+    let Some(to) = ffx::texture_legacy_state(need) else {
+        return if is_required_or_output(index) {
+            ResourcePlan::InvalidState
+        } else {
+            ResourcePlan::Omit
+        };
+    };
+    ResourcePlan::Use { stated: need, transition: Some((from, to)) }
+}
+
 /// `ffxDispatch` on an FSR context: the title's description recorded by the
 /// runtime into the title's host list where the dispatch stands, with the
 /// host list and host resources in place of the title's (each described as
@@ -382,29 +429,41 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         // Each non-aliased resource stated as the title states it, where that
         // holds the runtime's use; else moved for the dispatch using checked
         // state conversion. Format aliases are untracked copies resting in COMMON.
-        let needs = |i: usize| if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
+        // Unmapped states omit optional inputs (matching DLSS) or abort dispatch
+        // for required inputs and the output.
+        let plans: [ResourcePlan; 7] = std::array::from_fn(|i| {
+            plan_resource(i, !named[i].is_null() && host[i].0.is_some(), host[i].1, title.resources[i].state)
+        });
+        let mut bad_state_mask: u8 = 0;
+        if missing_mask == 0 {
+            for (i, plan) in plans.iter().enumerate() {
+                if *plan == ResourcePlan::InvalidState {
+                    bad_state_mask |= 1u8 << i;
+                }
+            }
+        }
         let mut moved = [(0usize, 0u32, 0u32); 7];
         let mut moved_len = 0usize;
-        let mut moved_mask: u8 = 0;
         let mut result = None;
-        if missing_mask == 0 {
-            for i in 0..7 {
-                if named[i].is_null() || host[i].0.is_none() || host[i].1 {
-                    continue;
+        if missing_mask == 0 && bad_state_mask == 0 {
+            for (i, plan) in plans.iter().enumerate() {
+                match *plan {
+                    ResourcePlan::Use { transition: Some((from, to)), .. } => {
+                        moved[moved_len] = (i, from, to);
+                        moved_len += 1;
+                    }
+                    ResourcePlan::Omit if !named[i].is_null() && host[i].0.is_some() => {
+                        static SAID: AtomicBool = AtomicBool::new(false);
+                        if !SAID.swap(true, Relaxed) {
+                            tracing::warn!(
+                                index = i,
+                                state = format_args!("{:#x}", title.resources[i].state),
+                                "FSR: skipping optional input with unsupported texture state (said once)"
+                            );
+                        }
+                    }
+                    _ => {}
                 }
-                let need = needs(i);
-                if title.resources[i].state & need != 0 {
-                    continue;
-                }
-                let (Some(from), Some(to)) = (
-                    ffx::texture_legacy_state(title.resources[i].state),
-                    ffx::texture_legacy_state(need),
-                ) else {
-                    continue;
-                };
-                moved[moved_len] = (i, from, to);
-                moved_len += 1;
-                moved_mask |= 1u8 << i;
             }
             for &(i, from, to) in &moved[..moved_len] {
                 crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
@@ -416,10 +475,9 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             d.header.next = std::ptr::null_mut();
             d.command_list = list.list.as_raw();
             for (i, resource) in d.resources.iter_mut().enumerate() {
-                let stated = if moved_mask & (1u8 << i) != 0 { needs(i) } else { title.resources[i].state };
-                *resource = match host[i].0 {
-                    Some(h) => ffx::resource(h, stated),
-                    None => ffx::Resource::NONE,
+                *resource = match (plans[i], host[i].0) {
+                    (ResourcePlan::Use { stated, .. }, Some(h)) => ffx::resource(h, stated),
+                    _ => ffx::Resource::NONE,
                 };
             }
             let sharpness = crate::sharpen::strength();
@@ -434,7 +492,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             for &(i, from, to) in &moved[..moved_len] {
                 crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
             }
-        } else {
+        } else if missing_mask != 0 {
             runtime.missed();
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
@@ -444,6 +502,21 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     missing = ?missing,
                     "FSR: a dispatch recorded nothing; a resource the title named (by its place: colour 0, depth 1, \
                      motion vectors 2, output 6) has no host copy, and the output keeps what it had (said once; counted)"
+                );
+            }
+        } else {
+            runtime.missed();
+            SKIPPED.fetch_add(1, Relaxed);
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                let bad: Vec<(usize, u32)> = (0..7)
+                    .filter(|&i| bad_state_mask & (1u8 << i) != 0)
+                    .map(|i| (i, title.resources[i].state))
+                    .collect();
+                tracing::warn!(
+                    bad_states = ?bad,
+                    "FSR: a dispatch recorded nothing; a required resource or output has an unsupported texture state \
+                     (said once; counted)"
                 );
             }
         }
@@ -511,3 +584,57 @@ pub(crate) fn report(frames: f64) -> String {
 
 #[cfg(test)]
 mod history_tests;
+
+#[cfg(test)]
+mod state_tests {
+    use super::{OUTPUT, ResourcePlan, plan_resource};
+    use crate::ffx;
+
+    #[test]
+    fn aliased_resources_always_use_common_without_transition() {
+        assert_eq!(
+            plan_resource(0, true, true, ffx::STATE_UNORDERED_ACCESS),
+            ResourcePlan::Use { stated: ffx::STATE_COMMON, transition: None }
+        );
+        assert_eq!(
+            plan_resource(4, true, true, 0),
+            ResourcePlan::Use { stated: ffx::STATE_COMMON, transition: None }
+        );
+        assert_eq!(
+            plan_resource(OUTPUT, true, true, 1 << 7),
+            ResourcePlan::Use { stated: ffx::STATE_COMMON, transition: None }
+        );
+    }
+
+    #[test]
+    fn unmapped_states_omit_optionals_and_reject_required_or_output() {
+        assert_eq!(plan_resource(4, true, false, 0), ResourcePlan::Omit);
+        assert_eq!(plan_resource(4, true, false, 1 << 7), ResourcePlan::Omit);
+        assert_eq!(plan_resource(4, true, false, ffx::STATE_COMPUTE_READ | ffx::STATE_UNORDERED_ACCESS), ResourcePlan::Omit);
+        assert_eq!(plan_resource(0, true, false, 0), ResourcePlan::InvalidState);
+        assert_eq!(plan_resource(1, true, false, 1 << 7), ResourcePlan::InvalidState);
+        assert_eq!(plan_resource(2, true, false, ffx::STATE_COMPUTE_READ | ffx::STATE_UNORDERED_ACCESS), ResourcePlan::InvalidState);
+        assert_eq!(plan_resource(OUTPUT, true, false, 0), ResourcePlan::InvalidState);
+        assert_eq!(plan_resource(OUTPUT, true, false, ffx::STATE_UNORDERED_ACCESS | (1 << 7)), ResourcePlan::InvalidState);
+    }
+
+    #[test]
+    fn valid_states_keep_compatible_layouts_or_transition_when_needed() {
+        assert_eq!(
+            plan_resource(0, true, false, ffx::STATE_PIXEL_COMPUTE_READ),
+            ResourcePlan::Use { stated: ffx::STATE_PIXEL_COMPUTE_READ, transition: None }
+        );
+        assert_eq!(
+            plan_resource(0, true, false, ffx::STATE_COMMON),
+            ResourcePlan::Use { stated: ffx::STATE_COMPUTE_READ, transition: Some((0, 0x40)) }
+        );
+        assert_eq!(
+            plan_resource(OUTPUT, true, false, ffx::STATE_UNORDERED_ACCESS),
+            ResourcePlan::Use { stated: ffx::STATE_UNORDERED_ACCESS, transition: None }
+        );
+        assert_eq!(
+            plan_resource(OUTPUT, true, false, ffx::STATE_COMMON),
+            ResourcePlan::Use { stated: ffx::STATE_UNORDERED_ACCESS, transition: Some((0, 0x8)) }
+        );
+    }
+}

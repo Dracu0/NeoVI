@@ -4093,7 +4093,6 @@ void comp_main()
         GroupMemoryBarrierWithGroupSync();
         float _15157 = float(_14790);
         float _15158 = float(_14767);
-        GroupMemoryBarrierWithGroupSync();
         float _15161 = 0.0039215688593685626983642578125f * _15157;
         float _15164 = 0.5f + _15158;
         uint _15166 = uint(_15164);

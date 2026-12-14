@@ -1269,7 +1269,7 @@ function renderMfgBannerOnPlay(): string {
       </div>`
   }
 
-  if (stack.streamlineReady && stack.mfgReady) {
+  if (stack.dlssReady && stack.streamlineReady && stack.mfgReady) {
     const enabled = config.launch.useMfgUnlocker
     return `
       <div class="mfg-inline-bar">
@@ -3390,8 +3390,8 @@ async function refreshRuntimes(rerender = true): Promise<void> {
   }
 }
 
-async function installRuntimeIds(ids: string[]): Promise<void> {
-  if (runtimeBusy || isBusyProcess() || !config.paths.larpExe || !ids.length) return
+async function installRuntimeIds(ids: string[]): Promise<boolean> {
+  if (runtimeBusy || isBusyProcess() || !config.paths.larpExe || !ids.length) return false
   runtimeBusy = true
   runtimeRequest++
   runtimeLoading = false
@@ -3408,9 +3408,11 @@ async function installRuntimeIds(ids: string[]): Promise<void> {
     }
     runtimesChecked = true
     setNotice(t('Runtime installation complete.'))
+    return true
   } catch (error) {
     setNotice(error, true)
     await refreshRuntimes(false)
+    return false
   } finally {
     runtimeBusy = false
     runtimeProgress = undefined
@@ -4000,12 +4002,16 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     case 'install-dlss-fg': {
       const stack = dlssFgStackState()
+      const needsMfg = rtxSeries(hardware) !== 50 && !stack.mfgReady
       const toInstall = stack.missingIds.length
-        ? stack.missingIds
-        : ['streamline', ...(config.launch.useMfgUnlocker && rtxSeries(hardware) !== 50 ? ['mfg'] : [])]
-      await installRuntimeIds(toInstall)
+        ? [...stack.missingIds]
+        : ['streamline', ...(needsMfg ? ['mfg'] : [])]
+      if (needsMfg && !toInstall.includes('mfg')) {
+        toInstall.push('mfg')
+      }
+      const ok = await installRuntimeIds(toInstall)
       const fg = settingValue('frame_generation')
-      if (isNvidiaGpu() && (fg === 'default' || fg === 'off')) {
+      if (ok && isNvidiaGpu() && (fg === 'default' || fg === 'off')) {
         applyBestPreset()
       }
       break

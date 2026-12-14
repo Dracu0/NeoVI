@@ -1302,18 +1302,1534 @@ extern "system" fn copy_buffer_region(
     }
 }
 
-/// Whether one of two resources is a target in a stand-in format and the
-/// other is not ([`crate::resource::target_format`]): their texels differ
-/// in size, so the host cannot copy between them (logged once).
-fn unlike(dst: This, src: This) -> bool {
-    let unlike = crate::resource::stands_in(dst) != crate::resource::stands_in(src);
-    if unlike {
+/// Conversion helpers between title-format textures/footprints and wider host
+/// stand-in targets (`crate::resource::StandInMode`).
+mod stand_in {
+    use std::sync::OnceLock;
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+    use windows::core::{Interface, s};
+
+    use crate::host::HostList;
+    use crate::object::This;
+    use crate::resource::StandInMode;
+
+    use super::{
+        COPY_DEST, COPY_SOURCE, CopyLocation, buffer_range, owned_footprint_source, uses,
+        with_state,
+    };
+
+    const RESOLVE_DEST: u32 = 0x1000;
+    const RESOLVE_SOURCE: u32 = 0x2000;
+
+    // Written for both compilers `D3DCompile` may be: Microsoft's FXC and,
+    // under Wine, `vkd3d-shader`. Pure integer bit math for UNORM and R9G9B9E5
+    // unpack avoids transcendental / FTZ / `firstbithigh` quirks; 2-texel packing
+    // for 16-bit targets makes every UAV store 4-byte aligned and race-free.
+    const SHADER: &str = r#"
+cbuffer Params : register(b0) {
+    uint width;
+    uint height;
+    uint depth;
+    uint mode;
+    uint src_row_pitch;
+    uint dst_row_pitch;
+    uint src_slice_pitch;
+    uint dst_slice_pitch;
+    uint src_x;
+    uint src_y;
+    uint src_z;
+    uint pad0;
+};
+ByteAddressBuffer src_bytes : register(t0);
+RWByteAddressBuffer dst_bytes : register(u0);
+
+uint unpack_b5g5r5a1(uint v) {
+    uint b = ((v & 0x1fu) * 255u + 15u) / 31u;
+    uint g = (((v >> 5u) & 0x1fu) * 255u + 15u) / 31u;
+    uint r = (((v >> 10u) & 0x1fu) * 255u + 15u) / 31u;
+    uint a = (v & 0x8000u) != 0u ? 255u : 0u;
+    return r | (g << 8u) | (b << 16u) | (a << 24u);
+}
+
+uint pack_b5g5r5a1(uint rgba) {
+    uint r = ((rgba & 0xffu) * 31u + 127u) / 255u;
+    uint g = (((rgba >> 8u) & 0xffu) * 31u + 127u) / 255u;
+    uint b = (((rgba >> 16u) & 0xffu) * 31u + 127u) / 255u;
+    uint a = ((rgba >> 24u) & 0xffu) >= 128u ? 1u : 0u;
+    return b | (g << 5u) | (r << 10u) | (a << 15u);
+}
+
+uint unpack_b4g4r4a4(uint v) {
+    uint b = (v & 0xfu) * 17u;
+    uint g = ((v >> 4u) & 0xfu) * 17u;
+    uint r = ((v >> 8u) & 0xfu) * 17u;
+    uint a = ((v >> 12u) & 0xfu) * 17u;
+    return r | (g << 8u) | (b << 16u) | (a << 24u);
+}
+
+uint pack_b4g4r4a4(uint rgba) {
+    uint r = ((rgba & 0xffu) * 15u + 127u) / 255u;
+    uint g = (((rgba >> 8u) & 0xffu) * 15u + 127u) / 255u;
+    uint b = (((rgba >> 16u) & 0xffu) * 15u + 127u) / 255u;
+    uint a = (((rgba >> 24u) & 0xffu) * 15u + 127u) / 255u;
+    return b | (g << 4u) | (r << 8u) | (a << 12u);
+}
+
+uint m9_e5_to_f16(uint m, uint e) {
+    if (m == 0u) return 0u;
+    uint msb = 0u;
+    uint t = m;
+    if (t >= 256u) { msb += 8u; t >>= 8u; }
+    if (t >= 16u)  { msb += 4u; t >>= 4u; }
+    if (t >= 4u)   { msb += 2u; t >>= 2u; }
+    if (t >= 2u)   { msb += 1u; }
+    int exp_val = int(e) - 24 + int(msb);
+    if (exp_val < -14) {
+        return m << e;
+    }
+    uint biased = uint(exp_val + 15);
+    uint frac = (m & ((1u << msb) - 1u)) << (10u - msb);
+    return (biased << 10u) | frac;
+}
+
+float f16_to_f32_clamped(uint h) {
+    if ((h & 0x8000u) != 0u) return 0.0;
+    uint e = (h >> 10u) & 0x1fu;
+    uint m = h & 0x03ffu;
+    if (e == 31u) return m == 0u ? 65408.0 : 0.0;
+    if (e == 0u) return float(m) * asfloat(103u << 23u);
+    return min(asfloat(((e + 112u) << 23u) | (m << 13u)), 65408.0);
+}
+
+uint2 unpack_r9g9b9e5(uint v) {
+    uint e = (v >> 27u) & 0x1fu;
+    uint r16 = m9_e5_to_f16(v & 0x1ffu, e);
+    uint g16 = m9_e5_to_f16((v >> 9u) & 0x1ffu, e);
+    uint b16 = m9_e5_to_f16((v >> 18u) & 0x1ffu, e);
+    return uint2(r16 | (g16 << 16u), b16 | (0x3c00u << 16u));
+}
+
+uint pack_r9g9b9e5(uint2 rg_ba) {
+    float r = f16_to_f32_clamped(rg_ba.x & 0xffffu);
+    float g = f16_to_f32_clamped((rg_ba.x >> 16u) & 0xffffu);
+    float b = f16_to_f32_clamped(rg_ba.y & 0xffffu);
+    float max_c = max(r, max(g, b));
+    int exp_shared = 0;
+    if (max_c >= asfloat(0x38000000u)) {
+        exp_shared = int((asuint(max_c) >> 23u) & 0xffu) - 127 + 16;
+    }
+    if (exp_shared > 31) exp_shared = 31;
+    float denom_inv = asfloat(uint(151 - exp_shared) << 23u);
+    uint rm = uint(floor(r * denom_inv + 0.5));
+    uint gm = uint(floor(g * denom_inv + 0.5));
+    uint bm = uint(floor(b * denom_inv + 0.5));
+    if (max(rm, max(gm, bm)) >= 512u && exp_shared < 31) {
+        exp_shared += 1;
+        denom_inv = asfloat(uint(151 - exp_shared) << 23u);
+        rm = uint(floor(r * denom_inv + 0.5));
+        gm = uint(floor(g * denom_inv + 0.5));
+        bm = uint(floor(b * denom_inv + 0.5));
+    }
+    rm = min(rm, 511u);
+    gm = min(gm, 511u);
+    bm = min(bm, 511u);
+    return rm | (gm << 9u) | (bm << 18u) | (uint(exp_shared) << 27u);
+}
+
+uint load_u16(uint byte_addr) {
+    uint word = src_bytes.Load(byte_addr & 0xfffffffcu);
+    return (word >> ((byte_addr & 2u) * 8u)) & 0xffffu;
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint y = id.y;
+    uint z = id.z;
+    if (y >= height || z >= depth) return;
+    if (mode == 1u || mode == 3u) {
+        uint x0 = id.x * 2u;
+        if (x0 >= width) return;
+        uint src_off = (z + src_z) * src_slice_pitch + (y + src_y) * src_row_pitch + (x0 + src_x) * 4u;
+        uint p0 = src_bytes.Load(src_off);
+        uint lo = (mode == 1u) ? pack_b5g5r5a1(p0) : pack_b4g4r4a4(p0);
+        uint hi = 0u;
+        if (x0 + 1u < width) {
+            uint p1 = src_bytes.Load(src_off + 4u);
+            hi = (mode == 1u) ? pack_b5g5r5a1(p1) : pack_b4g4r4a4(p1);
+        }
+        uint dst_off = z * dst_slice_pitch + y * dst_row_pitch + x0 * 2u;
+        dst_bytes.Store(dst_off, lo | (hi << 16u));
+        return;
+    }
+    uint x = id.x;
+    if (x >= width) return;
+    if (mode == 0u || mode == 2u) {
+        uint src_off = (z + src_z) * src_slice_pitch + (y + src_y) * src_row_pitch + (x + src_x) * 2u;
+        uint v = load_u16(src_off);
+        uint rgba = (mode == 0u) ? unpack_b5g5r5a1(v) : unpack_b4g4r4a4(v);
+        uint dst_off = z * dst_slice_pitch + y * dst_row_pitch + x * 4u;
+        dst_bytes.Store(dst_off, rgba);
+    } else if (mode == 4u) {
+        uint src_off = (z + src_z) * src_slice_pitch + (y + src_y) * src_row_pitch + (x + src_x) * 4u;
+        uint v = src_bytes.Load(src_off);
+        uint dst_off = z * dst_slice_pitch + y * dst_row_pitch + x * 8u;
+        dst_bytes.Store2(dst_off, unpack_r9g9b9e5(v));
+    } else if (mode == 5u) {
+        uint src_off = (z + src_z) * src_slice_pitch + (y + src_y) * src_row_pitch + (x + src_x) * 8u;
+        uint2 v = src_bytes.Load2(src_off);
+        uint dst_off = z * dst_slice_pitch + y * dst_row_pitch + x * 4u;
+        dst_bytes.Store(dst_off, pack_r9g9b9e5(v));
+    }
+}
+"#;
+
+    struct Pass {
+        root: ID3D12RootSignature,
+        pipeline: ID3D12PipelineState,
+    }
+
+    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+
+    fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
+        PASS.get_or_init(|| {
+            let made = make_pass_for(device);
+            if let Err(e) = &made {
+                tracing::warn!(error = %e, "stand-in format conversion compute pass unavailable; mismatched copies skipped");
+            }
+            made.ok()
+        })
+        .as_ref()
+    }
+
+    fn make_pass_for(device: &ID3D12Device) -> windows::core::Result<Pass> {
+        let params = [
+            crate::host::root_param_constants(0, 12),
+            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+        ];
+        let root = crate::host::root_signature_from_params(device, &params)?;
+        // SAFETY: the compiled bytecode and root signature outlive pipeline creation.
+        unsafe {
+            let code = crate::host::compile(SHADER, s!("main"), s!("cs_5_1"))?;
+            let pipeline = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: code.as_ptr().cast(),
+                    BytecodeLength: code.len(),
+                },
+                ..Default::default()
+            })?;
+            Ok(Pass { root, pipeline })
+        }
+    }
+
+    pub(super) fn warn_unlike(dst: This, src: This, dst_host: u32, src_host: u32) {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
-            tracing::warn!(?dst, ?src, "copies: a copy between a stand-in target and title-format texels skipped (said once)")
+            tracing::warn!(
+                ?dst,
+                ?src,
+                dst_host,
+                src_host,
+                "copies: a copy between a stand-in target and title-format texels skipped (said once)"
+            )
         });
     }
-    unlike
+
+    fn warn_unsupported(reason: &'static str, dst: This, src: This, mode: StandInMode) {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(
+                reason,
+                ?dst,
+                ?src,
+                ?mode,
+                "copies: unsupported stand-in format conversion skipped (said once)"
+            )
+        });
+    }
+
+    pub(super) fn mode_for_textures(
+        dst: This,
+        src: This,
+        to: &ID3D12Resource,
+        from: &ID3D12Resource,
+    ) -> Option<StandInMode> {
+        // SAFETY: live D3D12 resources.
+        let (dst_host, src_host) =
+            unsafe { (to.GetDesc().Format.0 as u32, from.GetDesc().Format.0 as u32) };
+        crate::resource::stand_in_mode(
+            dst_host,
+            src_host,
+            crate::resource::own_format(dst),
+            crate::resource::own_format(src),
+        )
+    }
+
+    fn subresource_extent(desc: &D3D12_RESOURCE_DESC, sub: u32) -> Option<(u32, u32, u32)> {
+        let mips = u32::from(desc.MipLevels).max(1);
+        let is_3d = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        let slices = if is_3d {
+            1
+        } else {
+            u32::from(desc.DepthOrArraySize).max(1)
+        };
+        let mip = sub % mips;
+        let slice = sub / mips;
+        if slice >= slices {
+            return None;
+        }
+        let w = (desc.Width >> mip).max(1);
+        let h = (desc.Height >> mip).max(1);
+        let d = if is_3d {
+            (u32::from(desc.DepthOrArraySize) >> mip).max(1)
+        } else {
+            1
+        };
+        Some((u32::try_from(w).ok()?, h, d))
+    }
+
+    fn src_region_from_box(
+        full: (u32, u32, u32),
+        source_box: Option<[u32; 6]>,
+    ) -> Option<([u32; 3], [u32; 3])> {
+        match source_box {
+            None => (full.0 > 0 && full.1 > 0 && full.2 > 0)
+                .then_some(([0, 0, 0], [full.0, full.1, full.2])),
+            Some([l, t, f, r, b, k]) => (l < r
+                && t < b
+                && f < k
+                && r <= full.0
+                && b <= full.1
+                && k <= full.2)
+                .then_some(([l, t, f], [r - l, b - t, k - f])),
+        }
+    }
+
+    fn layout_for_extent(width: u32, height: u32, depth: u32, bpe: u64) -> Option<(u32, u32, u64)> {
+        if width == 0 || height == 0 || depth == 0 {
+            return None;
+        }
+        let row_pitch = u64::from(width)
+            .checked_mul(bpe)?
+            .checked_next_multiple_of(256)?;
+        let slice_pitch = row_pitch.checked_mul(u64::from(height))?;
+        let total = slice_pitch.checked_mul(u64::from(depth))?;
+        let row_pitch = u32::try_from(row_pitch).ok()?;
+        let _ = u32::try_from(total).ok()?;
+        let slice_pitch = if depth > 1 {
+            u32::try_from(slice_pitch).ok()?
+        } else {
+            u32::try_from(slice_pitch).unwrap_or(0)
+        };
+        Some((row_pitch, slice_pitch, total))
+    }
+
+    fn dispatch_groups(width: u32, height: u32, depth: u32, mode: StandInMode) -> Option<[u32; 3]> {
+        if width == 0 || height == 0 || depth == 0 {
+            return None;
+        }
+        let x_items = if mode.two_texels_per_thread() {
+            width.div_ceil(2)
+        } else {
+            width
+        };
+        let groups = [x_items.div_ceil(8), height.div_ceil(8), depth];
+        (groups[0] <= 65535 && groups[1] <= 65535 && groups[2] <= 65535).then_some(groups)
+    }
+
+    fn placed_location(
+        buf: &ID3D12Resource,
+        format: DXGI_FORMAT,
+        width: u32,
+        height: u32,
+        depth: u32,
+        row_pitch: u32,
+    ) -> D3D12_TEXTURE_COPY_LOCATION {
+        D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: borrows `buf` for the duration of the command recording call.
+            pResource: unsafe { std::mem::transmute_copy(buf) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: format,
+                        Width: width,
+                        Height: height,
+                        Depth: depth,
+                        RowPitch: row_pitch,
+                    },
+                },
+            },
+        }
+    }
+
+    fn subresource_location(tex: &ID3D12Resource, sub: u32) -> D3D12_TEXTURE_COPY_LOCATION {
+        D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: borrows `tex` for the duration of the command recording call.
+            pResource: unsafe { std::mem::transmute_copy(tex) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                SubresourceIndex: sub,
+            },
+        }
+    }
+
+    // SAFETY: caller supplies an open list with `src_buf` in SRV/GENERIC_READ
+    // and `dst_buf` in UNORDERED_ACCESS, both kept alive through submission.
+    unsafe fn dispatch(
+        pass: &Pass,
+        list: &HostList,
+        src_buf: &ID3D12Resource,
+        dst_buf: &ID3D12Resource,
+        params: &[u32; 12],
+        groups: [u32; 3],
+    ) {
+        unsafe {
+            list.list.SetComputeRootSignature(&pass.root);
+            list.list.SetPipelineState(&pass.pipeline);
+            list.list
+                .SetComputeRoot32BitConstants(0, params.len() as u32, params.as_ptr().cast(), 0);
+            list.list
+                .SetComputeRootShaderResourceView(1, src_buf.GetGPUVirtualAddress());
+            list.list
+                .SetComputeRootUnorderedAccessView(2, dst_buf.GetGPUVirtualAddress());
+            list.list.Dispatch(groups[0], groups[1], groups[2]);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn copy_footprint(
+        this: This,
+        list: &HostList,
+        dst: CopyLocation,
+        to: &ID3D12Resource,
+        x: u32,
+        y: u32,
+        z: u32,
+        src: CopyLocation,
+        source_box: *const [u32; 6],
+        mode: StandInMode,
+    ) {
+        if dst.kind != 0 {
+            warn_unsupported("destination is not a subresource index", dst.resource, src.resource, mode);
+            return;
+        }
+        let (Some(host), Some(bytes)) = (crate::host::host(), src.footprint.bytes()) else {
+            return;
+        };
+        let Some(pass) = pass(&host.device) else {
+            return;
+        };
+        let Some(data) = buffer_range(src.resource, src.footprint.offset, bytes) else {
+            return;
+        };
+        // SAFETY: live destination resource; `source_box` is the title's or null.
+        let (to_desc, source_box_val) = unsafe {
+            (
+                to.GetDesc(),
+                (!source_box.is_null()).then(|| *source_box),
+            )
+        };
+        if to_desc.SampleDesc.Count > 1 {
+            warn_unsupported("multisampled destination", dst.resource, src.resource, mode);
+            return;
+        }
+        let dst_sub = dst.footprint.offset as u32;
+        let Some(dst_ext) = subresource_extent(&to_desc, dst_sub) else {
+            return;
+        };
+        let fp_ext = (
+            src.footprint.width(),
+            src.footprint.height(),
+            src.footprint.depth(),
+        );
+        let src_row_pitch = src.footprint.row_pitch();
+        let src_bpe = mode.src_bpe();
+        if fp_ext.0 == 0
+            || fp_ext.1 == 0
+            || fp_ext.2 == 0
+            || !u64::from(src_row_pitch).is_multiple_of(src_bpe)
+            || u64::from(src_row_pitch) < u64::from(fp_ext.0).saturating_mul(src_bpe)
+        {
+            warn_unsupported("invalid source footprint pitch or extent", dst.resource, src.resource, mode);
+            return;
+        }
+        let Some(([sx, sy, sz], [width, height, depth])) = src_region_from_box(fp_ext, source_box_val)
+        else {
+            return;
+        };
+        if x.checked_add(width).is_none_or(|e| e > dst_ext.0)
+            || y.checked_add(height).is_none_or(|e| e > dst_ext.1)
+            || z.checked_add(depth).is_none_or(|e| e > dst_ext.2)
+        {
+            warn_unsupported("destination box out of bounds", dst.resource, src.resource, mode);
+            return;
+        }
+        if bytes > u64::from(u32::MAX) {
+            warn_unsupported("source footprint exceeds 4 GiB", dst.resource, src.resource, mode);
+            return;
+        }
+        let src_slice_pitch = if depth > 1 || sz > 0 {
+            let Some(p) = u64::from(src_row_pitch)
+                .checked_mul(u64::from(fp_ext.1))
+                .and_then(|v| u32::try_from(v).ok())
+            else {
+                warn_unsupported("source slice pitch exceeds 4 GiB", dst.resource, src.resource, mode);
+                return;
+            };
+            p
+        } else {
+            0
+        };
+        let Some((dst_row_pitch, dst_slice_pitch, dst_bytes)) =
+            layout_for_extent(width, height, depth, mode.dst_bpe())
+        else {
+            warn_unsupported("destination staging size overflow", dst.resource, src.resource, mode);
+            return;
+        };
+        let Some(groups) = dispatch_groups(width, height, depth, mode) else {
+            warn_unsupported("dispatch dimensions exceed D3D12 limit", dst.resource, src.resource, mode);
+            return;
+        };
+        let Some(padded) = bytes.checked_next_multiple_of(4) else {
+            warn_unsupported("source padding size overflow", dst.resource, src.resource, mode);
+            return;
+        };
+        let Some(dst_buf) = host.uav_buffer(crate::hostmem::Pool::Bind, dst_bytes) else {
+            return;
+        };
+        let src_buf = if crate::regions::owned(data as usize, bytes as usize) {
+            let Some((owned_buf, owned_off)) =
+                owned_footprint_source(list, host, data as u64, bytes)
+            else {
+                return;
+            };
+            let Some(buf) = host.uav_buffer(crate::hostmem::Pool::Bind, padded) else {
+                return;
+            };
+            uses(list, dst.resource, COPY_DEST);
+            crate::texture::host_written(dst.resource);
+            list.flush_pending_barriers();
+            // SAFETY: open list; fresh private `buf` transitions COMMON -> COPY_DEST
+            // -> NON_PIXEL_SHADER_RESOURCE around the copy from `owned_buf`.
+            unsafe {
+                list.list.ResourceBarrier(&[crate::host::transition(
+                    &buf,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )]);
+                list.list
+                    .CopyBufferRegion(&buf, 0, &owned_buf, owned_off, bytes);
+                list.list.ResourceBarrier(&[crate::host::transition(
+                    &buf,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                )]);
+            }
+            list.keep(&owned_buf);
+            buf
+        } else {
+            let Some((buf, staging)) = list.upload(host, padded) else {
+                return;
+            };
+            if padded > bytes {
+                // SAFETY: `buf` is mapped for `padded` bytes; `defer_fill` writes only `[0..bytes]`.
+                unsafe {
+                    std::ptr::write_bytes(staging.add(bytes as usize), 0, (padded - bytes) as usize);
+                }
+            }
+            list.defer_fill(staging, data, bytes as usize, crate::host::StepFrom::FillFootprint);
+            uses(list, dst.resource, COPY_DEST);
+            crate::texture::host_written(dst.resource);
+            list.flush_pending_barriers();
+            buf
+        };
+        let params = [
+            width,
+            height,
+            depth,
+            mode.shader_id(),
+            src_row_pitch,
+            dst_row_pitch,
+            src_slice_pitch,
+            dst_slice_pitch,
+            sx,
+            sy,
+            sz,
+            0,
+        ];
+        #[cfg(feature = "diagnostics")]
+        {
+            // SAFETY: live buffers and destination texture.
+            let gpu = unsafe { src_buf.GetGPUVirtualAddress() };
+            list.note_read(
+                || {
+                    format!(
+                        "stand-in convert ({mode:?}) to {:?} {}x{} f{} sub {} at {x},{y},{z} from footprint {:?}",
+                        dst.resource,
+                        to_desc.Width,
+                        to_desc.Height,
+                        to_desc.Format.0,
+                        dst_sub,
+                        src.footprint
+                    )
+                },
+                (gpu, bytes),
+            );
+        }
+        // SAFETY: open list; `dst_buf` transitions COMMON -> UAV -> COPY_SOURCE;
+        // `src_buf` is in NON_PIXEL_SHADER_RESOURCE or GENERIC_READ; both are kept alive.
+        unsafe {
+            list.list.ResourceBarrier(&[crate::host::transition(
+                &dst_buf,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+            dispatch(pass, list, &src_buf, &dst_buf, &params, groups);
+            list.list.ResourceBarrier(&[crate::host::transition(
+                &dst_buf,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            let to_loc = subresource_location(to, dst_sub);
+            let from_loc =
+                placed_location(&dst_buf, to_desc.Format, width, height, depth, dst_row_pitch);
+            list.list
+                .CopyTextureRegion(&to_loc, x, y, z, &from_loc, None);
+        }
+        list.keep(&src_buf);
+        list.keep(&dst_buf);
+        list.note_gpu_work();
+        list.bump_indirect_epoch();
+        with_state(this, |list, state| state.after_foreign_compute(list));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn copy_texture_region(
+        this: This,
+        list: &HostList,
+        dst: CopyLocation,
+        to: &ID3D12Resource,
+        x: u32,
+        y: u32,
+        z: u32,
+        src: CopyLocation,
+        from: &ID3D12Resource,
+        source_box: *const [u32; 6],
+        mode: StandInMode,
+    ) {
+        if dst.kind != 0 || src.kind != 0 {
+            warn_unsupported("unexpected copy location kind", dst.resource, src.resource, mode);
+            return;
+        }
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let Some(pass) = pass(&host.device) else {
+            return;
+        };
+        // SAFETY: live resources; `source_box` is the title's or null.
+        let (to_desc, from_desc, source_box_val) = unsafe {
+            (
+                to.GetDesc(),
+                from.GetDesc(),
+                (!source_box.is_null()).then(|| *source_box),
+            )
+        };
+        if to_desc.SampleDesc.Count > 1 || from_desc.SampleDesc.Count > 1 {
+            warn_unsupported("multisampled texture region copy", dst.resource, src.resource, mode);
+            return;
+        }
+        let dst_sub = dst.footprint.offset as u32;
+        let src_sub = src.footprint.offset as u32;
+        let (Some(dst_ext), Some(src_ext)) = (
+            subresource_extent(&to_desc, dst_sub),
+            subresource_extent(&from_desc, src_sub),
+        ) else {
+            return;
+        };
+        let Some(([sx, sy, sz], [width, height, depth])) = src_region_from_box(src_ext, source_box_val)
+        else {
+            return;
+        };
+        if x.checked_add(width).is_none_or(|e| e > dst_ext.0)
+            || y.checked_add(height).is_none_or(|e| e > dst_ext.1)
+            || z.checked_add(depth).is_none_or(|e| e > dst_ext.2)
+        {
+            warn_unsupported("destination box out of bounds", dst.resource, src.resource, mode);
+            return;
+        }
+        let (
+            Some((src_row_pitch, src_slice_pitch, src_bytes)),
+            Some((dst_row_pitch, dst_slice_pitch, dst_bytes)),
+            Some(groups),
+        ) = (
+            layout_for_extent(width, height, depth, mode.src_bpe()),
+            layout_for_extent(width, height, depth, mode.dst_bpe()),
+            dispatch_groups(width, height, depth, mode),
+        )
+        else {
+            warn_unsupported("staging layout overflow or dispatch limit", dst.resource, src.resource, mode);
+            return;
+        };
+        let Some(src_buf) = host.uav_buffer(crate::hostmem::Pool::Bind, src_bytes) else {
+            return;
+        };
+        let Some(dst_buf) = host.uav_buffer(crate::hostmem::Pool::Bind, dst_bytes) else {
+            return;
+        };
+        #[cfg(feature = "diagnostics")]
+        if crate::texture::title_written(from) {
+            crate::texture::used(src.resource);
+        }
+        uses(list, dst.resource, COPY_DEST);
+        uses(list, src.resource, COPY_SOURCE);
+        crate::texture::host_written(dst.resource);
+        list.flush_pending_barriers();
+        let params = [
+            width,
+            height,
+            depth,
+            mode.shader_id(),
+            src_row_pitch,
+            dst_row_pitch,
+            src_slice_pitch,
+            dst_slice_pitch,
+            0,
+            0,
+            0,
+            0,
+        ];
+        let src_box = source_box_val.map(|_| D3D12_BOX {
+            left: sx,
+            top: sy,
+            front: sz,
+            right: sx + width,
+            bottom: sy + height,
+            back: sz + depth,
+        });
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| {
+            format!(
+                "stand-in convert ({mode:?}) {src:?} sub {src_sub} to {dst:?} sub {dst_sub} at {x},{y},{z} ({width}x{height}x{depth})",
+                src = src.resource,
+                dst = dst.resource
+            )
+        });
+        // SAFETY: open list; fresh private buffers transitioned explicitly and kept alive.
+        unsafe {
+            list.list.ResourceBarrier(&[
+                crate::host::transition(
+                    &src_buf,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                ),
+                crate::host::transition(
+                    &dst_buf,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                ),
+            ]);
+            let copy_dst_loc =
+                placed_location(&src_buf, from_desc.Format, width, height, depth, src_row_pitch);
+            let copy_src_loc = subresource_location(from, src_sub);
+            list.list.CopyTextureRegion(
+                &copy_dst_loc,
+                0,
+                0,
+                0,
+                &copy_src_loc,
+                src_box.as_ref().map(std::ptr::from_ref),
+            );
+            list.list.ResourceBarrier(&[crate::host::transition(
+                &src_buf,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            )]);
+            dispatch(pass, list, &src_buf, &dst_buf, &params, groups);
+            list.list.ResourceBarrier(&[crate::host::transition(
+                &dst_buf,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            let to_loc = subresource_location(to, dst_sub);
+            let from_loc =
+                placed_location(&dst_buf, to_desc.Format, width, height, depth, dst_row_pitch);
+            list.list
+                .CopyTextureRegion(&to_loc, x, y, z, &from_loc, None);
+        }
+        list.keep(&src_buf);
+        list.keep(&dst_buf);
+        list.note_gpu_work();
+        list.bump_indirect_epoch();
+        with_state(this, |list, state| state.after_foreign_compute(list));
+    }
+
+    struct SubPlan {
+        dst_sub: u32,
+        src_sub: u32,
+        width: u32,
+        height: u32,
+        depth: u32,
+        src_row_pitch: u32,
+        src_slice_pitch: u32,
+        dst_row_pitch: u32,
+        dst_slice_pitch: u32,
+        groups: [u32; 3],
+        clip: bool,
+    }
+
+    pub(super) fn copy_resource(
+        this: This,
+        list: &HostList,
+        dst: This,
+        to: &ID3D12Resource,
+        src: This,
+        from: &ID3D12Resource,
+        mode: StandInMode,
+    ) {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let Some(pass) = pass(&host.device) else {
+            return;
+        };
+        // SAFETY: live D3D12 resources.
+        let (to_desc, from_desc) = unsafe { (to.GetDesc(), from.GetDesc()) };
+        if to_desc.SampleDesc.Count > 1 || from_desc.SampleDesc.Count > 1 {
+            warn_unsupported("multisampled CopyResource", dst, src, mode);
+            return;
+        }
+        if to_desc.Dimension != from_desc.Dimension {
+            warn_unsupported("mismatched texture dimensions", dst, src, mode);
+            return;
+        }
+        let to_mips = u32::from(to_desc.MipLevels).max(1);
+        let from_mips = u32::from(from_desc.MipLevels).max(1);
+        let mips = to_mips.min(from_mips);
+        let is_3d = to_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        let slices = if is_3d {
+            1
+        } else {
+            u32::from(to_desc.DepthOrArraySize)
+                .min(u32::from(from_desc.DepthOrArraySize))
+                .max(1)
+        };
+        let mut plans = Vec::with_capacity((mips * slices) as usize);
+        let mut max_src_bytes = 0u64;
+        let mut max_dst_bytes = 0u64;
+        for slice in 0..slices {
+            for mip in 0..mips {
+                let dst_sub = slice * to_mips + mip;
+                let src_sub = slice * from_mips + mip;
+                let (Some(dst_ext), Some(src_ext)) = (
+                    subresource_extent(&to_desc, dst_sub),
+                    subresource_extent(&from_desc, src_sub),
+                ) else {
+                    warn_unsupported("subresource out of bounds", dst, src, mode);
+                    return;
+                };
+                let width = dst_ext.0.min(src_ext.0);
+                let height = dst_ext.1.min(src_ext.1);
+                let depth = dst_ext.2.min(src_ext.2);
+                let (
+                    Some((src_row_pitch, src_slice_pitch, src_bytes)),
+                    Some((dst_row_pitch, dst_slice_pitch, dst_bytes)),
+                    Some(groups),
+                ) = (
+                    layout_for_extent(width, height, depth, mode.src_bpe()),
+                    layout_for_extent(width, height, depth, mode.dst_bpe()),
+                    dispatch_groups(width, height, depth, mode),
+                )
+                else {
+                    warn_unsupported("staging layout overflow or dispatch limit", dst, src, mode);
+                    return;
+                };
+                max_src_bytes = max_src_bytes.max(src_bytes);
+                max_dst_bytes = max_dst_bytes.max(dst_bytes);
+                plans.push(SubPlan {
+                    dst_sub,
+                    src_sub,
+                    width,
+                    height,
+                    depth,
+                    src_row_pitch,
+                    src_slice_pitch,
+                    dst_row_pitch,
+                    dst_slice_pitch,
+                    groups,
+                    clip: (width, height, depth) != src_ext,
+                });
+            }
+        }
+        if plans.is_empty() || max_src_bytes == 0 || max_dst_bytes == 0 {
+            return;
+        }
+        let Some(src_buf) = host.uav_buffer(crate::hostmem::Pool::Bind, max_src_bytes) else {
+            return;
+        };
+        let Some(dst_buf) = host.uav_buffer(crate::hostmem::Pool::Bind, max_dst_bytes) else {
+            return;
+        };
+        #[cfg(feature = "diagnostics")]
+        if crate::texture::title_written(from) {
+            crate::texture::used(src);
+        }
+        uses(list, dst, COPY_DEST);
+        uses(list, src, COPY_SOURCE);
+        crate::texture::host_written(dst);
+        list.flush_pending_barriers();
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| {
+            format!("stand-in copy resource ({mode:?}) {src:?} to {dst:?} ({} subs)", plans.len())
+        });
+        for (i, plan) in plans.iter().enumerate() {
+            let (src_before, dst_before) = if i == 0 {
+                (D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COMMON)
+            } else {
+                (
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )
+            };
+            let params = [
+                plan.width,
+                plan.height,
+                plan.depth,
+                mode.shader_id(),
+                plan.src_row_pitch,
+                plan.dst_row_pitch,
+                plan.src_slice_pitch,
+                plan.dst_slice_pitch,
+                0,
+                0,
+                0,
+                0,
+            ];
+            let clip_box = plan.clip.then_some(D3D12_BOX {
+                left: 0,
+                top: 0,
+                front: 0,
+                right: plan.width,
+                bottom: plan.height,
+                back: plan.depth,
+            });
+            // SAFETY: open list; fresh private buffers transitioned explicitly and kept alive.
+            unsafe {
+                list.list.ResourceBarrier(&[
+                    crate::host::transition(&src_buf, src_before, D3D12_RESOURCE_STATE_COPY_DEST),
+                    crate::host::transition(
+                        &dst_buf,
+                        dst_before,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    ),
+                ]);
+                let copy_dst_loc = placed_location(
+                    &src_buf,
+                    from_desc.Format,
+                    plan.width,
+                    plan.height,
+                    plan.depth,
+                    plan.src_row_pitch,
+                );
+                let copy_src_loc = subresource_location(from, plan.src_sub);
+                list.list.CopyTextureRegion(
+                    &copy_dst_loc,
+                    0,
+                    0,
+                    0,
+                    &copy_src_loc,
+                    clip_box.as_ref().map(std::ptr::from_ref),
+                );
+                list.list.ResourceBarrier(&[crate::host::transition(
+                    &src_buf,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                )]);
+                dispatch(pass, list, &src_buf, &dst_buf, &params, plan.groups);
+                list.list.ResourceBarrier(&[crate::host::transition(
+                    &dst_buf,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                let to_loc = subresource_location(to, plan.dst_sub);
+                let from_loc = placed_location(
+                    &dst_buf,
+                    to_desc.Format,
+                    plan.width,
+                    plan.height,
+                    plan.depth,
+                    plan.dst_row_pitch,
+                );
+                list.list
+                    .CopyTextureRegion(&to_loc, 0, 0, 0, &from_loc, None);
+            }
+        }
+        list.keep(&src_buf);
+        list.keep(&dst_buf);
+        list.note_gpu_work();
+        list.bump_indirect_epoch();
+        with_state(this, |list, state| state.after_foreign_compute(list));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn resolve(
+        this: This,
+        list: &HostList,
+        dst: This,
+        to: &ID3D12Resource,
+        dst_sub: u32,
+        src: This,
+        from: &ID3D12Resource,
+        src_sub: u32,
+        mode: StandInMode,
+    ) {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let Some(pass) = pass(&host.device) else {
+            return;
+        };
+        // SAFETY: live D3D12 resources.
+        let (to_desc, from_desc) = unsafe { (to.GetDesc(), from.GetDesc()) };
+        if to_desc.SampleDesc.Count > 1 {
+            warn_unsupported("multisampled resolve destination", dst, src, mode);
+            return;
+        }
+        let (Some(dst_ext), Some(src_ext)) = (
+            subresource_extent(&to_desc, dst_sub),
+            subresource_extent(&from_desc, src_sub),
+        ) else {
+            return;
+        };
+        if dst_ext.2 != 1 || src_ext.2 != 1 {
+            warn_unsupported("3D resolve subresource", dst, src, mode);
+            return;
+        }
+        let width = dst_ext.0.min(src_ext.0);
+        let height = dst_ext.1.min(src_ext.1);
+        let (
+            Some((src_row_pitch, src_slice_pitch, src_bytes)),
+            Some((dst_row_pitch, dst_slice_pitch, dst_bytes)),
+            Some(groups),
+        ) = (
+            layout_for_extent(width, height, 1, mode.src_bpe()),
+            layout_for_extent(width, height, 1, mode.dst_bpe()),
+            dispatch_groups(width, height, 1, mode),
+        )
+        else {
+            warn_unsupported("staging layout overflow or dispatch limit", dst, src, mode);
+            return;
+        };
+        let msaa_src = from_desc.SampleDesc.Count > 1;
+        let clip_resolve = msaa_src && (src_ext.0, src_ext.1) != (width, height);
+        let list1 = if clip_resolve {
+            let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() else {
+                warn_unsupported("clipped MSAA resolve requires ID3D12GraphicsCommandList1", dst, src, mode);
+                return;
+            };
+            Some(list1)
+        } else {
+            None
+        };
+        let src_copy = crate::resource::host_copy_made(src);
+        let dst_copy = crate::resource::host_copy_made(dst);
+        let src_managed = src_copy.as_ref().is_some_and(|c| c.rest().is_none());
+        let dst_managed = dst_copy.as_ref().is_some_and(|c| c.rest().is_none());
+        let src_bracket = if !msaa_src && src_managed {
+            let Some(layout) = src_copy.as_ref().and_then(|c| list.layout_of_now(c, src_sub)) else {
+                return;
+            };
+            (!crate::barriers::holds(layout, crate::barriers::ACCESS_COPY_SOURCE)).then(|| {
+                crate::barriers::around(
+                    from,
+                    [src_sub, 0, 0, 0, 0, 0],
+                    layout,
+                    crate::barriers::ACCESS_COPY_SOURCE,
+                )
+            })
+        } else {
+            None
+        };
+        let dst_bracket = if dst_managed {
+            let Some(layout) = dst_copy.as_ref().and_then(|c| list.layout_of_now(c, dst_sub)) else {
+                return;
+            };
+            (!crate::barriers::holds(layout, crate::barriers::ACCESS_COPY_DEST)).then(|| {
+                crate::barriers::around(
+                    to,
+                    [dst_sub, 0, 0, 0, 0, 0],
+                    layout,
+                    crate::barriers::ACCESS_COPY_DEST,
+                )
+            })
+        } else {
+            None
+        };
+        let resolved = if msaa_src {
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: u64::from(width),
+                Height: height,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: from_desc.Format,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                Flags: D3D12_RESOURCE_FLAG_NONE,
+                ..Default::default()
+            };
+            let mut tex: Option<ID3D12Resource> = None;
+            // SAFETY: plain committed single-sample texture starting in RESOLVE_DEST.
+            let made = unsafe {
+                host.device.CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_RESOLVE_DEST,
+                    None,
+                    &mut tex,
+                )
+            };
+            let Some(tex) = made.ok().and(tex) else {
+                warn_unsupported("failed to create MSAA resolve staging texture", dst, src, mode);
+                return;
+            };
+            crate::hostmem::committed(crate::hostmem::Pool::Bind, &heap, &tex);
+            Some(tex)
+        } else {
+            None
+        };
+        let Some(src_buf) = host.uav_buffer(crate::hostmem::Pool::Bind, src_bytes) else {
+            return;
+        };
+        let Some(dst_buf) = host.uav_buffer(crate::hostmem::Pool::Bind, dst_bytes) else {
+            return;
+        };
+        #[cfg(feature = "diagnostics")]
+        if crate::texture::title_written(from) {
+            crate::texture::used(src);
+        }
+        uses(list, dst, if dst_managed { RESOLVE_DEST } else { COPY_DEST });
+        uses(
+            list,
+            src,
+            if msaa_src || src_managed {
+                RESOLVE_SOURCE
+            } else {
+                COPY_SOURCE
+            },
+        );
+        crate::texture::host_written(dst);
+        list.flush_pending_barriers();
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| {
+            format!("stand-in resolve ({mode:?}) {src:?} sub {src_sub} to {dst:?} sub {dst_sub}")
+        });
+        let (effective_src, effective_src_sub, clip_box) = if let Some(ref resolved) = resolved {
+            // SAFETY: open list; `from` is in RESOLVE_SOURCE and `resolved` starts in RESOLVE_DEST.
+            unsafe {
+                if let Some(ref list1) = list1 {
+                    let rect = RECT {
+                        left: 0,
+                        top: 0,
+                        right: width as i32,
+                        bottom: height as i32,
+                    };
+                    list1.ResolveSubresourceRegion(
+                        resolved,
+                        0,
+                        0,
+                        0,
+                        from,
+                        src_sub,
+                        Some(&rect),
+                        from_desc.Format,
+                        D3D12_RESOLVE_MODE_AVERAGE,
+                    );
+                } else {
+                    list.list
+                        .ResolveSubresource(resolved, 0, from, src_sub, from_desc.Format);
+                }
+                list.list.ResourceBarrier(&[crate::host::transition(
+                    resolved,
+                    D3D12_RESOURCE_STATE_RESOLVE_DEST,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+            }
+            (resolved, 0u32, None)
+        } else {
+            let clip = ((src_ext.0, src_ext.1) != (width, height)).then_some(D3D12_BOX {
+                left: 0,
+                top: 0,
+                front: 0,
+                right: width,
+                bottom: height,
+                back: 1,
+            });
+            (from, src_sub, clip)
+        };
+        if let Some([to_src, _]) = src_bracket {
+            crate::barriers::record_textures(&list.list, &[to_src]);
+        } else if resolved.is_none() && src_managed {
+            crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+        }
+        let params = [
+            width,
+            height,
+            1,
+            mode.shader_id(),
+            src_row_pitch,
+            dst_row_pitch,
+            src_slice_pitch,
+            dst_slice_pitch,
+            0,
+            0,
+            0,
+            0,
+        ];
+        // SAFETY: open list; staging buffers transitioned explicitly and kept alive.
+        unsafe {
+            list.list.ResourceBarrier(&[
+                crate::host::transition(
+                    &src_buf,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                ),
+                crate::host::transition(
+                    &dst_buf,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                ),
+            ]);
+            let copy_dst_loc =
+                placed_location(&src_buf, from_desc.Format, width, height, 1, src_row_pitch);
+            let copy_src_loc = subresource_location(effective_src, effective_src_sub);
+            list.list.CopyTextureRegion(
+                &copy_dst_loc,
+                0,
+                0,
+                0,
+                &copy_src_loc,
+                clip_box.as_ref().map(std::ptr::from_ref),
+            );
+        }
+        if let Some([_, from_src]) = src_bracket {
+            crate::barriers::record_textures(&list.list, &[from_src]);
+        } else if resolved.is_none() && src_managed {
+            crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+        }
+        // SAFETY: open list; dispatch reads `src_buf` and writes `dst_buf`.
+        unsafe {
+            list.list.ResourceBarrier(&[crate::host::transition(
+                &src_buf,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            )]);
+            dispatch(pass, list, &src_buf, &dst_buf, &params, groups);
+            list.list.ResourceBarrier(&[crate::host::transition(
+                &dst_buf,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+        }
+        if let Some([to_dst, _]) = dst_bracket {
+            crate::barriers::record_textures(&list.list, &[to_dst]);
+        } else if dst_managed {
+            crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+        }
+        // SAFETY: open list; `dst_buf` is in COPY_SOURCE and `to` is in COPY_DEST.
+        unsafe {
+            let to_loc = subresource_location(to, dst_sub);
+            let from_loc =
+                placed_location(&dst_buf, to_desc.Format, width, height, 1, dst_row_pitch);
+            list.list
+                .CopyTextureRegion(&to_loc, 0, 0, 0, &from_loc, None);
+        }
+        if let Some([_, from_dst]) = dst_bracket {
+            crate::barriers::record_textures(&list.list, &[from_dst]);
+        } else if dst_managed {
+            crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+        }
+        if let Some(ref resolved) = resolved {
+            list.keep(resolved);
+        }
+        list.keep(&src_buf);
+        list.keep(&dst_buf);
+        list.note_gpu_work();
+        list.bump_indirect_epoch();
+        with_state(this, |list, state| state.after_foreign_compute(list));
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn unpack_b5g5r5a1(v: u32) -> u32 {
+            let b = ((v & 0x1f) * 255 + 15) / 31;
+            let g = (((v >> 5) & 0x1f) * 255 + 15) / 31;
+            let r = (((v >> 10) & 0x1f) * 255 + 15) / 31;
+            let a = if (v & 0x8000) != 0 { 255 } else { 0 };
+            r | (g << 8) | (b << 16) | (a << 24)
+        }
+
+        fn pack_b5g5r5a1(rgba: u32) -> u32 {
+            let r = ((rgba & 0xff) * 31 + 127) / 255;
+            let g = (((rgba >> 8) & 0xff) * 31 + 127) / 255;
+            let b = (((rgba >> 16) & 0xff) * 31 + 127) / 255;
+            let a = u32::from(((rgba >> 24) & 0xff) >= 128);
+            b | (g << 5) | (r << 10) | (a << 15)
+        }
+
+        fn unpack_b4g4r4a4(v: u32) -> u32 {
+            let b = (v & 0xf) * 17;
+            let g = ((v >> 4) & 0xf) * 17;
+            let r = ((v >> 8) & 0xf) * 17;
+            let a = ((v >> 12) & 0xf) * 17;
+            r | (g << 8) | (b << 16) | (a << 24)
+        }
+
+        fn pack_b4g4r4a4(rgba: u32) -> u32 {
+            let r = ((rgba & 0xff) * 15 + 127) / 255;
+            let g = (((rgba >> 8) & 0xff) * 15 + 127) / 255;
+            let b = (((rgba >> 16) & 0xff) * 15 + 127) / 255;
+            let a = (((rgba >> 24) & 0xff) * 15 + 127) / 255;
+            b | (g << 4) | (r << 8) | (a << 12)
+        }
+
+        fn m9_e5_to_f16(m: u32, e: u32) -> u32 {
+            if m == 0 {
+                return 0;
+            }
+            let mut msb = 0u32;
+            let mut t = m;
+            if t >= 256 {
+                msb += 8;
+                t >>= 8;
+            }
+            if t >= 16 {
+                msb += 4;
+                t >>= 4;
+            }
+            if t >= 4 {
+                msb += 2;
+                t >>= 2;
+            }
+            if t >= 2 {
+                msb += 1;
+            }
+            let exp_val = e as i32 - 24 + msb as i32;
+            if exp_val < -14 {
+                return m << e;
+            }
+            let biased = (exp_val + 15) as u32;
+            let frac = (m & ((1u32 << msb) - 1)) << (10 - msb);
+            (biased << 10) | frac
+        }
+
+        fn f16_to_f32_clamped(h: u32) -> f32 {
+            if (h & 0x8000) != 0 {
+                return 0.0;
+            }
+            let e = (h >> 10) & 0x1f;
+            let m = h & 0x03ff;
+            if e == 31 {
+                return if m == 0 { 65408.0 } else { 0.0 };
+            }
+            if e == 0 {
+                return m as f32 * f32::from_bits(103u32 << 23);
+            }
+            f32::from_bits(((e + 112) << 23) | (m << 13)).min(65408.0)
+        }
+
+        fn unpack_r9g9b9e5(v: u32) -> [u32; 2] {
+            let e = (v >> 27) & 0x1f;
+            let r16 = m9_e5_to_f16(v & 0x1ff, e);
+            let g16 = m9_e5_to_f16((v >> 9) & 0x1ff, e);
+            let b16 = m9_e5_to_f16((v >> 18) & 0x1ff, e);
+            [r16 | (g16 << 16), b16 | (0x3c00u32 << 16)]
+        }
+
+        fn pack_r9g9b9e5(rg_ba: [u32; 2]) -> u32 {
+            let r = f16_to_f32_clamped(rg_ba[0] & 0xffff);
+            let g = f16_to_f32_clamped((rg_ba[0] >> 16) & 0xffff);
+            let b = f16_to_f32_clamped(rg_ba[1] & 0xffff);
+            let max_c = r.max(g.max(b));
+            let mut exp_shared = 0i32;
+            if max_c >= f32::from_bits(0x3800_0000) {
+                exp_shared = ((max_c.to_bits() >> 23) & 0xff) as i32 - 127 + 16;
+            }
+            exp_shared = exp_shared.min(31);
+            let mut denom_inv = f32::from_bits(((151 - exp_shared) as u32) << 23);
+            let mut rm = (r * denom_inv + 0.5).floor() as u32;
+            let mut gm = (g * denom_inv + 0.5).floor() as u32;
+            let mut bm = (b * denom_inv + 0.5).floor() as u32;
+            if rm.max(gm.max(bm)) >= 512 && exp_shared < 31 {
+                exp_shared += 1;
+                denom_inv = f32::from_bits(((151 - exp_shared) as u32) << 23);
+                rm = (r * denom_inv + 0.5).floor() as u32;
+                gm = (g * denom_inv + 0.5).floor() as u32;
+                bm = (b * denom_inv + 0.5).floor() as u32;
+            }
+            rm.min(511) | (gm.min(511) << 9) | (bm.min(511) << 18) | ((exp_shared as u32) << 27)
+        }
+
+        fn f16_value(h: u32) -> f32 {
+            let e = (h >> 10) & 0x1f;
+            let m = h & 0x03ff;
+            assert_eq!(h & 0x8000, 0);
+            assert_ne!(e, 31);
+            if e == 0 {
+                m as f32 * 2f32.powi(-24)
+            } else {
+                (1.0 + m as f32 / 1024.0) * 2f32.powi(e as i32 - 15)
+            }
+        }
+
+        #[test]
+        fn b5g5r5a1_channel_order_and_round_trip() {
+            assert_eq!(unpack_b5g5r5a1(0), 0);
+            assert_eq!(pack_b5g5r5a1(0), 0);
+            assert_eq!(unpack_b5g5r5a1(0xffff), 0xffff_ffff);
+            assert_eq!(pack_b5g5r5a1(0xffff_ffff), 0xffff);
+            // DXGI order: bits 0..4=B, 5..9=G, 10..14=R, 15=A -> RGBA8 bytes R,G,B,A.
+            assert_eq!(unpack_b5g5r5a1(0x001f), 0x00ff_0000); // B
+            assert_eq!(unpack_b5g5r5a1(0x03e0), 0x0000_ff00); // G
+            assert_eq!(unpack_b5g5r5a1(0x7c00), 0x0000_00ff); // R
+            assert_eq!(unpack_b5g5r5a1(0x8000), 0xff00_0000); // A
+            assert_eq!(pack_b5g5r5a1(0x7f00_0000), 0x0000); // A=127 -> 0
+            assert_eq!(pack_b5g5r5a1(0x8000_0000), 0x8000); // A=128 -> 1
+            for c in 0u32..=31 {
+                let p = c | (c << 5) | (c << 10) | ((c & 1) << 15);
+                assert_eq!(pack_b5g5r5a1(unpack_b5g5r5a1(p)), p);
+                let u = unpack_b5g5r5a1(c);
+                let b8 = (u >> 16) & 0xff;
+                let err = ((b8 as f64 / 255.0) - (c as f64 / 31.0)).abs();
+                assert!(err <= 1.0 / 510.0 + 1e-12);
+            }
+            // Nearest rounding boundary: 3/31*255 = 24.677 -> 25, 4/255*31 = 0.486 -> 0, 5/255*31 = 0.608 -> 1.
+            assert_eq!((unpack_b5g5r5a1(3) >> 16) & 0xff, 25);
+            assert_eq!(pack_b5g5r5a1(4 << 16), 0);
+            assert_eq!(pack_b5g5r5a1(5 << 16), 1);
+        }
+
+        #[test]
+        fn b4g4r4a4_channel_order_and_round_trip() {
+            assert_eq!(unpack_b4g4r4a4(0), 0);
+            assert_eq!(pack_b4g4r4a4(0), 0);
+            assert_eq!(unpack_b4g4r4a4(0xffff), 0xffff_ffff);
+            assert_eq!(pack_b4g4r4a4(0xffff_ffff), 0xffff);
+            // DXGI order: bits 0..3=B, 4..7=G, 8..11=R, 12..15=A.
+            assert_eq!(unpack_b4g4r4a4(0x000f), 0x00ff_0000); // B
+            assert_eq!(unpack_b4g4r4a4(0x00f0), 0x0000_ff00); // G
+            assert_eq!(unpack_b4g4r4a4(0x0f00), 0x0000_00ff); // R
+            assert_eq!(unpack_b4g4r4a4(0xf000), 0xff00_0000); // A
+            for c in 0u32..=15 {
+                let p = c | (c << 4) | (c << 8) | ((15 - c) << 12);
+                let u = unpack_b4g4r4a4(p);
+                assert_eq!((u >> 16) & 0xff, c * 17);
+                assert_eq!((u >> 8) & 0xff, c * 17);
+                assert_eq!(u & 0xff, c * 17);
+                assert_eq!((u >> 24) & 0xff, (15 - c) * 17);
+                assert_eq!(pack_b4g4r4a4(u), p);
+            }
+            // Nearest rounding boundary: 8/255*15 = 0.471 -> 0, 9/255*15 = 0.529 -> 1.
+            assert_eq!(pack_b4g4r4a4(8 << 16), 0);
+            assert_eq!(pack_b4g4r4a4(9 << 16), 1);
+        }
+
+        #[test]
+        fn r9g9b9e5_edges_and_round_trip() {
+            // Zero unpacks to (0, 0, 0, 1.0).
+            assert_eq!(unpack_r9g9b9e5(0), [0, 0x3c00_0000]);
+            assert_eq!(pack_r9g9b9e5([0, 0x3c00_0000]), 0);
+            // Smallest positive value: e=0, m=1 -> 2^-24 (fp16 subnormal 0x0001).
+            assert_eq!(m9_e5_to_f16(1, 0), 0x0001);
+            assert_eq!(pack_r9g9b9e5(unpack_r9g9b9e5(1)), 1);
+            // Subnormal/normal boundary: e=1, m=511 -> 0x03fe; e=2, m=256 -> 0x0400.
+            assert_eq!(m9_e5_to_f16(511, 1), 0x03fe);
+            assert_eq!(m9_e5_to_f16(256, 2), 0x0400);
+            // 1.0 = 256 * 2^(16 - 24) -> fp16 0x3c00.
+            assert_eq!(m9_e5_to_f16(256, 16), 0x3c00);
+            // Max representable: e=31, m=511 -> 65408.0 (fp16 0x7bfc).
+            let max_packed = 511 | (511 << 9) | (511 << 18) | (31 << 27);
+            assert_eq!(unpack_r9g9b9e5(max_packed), [0x7bfc_7bfc, 0x3c00_7bfc]);
+            assert_eq!(pack_r9g9b9e5([0x7bfc_7bfc, 0x3c00_7bfc]), max_packed);
+            // Exact numeric round-trip for every 9-bit mantissa across key exponents.
+            for e in [0u32, 1, 2, 9, 10, 15, 16, 23, 24, 30, 31] {
+                let scale = 2f32.powi(e as i32 - 24);
+                for m in 0u32..=511 {
+                    let packed = m | (((511 - m) & 0x1ff) << 9) | (((m >> 1) & 0x1ff) << 18) | (e << 27);
+                    let unpacked = unpack_r9g9b9e5(packed);
+                    assert_eq!((unpacked[1] >> 16) & 0xffff, 0x3c00);
+                    assert_eq!(f16_value(unpacked[0] & 0xffff), m as f32 * scale);
+                    assert_eq!(f16_value((unpacked[0] >> 16) & 0xffff), (511 - m) as f32 * scale);
+                    assert_eq!(f16_value(unpacked[1] & 0xffff), (m >> 1) as f32 * scale);
+                    let repacked = pack_r9g9b9e5(unpacked);
+                    assert_eq!(unpack_r9g9b9e5(repacked), unpacked);
+                }
+            }
+            // Clamp negative, -0.0, -inf, NaN -> 0; +inf and max finite fp16 (65504.0) -> 65408.0.
+            assert_eq!(pack_r9g9b9e5([0x8000_fc00, 0x3c00_7e00]), 0); // -inf, -0, NaN
+            assert_eq!(pack_r9g9b9e5([0x7bff_7c00, 0x3c00_7bff]), max_packed); // +inf, 65504, 65504
+            // Rounding overflow across shared-exponent boundary:
+            // fp16 subnormal 1023 * 2^-24 = 511.5 * 2^-23 rounds up to 256 * 2^-22 = 2^-14 (e=2, m=256).
+            let ov = pack_r9g9b9e5([0x03ff_03ff, 0x3c00_03ff]);
+            assert_eq!(ov, 256 | (256 << 9) | (256 << 18) | (2 << 27));
+            assert_eq!(f16_value(unpack_r9g9b9e5(ov)[0] & 0xffff), 2f32.powi(-14));
+        }
+
+        #[test]
+        fn mode_and_geometry_helpers() {
+            use crate::resource::{StandInMode, stand_in_mode};
+            assert_eq!(stand_in_mode(28, 86, 86, 86), Some(StandInMode::UnpackB5G5R5A1));
+            assert_eq!(stand_in_mode(86, 28, 86, 86), Some(StandInMode::PackB5G5R5A1));
+            assert_eq!(stand_in_mode(28, 115, 115, 115), Some(StandInMode::UnpackB4G4R4A4));
+            assert_eq!(stand_in_mode(115, 28, 115, 115), Some(StandInMode::PackB4G4R4A4));
+            assert_eq!(stand_in_mode(10, 67, 67, 67), Some(StandInMode::UnpackR9G9B9E5));
+            assert_eq!(stand_in_mode(67, 10, 67, 67), Some(StandInMode::PackR9G9B9E5));
+            // Mismatched own format or equal host format must not convert.
+            assert_eq!(stand_in_mode(28, 28, 86, 86), None);
+            assert_eq!(stand_in_mode(28, 115, 86, 115), None);
+            assert_eq!(stand_in_mode(28, 86, 28, 86), None);
+
+            assert_eq!(layout_for_extent(1, 1, 1, 2), Some((256, 256, 256)));
+            assert_eq!(layout_for_extent(129, 2, 3, 2), Some((512, 1024, 3072)));
+            assert_eq!(layout_for_extent(0, 1, 1, 2), None);
+            assert_eq!(dispatch_groups(17, 9, 2, StandInMode::PackB5G5R5A1), Some([2, 2, 2]));
+            assert_eq!(dispatch_groups(17, 9, 2, StandInMode::UnpackB5G5R5A1), Some([3, 2, 2]));
+
+            let desc3d = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+                Width: 16,
+                Height: 8,
+                DepthOrArraySize: 4,
+                MipLevels: 4,
+                ..Default::default()
+            };
+            assert_eq!(subresource_extent(&desc3d, 0), Some((16, 8, 4)));
+            assert_eq!(subresource_extent(&desc3d, 2), Some((4, 2, 1)));
+            assert_eq!(subresource_extent(&desc3d, 3), Some((2, 1, 1)));
+            assert_eq!(subresource_extent(&desc3d, 4), None);
+            assert_eq!(
+                src_region_from_box((16, 8, 4), Some([1, 2, 0, 5, 6, 2])),
+                Some(([1, 2, 0], [4, 4, 2]))
+            );
+            assert_eq!(src_region_from_box((16, 8, 4), Some([5, 2, 0, 5, 6, 2])), None);
+            assert_eq!(src_region_from_box((16, 8, 4), Some([0, 0, 0, 17, 1, 1])), None);
+        }
+    }
 }
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
@@ -1327,7 +2843,18 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         crate::resource::host_resource(src),
     ) {
         // CopyResource of a resource onto itself is a D3D12 error (larpcity/larp#6533).
-        if to.as_raw() == from.as_raw() || unlike(dst, src) {
+        if to.as_raw() == from.as_raw() {
+            return;
+        }
+        if crate::resource::stands_in(dst) != crate::resource::stands_in(src) {
+            if let Some(mode) = stand_in::mode_for_textures(dst, src, &to, &from) {
+                stand_in::copy_resource(this, list, dst, &to, src, &from, mode);
+            } else {
+                // SAFETY: live D3D12 resources.
+                let (d, s) =
+                    unsafe { (to.GetDesc().Format.0 as u32, from.GetDesc().Format.0 as u32) };
+                stand_in::warn_unlike(dst, src, d, s);
+            }
             return;
         }
         // A source the title fills holds what its statements put there
@@ -1423,14 +2950,27 @@ extern "system" fn copy_texture_region(
         }
         return;
     };
-    if unlike(dst.resource, src.resource) {
-        return;
-    }
     let mut from = src;
     let _upload; // keeps the source alive while this call records it
     #[cfg(feature = "diagnostics")]
     let mut read = None;
     if src.kind == FOOTPRINT {
+        if crate::resource::stands_in(dst.resource) {
+            // SAFETY: live destination resource.
+            let dst_host = unsafe { to.GetDesc() }.Format.0 as u32;
+            let src_fmt = crate::resource::pc_format(src.footprint.format());
+            if src_fmt != dst_host {
+                let dst_own = crate::resource::own_format(dst.resource);
+                if let Some(mode) =
+                    crate::resource::stand_in_mode(dst_host, src_fmt, dst_own, src_fmt)
+                {
+                    stand_in::copy_footprint(this, list, dst, &to, x, y, z, src, source_box, mode);
+                } else {
+                    stand_in::warn_unlike(dst.resource, src.resource, dst_host, src_fmt);
+                }
+                return;
+            }
+        }
         let (Some(host), Some(bytes)) = (crate::host::host(), src.footprint.bytes()) else {
             return;
         };
@@ -1464,6 +3004,31 @@ extern "system" fn copy_texture_region(
         let Some(texture) = crate::resource::host_resource(src.resource) else {
             return;
         };
+        if crate::resource::stands_in(dst.resource) != crate::resource::stands_in(src.resource) {
+            if let Some(mode) = stand_in::mode_for_textures(dst.resource, src.resource, &to, &texture)
+            {
+                stand_in::copy_texture_region(
+                    this,
+                    list,
+                    dst,
+                    &to,
+                    x,
+                    y,
+                    z,
+                    src,
+                    &texture,
+                    source_box,
+                    mode,
+                );
+            } else {
+                // SAFETY: live D3D12 resources.
+                let (d, s) = unsafe {
+                    (to.GetDesc().Format.0 as u32, texture.GetDesc().Format.0 as u32)
+                };
+                stand_in::warn_unlike(dst.resource, src.resource, d, s);
+            }
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         if crate::texture::title_written(texture) {
             crate::texture::used(src.resource);
@@ -1805,7 +3370,15 @@ extern "system" fn resolve(
         use windows::core::Interface;
         const RESOLVE_DEST: u32 = 0x1000;
         const RESOLVE_SOURCE: u32 = 0x2000;
-        if unlike(dst, src) {
+        if crate::resource::stands_in(dst) != crate::resource::stands_in(src) {
+            if let Some(mode) = stand_in::mode_for_textures(dst, src, &to, &from) {
+                stand_in::resolve(this, list, dst, &to, dst_sub, src, &from, src_sub, mode);
+            } else {
+                // SAFETY: live D3D12 resources.
+                let (d, s) =
+                    unsafe { (to.GetDesc().Format.0 as u32, from.GetDesc().Format.0 as u32) };
+                stand_in::warn_unlike(dst, src, d, s);
+            }
             return;
         }
         uses(list, dst, RESOLVE_DEST);

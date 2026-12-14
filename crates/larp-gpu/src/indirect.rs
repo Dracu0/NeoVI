@@ -126,9 +126,20 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (id.x < eff_count) {
             uint stride_words = stride / 4u;
             uint src_at = (args_offset / 4u) + id.x * stride_words;
-            uint vcount = (src_args[src_at] / 3u) * 6u;
-            uint icount = src_args[src_at + 1u];
-            uint svert = (src_args[src_at + 2u] / 3u) * 6u;
+            uint raw_v = src_args[src_at];
+            uint raw_i = src_args[src_at + 1u];
+            uint raw_svert = src_args[src_at + 2u];
+            uint vcount = 0u;
+            uint icount = 0u;
+            uint svert = 0u;
+            // Guard before scaling so unfilled sentinels (>= MOST_DRAW) and
+            // start offsets that would overflow 32-bit * 2 run empty, and
+            // cap instances to match the normal draw clamp without group sync.
+            if (raw_v < MOST_DRAW && raw_svert < 0x80000000u) {
+                vcount = (raw_v / 3u) * 6u;
+                icount = min(raw_i, (1u << 26) / max(vcount, 1u));
+                svert = (raw_svert / 3u) * 6u;
+            }
             if ((has_count & 32u) != 0) {
                 uint dst_at = id.x * 4u;
                 dst_args[dst_at] = vcount;
@@ -1450,6 +1461,8 @@ mod tests {
 
     #[test]
     fn indirect_clamp_source_compiles_with_rect_expand() {
+        assert!(SOURCE.contains("if (raw_v < MOST_DRAW && raw_svert < 0x80000000u)"));
+        assert!(SOURCE.contains("icount = min(raw_i, (1u << 26) / max(vcount, 1u));"));
         let _ = clamp_shader_tests::compile_hlsl(&clamp_source(SPLIT));
     }
 }

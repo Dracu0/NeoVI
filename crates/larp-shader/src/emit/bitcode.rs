@@ -254,7 +254,7 @@ struct Inst {
     op: Op,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Term {
     Br(usize),
     CondBr(V, usize, usize),
@@ -742,7 +742,7 @@ impl Module {
         match &inst.op {
             Op::Cast(Cast::UiToFp, _) => true,
             Op::Bin(Bin::Mul, a, b) if matches!(self.types[inst.ty.0 as usize], TypeDef::Float) => {
-                (*a == *b && !self.may_be_non_finite(*a, next))
+                (*a == *b && self.is_provably_finite(*a, next))
                     || (self.is_nonneg_not_nan(*a, next) && self.is_nonneg_not_nan(*b, next))
             }
             Op::Bin(Bin::Add, a, b) if matches!(self.types[inst.ty.0 as usize], TypeDef::Float) => {
@@ -754,7 +754,7 @@ impl Module {
                 match (name, args.first().and_then(|&op| self.int_value(op))) {
                     ("dx.op.unary.f32", Some(7)) => true,
                     ("dx.op.unary.f32", Some(6 | 21 | 22)) => {
-                        args.get(1).is_some_and(|&a| !self.may_be_non_finite(a, next))
+                        args.get(1).is_some_and(|&a| self.is_provably_finite(a, next))
                     }
                     ("dx.op.unary.f32", Some(24 | 25)) => {
                         args.get(1).is_some_and(|&a| self.is_nonneg_not_nan(a, next))
@@ -765,7 +765,7 @@ impl Module {
                     }
                     ("dx.op.tertiary.f32", Some(46)) => {
                         if let [_, a, b, c] = args.as_slice() {
-                            let prod_nonneg = (*a == *b && !self.may_be_non_finite(*a, next))
+                            let prod_nonneg = (*a == *b && self.is_provably_finite(*a, next))
                                 || (self.is_nonneg_not_nan(*a, next)
                                     && self.is_nonneg_not_nan(*b, next));
                             prod_nonneg && self.is_nonneg_not_nan(*c, next)
@@ -963,6 +963,13 @@ impl Module {
         }
     }
 
+    /// Conservatively proves f32 SSA value `v` is strictly finite (never `NaN`
+    /// and never `±Inf`). Returns `false` for `depth == 0`, loads, inputs,
+    /// unknown ops, `Frac`, and unchecked overflow.
+    pub(crate) fn is_provably_finite(&self, v: V, depth: u32) -> bool {
+        depth > 0 && self.float_bounds(v, depth).is_some()
+    }
+
     /// Proves float `v` is strictly positive (`>= eps > 0.0`,
     /// never `0.0`, negative, or `NaN`) for every possible input.
     pub(crate) fn min_positive_bound(&self, v: V, depth: u32) -> Option<f32> {
@@ -1021,7 +1028,7 @@ impl Module {
                         if let [_, a, b, c] = args.as_slice()
                             && let Some(e) = self.min_positive_bound(*c, next)
                         {
-                            let prod_nonneg = (*a == *b && !self.may_be_non_finite(*a, next))
+                            let prod_nonneg = (*a == *b && self.is_provably_finite(*a, next))
                                 || (self.is_nonneg_not_nan(*a, next)
                                     && self.is_nonneg_not_nan(*b, next));
                             if prod_nonneg {
@@ -1175,63 +1182,6 @@ impl Module {
                     Op::Cast(Cast::Bitcast, x) if depth > 0 => {
                         self.may_be_non_finite(*x, depth - 1)
                     }
-                    _ => false,
-                }
-            }
-            _ => false,
-        }
-    }
-
-    /// Whether `v` is provably a float with its sign bit clear (positive, or +0), traced up
-    /// to `depth` hops: such a factor never makes a plain product -0 (`-3 * 0`), the one
-    /// way the host's multiply differs from the console's legacy multiply for finite
-    /// factors (larp `236f4d10`).
-    pub(crate) fn is_provably_sign_clear_f32(&self, v: V, depth: u32) -> bool {
-        match v {
-            V::Const(_) => self
-                .float_k(v)
-                .is_some_and(|k| k.is_sign_positive() && !k.is_nan()),
-            V::Inst(idx) => {
-                let inst = &self.insts[idx as usize];
-                let float = matches!(self.types[inst.ty.0 as usize], TypeDef::Float);
-                match &inst.op {
-                    Op::Cast(Cast::UiToFp, _) => true,
-                    Op::Cast(Cast::Bitcast, x) if depth > 0 => {
-                        self.is_provably_sign_clear_f32(*x, depth - 1)
-                    }
-                    // x * x is +0 or positive for every x that is not NaN.
-                    Op::Bin(Bin::Mul, a, b) if float && a == b => true,
-                    Op::Bin(Bin::Mul | Bin::Add, a, b) if float && depth > 0 => {
-                        self.is_provably_sign_clear_f32(*a, depth - 1)
-                            && self.is_provably_sign_clear_f32(*b, depth - 1)
-                    }
-                    Op::Select(_, t, f) if depth > 0 => {
-                        self.is_provably_sign_clear_f32(*t, depth - 1)
-                            && self.is_provably_sign_clear_f32(*f, depth - 1)
-                    }
-                    Op::Phi(arms)
-                        if float && depth > 0 && !arms.is_empty() && arms.len() <= 4 =>
-                    {
-                        arms.iter()
-                            .all(|&(a, _)| self.is_provably_sign_clear_f32(a, depth - 1))
-                    }
-                    Op::Call(f, args) => match (
-                        self.funcs[*f as usize].name.as_str(),
-                        args.first().and_then(|&op| self.int_value(op)),
-                    ) {
-                        // 6 = FAbs, 21 = Exp. Skip Frac (22), Sqrt (24: sqrt(-0.0) == -0.0),
-                        // and Saturate (7: driver max(-0.0, +0.0) risk).
-                        ("dx.op.unary.f32", Some(6 | 21)) => true,
-                        // 35 = FMax, 36 = FMin.
-                        ("dx.op.binary.f32", Some(35 | 36)) if depth > 0 => {
-                            args.get(1)
-                                .is_some_and(|&a| self.is_provably_sign_clear_f32(a, depth - 1))
-                                && args.get(2).is_some_and(|&b| {
-                                    self.is_provably_sign_clear_f32(b, depth - 1)
-                                })
-                        }
-                        _ => false,
-                    },
                     _ => false,
                 }
             }
@@ -2280,6 +2230,86 @@ impl Module {
         }
     }
 
+    /// Splits `block` around `atomic_id` so it executes only when `cond` is true:
+    /// `block` branches on `cond` to `then_blk` (containing `atomic_id`) or directly
+    /// to `cont_blk`, which merges `(fallback, block)` and `(atomic_id, then_blk)`
+    /// via a phi and carries the tail and terminator of `block`.
+    ///
+    /// All pre-existing phi incoming edges naming `block` are updated to `cont_blk`,
+    /// and every use of `atomic_id` outside the new phi is rewritten to that phi.
+    pub(crate) fn guard_atomic_on_cond(
+        &mut self,
+        block: usize,
+        cond: V,
+        atomic_id: u32,
+        fallback: V,
+    ) -> Option<(usize, usize)> {
+        let old = V::Inst(atomic_id);
+        if cond == old || fallback == old {
+            return None;
+        }
+        let pos = self
+            .blocks
+            .get(block)?
+            .body
+            .iter()
+            .position(|&id| id == atomic_id)?;
+        debug_assert!(matches!(
+            self.insts[atomic_id as usize].op,
+            Op::AtomicRmw(..)
+        ));
+        let after = self.blocks[block].body.split_off(pos + 1);
+        self.blocks[block].body.pop();
+        let orig_term = self.blocks[block].term.take();
+
+        let then_blk = self.new_block();
+        let cont_blk = self.new_block();
+        self.blocks[then_blk].body.push(atomic_id);
+        self.blocks[then_blk].term = Some(Term::Br(cont_blk));
+        self.blocks[cont_blk].body = after;
+        self.blocks[cont_blk].term = orig_term;
+        self.blocks[block].term = Some(Term::CondBr(cond, then_blk, cont_blk));
+
+        for blk_idx in 0..self.blocks.len() {
+            if blk_idx == cont_blk {
+                continue;
+            }
+            for &pid in &self.blocks[blk_idx].phis {
+                if let Op::Phi(ref mut arms) = self.insts[pid as usize].op {
+                    for (_, pred) in arms {
+                        if *pred == block {
+                            *pred = cont_blk;
+                        }
+                    }
+                }
+            }
+        }
+
+        let ty = self.insts[atomic_id as usize].ty;
+        let phi = self.phi(cont_blk, ty);
+        let V::Inst(phi_id) = phi else { unreachable!() };
+        self.set_phi(phi, vec![(fallback, block), (old, then_blk)]);
+
+        for (i, inst) in self.insts.iter_mut().enumerate() {
+            if i == phi_id as usize {
+                continue;
+            }
+            map_operands(&mut inst.op, |v| {
+                if *v == old {
+                    *v = phi;
+                }
+            });
+        }
+        for blk in &mut self.blocks {
+            if let Some(Term::CondBr(c, t, f)) = blk.term
+                && c == old
+            {
+                blk.term = Some(Term::CondBr(phi, t, f));
+            }
+        }
+        Some((then_blk, cont_blk))
+    }
+
     /// Rewrites Wave64-on-Wave32 LDS exchange sites to alternate between two
     /// disjoint banks (`0` and `stride`) and drops every trailing WAR barrier.
     pub(crate) fn ping_pong_exchanges(
@@ -3301,11 +3331,16 @@ mod tests {
         let sq_eps = s.m.bin(b, Bin::Add, sq, eps);
         let log_sq = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 23, &[sq_eps]);
         let mul_log = s.m.bin(b, Bin::Mul, log_sq, half);
+        let sq_sat = s.m.bin(b, Bin::Mul, sat, sat);
+        let sq_sat_eps = s.m.bin(b, Bin::Add, sq_sat, eps);
+        let log_sq_sat = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 23, &[sq_sat_eps]);
+        let mul_log_sat = s.m.bin(b, Bin::Mul, log_sq_sat, half);
 
         let strict = s.m.strict_fp_insts();
-        for v in [mul80, mul120, mul_sat, mul_log] {
+        for v in [mul80, mul120, mul_sat, mul_log_sat] {
             assert!(!is_strict(&strict, v));
         }
+        assert!(is_strict(&strict, mul_log));
         assert!(is_strict(&strict, mul128));
 
         // Unresolvable load pointer falls back to seeding all stores.
@@ -3319,40 +3354,104 @@ mod tests {
     }
 
     #[test]
-    fn sign_clear_safe_subset_accepts_fabs_exp_minmax_phi_and_rejects_sqrt_saturate_frac() {
+    fn unbounded_load_is_not_provably_finite_or_nonneg_or_positive() {
         let mut s = crate::emit::shader::Shader::new(false);
         let b = s.entry;
         let ptr = s.m.global("in", s.t.f32, 3);
         let x = s.m.load(b, ptr);
+        let one = s.m.f32(1.0f32.to_bits());
+        let eps = s.m.f32(1e-5f32.to_bits());
+        let nan = s.m.f32(f32::NAN.to_bits());
+        let inf = s.m.f32(f32::INFINITY.to_bits());
+        let max_f = s.m.f32(f32::MAX.to_bits());
+        let overflow_mul = s.m.bin(b, Bin::Mul, max_f, max_f);
+
+        let sat = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 7, &[x]);
         let fabs_x = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 6, &[x]);
         let exp_x = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 21, &[x]);
-        let sat_x = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 7, &[x]);
         let frac_x = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 22, &[x]);
-        let sqrt_fabs = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 24, &[fabs_x]);
-        let fmax_ok = s.op(b, "binary.f32", Attr::ReadNone, s.t.f32, 35, &[fabs_x, exp_x]);
-        let fmin_ok = s.op(b, "binary.f32", Attr::ReadNone, s.t.f32, 36, &[fabs_x, exp_x]);
-        let fmin_bad = s.op(b, "binary.f32", Attr::ReadNone, s.t.f32, 36, &[fabs_x, x]);
-        let phi_ok = s.m.phi(b, s.t.f32);
-        s.m.set_phi(phi_ok, vec![(fabs_x, 0), (exp_x, 1)]);
-        let phi_bad = s.m.phi(b, s.t.f32);
-        s.m.set_phi(phi_bad, vec![(fabs_x, 0), (x, 1)]);
-        let phi_wide = s.m.phi(b, s.t.f32);
-        s.m.set_phi(
-            phi_wide,
-            vec![(fabs_x, 0), (exp_x, 1), (fabs_x, 2), (exp_x, 3), (fabs_x, 4)],
-        );
+        let sq_x = s.m.bin(b, Bin::Mul, x, x);
+        let sq_x_eps = s.m.bin(b, Bin::Add, sq_x, eps);
+        let fmad_x = s.op(b, "tertiary.f32", Attr::ReadNone, s.t.f32, 46, &[x, x, eps]);
 
-        assert!(s.m.is_provably_sign_clear_f32(fabs_x, 0));
-        assert!(s.m.is_provably_sign_clear_f32(exp_x, 0));
-        assert!(s.m.is_provably_sign_clear_f32(fmax_ok, 1));
-        assert!(s.m.is_provably_sign_clear_f32(fmin_ok, 1));
-        assert!(!s.m.is_provably_sign_clear_f32(fmax_ok, 0));
-        assert!(!s.m.is_provably_sign_clear_f32(fmin_bad, 2));
-        assert!(s.m.is_provably_sign_clear_f32(phi_ok, 1));
-        assert!(!s.m.is_provably_sign_clear_f32(phi_bad, 2));
-        assert!(!s.m.is_provably_sign_clear_f32(phi_wide, 2));
-        assert!(!s.m.is_provably_sign_clear_f32(sqrt_fabs, 4));
-        assert!(!s.m.is_provably_sign_clear_f32(sat_x, 4));
-        assert!(!s.m.is_provably_sign_clear_f32(frac_x, 4));
+        let fabs_sat = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 6, &[sat]);
+        let exp_sat = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 21, &[sat]);
+        let frac_sat = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 22, &[sat]);
+        let sq_sat = s.m.bin(b, Bin::Mul, sat, sat);
+        let fmad_sat = s.op(b, "tertiary.f32", Attr::ReadNone, s.t.f32, 46, &[sat, sat, eps]);
+
+        assert!(!s.m.is_provably_finite(x, 6));
+        assert!(!s.m.is_provably_finite(one, 0));
+        assert!(s.m.is_provably_finite(one, 1));
+        assert!(!s.m.is_provably_finite(sat, 0));
+        assert!(s.m.is_provably_finite(sat, 1));
+        assert!(!s.m.is_provably_finite(nan, 4));
+        assert!(!s.m.is_provably_finite(inf, 4));
+        assert!(!s.m.is_provably_finite(overflow_mul, 4));
+        assert!(!s.m.is_provably_finite(frac_sat, 4));
+
+        for v in [sq_x, fabs_x, exp_x, frac_x, fmad_x] {
+            assert!(!s.m.is_nonneg_not_nan(v, 6));
+        }
+        assert!(s.m.min_positive_bound(sq_x_eps, 6).is_none());
+        assert!(s.m.min_positive_bound(fmad_x, 6).is_none());
+
+        for v in [sq_sat, fabs_sat, exp_sat, frac_sat] {
+            assert!(s.m.is_nonneg_not_nan(v, 6));
+        }
+        assert_eq!(s.m.min_positive_bound(fmad_sat, 6), Some(1e-5f32));
+    }
+
+    #[test]
+    fn guard_atomic_on_cond_splits_block_and_updates_phi_preds() {
+        let mut s = crate::emit::shader::Shader::new(false);
+        let e = s.entry;
+        let next = s.m.new_block();
+        let arr = s.m.array(4, s.t.i32);
+        let lds = s.m.global("lds", arr, 3);
+        let k0 = s.m.i32(0);
+        let k32 = s.m.i32(32);
+        let ptr = s.m.element(e, lds, k0);
+        s.m.store(e, ptr, k0);
+        let lane = s.op(e, "waveGetLaneIndex", Attr::ReadOnly, s.t.i32, 111, &[]);
+        let first = s.m.cmp(e, pred::EQ, lane, k0);
+        let old = s.m.atomic(e, Rmw::Add, ptr, k32);
+        let V::Inst(old_id) = old else { unreachable!() };
+        let base = s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, s.t.i32, 118, &[old]);
+        let V::Inst(base_id) = base else { unreachable!() };
+        s.m.terminate(e, Term::Br(next));
+
+        let p_next = s.m.phi(next, s.t.i32);
+        let V::Inst(p_next_id) = p_next else { unreachable!() };
+        s.m.set_phi(p_next, vec![(base, e)]);
+        s.m.store(next, ptr, p_next);
+        s.m.terminate(next, Term::Ret);
+
+        let (then_blk, cont_blk) = s
+            .m
+            .guard_atomic_on_cond(e, first, old_id, k0)
+            .expect("atomic should be split into guarded block");
+
+        assert_eq!(s.m.blocks[e].term, Some(Term::CondBr(first, then_blk, cont_blk)));
+        assert!(!s.m.blocks[e].body.contains(&old_id));
+        assert_eq!(s.m.blocks[then_blk].body, vec![old_id]);
+        assert_eq!(s.m.blocks[then_blk].term, Some(Term::Br(cont_blk)));
+        assert_eq!(s.m.blocks[cont_blk].phis.len(), 1);
+        let phi_id = s.m.blocks[cont_blk].phis[0];
+        let phi = V::Inst(phi_id);
+        assert!(matches!(
+            &s.m.insts[phi_id as usize].op,
+            Op::Phi(arms) if arms == &vec![(k0, e), (old, then_blk)]
+        ));
+        assert_eq!(s.m.blocks[cont_blk].body, vec![base_id]);
+        assert_eq!(s.m.blocks[cont_blk].term, Some(Term::Br(next)));
+        assert!(matches!(
+            &s.m.insts[base_id as usize].op,
+            Op::Call(_, args) if args.get(1) == Some(&phi)
+        ));
+        assert!(matches!(
+            &s.m.insts[p_next_id as usize].op,
+            Op::Phi(arms) if arms == &vec![(base, cont_blk)]
+        ));
     }
 }

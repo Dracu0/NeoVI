@@ -151,7 +151,7 @@ pub fn set(mode: Mode) {
 /// For the settings menu: how the mode stands now.
 pub fn status() -> String {
     let wanted = WANTED.load(Relaxed);
-    if crate::xefg::on() && !reflex_with_xefg() {
+    if paused_for_xefg() {
         return if wanted != Mode::Off as u8 {
             "Paused while XeSS frame generation uses Intel XeLL.".to_owned()
         } else {
@@ -185,6 +185,10 @@ enum Backend {
     Streamline,
 }
 
+fn paused_for_xefg() -> bool {
+    (crate::xefg::presents() || (crate::xefg::on() && !crate::xefg::failed())) && !reflex_with_xefg()
+}
+
 /// Effective Reflex mode:
 /// - While Intel XeSS FG is active (running its own XeLL pacer on a proxy swap
 ///   chain), pause raw NVAPI Reflex so the two sleepers do not fight over
@@ -200,7 +204,7 @@ fn wanted_now() -> u8 {
             Mode::Off as u8
         };
     }
-    if crate::xefg::on() && !reflex_with_xefg() {
+    if paused_for_xefg() {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
             tracing::info!(
@@ -236,11 +240,52 @@ pub(crate) fn presenting_frame() -> u64 {
     PRESENTING.load(Relaxed)
 }
 
-fn apply_streamline_mode(wanted: u8, set_mode: impl FnOnce(u32) -> bool) -> bool {
+const RETRY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(1);
+
+struct RetryState {
+    /// Last refused `(wanted_mode, streamline, attempt_time)` so permanent
+    /// refusals do not retry on every hook call while backend flips (e.g. late
+    /// Streamline init) retry immediately.
+    last_refused: Option<(u8, bool, Instant)>,
+    /// Last refused `(wanted_mode, streamline)` warned about so refusal logs
+    /// fire once per mode/backend change rather than spamming.
+    last_warned: Option<(u8, bool)>,
+}
+
+impl RetryState {
+    const fn new() -> Self {
+        Self { last_refused: None, last_warned: None }
+    }
+
+    fn should_skip(&self, wanted: u8, streamline: bool, now: Instant) -> bool {
+        matches!(
+            self.last_refused,
+            Some((mode, sl, at)) if mode == wanted && sl == streamline && now.duration_since(at) < RETRY_COOLDOWN
+        )
+    }
+
+    fn warn_on_refusal(&self, wanted: u8, streamline: bool) -> bool {
+        self.last_warned != Some((wanted, streamline))
+    }
+
+    fn record_outcome(&mut self, wanted: u8, streamline: bool, active: bool, now: Instant) {
+        if wanted == Mode::Off as u8 || active {
+            self.last_refused = None;
+            self.last_warned = None;
+        } else {
+            self.last_refused = Some((wanted, streamline, now));
+            self.last_warned = Some((wanted, streamline));
+        }
+    }
+}
+
+fn apply_streamline_mode(wanted: u8, warn_refused: bool, set_mode: impl FnOnce(u32) -> bool) -> bool {
     let on = wanted != Mode::Off as u8;
     let given = set_mode(u32::from(wanted));
     if !given {
-        tracing::warn!("Reflex: Streamline refused the mode; no sleep and no markers");
+        if warn_refused {
+            tracing::warn!("Reflex: Streamline refused the mode; no sleep and no markers");
+        }
         return false;
     }
     if on {
@@ -255,13 +300,24 @@ fn apply_streamline_mode(wanted: u8, set_mode: impl FnOnce(u32) -> bool) -> bool
     }
 }
 
+#[cfg(test)]
 fn give_streamline_into(
     active: &AtomicBool,
     given_mode: &AtomicU8,
     wanted: u8,
     set_mode: impl FnOnce(u32) -> bool,
 ) -> bool {
-    let is_active = apply_streamline_mode(wanted, set_mode);
+    give_streamline_with_warn(active, given_mode, wanted, true, set_mode)
+}
+
+fn give_streamline_with_warn(
+    active: &AtomicBool,
+    given_mode: &AtomicU8,
+    wanted: u8,
+    warn_refused: bool,
+    set_mode: impl FnOnce(u32) -> bool,
+) -> bool {
+    let is_active = apply_streamline_mode(wanted, warn_refused, set_mode);
     active.store(is_active, Relaxed);
     if wanted == Mode::Off as u8 || is_active {
         given_mode.store(wanted, Relaxed);
@@ -272,14 +328,27 @@ fn give_streamline_into(
 /// Gives the mode asked for to the driver: one thread at a time.
 #[cold]
 fn give(wanted: u8) {
-    static GIVING: Mutex<()> = Mutex::new(());
-    let _one = GIVING.lock().unwrap_or_else(PoisonError::into_inner);
+    static GIVING: Mutex<RetryState> = Mutex::new(RetryState::new());
+    let mut retry = GIVING.lock().unwrap_or_else(PoisonError::into_inner);
     if GIVEN.load(Relaxed) == wanted {
         return;
     }
+    let streamline = crate::streamline::active();
+    let now = Instant::now();
+    if wanted != Mode::Off as u8 && retry.should_skip(wanted, streamline, now) {
+        return;
+    }
+    let warn_refused = retry.warn_on_refusal(wanted, streamline);
     let on = wanted != Mode::Off as u8;
-    if crate::streamline::active() {
-        give_streamline_into(&ACTIVE, &GIVEN, wanted, crate::streamline::reflex_mode);
+    if streamline {
+        let active = give_streamline_with_warn(
+            &ACTIVE,
+            &GIVEN,
+            wanted,
+            warn_refused,
+            crate::streamline::reflex_mode,
+        );
+        retry.record_outcome(wanted, true, active, now);
         return;
     }
     // Off with NVAPI never loaded: nothing to tell the driver.
@@ -287,7 +356,7 @@ fn give(wanted: u8) {
     let active = match api {
         None => false,
         Some(Err(why)) => {
-            if on {
+            if on && warn_refused {
                 tracing::info!("Reflex: not available: {why}");
             }
             false
@@ -308,7 +377,9 @@ fn give(wanted: u8) {
             // takes it.
             let status = unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) };
             if status != 0 {
-                tracing::warn!(status, "Reflex: NvAPI_D3D_SetSleepMode refused the low latency mode (status -3: the driver has none)");
+                if warn_refused {
+                    tracing::warn!(status, "Reflex: NvAPI_D3D_SetSleepMode refused the low latency mode (status -3: the driver has none)");
+                }
                 false
             } else if on {
                 tracing::info!(
@@ -326,6 +397,7 @@ fn give(wanted: u8) {
     if wanted == Mode::Off as u8 || active {
         GIVEN.store(wanted, Relaxed);
     }
+    retry.record_outcome(wanted, false, active, now);
 }
 
 /// NVAPI's one export, which takes a function's number and returns the
@@ -614,7 +686,40 @@ pub(crate) fn line() {
 
 #[cfg(test)]
 mod tests {
-    use super::{AtomicBool, AtomicU8, Mode, NONE, Relaxed, give_streamline_into};
+    use std::time::{Duration, Instant};
+
+    use super::{AtomicBool, AtomicU8, Mode, NONE, RETRY_COOLDOWN, Relaxed, RetryState, give_streamline_into};
+
+    #[test]
+    fn retry_state_cools_down_and_warns_once_per_mode_and_backend() {
+        let mut retry = RetryState::new();
+        let t0 = Instant::now();
+        let on = Mode::On as u8;
+        let boost = Mode::Boost as u8;
+
+        assert!(!retry.should_skip(on, false, t0));
+        assert!(retry.warn_on_refusal(on, false));
+        retry.record_outcome(on, false, false, t0);
+
+        // Within cooldown for the same mode and backend: skip retry and suppress warning.
+        assert!(retry.should_skip(on, false, t0 + Duration::from_millis(200)));
+        assert!(!retry.warn_on_refusal(on, false));
+
+        // After cooldown: retry allowed, still no repeated warning for same mode and backend.
+        assert!(!retry.should_skip(on, false, t0 + RETRY_COOLDOWN));
+        assert!(!retry.warn_on_refusal(on, false));
+
+        // Mode change or backend switch retries immediately and warns once.
+        assert!(!retry.should_skip(boost, false, t0 + Duration::from_millis(200)));
+        assert!(retry.warn_on_refusal(boost, false));
+        assert!(!retry.should_skip(on, true, t0 + Duration::from_millis(200)));
+        assert!(retry.warn_on_refusal(on, true));
+
+        // Success clears both cooldown and warning latch.
+        retry.record_outcome(on, false, true, t0 + Duration::from_millis(200));
+        assert!(!retry.should_skip(on, false, t0 + Duration::from_millis(250)));
+        assert!(retry.warn_on_refusal(on, false));
+    }
 
     #[test]
     fn streamline_mode_off_leaves_active_false() {

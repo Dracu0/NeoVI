@@ -47,9 +47,7 @@ pub(super) fn unpack(archive_file: File, rollback: Option<&str>) -> Result<Packa
         );
         remaining -= bytes.len() as u64;
         if rel == Path::new("neovi.exe")
-            || rel == Path::new("neovi.exe")
             || rel == Path::new("larp.exe")
-            || rel == Path::new("neovi-launcher.exe")
             || rel == Path::new("neovi-launcher.exe")
         {
             ensure!(
@@ -58,7 +56,7 @@ pub(super) fn unpack(archive_file: File, rollback: Option<&str>) -> Result<Packa
                 rel.display()
             );
         }
-        if rel == Path::new("neovi-launcher.exe") || rel == Path::new("neovi-launcher.exe") {
+        if rel == Path::new("neovi-launcher.exe") {
             launcher_bytes = Some(bytes);
         } else {
             if rel == Path::new("neovi.exe") {
@@ -69,10 +67,7 @@ pub(super) fn unpack(archive_file: File, rollback: Option<&str>) -> Result<Packa
     }
 
     ensure!(
-        installed_neovi_exe
-            || entries
-                .iter()
-                .any(|(path, _)| path == Path::new("neovi.exe") || path == Path::new("larp.exe")),
+        installed_neovi_exe || entries.iter().any(|(path, _)| path == Path::new("larp.exe")),
         "Downloaded release archive is missing the core executable"
     );
     ensure!(
@@ -84,8 +79,6 @@ pub(super) fn unpack(archive_file: File, rollback: Option<&str>) -> Result<Packa
     // before touching shader-replace/ or the launcher executable.
     let core = if installed_neovi_exe {
         "neovi.exe"
-    } else if entries.iter().any(|(path, _)| path == Path::new("neovi.exe")) {
-        "neovi.exe"
     } else {
         "larp.exe"
     };
@@ -93,7 +86,7 @@ pub(super) fn unpack(archive_file: File, rollback: Option<&str>) -> Result<Packa
 
     if let Some(tag) = rollback {
         ensure!(
-            installed_neovi_exe && !paths.contains("larp.exe") && !paths.contains("neovi.exe"),
+            installed_neovi_exe && !paths.contains("larp.exe") && !paths.contains("vodka.exe"),
             "This release predates paired NeoVI builds"
         );
         let launcher = launcher_bytes
@@ -584,6 +577,42 @@ mod tests {
             .unwrap();
         writer.write_all(b"legacy").unwrap();
         assert!(unpack(writer.finish().unwrap(), Some("v0.5.0")).is_err());
+    }
+
+    #[test]
+    fn paired_neovi_archive_is_accepted_as_rollback_and_rejects_vodka() {
+        let core: &[u8] = b"MZ...NEOVI-BUILD-ID:123456789abc-20261212000000;";
+        let mut launcher = core.to_vec();
+        for c in "VS_VERSION_INFO\0\0".encode_utf16() {
+            launcher.extend(c.to_le_bytes());
+        }
+        for word in [0xfeef04bdu32, 0x10000, 1, 0, 1, 0] {
+            launcher.extend(word.to_le_bytes());
+        }
+        let write_zip = |include_vodka: bool| -> File {
+            let mut writer = zip::ZipWriter::new(tempfile::tempfile().unwrap());
+            let opts = zip::write::SimpleFileOptions::default();
+            writer.start_file("README.md", opts).unwrap();
+            writer.write_all(b"notes").unwrap();
+            writer.start_file("neovi-launcher.exe", opts).unwrap();
+            writer.write_all(&launcher).unwrap();
+            writer.start_file("neovi.exe", opts).unwrap();
+            writer.write_all(core).unwrap();
+            if include_vodka {
+                writer.start_file("vodka.exe", opts).unwrap();
+                writer.write_all(b"legacy").unwrap();
+            }
+            writer.finish().unwrap()
+        };
+
+        let pkg = unpack(write_zip(false), Some("v0.1.0")).unwrap();
+        assert!(pkg.neovi);
+        assert_eq!(pkg.launcher.as_deref(), Some(launcher.as_slice()));
+        assert_eq!(pkg.entries[0].0, Path::new("neovi.exe"));
+        assert_eq!(pkg.entries[0].1, core);
+
+        let err = unpack(write_zip(true), Some("v0.1.0")).err().unwrap();
+        assert!(err.to_string().contains("predates paired NeoVI builds"));
     }
 
     #[cfg(windows)]

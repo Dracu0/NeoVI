@@ -16459,7 +16459,6 @@ impl Host {
                 list.ResourceBarrier(&[transition(&back, *state, next)]);
                 *state = next;
             };
-            to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
             // Experimental native Frame Warp: runs strictly on the HUDless 3D
             // scene before `planes::record` and `overlay::record` composite the
             // HUD/UI unwarped on top.
@@ -16490,41 +16489,19 @@ impl Host {
                 (None, None)
             };
             let copy_src = sl_warped.as_ref().or(direct_warped.as_ref()).unwrap_or(texture);
-            let reads_shown = copy_src == texture
-                || xefg
-                || (want_capture && (!drawn || crate::capture::scene_only()))
-                || cfg!(feature = "diagnostics");
-            let (mut read, mut unread) = if reads_shown {
-                crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE)
-            } else {
-                (Vec::new(), Vec::new())
-            };
+            let has_crop = sl_warped.is_none() && direct_warped.is_some() && direct_box.is_some();
+            // Bracket title UI planes before `ui_surface::compose` reads them.
+            let mut over_read = Vec::new();
+            let mut over_unread = Vec::new();
             if sl_ui.is_none() {
                 for plane in &over {
                     let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE);
-                    read.extend(there);
-                    unread.extend(from);
+                    over_read.extend(there);
+                    over_unread.extend(from);
                 }
             }
-            crate::barriers::record_textures(list, &read);
-            if sl_warped.is_none()
-                && let (Some(src), Some(src_box)) = (direct_warped.as_ref(), direct_box)
-            {
-                let loc = |r: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: std::mem::ManuallyDrop::new(Some(r.clone())),
-                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-                };
-                let (dst_loc, src_loc) = (loc(&back), loc(src));
-                list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, Some(&src_box));
-                drop(std::mem::ManuallyDrop::into_inner(dst_loc.pResource));
-                drop(std::mem::ManuallyDrop::into_inner(src_loc.pResource));
-            } else {
-                list.CopyResource(&back, copy_src);
-            }
-            if let Some(ref w) = sl_warped {
-                copy.hold(Box::new(w.clone()));
-            }
+            crate::barriers::record_textures(list, &over_read);
+            let hdr_ui = crate::planes::uses_hdr_backdrop(format, true);
             // For Intel XeSS FG, compose a unified window-sized UI surface (title
             // `over` planes + NeoVI overlay unless capturing a clean screenshot)
             // so `RES_UI` covers both in SDR and `back` blends it in one pass.
@@ -16534,9 +16511,70 @@ impl Host {
                 None
             };
             let xefg_ui_includes_overlay = xefg_ui.is_some() && !want_capture;
+            // Under HDR10 direct present with multiple title UI planes, batch
+            // them into one surface so we can skip both the initial scene copy
+            // and per-plane backdrop copies.
+            let direct_ui = if sl_ui.is_none() && !xefg && hdr_ui && over.len() > 1 {
+                crate::ui_surface::compose(self, list, size, &laid, !want_capture, false)
+            } else {
+                None
+            };
+            let direct_ui_includes_overlay = direct_ui.is_some() && !want_capture;
+            let single_ui = sl_ui.is_some()
+                || xefg_ui.is_some()
+                || direct_ui.is_some()
+                || (sl_ui.is_none() && over.len() == 1);
+            let copy_src_is_shown = copy_src == texture;
+            let capture_reads_copy_src = want_capture && (!drawn || crate::capture::scene_only());
+            let skip_initial_copy = hdr_ui
+                && single_ui
+                && !has_crop
+                && !capture_reads_copy_src
+                && !(copy_src_is_shown && cfg!(feature = "diagnostics"));
+            let reads_shown = copy_src_is_shown
+                || xefg
+                || capture_reads_copy_src
+                || cfg!(feature = "diagnostics");
+            let shown_access = if skip_initial_copy && copy_src_is_shown {
+                crate::barriers::ACCESS_SHADER_RESOURCE
+            } else {
+                crate::barriers::ACCESS_COPY_SOURCE
+            };
+            let (shown_read, mut shown_unread) = if reads_shown {
+                crate::barriers::bracket(shown, shown_access)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            crate::barriers::record_textures(list, &shown_read);
+            if !skip_initial_copy {
+                to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                if sl_warped.is_none()
+                    && let (Some(src), Some(src_box)) = (direct_warped.as_ref(), direct_box)
+                {
+                    let loc = |r: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::ManuallyDrop::new(Some(r.clone())),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                    };
+                    let (dst_loc, src_loc) = (loc(&back), loc(src));
+                    list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, Some(&src_box));
+                    drop(std::mem::ManuallyDrop::into_inner(dst_loc.pResource));
+                    drop(std::mem::ManuallyDrop::into_inner(src_loc.pResource));
+                } else {
+                    list.CopyResource(&back, copy_src);
+                }
+            }
+            if let Some(ref w) = sl_warped {
+                copy.hold(Box::new(w.clone()));
+            }
             if xefg {
-                let hudless_state = crate::barriers::bracketed_legacy_state(shown, crate::barriers::ACCESS_COPY_SOURCE)
-                    .unwrap_or(D3D12_RESOURCE_STATE_COPY_SOURCE);
+                let fallback_state = if shown_access == crate::barriers::ACCESS_SHADER_RESOURCE {
+                    D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE
+                } else {
+                    D3D12_RESOURCE_STATE_COPY_SOURCE
+                };
+                let hudless_state = crate::barriers::bracketed_legacy_state(shown, shown_access)
+                    .unwrap_or(fallback_state);
                 let ui_tag = xefg_ui
                     .as_ref()
                     .filter(|_| !crate::hdr::hdr_active())
@@ -16545,44 +16583,87 @@ impl Host {
                     copy.hold(Box::new((inputs, shown.texture.clone())));
                 }
             }
-            let unified_ui_rendered = if let Some(ref ui) = sl_ui {
+            // Draws a single UI plane, sampling `copy_src` directly as the HDR10
+            // backdrop when `skip_initial_copy` is true; falls back to copying
+            // `copy_src -> back` if `record_with_backdrop` returns `None`.
+            let mut draw_single_hdr_or_copy = |plane: &ID3D12Resource, viewed: DXGI_FORMAT| -> bool {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                if let Some(lease) = crate::planes::record(
+                if !skip_initial_copy {
+                    if let Some(lease) = crate::planes::record(self, list, &back, size, format, plane, viewed, true) {
+                        copy.hold(Box::new(lease));
+                        return true;
+                    }
+                    return false;
+                }
+                if !copy_src_is_shown {
+                    // Both `sl_warped` and `direct_warped` rest in legacy COPY_SOURCE.
+                    list.ResourceBarrier(&[transition(
+                        copy_src,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                    )]);
+                }
+                let drawn_lease = crate::planes::record_with_backdrop(
                     self,
                     list,
                     &back,
                     size,
                     format,
-                    &ui.color_alpha,
-                    DXGI_FORMAT_R8G8B8A8_UNORM,
+                    plane,
+                    viewed,
                     true,
-                ) {
-                    copy.hold(Box::new(lease));
+                    Some((copy_src, format)),
+                );
+                if !copy_src_is_shown {
+                    list.ResourceBarrier(&[transition(
+                        copy_src,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    )]);
                 }
+                if let Some(lease) = drawn_lease {
+                    copy.hold(Box::new(lease));
+                    true
+                } else {
+                    // Never leave `back` unwritten if the HDR draw declined.
+                    if copy_src_is_shown {
+                        crate::barriers::record_textures(list, &shown_unread);
+                        let (copy_read, copy_unread) =
+                            crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
+                        crate::barriers::record_textures(list, &copy_read);
+                        to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                        list.CopyResource(&back, texture);
+                        shown_unread = copy_unread;
+                    } else {
+                        to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                        list.CopyResource(&back, copy_src);
+                    }
+                    false
+                }
+            };
+            let unified_ui_rendered = if let Some(ref ui) = sl_ui {
+                let _ = draw_single_hdr_or_copy(&ui.color_alpha, DXGI_FORMAT_R8G8B8A8_UNORM);
                 copy.hold(Box::new(ui.clone()));
                 true
             } else if let Some(ui) = xefg_ui {
-                to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                if let Some(lease) = crate::planes::record(
-                    self,
-                    list,
-                    &back,
-                    size,
-                    format,
-                    &ui.surface.color_alpha,
-                    DXGI_FORMAT_R8G8B8A8_UNORM,
-                    true,
-                ) {
-                    copy.hold(Box::new(lease));
-                }
+                let drew = draw_single_hdr_or_copy(&ui.surface.color_alpha, DXGI_FORMAT_R8G8B8A8_UNORM);
                 copy.hold(Box::new(ui.hold));
-                xefg_ui_includes_overlay
+                drew && xefg_ui_includes_overlay
+            } else if let Some(ui) = direct_ui {
+                let drew = draw_single_hdr_or_copy(&ui.surface.color_alpha, DXGI_FORMAT_R8G8B8A8_UNORM);
+                copy.hold(Box::new(ui.hold));
+                drew && direct_ui_includes_overlay
             } else {
                 if drawn {
-                    to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                    for plane in &over {
-                        if let Some(lease) = crate::planes::record(self, list, &back, size, format, &plane.0.texture, plane.1, true) {
-                            copy.hold(Box::new(lease));
+                    if over.len() == 1 {
+                        let _ = draw_single_hdr_or_copy(&over[0].0.texture, over[0].1);
+                    } else {
+                        drop(draw_single_hdr_or_copy);
+                        to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                        for plane in &over {
+                            if let Some(lease) = crate::planes::record(self, list, &back, size, format, &plane.0.texture, plane.1, true) {
+                                copy.hold(Box::new(lease));
+                            }
                         }
                     }
                 }
@@ -16614,7 +16695,8 @@ impl Host {
             // Diagnostics: rows for the pass recorder's flash detector.
             #[cfg(feature = "diagnostics")]
             let rows = crate::passrec::rows(list, texture, frame);
-            crate::barriers::record_textures(list, &unread);
+            crate::barriers::record_textures(list, &over_unread);
+            crate::barriers::record_textures(list, &shown_unread);
             if state != D3D12_RESOURCE_STATE_PRESENT {
                 list.ResourceBarrier(&[transition(&back, state, D3D12_RESOURCE_STATE_PRESENT)]);
             }

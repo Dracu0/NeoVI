@@ -4217,12 +4217,16 @@ impl State {
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
+        let prev_view = self.heaps[0];
         self.heaps = [0; 2];
         for &h in heaps {
             if !h.is_null() {
                 let samplers = crate::descriptor::heap(h).samplers();
                 self.heaps[usize::from(samplers)] = h as usize;
             }
+        }
+        if self.heaps[0] != prev_view {
+            self.memory_ready_cache = None;
         }
     }
 

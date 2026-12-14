@@ -300,9 +300,11 @@ struct RangeFilter {
     max: AtomicU64,
     /// 256-bit bloom filter over 64 KiB aligned blocks (`addr >> 16`).
     bloom: [AtomicU64; 4],
-    /// Set if any recorded view spans more than `BLOOM_MAX_BLOCKS` blocks,
-    /// falling back to `(min, max)` bounds.
-    wide: AtomicBool,
+    /// Bounding range of recorded views spanning more than `BLOOM_MAX_BLOCKS`
+    /// blocks, checked alongside `bloom` so narrow views outside
+    /// `[wide_min, wide_max)` stay filtered by `bloom`.
+    wide_min: AtomicU64,
+    wide_max: AtomicU64,
 }
 
 impl RangeFilter {
@@ -315,7 +317,8 @@ impl RangeFilter {
             min: AtomicU64::new(u64::MAX),
             max: AtomicU64::new(0),
             bloom: [const { AtomicU64::new(0) }; 4],
-            wide: AtomicBool::new(false),
+            wide_min: AtomicU64::new(u64::MAX),
+            wide_max: AtomicU64::new(0),
         }
     }
 
@@ -338,12 +341,12 @@ impl RangeFilter {
         let first = start >> Self::BLOCK_SHIFT;
         let last = (end - 1) >> Self::BLOCK_SHIFT;
         if last - first >= Self::BLOOM_MAX_BLOCKS {
-            if !self.wide.load(SeqCst) {
-                self.wide.store(true, SeqCst);
+            if start < self.wide_min.load(SeqCst) {
+                self.wide_min.fetch_min(start, SeqCst);
             }
-            return;
-        }
-        if self.wide.load(Relaxed) {
+            if end > self.wide_max.load(SeqCst) {
+                self.wide_max.fetch_max(end, SeqCst);
+            }
             return;
         }
         for b in first..=last {
@@ -358,7 +361,7 @@ impl RangeFilter {
         if self.min.load(SeqCst) >= end || self.max.load(SeqCst) <= start {
             return false;
         }
-        if self.wide.load(SeqCst) {
+        if self.wide_min.load(SeqCst) < end && self.wide_max.load(SeqCst) > start {
             return true;
         }
         let first = start >> Self::BLOCK_SHIFT;
@@ -3228,7 +3231,8 @@ mod tests {
         for &(a, b) in &recorded {
             filter.record(a, b);
         }
-        assert!(!filter.wide.load(Relaxed));
+        assert_eq!(filter.wide_min.load(Relaxed), u64::MAX);
+        assert_eq!(filter.wide_max.load(Relaxed), 0);
 
         // Exact non-overlapping boundaries below min / above max must reject.
         assert!(!filter.may_meet(0x0F_0000, 0x10_0000));
@@ -3249,11 +3253,28 @@ mod tests {
             .count();
         assert!(rejected > 20, "expected bloom filter to reject most disjoint interior blocks, rejected {rejected}");
 
-        // Adding a >8-block view triggers `wide` fallback while preserving zero false negatives.
+        // Adding a >8-block view records `[wide_min, wide_max)` bounds while
+        // keeping `bloom` active for disjoint gaps and later narrow views.
         filter.record(0x80_0000, 0x90_0000);
-        assert!(filter.wide.load(Relaxed));
+        assert_eq!(filter.wide_min.load(Relaxed), 0x80_0000);
+        assert_eq!(filter.wide_max.load(Relaxed), 0x90_0000);
         assert!(filter.may_meet(0x85_0000, 0x85_0100));
+        assert!(filter.may_meet(0x7F_FFFF, 0x80_0001));
+        assert!(filter.may_meet(0x8F_FFFF, 0x90_0001));
         assert!(!filter.may_meet(0x90_0000, 0xA0_0000));
+        let gap_rejected = (0x60u64..0x7Fu64)
+            .filter(|&blk| !filter.may_meet(blk << 16, (blk + 1) << 16))
+            .count();
+        assert!(gap_rejected > 20, "expected bloom filter to reject most blocks outside wide bounds, rejected {gap_rejected}");
+
+        // Narrow views recorded after a wide view must still populate `bloom`.
+        filter.record(0xA0_0000, 0xA0_1000);
+        assert!(filter.may_meet(0xA0_0000, 0xA0_1000));
+        assert!(filter.may_meet(0xA0_0400, 0xA0_0800));
+        let post_wide_rejected = (0x91u64..0x9Fu64)
+            .filter(|&blk| !filter.may_meet(blk << 16, (blk + 1) << 16))
+            .count();
+        assert!(post_wide_rejected > 10, "expected bloom filter to reject blocks between wide and later narrow view, rejected {post_wide_rejected}");
     }
 
     #[test]

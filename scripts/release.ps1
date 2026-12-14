@@ -67,7 +67,7 @@ Publish the GitHub Release as a draft.
 Mark the GitHub Release as a prerelease.
 
 .PARAMETER Replace
-Delete/replace an existing GitHub Release with the same tag when -Publish is set.
+Update an existing GitHub Release with the same tag when -Publish is set (clobbers matching assets, removes stale ones, updates metadata).
 #>
 [CmdletBinding()]
 param(
@@ -211,9 +211,13 @@ if ($Publish) {
         throw 'GitHub CLI (gh) is required for -Publish.'
     }
     if (-not $AllowDirty) {
-        $dirty = & git -C $repoRoot status --porcelain --untracked-files=normal
+        $status = & git -C $repoRoot status --porcelain=v1 --untracked-files=all
         if ($LASTEXITCODE -ne 0) { throw 'git status failed.' }
-        if ($dirty) { throw 'Refusing to publish from a dirty git tree (pass -AllowDirty to override).' }
+        # Match scripts/build-release.ps1: only the seven untracked local icon drafts are exempt.
+        $dirty = @($status | Where-Object { $_ -and $_ -cnotmatch '^\?\? launcher/src-tauri/icons/icon-[1-7]\.png$' })
+        if ($dirty.Count) {
+            throw "Refusing to publish from a dirty git tree (pass -AllowDirty to override):`n$($dirty -join "`n")"
+        }
     }
 
     & gh auth status | Out-Null
@@ -231,10 +235,47 @@ if ($Publish) {
     $existingTag = & git -C $repoRoot tag --list $tag
     if ($existingTag) {
         $tagCommit = (& git -C $repoRoot rev-parse "$tag^{commit}").Trim()
-        if ($tagCommit -ne $headCommit) {
+        if ($LASTEXITCODE -ne 0 -or $tagCommit -ne $headCommit) {
             throw "Local tag '$tag' already points to $tagCommit, expected $headCommit."
         }
+    }
+
+    $assets = @($zipPath, $sumsPath, $notesPath, $manifestPath)
+    if ($metadata.artifacts.name -contains 'NeoVI-Setup.exe') {
+        $assets += $setupPath
+    }
+
+    # Check the remote release before creating or pushing the tag/branch so a
+    # rejected publish never mutates origin.
+    $releaseExists = $false
+    $existingAssetNames = @()
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $viewOut = & gh release view $tag -R $Repo --json assets 2>&1
+        $viewExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevPref
+    }
+    if ($viewExit -eq 0) {
+        $releaseExists = $true
+        $viewStdout = @($viewOut | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] }) -join "`n"
+        $viewJson = $viewStdout | ConvertFrom-Json
+        if ($viewJson -and $viewJson.PSObject.Properties['assets'] -and $viewJson.assets) {
+            $existingAssetNames = @($viewJson.assets | ForEach-Object { [string]$_.name })
+        }
     } else {
+        $viewText = (@($viewOut | ForEach-Object { "$_" }) -join "`n").Trim()
+        if ($viewText -notmatch '(?i)(release not found|HTTP 404)') {
+            throw "Failed checking existing GitHub release '$tag' on ${Repo}: $viewText"
+        }
+    }
+
+    if ($releaseExists -and -not $Replace) {
+        throw "GitHub release '$tag' already exists on $Repo. Pass -Replace to replace its assets/notes."
+    }
+
+    if (-not $existingTag) {
         & git -C $repoRoot tag -a $tag -m "NeoVI $tag"
         if ($LASTEXITCODE -ne 0) { throw "Failed creating tag '$tag'." }
     }
@@ -244,36 +285,36 @@ if ($Publish) {
     & git -C $repoRoot push origin "refs/tags/${tag}:refs/tags/${tag}"
     if ($LASTEXITCODE -ne 0) { throw "Failed pushing tag '$tag'." }
 
-    $assets = @($zipPath, $sumsPath, $notesPath, $manifestPath)
-    if ($metadata.artifacts.name -contains 'NeoVI-Setup.exe') {
-        $assets += $setupPath
-    }
-
-    $releaseExists = $false
-    $prevPref = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try {
-        & gh release view $tag -R $Repo *> $null
-        if ($LASTEXITCODE -eq 0) { $releaseExists = $true }
-    } finally {
-        $ErrorActionPreference = $prevPref
-    }
-
     if ($releaseExists) {
-        if (-not $Replace) {
-            throw "GitHub release '$tag' already exists on $Repo. Pass -Replace to replace its assets/notes."
+        $uploadArgs = @('release', 'upload', $tag, '-R', $Repo, '--clobber') + $assets
+        & gh @uploadArgs
+        if ($LASTEXITCODE -ne 0) { throw "Failed uploading assets for GitHub release '$tag'." }
+
+        $keepAssetNames = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+        foreach ($assetPath in $assets) {
+            [void]$keepAssetNames.Add([IO.Path]::GetFileName($assetPath))
         }
-        & gh release delete $tag -R $Repo --yes
-        if ($LASTEXITCODE -ne 0) { throw "Failed deleting existing release '$tag'." }
+        foreach ($existingName in $existingAssetNames) {
+            if (-not $keepAssetNames.Contains($existingName)) {
+                & gh release delete-asset $tag $existingName -R $Repo --yes
+                if ($LASTEXITCODE -ne 0) { throw "Failed deleting stale asset '$existingName' from GitHub release '$tag'." }
+            }
+        }
+
+        $draftFlag = if ($Draft) { '--draft=true' } else { '--draft=false' }
+        $prereleaseFlag = if ($Prerelease) { '--prerelease=true' } else { '--prerelease=false' }
+        $editArgs = @('release', 'edit', $tag, '-R', $Repo, '--title', "NeoVI $tag", '--notes-file', $notesPath, '--target', $headCommit, $draftFlag, $prereleaseFlag)
+        & gh @editArgs
+        if ($LASTEXITCODE -ne 0) { throw "Failed updating GitHub release '$tag'." }
+    } else {
+        $ghArgs = @('release', 'create', $tag, '-R', $Repo, '--title', "NeoVI $tag", '--notes-file', $notesPath, '--target', $headCommit)
+        if ($Draft) { $ghArgs += '--draft' }
+        if ($Prerelease) { $ghArgs += '--prerelease' }
+        $ghArgs += $assets
+
+        & gh @ghArgs
+        if ($LASTEXITCODE -ne 0) { throw "Failed creating GitHub release '$tag'." }
     }
-
-    $ghArgs = @('release', 'create', $tag, '-R', $Repo, '--title', "NeoVI $tag", '--notes-file', $notesPath, '--target', $headCommit)
-    if ($Draft) { $ghArgs += '--draft' }
-    if ($Prerelease) { $ghArgs += '--prerelease' }
-    $ghArgs += $assets
-
-    & gh @ghArgs
-    if ($LASTEXITCODE -ne 0) { throw "Failed creating GitHub release '$tag'." }
     $saved = Save-NeoRelease $workspace $Dist
     Write-Host "Archived release at '$saved'."
 }

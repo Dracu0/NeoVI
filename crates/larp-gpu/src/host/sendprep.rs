@@ -140,6 +140,7 @@ fn said(counter: &str, what: std::fmt::Arguments) {
     }
 }
 
+#[cfg(any(test, feature = "diagnostics"))]
 fn reason_name(r: usize) -> &'static str {
     match r {
         CUT_TWICE => "a list named twice",
@@ -178,14 +179,13 @@ struct Summary {
 /// Resource keys only, collected across all title lists in the call.
 type TextureWrites = smallvec::SmallVec<[usize; 32]>;
 
-/// The summary of `hosts` (one title list's host lists). With `line` (the
-/// flights' writes in the air, joined, and by copy), what planning may take
-/// to the card is counted among the writes: copies that meet the flights'
-/// writes, and the bytes other copies' flights write under a refresh (a
-/// refresh followed by card copies closes them as that copy's writes).
+/// The summary of `hosts` (one title list's host lists). Any `Step::Refresh`
+/// entries are pushed to `refreshes` with `index` so `plan_with` can snapshot
+/// `LINE` only when needed and without holding `LINE` across deferred locks.
 fn summary(
     hosts: &[&super::HostList],
-    line: Option<(&[(usize, usize)], &[(usize, usize, usize)])>,
+    index: usize,
+    refreshes: &mut Vec<(usize, usize, usize, usize)>,
     textures: &mut TextureWrites,
 ) -> Summary {
     use super::Step;
@@ -215,16 +215,8 @@ fn summary(
                     let (from, to) = (*address, *address + *len);
                     let mine = std::sync::Arc::as_ptr(copy) as usize;
                     s.reads.push((mine, from, to, K_REFRESH));
-                    if matches!(step, Step::Refresh(..))
-                        && let Some((w, by)) = line
-                        && super::touches_other(w, by, mine, from, to)
-                    {
-                        // This may update a GPU-visible copy during
-                        // preparation, ahead of every list in the group.
-                        s.title_writes.push((from, to));
-                        for &(o, a, b) in by.iter().filter(|&&(o, a, b)| o != mine && a < to && from < b) {
-                            s.writes.push((o, a.max(from), b.min(to)));
-                        }
+                    if matches!(step, Step::Refresh(..)) {
+                        refreshes.push((index, mine, from, to));
                     }
                 }
                 Step::GpuWrite(copy, address, len) => {
@@ -315,6 +307,7 @@ enum Cuts {
 struct Plan {
     cuts: Cuts,
     hosts: Vec<usize>,
+    #[cfg(any(test, feature = "diagnostics"))]
     summaries: Vec<Summary>,
 }
 
@@ -357,31 +350,66 @@ fn plan_with(lists: &[This], threshold: u64) -> Plan {
     let mut seen = super::FastSet::<This>::default();
     if lists.iter().copied().filter(|list| !list.is_null()).any(|list| !seen.insert(list)) {
         add(CUT_TWICE, 1);
-        return Plan { cuts: Cuts::Fallback, hosts: Vec::new(), summaries: Vec::new() };
+        return Plan {
+            cuts: Cuts::Fallback,
+            hosts: Vec::new(),
+            #[cfg(any(test, feature = "diagnostics"))]
+            summaries: Vec::new(),
+        };
     }
     let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
     let counts: Vec<usize> = hosts.iter().map(Vec::len).collect();
     let mut textures = TextureWrites::new();
-    let sums: Vec<Summary> = {
-        let line = super::line();
-        lists
-            .iter()
-            .zip(&hosts)
-            .map(|(&list, hosts)| {
-                let mut summary = summary(hosts, Some((&line.written, &line.by_copy)), &mut textures);
-                // Keep setup syncs in the first group because they order the whole
-                // submission behind earlier work on the other queue.
-                summary.run |= crate::list::has_setup_sync(list);
-                summary
-            })
-            .collect()
-    };
+    let mut refreshes: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let mut sums: Vec<Summary> = lists
+        .iter()
+        .enumerate()
+        .zip(&hosts)
+        .map(|((idx, &list), hosts)| {
+            let mut summary = summary(hosts, idx, &mut refreshes, &mut textures);
+            // Keep setup syncs in the first group because they order the whole
+            // submission behind earlier work on the other queue.
+            summary.run |= crate::list::has_setup_sync(list);
+            summary
+        })
+        .collect();
+    // Lock `LINE` only if a list contains a `Step::Refresh`, solely to
+    // snapshot `written` and `by_copy`, and drop `LINE` immediately.
+    // Strictly conservative because `host.submitted` is already held.
+    if !refreshes.is_empty() {
+        let line_snapshot = {
+            let line = super::line();
+            if line.written.is_empty() {
+                None
+            } else {
+                Some((line.written.clone(), line.by_copy.clone()))
+            }
+        };
+        if let Some((w, by)) = line_snapshot.as_ref() {
+            for (idx, mine, from, to) in refreshes {
+                if super::touches_other(w, by, mine, from, to) {
+                    // This may update a GPU-visible copy during
+                    // preparation, ahead of every list in the group.
+                    let s = &mut sums[idx];
+                    s.title_writes.push((from, to));
+                    for &(o, a, b) in by.iter().filter(|&&(o, a, b)| o != mine && a < to && from < b) {
+                        s.writes.push((o, a.max(from), b.min(to)));
+                    }
+                }
+            }
+        }
+    }
     // Check at the last planning step under host.submitted, after releasing
     // line and every deferred lock. Never hold the registry across submit.
     let cuts = cut_bounds_with(&sums, parts(), threshold, || {
         crate::copyback::buffers::will_copy(&textures)
     });
-    Plan { cuts, hosts: counts, summaries: sums }
+    Plan {
+        cuts,
+        hosts: counts,
+        #[cfg(any(test, feature = "diagnostics"))]
+        summaries: sums,
+    }
 }
 
 #[cfg(test)]
@@ -459,7 +487,9 @@ fn cut_bounds_with(
 /// The call this thread is sending, for the hooks in `Host::submit`.
 struct Call {
     mode: u8,
+    #[cfg(any(test, feature = "diagnostics"))]
     bounds: Vec<usize>,
+    #[cfg(any(test, feature = "diagnostics"))]
     summaries: Vec<Summary>,
     /// Report: where each group's runs end in the one submission.
     run_ends: Vec<usize>,
@@ -534,7 +564,9 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
             CALL.with(|c| {
                 *c.borrow_mut() = Some(Call {
                     mode: m,
+                    #[cfg(any(test, feature = "diagnostics"))]
                     bounds,
+                    #[cfg(any(test, feature = "diagnostics"))]
                     summaries: Vec::new(),
                     run_ends,
                     group: 0,
@@ -553,7 +585,9 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
     CALL.with(|c| {
         *c.borrow_mut() = Some(Call {
             mode: m,
+            #[cfg(any(test, feature = "diagnostics"))]
             bounds: bounds.clone(),
+            #[cfg(any(test, feature = "diagnostics"))]
             summaries: plan.summaries,
             run_ends: Vec::new(),
             group: 0,
@@ -633,7 +667,7 @@ pub(super) fn sent(sent: &super::Sent, runs: usize) {
     if mode() == OFF {
         return;
     }
-    let super::Sent { queue, fence, back, backs, closed, .. } = sent;
+    let super::Sent { queue, fence, .. } = sent;
     CALL.with(|c| {
         let mut c = c.borrow_mut();
         let Some(call) = c.as_mut() else { return };
@@ -678,31 +712,35 @@ pub(super) fn sent(sent: &super::Sent, runs: usize) {
         }
         call.last_sent = Some((g, *fence));
         call.sends.push(now);
-        let end = call.bounds[g + 1];
-        let rest = &call.summaries[end..];
-        if rest.is_empty() {
-            return;
+        #[cfg(any(test, feature = "diagnostics"))]
+        {
+            let super::Sent { back, backs, closed, .. } = sent;
+            let end = call.bounds[g + 1];
+            let rest = &call.summaries[end..];
+            if rest.is_empty() {
+                return;
+            }
+            // Check against this group's actual write ranges, including
+            // the card copies that preparation added.
+            let mut p = Prefix::default();
+            p.take(&call.summaries[call.bounds[g]..end]);
+            let more: Vec<(usize, usize, usize)> = back
+                .iter()
+                .flat_map(|(s, r)| {
+                    let o = std::sync::Arc::as_ptr(s) as usize;
+                    r.iter().map(move |&(a, b)| (o, a, b))
+                })
+                .chain(backs.iter().map(|&(a, b)| (0, a, b)))
+                .chain(super::closed_in_line(closed))
+                .collect();
+            super::join_ranges(&mut p.written, more.iter().map(|&(_, a, b)| (a, b)));
+            super::join_copy_ranges(&mut p.by_copy, more);
+            if let Some(why) = rest_reason(&p, rest) {
+                add(DEP_UNSENT, 1);
+                said("sent_with_unsent_dependency", format_args!("group {g} of {}: {}", call.bounds.len() - 1, reason_name(why)));
+            }
+            add(PLAN_US, now.elapsed().as_micros() as u64);
         }
-        // Check against this group's actual write ranges, including
-        // the card copies that preparation added.
-        let mut p = Prefix::default();
-        p.take(&call.summaries[call.bounds[g]..end]);
-        let more: Vec<(usize, usize, usize)> = back
-            .iter()
-            .flat_map(|(s, r)| {
-                let o = std::sync::Arc::as_ptr(s) as usize;
-                r.iter().map(move |&(a, b)| (o, a, b))
-            })
-            .chain(backs.iter().map(|&(a, b)| (0, a, b)))
-            .chain(super::closed_in_line(closed))
-            .collect();
-        super::join_ranges(&mut p.written, more.iter().map(|&(_, a, b)| (a, b)));
-        super::join_copy_ranges(&mut p.by_copy, more);
-        if let Some(why) = rest_reason(&p, rest) {
-            add(DEP_UNSENT, 1);
-            said("sent_with_unsent_dependency", format_args!("group {g} of {}: {}", call.bounds.len() - 1, reason_name(why)));
-        }
-        add(PLAN_US, now.elapsed().as_micros() as u64);
     });
 }
 

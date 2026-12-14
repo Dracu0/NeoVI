@@ -256,6 +256,125 @@ try {
     Remove-Item -LiteralPath (Join-Path $fixture $extra)
     & $packager -TargetDir $target -Dist $fixtureDist -SkipBuild -SkipInstaller
 
+    # Exercise release.ps1 -Publish ordering, dirty-tree icon exemption, and non-destructive -Replace.
+    $publishPkg = Join-Path $fixture 'out\publish-pkg'
+    Copy-Item -LiteralPath $fixtureDist -Destination $publishPkg -Recurse
+    $pubManifestPath = Join-Path $publishPkg 'release-manifest.json'
+    $pubManifest = [IO.File]::ReadAllText($pubManifestPath) | ConvertFrom-Json
+    $pubManifest.dirty = $false
+    $pubManifest.repackaged = $false
+    [IO.File]::WriteAllText($pubManifestPath, ($pubManifest | ConvertTo-Json -Depth 5) + "`n")
+    & {
+        $prevPubWorkspace = $env:NEOVI_WORKSPACE
+        $env:NEOVI_WORKSPACE = Join-Path $fixture 'out\publish-ws'
+        try {
+        $calls = New-Object 'System.Collections.Generic.List[string]'
+        $mockViewMode = 'exists'
+        function git {
+            if ($args[2] -eq 'rev-parse') {
+                $global:LASTEXITCODE = 0
+                if ($args[3] -eq '--abbrev-ref') { return 'main' }
+                return 'a' * 40
+            }
+            if ($args[2] -eq 'tag') {
+                $calls.Add("git $($args[2..($args.Count - 1)] -join ' ')")
+                $global:LASTEXITCODE = 0
+                return
+            }
+            if ($args[2] -eq 'push') {
+                $calls.Add("git $($args[2..($args.Count - 1)] -join ' ')")
+                $global:LASTEXITCODE = 0
+                return
+            }
+            & git.exe @args
+        }
+        function gh {
+            $calls.Add("gh $($args -join ' ')")
+            if ($args[0] -eq 'auth') { $global:LASTEXITCODE = 0; return }
+            if ($args[0] -eq 'release' -and $args[1] -eq 'view') {
+                if ($mockViewMode -eq 'exists') {
+                    $global:LASTEXITCODE = 0
+                    return '{"assets":[{"name":"neovi-win64.zip"},{"name":"NeoVI-Setup.exe"}]}'
+                }
+                if ($mockViewMode -eq 'missing') {
+                    $global:LASTEXITCODE = 1
+                    Write-Error 'release not found'
+                    return
+                }
+                $global:LASTEXITCODE = 1
+                Write-Error 'HTTP 500: server error'
+                return
+            }
+            $global:LASTEXITCODE = 0
+        }
+
+        # Existing release without -Replace must fail before creating or pushing any tag/branch.
+        try {
+            & $releaseScript -From $publishPkg -Publish -SkipTests
+            throw 'Expected -Publish without -Replace to fail.'
+        } catch {
+            if ($_.Exception.Message -notmatch 'already exists') { throw }
+        }
+        if ($calls | Where-Object { $_ -match '^git (tag -a|push)' }) {
+            throw "Mutated git before rejecting duplicate release: $($calls -join '; ')"
+        }
+
+        # Non-404 gh release view failure must fail before creating or pushing any tag/branch.
+        $calls.Clear()
+        $mockViewMode = 'error'
+        try {
+            & $releaseScript -From $publishPkg -Publish -SkipTests
+            throw 'Expected -Publish to fail on gh release view error.'
+        } catch {
+            if ($_.Exception.Message -notmatch 'HTTP 500') { throw }
+        }
+        if ($calls | Where-Object { $_ -match '^git (tag -a|push)' }) {
+            throw "Mutated git after gh release view error: $($calls -join '; ')"
+        }
+
+        # -Replace uploads with --clobber, deletes stale NeoVI-Setup.exe, edits metadata, and never deletes the release.
+        $calls.Clear()
+        $mockViewMode = 'exists'
+        & $releaseScript -From $publishPkg -Publish -Replace -SkipTests
+        if ($calls | Where-Object { $_ -match '^gh release delete ' }) {
+            throw "Unexpected gh release delete on -Replace: $($calls -join '; ')"
+        }
+        $viewIdx = $calls.FindIndex([Predicate[string]]{ param($c) $c -match '^gh release view ' })
+        $tagIdx = $calls.FindIndex([Predicate[string]]{ param($c) $c -match '^git tag -a ' })
+        $uploadIdx = $calls.FindIndex([Predicate[string]]{ param($c) $c -match '^gh release upload .* --clobber' })
+        $delAssetIdx = $calls.FindIndex([Predicate[string]]{ param($c) $c -match '^gh release delete-asset v1\.2\.3 NeoVI-Setup\.exe ' })
+        $editIdx = $calls.FindIndex([Predicate[string]]{ param($c) $c -match '^gh release edit v1\.2\.3 .* --draft=false --prerelease=false$' })
+        if ($viewIdx -lt 0 -or $tagIdx -le $viewIdx -or $uploadIdx -le $tagIdx -or $delAssetIdx -le $uploadIdx -or $editIdx -le $delAssetIdx) {
+            throw "Unexpected -Replace sequence: $($calls -join ' | ')"
+        }
+
+        # Missing remote release creates it after git checks and push.
+        $calls.Clear()
+        $mockViewMode = 'missing'
+        & $releaseScript -From $publishPkg -Publish -SkipTests
+        $createIdx = $calls.FindIndex([Predicate[string]]{ param($c) $c -match '^gh release create v1\.2\.3 ' })
+        if ($createIdx -lt 0 -or ($calls | Where-Object { $_ -match '^gh release (upload|delete|edit)' })) {
+            throw "Unexpected create sequence: $($calls -join ' | ')"
+        }
+
+        # Non-exempt untracked file must still be rejected by release.ps1 -Publish.
+        Set-FixtureFile 'launcher/src-tauri/icons/icon-8.png' 'unexpected'
+        try {
+            try {
+                & $releaseScript -From $publishPkg -Publish -SkipTests
+                throw 'Expected -Publish to reject icon-8.png.'
+            } catch {
+                if ($_.Exception.Message -notmatch 'icon-8\.png') { throw }
+            }
+        } finally {
+            Remove-Item -LiteralPath (Join-Path $fixture 'launcher/src-tauri/icons/icon-8.png')
+        }
+        } finally {
+            $env:NEOVI_WORKSPACE = $prevPubWorkspace
+        }
+    }
+    Remove-Item -LiteralPath $publishPkg -Recurse -Force
+
     Set-FixtureFile $lock ("[[package]]`n$package" -replace '1\.2\.3', '1.2.4')
     Assert-PackageFailure 'versions disagree: .*Cargo\.lock=1\.2\.4'
     Set-FixtureFile $lock ("[[package]]`n$package" -replace 'neovi-launcher', 'other')

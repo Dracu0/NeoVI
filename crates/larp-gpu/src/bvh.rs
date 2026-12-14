@@ -59,6 +59,46 @@ fn read<T: Copy + Default>(at: u64) -> Option<T> {
 /// The end is taken from the block records (all of them read: #2282); 0
 /// if the header cannot be read. The bytes are read from the system copy
 /// of a piece's address.
+/// Stack buffer size for scanning packed-index block records (256 × 16-byte records).
+const RECORD_CHUNK_BYTES: usize = 4096;
+
+/// Updates `furthest` from a slice of 16-byte packed-index block records.
+fn fold_furthest(furthest: &mut u64, records: &[u8]) {
+    for r in records.chunks_exact(16) {
+        let x = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
+        let y = u32::from_le_bytes([r[4], r[5], r[6], r[7]]);
+        *furthest = (*furthest).max(u64::from(((x << 2) & 0x1_0000) | (y & 0xFFFF)));
+    }
+}
+
+/// [`packed_indices`]'s chunked scan: reads `d0 & 0x1FFFF` 16-byte block records
+/// in [`RECORD_CHUNK_BYTES`] stack chunks, falling back to `furthest = 0x1FFFF`
+/// (via [`packed_indices_len`]) if any chunk fails to read or when there are no
+/// blocks to read (matching `packed_indices_len`'s `blocks > 0 || d1 > 0` rule).
+fn packed_indices_chunked(d0: u32, d1: u32, mut read_chunk: impl FnMut(usize, &mut [u8]) -> bool) -> u64 {
+    let blocks = u64::from(d0 & 0x1FFFF);
+    let mut total = (blocks * 16) as usize;
+    if total == 0 {
+        return packed_indices_len(d0, d1, &[]);
+    }
+    let mut buf = [0u8; RECORD_CHUNK_BYTES];
+    let mut offset = 0usize;
+    let mut furthest = 0u64;
+    while total > 0 {
+        let n = total.min(RECORD_CHUNK_BYTES);
+        let chunk = &mut buf[..n];
+        if !read_chunk(offset, chunk) {
+            return packed_indices_len(d0, d1, &[]);
+        }
+        fold_furthest(&mut furthest, chunk);
+        offset += n;
+        total -= n;
+    }
+    let triangles = 12 + 16 * blocks;
+    let indices = triangles + 4 * u64::from(d1);
+    indices + 2 * furthest + 256 + 4
+}
+
 pub(crate) fn packed_indices(ib: u64) -> u64 {
     // A piece's address is not memory: its system copy is read
     // (`crate::pieces`).
@@ -66,14 +106,14 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
     let (Some(d0), Some(d1)) = (read::<u32>(ib), read::<u32>(ib + 4)) else {
         return 0;
     };
-    let blocks = u64::from(d0 & 0x1FFFF);
-    let mut records = vec![0u8; (blocks * 16) as usize];
-    if !records.is_empty() && !crate::host::read_into((ib + 12) as *const u8, &mut records) {
-        // Records that cannot be read: the furthest placement is the
-        // format's furthest.
-        records.clear();
-    }
-    packed_indices_len(d0, d1, &records)
+    let Some(base) = ib.checked_add(12) else {
+        return packed_indices_len(d0, d1, &[]);
+    };
+    packed_indices_chunked(d0, d1, |offset, chunk| {
+        let src = base.wrapping_add(offset as u64) as *const u8;
+        crate::safecopy::copy_known(src, chunk.as_mut_ptr(), chunk.len())
+            || crate::host::read_into(src, chunk)
+    })
 }
 
 /// [`packed_indices`]'s arithmetic, for header dwords `d0`, `d1` and the
@@ -87,11 +127,7 @@ fn packed_indices_len(d0: u32, d1: u32, records: &[u8]) -> u64 {
     let triangles = 12 + 16 * blocks;
     let indices = triangles + 4 * u64::from(d1);
     let mut furthest = 0u64;
-    for r in records.chunks_exact(16) {
-        let x = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
-        let y = u32::from_le_bytes([r[4], r[5], r[6], r[7]]);
-        furthest = furthest.max(u64::from(((x << 2) & 0x1_0000) | (y & 0xFFFF)));
-    }
+    fold_furthest(&mut furthest, records);
     if records.is_empty() && (blocks > 0 || d1 > 0) {
         furthest = 0x1FFFF;
     }
@@ -459,5 +495,50 @@ mod tests {
         assert_eq!(packed_indices_len(1, 0, &[]), expected);
         let expected = 12 + 4 * 5 + 2 * 0x1FFFF + 256 + 4;
         assert_eq!(packed_indices_len(0, 5, &[]), expected);
+    }
+
+    #[test]
+    fn packed_indices_chunked_matches_across_boundaries_and_fallbacks() {
+        use super::{RECORD_CHUNK_BYTES, packed_indices_chunked};
+
+        for blocks in [255u32, 256, 257, 513] {
+            let d1 = blocks * 2;
+            let mut records = Vec::with_capacity(blocks as usize * 16);
+            for i in 0..blocks {
+                let r = match i {
+                    0 => record(0, 0x0010),
+                    254 => record(0, 0x0200),
+                    255 => record(0, 0x0400),
+                    256 => record(1 << 14, 0x0100),
+                    idx if idx + 1 == blocks => record(1 << 14, 0x0800),
+                    _ => record(0, 0),
+                };
+                records.extend_from_slice(&r);
+            }
+            let expected = packed_indices_len(blocks, d1, &records);
+            let actual = packed_indices_chunked(blocks, d1, |offset, chunk| {
+                chunk.copy_from_slice(&records[offset..offset + chunk.len()]);
+                true
+            });
+            assert_eq!(actual, expected, "blocks={blocks}");
+
+            let fallback = packed_indices_len(blocks, d1, &[]);
+            let chunks = (blocks as usize * 16).div_ceil(RECORD_CHUNK_BYTES);
+            for fail_chunk in 0..chunks {
+                let fail_offset = fail_chunk * RECORD_CHUNK_BYTES;
+                let got = packed_indices_chunked(blocks, d1, |offset, chunk| {
+                    if offset == fail_offset {
+                        return false;
+                    }
+                    chunk.copy_from_slice(&records[offset..offset + chunk.len()]);
+                    true
+                });
+                assert_eq!(got, fallback, "blocks={blocks} fail_chunk={fail_chunk}");
+            }
+        }
+
+        // Empty block lists never invoke read_chunk and match packed_indices_len.
+        assert_eq!(packed_indices_chunked(0, 0, |_, _| panic!("unexpected read")), packed_indices_len(0, 0, &[]));
+        assert_eq!(packed_indices_chunked(0, 5, |_, _| panic!("unexpected read")), packed_indices_len(0, 5, &[]));
     }
 }

@@ -677,16 +677,40 @@ fn bump_handed(handed: &mut u64) {
     MEMORY_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
-/// Per-`State` cache for [`ready_cached`], cleared on `State::reset()`.
+/// Per-`State` cache for [`ready_cached`], cleared on `State::reset()` and
+/// when the view heap changes.
 #[derive(Clone)]
 pub(crate) struct ReadyCache {
     list_id: u64,
+    heap_key: usize,
     frame: u64,
     epoch: u64,
     addr_hash: u64,
     const_hash: u64,
     writes: bool,
     ready: Ready,
+}
+
+impl ReadyCache {
+    #[allow(clippy::too_many_arguments)]
+    fn matches(
+        &self,
+        list_id: u64,
+        heap_key: usize,
+        frame: u64,
+        epoch: u64,
+        addr_hash: u64,
+        const_hash: u64,
+        writes: bool,
+    ) -> bool {
+        self.list_id == list_id
+            && self.heap_key == heap_key
+            && self.frame == frame
+            && self.epoch == epoch
+            && self.addr_hash == addr_hash
+            && self.const_hash == const_hash
+            && self.writes == writes
+    }
 }
 
 fn slice_hash<T: std::hash::Hash>(slice: &[T]) -> u64 {
@@ -697,7 +721,7 @@ fn slice_hash<T: std::hash::Hash>(slice: &[T]) -> u64 {
 }
 
 /// Cached wrapper around [`ready`] that skips locking `memory()` when
-/// `(list.id(), frame, MEMORY_GEN, addresses, constants, writes)` is unchanged.
+/// `(list.id(), heap, frame, MEMORY_GEN, addresses, constants, writes)` is unchanged.
 pub(crate) fn ready_cached(
     list: &HostList,
     heap: &HostHeap,
@@ -707,23 +731,20 @@ pub(crate) fn ready_cached(
     cache: &mut Option<ReadyCache>,
 ) -> Option<Ready> {
     let list_id = list.id();
+    let heap_key = std::ptr::from_ref(heap) as usize;
     let frame = crate::frame::current();
     let epoch = MEMORY_GEN.load(std::sync::atomic::Ordering::Acquire);
     let addr_hash = slice_hash(addresses);
     let const_hash = slice_hash(constants);
     if let Some(c) = cache.as_ref()
-        && c.list_id == list_id
-        && c.frame == frame
-        && c.epoch == epoch
-        && c.addr_hash == addr_hash
-        && c.const_hash == const_hash
-        && c.writes == writes
+        && c.matches(list_id, heap_key, frame, epoch, addr_hash, const_hash, writes)
     {
         return Some(c.ready.clone());
     }
     let r = ready(list, heap, addresses, constants, writes)?;
     *cache = Some(ReadyCache {
         list_id,
+        heap_key,
         frame,
         epoch,
         addr_hash,
@@ -986,5 +1007,21 @@ mod tests {
         assert_eq!(copies.entry(2), (slot_b as u32 + 1, 0));
         assert_eq!(copies.entry(3), (slot_b as u32 + 1, 0));
         assert_eq!(backing[4], slot_b as u32 + 1);
+    }
+
+    #[test]
+    fn ready_cache_requires_matching_heap_key() {
+        let entry = ReadyCache {
+            list_id: 7,
+            heap_key: 0x1000,
+            frame: 42,
+            epoch: 9,
+            addr_hash: 11,
+            const_hash: 13,
+            writes: true,
+            ready: Ready { directory: 0x2000, faults: 0x3000, base: 5 },
+        };
+        assert!(entry.matches(7, 0x1000, 42, 9, 11, 13, true));
+        assert!(!entry.matches(7, 0x2000, 42, 9, 11, 13, true));
     }
 }

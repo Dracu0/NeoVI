@@ -45,6 +45,7 @@ pub const CREATE_FRAMEGENERATION_VERSION: u64 = 0x0002_000E;
 
 /// `FfxApiResourceState`: the state a resource named in a description is
 /// in, and is left in, around the call that records with it.
+pub const STATE_COMMON: u32 = 1 << 0;
 pub const STATE_UNORDERED_ACCESS: u32 = 1 << 1;
 pub const STATE_COMPUTE_READ: u32 = 1 << 2;
 pub const STATE_PIXEL_COMPUTE_READ: u32 = (1 << 3) | (1 << 2);
@@ -62,7 +63,7 @@ pub(crate) fn legacy_state(state: u32) -> u32 {
         (1 << 6, 0x200),  // indirect argument
         (1 << 8, 0x4),    // render target
         (1 << 9, 0x10),   // depth attachment
-        (1 << 0, 0),      // common
+        (STATE_COMMON, 0), // common
     ];
     MAP.iter().filter(|(bit, _)| state & bit != 0).fold(0, |s, (_, legacy)| s | legacy)
 }
@@ -71,7 +72,7 @@ pub(crate) fn legacy_state(state: u32) -> u32 {
 /// Neither an unsupported bit nor an empty state means COMMON (bit 0).
 pub(crate) fn texture_legacy_state(state: u32) -> Option<u32> {
     const READS: u32 = STATE_PIXEL_COMPUTE_READ | (1 << 4);
-    const SINGLE: u32 = (1 << 0) | STATE_UNORDERED_ACCESS | (1 << 5) | (1 << 8) | (1 << 9);
+    const SINGLE: u32 = STATE_COMMON | STATE_UNORDERED_ACCESS | (1 << 5) | (1 << 8) | (1 << 9);
     let readable = state != 0 && state & !READS == 0;
     (readable || (state.is_power_of_two() && state & SINGLE != 0)).then(|| legacy_state(state))
 }

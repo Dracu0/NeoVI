@@ -4893,62 +4893,65 @@ void comp_main()
         }
         uint _9385 = _348 * 96u;
         uint _9391 = min(asuint(asfloat(_35.Load<uint>((_122 >> 2u) * 4 + 0))), 999999u);
-        uint _9394 = min(_9385, 2147483584u) >> 2u;
-        heap_uav_raw(_9391).Store<uint>(shifted(_9391, _9394 * 4 + 0), _9241);
-        heap_uav_raw(_9391).Store<uint>(shifted(_9391, (_9394 + 1u) * 4 + 0), _9242);
-        heap_uav_raw(_9391).Store<uint>(shifted(_9391, (_9394 + 2u) * 4 + 0), _9243);
-        uint _9402 = min((_9385 + 12u), 2147483584u) >> 2u;
-        heap_uav_raw(_9391).Store<uint>(shifted(_9391, _9402 * 4 + 0), _366);
-        heap_uav_raw(_9391).Store<uint>(shifted(_9391, (_9402 + 1u) * 4 + 0), _367);
-        heap_uav_raw(_9391).Store<uint>(shifted(_9391, (_9402 + 2u) * 4 + 0), _368);
-        uint _9410 = min((_9385 + 24u), 2147483584u) >> 2u;
-        heap_uav_raw(_9391).Store<uint>(shifted(_9391, _9410 * 4 + 0), _363);
-        heap_uav_raw(_9391).Store<uint>(shifted(_9391, (_9410 + 1u) * 4 + 0), _364);
-        heap_uav_raw(_9391).Store<uint>(shifted(_9391, (_9410 + 2u) * 4 + 0), _365);
-        uint _9418 = min((_9385 + 36u), 2147483584u) >> 2u;
-        heap_uav_raw(_9391).Store<uint>(shifted(_9391, _9418 * 4 + 0), _9237);
-        heap_uav_raw(_9391).Store<uint>(shifted(_9391, (_9418 + 1u) * 4 + 0), _9238);
-        heap_uav_raw(_9391).Store<uint>(shifted(_9391, (_9418 + 2u) * 4 + 0), _9239);
-        heap_uav_raw(_9391).Store<uint>(shifted(_9391, (_9418 + 3u) * 4 + 0), _9240);
-        heap_uav_raw(_9391).Store<uint>(shifted(_9391, (min((_9385 + 52u), 2147483584u) >> 2u) * 4 + 0), _9384);
-        heap_uav_raw(_9391).Store<uint>(shifted(_9391, (min((_9385 + 56u), 2147483584u) >> 2u) * 4 + 0), _357);
-        heap_uav_raw(_9391).Store<uint>(shifted(_9391, (min((_9385 + 60u), 2147483584u) >> 2u) * 4 + 0), _356);
-        heap_uav_raw(_9391).Store<uint>(shifted(_9391, (min((_9385 + 64u), 2147483584u) >> 2u) * 4 + 0), _355);
-        heap_uav_raw(_9391).Store<uint>(shifted(_9391, (min((_9385 + 68u), 2147483584u) >> 2u) * 4 + 0), _354);
-        heap_uav_raw(_9391).Store<uint>(shifted(_9391, (min((_9385 + 72u), 2147483584u) >> 2u) * 4 + 0), _349);
-        uint _9452 = min((_9385 + 76u), 2147483584u) >> 2u;
-        heap_uav_raw(_9391).Store<uint>(shifted(_9391, _9452 * 4 + 0), _9236);
-        heap_uav_raw(_9391).Store<uint>(shifted(_9391, (_9452 + 1u) * 4 + 0), _352);
-        heap_uav_raw(_9391).Store<uint>(shifted(_9391, (_9452 + 2u) * 4 + 0), _353);
-        heap_uav_raw(_9391).Store<uint>(shifted(_9391, (min((_9385 + 88u), 2147483584u) >> 2u) * 4 + 0), _350);
-        heap_uav_raw(_9391).Store<uint>(shifted(_9391, (min((_9385 + 92u), 2147483584u) >> 2u) * 4 + 0), _347);
+        RWByteAddressBuffer _9391_buf = heap_uav_raw(_9391);
+        uint _9391_shift = view_shifts.Load<uint>(min(_9391, 2097151u) * 4);
+        uint _9391_end = (_9385 + 92u) + _9391_shift;
+        bool _byte_addr_ok = (_9385 <= (2147483584u - 92u)) && (_9391_end >= _9391_shift);
+        if (((_9391_shift & 3u) == 0u) && _byte_addr_ok)
+        {
+            uint _9391_base = _9385 + _9391_shift;
+            _9391_buf.Store4(_9391_base + 0u, uint4(_9241, _9242, _9243, _366));
+            _9391_buf.Store4(_9391_base + 16u, uint4(_367, _368, _363, _364));
+            _9391_buf.Store4(_9391_base + 32u, uint4(_365, _9237, _9238, _9239));
+            _9391_buf.Store4(_9391_base + 48u, uint4(_9240, _9384, _357, _356));
+            _9391_buf.Store4(_9391_base + 64u, uint4(_355, _354, _349, _9236));
+            _9391_buf.Store4(_9391_base + 80u, uint4(_352, _353, _350, _347));
+        }
+        else
+        {
+            uint _9394 = min(_9385, 2147483584u) >> 2u;
+            _9391_buf.Store<uint>(shifted(_9391, _9394 * 4 + 0), _9241);
+            _9391_buf.Store<uint>(shifted(_9391, (_9394 + 1u) * 4 + 0), _9242);
+            _9391_buf.Store<uint>(shifted(_9391, (_9394 + 2u) * 4 + 0), _9243);
+            uint _9402 = min((_9385 + 12u), 2147483584u) >> 2u;
+            _9391_buf.Store<uint>(shifted(_9391, _9402 * 4 + 0), _366);
+            _9391_buf.Store<uint>(shifted(_9391, (_9402 + 1u) * 4 + 0), _367);
+            _9391_buf.Store<uint>(shifted(_9391, (_9402 + 2u) * 4 + 0), _368);
+            uint _9410 = min((_9385 + 24u), 2147483584u) >> 2u;
+            _9391_buf.Store<uint>(shifted(_9391, _9410 * 4 + 0), _363);
+            _9391_buf.Store<uint>(shifted(_9391, (_9410 + 1u) * 4 + 0), _364);
+            _9391_buf.Store<uint>(shifted(_9391, (_9410 + 2u) * 4 + 0), _365);
+            uint _9418 = min((_9385 + 36u), 2147483584u) >> 2u;
+            _9391_buf.Store<uint>(shifted(_9391, _9418 * 4 + 0), _9237);
+            _9391_buf.Store<uint>(shifted(_9391, (_9418 + 1u) * 4 + 0), _9238);
+            _9391_buf.Store<uint>(shifted(_9391, (_9418 + 2u) * 4 + 0), _9239);
+            _9391_buf.Store<uint>(shifted(_9391, (_9418 + 3u) * 4 + 0), _9240);
+            _9391_buf.Store<uint>(shifted(_9391, (min((_9385 + 52u), 2147483584u) >> 2u) * 4 + 0), _9384);
+            _9391_buf.Store<uint>(shifted(_9391, (min((_9385 + 56u), 2147483584u) >> 2u) * 4 + 0), _357);
+            _9391_buf.Store<uint>(shifted(_9391, (min((_9385 + 60u), 2147483584u) >> 2u) * 4 + 0), _356);
+            _9391_buf.Store<uint>(shifted(_9391, (min((_9385 + 64u), 2147483584u) >> 2u) * 4 + 0), _355);
+            _9391_buf.Store<uint>(shifted(_9391, (min((_9385 + 68u), 2147483584u) >> 2u) * 4 + 0), _354);
+            _9391_buf.Store<uint>(shifted(_9391, (min((_9385 + 72u), 2147483584u) >> 2u) * 4 + 0), _349);
+            uint _9452 = min((_9385 + 76u), 2147483584u) >> 2u;
+            _9391_buf.Store<uint>(shifted(_9391, _9452 * 4 + 0), _9236);
+            _9391_buf.Store<uint>(shifted(_9391, (_9452 + 1u) * 4 + 0), _352);
+            _9391_buf.Store<uint>(shifted(_9391, (_9452 + 2u) * 4 + 0), _353);
+            _9391_buf.Store<uint>(shifted(_9391, (min((_9385 + 88u), 2147483584u) >> 2u) * 4 + 0), _350);
+            _9391_buf.Store<uint>(shifted(_9391, (min((_9385 + 92u), 2147483584u) >> 2u) * 4 + 0), _347);
+        }
         _9466 = _9244;
     }
     else
     {
         _9466 = 0u;
     }
-    GroupMemoryBarrierWithGroupSync();
     bool _9473 = 0u != _9466;
-    uint _9477 = _145 + (_140 >> 5u);
-    _61[_9477] = WaveActiveBallot(true).x;
-    GroupMemoryBarrierWithGroupSync();
-    uint _9479 = _145 + 1u;
-    uint _9482 = _61[_145];
-    uint _9483 = _61[_9479];
-    GroupMemoryBarrierWithGroupSync();
-    uint _9485 = firstbitlow(_9483);
-    uint _9493 = (_140 < 32u) ? 0u : (_140 - 32u);
-    _61[_9477] = WaveActiveBallot(_9473).x;
-    GroupMemoryBarrierWithGroupSync();
-    uint _9504 = _61[_145];
-    uint _9505 = _61[_9479];
-    GroupMemoryBarrierWithGroupSync();
-    if (((_9482 != 0u) ? firstbitlow(_9482) : ((_9483 == 0u) ? _9485 : (_9485 + 32u))) == (countbits((_9493 >= 32u) ? 4294967295u : ((1u << (_9493 & 31u)) - 1u)) + countbits((_140 >= 32u) ? 4294967295u : ((1u << (_140 & 31u)) - 1u))))
+    uint _wave_cnt = WaveActiveCountBits(_9473);
+    if (WaveIsFirstLane() && (_wave_cnt != 0u))
     {
         uint _9526;
         uint _tl_18 = _35.Load<uint>((min((((_98 + 352u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0);
-        heap_uav_raw(min(asuint(asfloat(_tl_18)), 999999u)).InterlockedAdd(shifted(min(asuint(asfloat(_tl_18)), 999999u), (min((_99 * 4u), 2147483584u) >> 2u) * 4 + 0), -(countbits(_9504) + countbits(_9505)), _9526);
+        heap_uav_raw(min(asuint(asfloat(_tl_18)), 999999u)).InterlockedAdd(shifted(min(asuint(asfloat(_tl_18)), 999999u), (min((_99 * 4u), 2147483584u) >> 2u) * 4 + 0), -_wave_cnt, _9526);
     }
 }
 

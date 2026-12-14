@@ -277,12 +277,10 @@ pub(crate) fn pc_format(format: u32) -> u32 {
 /// every value of the format is a 16-bit float exactly (nine bits of
 /// mantissa, from 2^-24 to 65408).
 /// The title's pipelines and views of such targets name the stand-in too
-/// ([`view_format`], the host view checks).
-/// shortcut: copies between such a target and a texture the title fills
-/// itself in the 16-bit format are skipped ([`stands_in`]); convert them
-/// if a pass turns out to need one.
+/// ([`view_format`], the host view checks). Copies between such a target and
+/// title-format texels or footprints convert through [`StandInMode`] in
+/// `crate::list`.
 pub(crate) fn target_format(format: u32) -> u32 {
-    const STAND_INS: [(u32, u32); 3] = [(86, 28), (115, 28), (67, 10)];
     let Some(i) = STAND_INS.iter().position(|&(f, _)| f == format) else {
         return format;
     };
@@ -335,6 +333,95 @@ pub(crate) fn stands_in(this: This) -> bool {
         && host_resource(this)
             // SAFETY: a live resource.
             .is_some_and(|host| unsafe { host.GetDesc() }.Format.0 as u32 == target_format(own))
+}
+
+/// The three DXGI format pairs where a host that cannot render to or write
+/// the title's format as unordered access uses a wider stand-in format.
+const STAND_INS: [(u32, u32); 3] = [(86, 28), (115, 28), (67, 10)];
+
+/// Conversion mode between a title-format resource or footprint and its wider
+/// host stand-in ([`target_format`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StandInMode {
+    /// B5G5R5A1_UNORM (86) -> R8G8B8A8_UNORM (28)
+    UnpackB5G5R5A1 = 0,
+    /// R8G8B8A8_UNORM (28) -> B5G5R5A1_UNORM (86)
+    PackB5G5R5A1 = 1,
+    /// B4G4R4A4_UNORM (115) -> R8G8B8A8_UNORM (28)
+    UnpackB4G4R4A4 = 2,
+    /// R8G8B8A8_UNORM (28) -> B4G4R4A4_UNORM (115)
+    PackB4G4R4A4 = 3,
+    /// R9G9B9E5_SHAREDEXP (67) -> R16G16B16A16_FLOAT (10)
+    UnpackR9G9B9E5 = 4,
+    /// R16G16B16A16_FLOAT (10) -> R9G9B9E5_SHAREDEXP (67)
+    PackR9G9B9E5 = 5,
+}
+
+impl StandInMode {
+    pub(crate) fn shader_id(self) -> u32 {
+        self as u32
+    }
+
+    pub(crate) fn src_bpe(self) -> u64 {
+        match self {
+            Self::UnpackB5G5R5A1 | Self::UnpackB4G4R4A4 => 2,
+            Self::PackB5G5R5A1 | Self::PackB4G4R4A4 | Self::UnpackR9G9B9E5 => 4,
+            Self::PackR9G9B9E5 => 8,
+        }
+    }
+
+    pub(crate) fn dst_bpe(self) -> u64 {
+        match self {
+            Self::PackB5G5R5A1 | Self::PackB4G4R4A4 => 2,
+            Self::UnpackB5G5R5A1 | Self::UnpackB4G4R4A4 | Self::PackR9G9B9E5 => 4,
+            Self::UnpackR9G9B9E5 => 8,
+        }
+    }
+
+    pub(crate) fn two_texels_per_thread(self) -> bool {
+        matches!(self, Self::PackB5G5R5A1 | Self::PackB4G4R4A4)
+    }
+
+    pub(crate) fn from_pair(raw: u32, stand_in: u32, unpack: bool) -> Option<Self> {
+        match (raw, stand_in, unpack) {
+            (86, 28, true) => Some(Self::UnpackB5G5R5A1),
+            (86, 28, false) => Some(Self::PackB5G5R5A1),
+            (115, 28, true) => Some(Self::UnpackB4G4R4A4),
+            (115, 28, false) => Some(Self::PackB4G4R4A4),
+            (67, 10, true) => Some(Self::UnpackR9G9B9E5),
+            (67, 10, false) => Some(Self::PackR9G9B9E5),
+            _ => None,
+        }
+    }
+}
+
+/// The title's own PC format for resource `this` (`0` if null).
+pub(crate) fn own_format(this: This) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    pc_format(resource(this).desc.format)
+}
+
+/// The stand-in conversion mode from host format `src_host` to `dst_host`,
+/// using the title's own PC formats (`dst_own`, `src_own`) to disambiguate
+/// pairs that share the same stand-in format (`B5G5R5A1` and `B4G4R4A4` -> `28`).
+pub(crate) fn stand_in_mode(
+    dst_host: u32,
+    src_host: u32,
+    dst_own: u32,
+    src_own: u32,
+) -> Option<StandInMode> {
+    if dst_host == src_host || dst_own != src_own {
+        return None;
+    }
+    if STAND_INS.contains(&(src_host, dst_host)) && dst_own == src_host {
+        return StandInMode::from_pair(src_host, dst_host, true);
+    }
+    if STAND_INS.contains(&(dst_host, src_host)) && src_own == dst_host {
+        return StandInMode::from_pair(dst_host, src_host, false);
+    }
+    None
 }
 
 /// Depth textures the title also asks unordered access for (the console
@@ -673,6 +760,26 @@ pub(crate) struct PlacedFootprint {
 }
 
 impl PlacedFootprint {
+    pub(crate) fn format(&self) -> u32 {
+        self.format
+    }
+
+    pub(crate) fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub(crate) fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub(crate) fn depth(&self) -> u32 {
+        self.depth
+    }
+
+    pub(crate) fn row_pitch(&self) -> u32 {
+        self.row_pitch
+    }
+
     /// The bytes it spans in a buffer: every row pitched but the last.
     pub(crate) fn bytes(&self) -> Option<u64> {
         let (element, block) = element(self.format)?;

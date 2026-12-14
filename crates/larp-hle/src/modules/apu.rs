@@ -13,7 +13,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use opus_pure::OpusDecoder;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -134,6 +134,7 @@ pub struct Connection {
     asynchronous: bool,
     shared: Arc<Shared>,
     state: Mutex<State>,
+    inline_turns: Vec<InlineTurn>,
 }
 
 enum Decoder {
@@ -214,9 +215,56 @@ struct Shared {
 struct State {
     /// Results not yet dequeued, per stream.
     queued: Vec<u32>,
+    /// Next per-stream ticket for inline execution (untouched on async normal path).
+    next_ticket: Vec<u64>,
     results: VecDeque<Arc<Slot>>,
     commands: u32,
     dequeued: u32,
+}
+
+/// Per-stream ticket gate used only for inline execution (sync mode or when
+/// the async worker channel is disconnected). Tickets are assigned while
+/// holding `Connection::state` so inline jobs stay strictly FIFO without
+/// holding `Connection::state` across Opus decoding.
+struct InlineTurn {
+    done: Mutex<u64>,
+    ready: Condvar,
+}
+
+impl InlineTurn {
+    fn new() -> Self {
+        Self {
+            done: Mutex::new(0),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn run_turn(&self, ticket: u64, f: impl FnOnce()) {
+        struct Advance<'a> {
+            turn: &'a InlineTurn,
+            next: u64,
+        }
+
+        impl Drop for Advance<'_> {
+            fn drop(&mut self) {
+                let mut done = self.turn.done.lock().unwrap_or_else(|e| e.into_inner());
+                *done = self.next;
+                self.turn.ready.notify_all();
+            }
+        }
+
+        let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        while *done != ticket {
+            done = self.ready.wait(done).unwrap_or_else(|e| e.into_inner());
+        }
+        drop(done);
+
+        let _advance = Advance {
+            turn: self,
+            next: ticket.wrapping_add(1),
+        };
+        f();
+    }
 }
 
 struct Slot {
@@ -421,10 +469,12 @@ pub extern "system" fn XApuConnect(
         }),
         state: Mutex::new(State {
             queued: vec![0; streams],
+            next_ticket: vec![0; streams],
             results: VecDeque::with_capacity(streams * input.commands_per_stream as usize),
             commands: 0,
             dequeued: 0,
         }),
+        inline_turns: (0..streams).map(|_| InlineTurn::new()).collect(),
     });
     // SAFETY: checked non-null.
     unsafe {
@@ -489,11 +539,9 @@ pub extern "system" fn XApuEnqueueCommand(
             unsafe { total.write(commands) };
         }
         if connection.asynchronous {
-            if let Err(job) = workers().send(stream, job) {
-                run(job);
-            }
+            workers().send(stream, job).err()
         } else {
-            run(job);
+            Some(job)
         }
     })
 }
@@ -502,7 +550,17 @@ fn enqueue(
     connection: &Connection,
     id: CommandId,
     command: Command,
-    dispatch: impl FnOnce(u32, Job),
+    dispatch: impl FnOnce(u32, Job) -> Option<Job>,
+) -> HRESULT {
+    enqueue_with(connection, id, command, dispatch, run)
+}
+
+fn enqueue_with(
+    connection: &Connection,
+    id: CommandId,
+    command: Command,
+    dispatch: impl FnOnce(u32, Job) -> Option<Job>,
+    run_inline: impl FnOnce(Job),
 ) -> HRESULT {
     let stream = id.stream as usize;
     let signal = id.options & SIGNAL != 0;
@@ -541,9 +599,19 @@ fn enqueue(
     };
     // Keep result reservation and dispatch in the same critical section
     // (LarpCity #3858). Otherwise another producer can send a packet before
-    // its stream's activation. The FIFO is unbounded and run never locks state.
-    dispatch(state.commands, job);
+    // its stream's activation. The async FIFO is unbounded and run never
+    // locks state. When a job must run inline (sync mode or disconnected
+    // worker), assign a per-stream ticket before releasing state so execution
+    // stays FIFO without holding state across Opus decoding.
+    let inline = dispatch(state.commands, job).map(|job| {
+        let ticket = state.next_ticket[stream];
+        state.next_ticket[stream] = ticket.wrapping_add(1);
+        (job, ticket)
+    });
     drop(state);
+    if let Some((job, ticket)) = inline {
+        connection.inline_turns[stream].run_turn(ticket, || run_inline(job));
+    }
     S_OK
 }
 
@@ -721,6 +789,7 @@ fn result_reservation_stays_exclusive_through_dispatch() {
             ));
             assert_eq!(total, sequence);
             jobs.push_back(job);
+            None
         });
         assert_eq!(status, if sequence <= 2 { S_OK } else { QUEUE_FULL });
     }
@@ -736,4 +805,167 @@ fn result_reservation_stays_exclusive_through_dispatch() {
     }
     assert_eq!(connection.shared.in_flight.load(Ordering::Acquire), 0);
     assert_eq!(XApuDisconnect(handle), S_OK);
+}
+
+#[cfg(test)]
+#[test]
+fn inline_execution_releases_state_and_preserves_stream_fifo() {
+    fn id(stream: u32, sequence: u32) -> CommandId {
+        CommandId {
+            kind: NOTIFY,
+            stream,
+            sequence,
+            options: 0,
+            context: 0,
+        }
+    }
+
+    let input = ConnectInput {
+        process: DECODE_OPUS,
+        streams: 2,
+        commands_per_stream: 2,
+        memory: 16,
+        frames_per_output: 0,
+        options: 0,
+    };
+    let mut output = std::mem::MaybeUninit::uninit();
+    let mut handle = std::ptr::null_mut();
+    assert_eq!(XApuConnect(&input, output.as_mut_ptr(), &mut handle), S_OK);
+    let conn_addr = handle as usize;
+    let order = Mutex::new(Vec::new());
+    let entered = (Mutex::new(false), Condvar::new());
+    let release = (Mutex::new(false), Condvar::new());
+    let job1_finished = AtomicBool::new(false);
+    let job1_unlocked = AtomicBool::new(false);
+    let job1_ready_count = AtomicU32::new(u32::MAX);
+
+    std::thread::scope(|s| {
+        let t1 = s.spawn(|| {
+            // SAFETY: the connection stays live until after this scope joins.
+            let connection = unsafe { &*(conn_addr as *const Connection) };
+            let status = enqueue_with(
+                connection,
+                id(0, 1),
+                Command::Notify,
+                |total, job| {
+                    assert!(matches!(
+                        connection.state.try_lock(),
+                        Err(std::sync::TryLockError::WouldBlock)
+                    ));
+                    assert_eq!(total, 1);
+                    Some(job)
+                },
+                |job| {
+                    job1_unlocked.store(connection.state.try_lock().is_ok(), Ordering::Release);
+                    job1_ready_count.store(
+                        XApuGetResultCount(conn_addr as *mut Connection, std::ptr::null_mut()),
+                        Ordering::Release,
+                    );
+                    order.lock().unwrap().push(1);
+                    *entered.0.lock().unwrap() = true;
+                    entered.1.notify_all();
+                    let mut guard = release.0.lock().unwrap();
+                    while !*guard {
+                        guard = release.1.wait(guard).unwrap();
+                    }
+                    drop(guard);
+                    job1_finished.store(true, Ordering::Release);
+                    run(job);
+                },
+            );
+            assert_eq!(status, S_OK);
+        });
+
+        let mut guard = entered.0.lock().unwrap();
+        while !*guard {
+            guard = entered.1.wait(guard).unwrap();
+        }
+        drop(guard);
+
+        let t2 = s.spawn(|| {
+            // SAFETY: the connection stays live until after this scope joins.
+            let connection = unsafe { &*(conn_addr as *const Connection) };
+            let status = enqueue_with(
+                connection,
+                id(0, 2),
+                Command::Notify,
+                |total, job| {
+                    assert!(matches!(
+                        connection.state.try_lock(),
+                        Err(std::sync::TryLockError::WouldBlock)
+                    ));
+                    assert_eq!(total, 2);
+                    Some(job)
+                },
+                |job| {
+                    assert!(job1_finished.load(Ordering::Acquire));
+                    order.lock().unwrap().push(2);
+                    run(job);
+                },
+            );
+            assert_eq!(status, S_OK);
+        });
+
+        // SAFETY: the connection stays live through the final disconnect.
+        let connection = unsafe { &*(conn_addr as *const Connection) };
+        while lock(connection).commands < 2 {
+            std::thread::yield_now();
+        }
+
+        // Another stream can execute inline while stream 0 is paused inside run.
+        let status = enqueue_with(
+            connection,
+            id(1, 3),
+            Command::Notify,
+            |total, job| {
+                assert_eq!(total, 3);
+                Some(job)
+            },
+            |job| {
+                assert!(connection.state.try_lock().is_ok());
+                run(job);
+            },
+        );
+        assert_eq!(status, S_OK);
+        assert_eq!(XApuGetResultCount(handle, std::ptr::null_mut()), 0);
+
+        // Give stream 0's second submitter time to block on its ticket.
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        assert_eq!(*order.lock().unwrap(), [1]);
+
+        *release.0.lock().unwrap() = true;
+        release.1.notify_all();
+        t1.join().unwrap();
+        t2.join().unwrap();
+    });
+
+    // SAFETY: the connection stays live through the final disconnect.
+    let connection = unsafe { &*handle };
+    assert!(job1_unlocked.load(Ordering::Acquire));
+    assert_eq!(job1_ready_count.load(Ordering::Acquire), 0);
+    assert_eq!(*order.lock().unwrap(), [1, 2]);
+    assert_eq!(XApuGetResultCount(handle, std::ptr::null_mut()), 3);
+    for (expected_stream, expected_seq) in [(0, 1), (0, 2), (1, 3)] {
+        let mut out = std::mem::MaybeUninit::uninit();
+        assert_eq!(XApuDequeueResult(handle, out.as_mut_ptr()), S_OK);
+        // SAFETY: a successful dequeue initializes the complete result.
+        let id = unsafe { out.assume_init() }.id;
+        let (stream, sequence) = (id.stream, id.sequence);
+        assert_eq!((stream, sequence), (expected_stream, expected_seq));
+    }
+    assert_eq!(connection.shared.in_flight.load(Ordering::Acquire), 0);
+    assert_eq!(XApuDisconnect(handle), S_OK);
+}
+
+#[cfg(test)]
+#[test]
+fn inline_turn_advances_on_unwind() {
+    let turn = InlineTurn::new();
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        turn.run_turn(0, || panic!("simulated inline panic"));
+    }));
+    assert!(panicked.is_err());
+    let mut ran = false;
+    turn.run_turn(1, || ran = true);
+    assert!(ran);
 }

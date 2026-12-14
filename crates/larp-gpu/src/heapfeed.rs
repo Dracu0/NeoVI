@@ -2377,25 +2377,26 @@ pub fn written(address: usize, len: usize, event: Event) {
                 count(REFUSED + 1, (passed - kept) as u64);
             }
         }
-        // `LARP_HEAP_DIRECT`: the memcpy order taken while the feed's lock
-        // is still held (P1: concurrent announcements' bytes land in
-        // decision order, never interleaved), the epoch entered under it
-        // too so the cut waits for these bytes.
+        // `LARP_HEAP_DIRECT`: the memcpy order ticket and epoch are taken
+        // while the feed's lock is still held (P1: concurrent announcements'
+        // bytes land in decision order, never interleaved; the cut waits for
+        // these bytes), without blocking under the lock.
         let direct = if in_place.is_empty() {
             None
         } else {
-            Some((direct::write_order(), direct::writing(in_place.len())))
+            Some((direct::take_write_ticket(), direct::writing(in_place.len())))
         };
         drop(feed);
         count(HELD_US, held.elapsed().as_micros() as u64);
         // `LARP_HEAP_DIRECT`: the bytes taken in place, with no feed lock
         // held but serialized against each other in announcement order.
-        if let Some((order, direct_epoch)) = direct {
+        if let Some((ticket, direct_epoch)) = direct {
+            let turn = direct::wait_write_ticket(ticket);
             for &(from, dst, len) in &in_place {
                 take(from, dst, len);
             }
             direct::written(direct_epoch, in_place.len());
-            drop(order);
+            drop(turn);
             in_place.clear();
         }
         // Made for a range that came out otherwise: dropped unlocked.

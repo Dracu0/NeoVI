@@ -237,7 +237,7 @@ void comp_main()
         {
             uint _640 = _511;
             uint _641 = min(_640, 999999u);
-            uint _650 = asuint(asfloat(view_shifts.Load<uint>((min((min(_640, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
+            uint _650 = _521;
             uint _651 = 272u + _650;
             float _658 = asfloat(heap_ByteAddressBuffer(_641).Load<uint>((min(((_651 < _650) ? 272u : _651), 2147483584u) >> 2u) * 4 + 0));
             uint _659 = 276u + _650;

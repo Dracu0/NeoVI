@@ -87,7 +87,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, ID3D12CommandAllocator, ID3D12Fence,
     ID3D12GraphicsCommandList, ID3D12Resource,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
 use windows::core::Interface;
 
@@ -1203,6 +1203,9 @@ struct Presenting {
     sent: u64,
     lists: Vec<OwnList>,
     pictures: Option<Arc<Pictures>>,
+    /// Batched UI surface for the latest FSR frame when multiple title planes
+    /// are composed into one surface under HDR10.
+    over_ui: Option<Arc<crate::ui_surface::Surface>>,
     feature: Option<Arc<Feature>>,
     /// What a feature that could not be made was asked for: not asked again.
     refused: Option<Made>,
@@ -1264,6 +1267,11 @@ impl WinEvent {
         let _ = unsafe { windows::Win32::System::Threading::SetEvent(self.0) };
     }
 
+    fn reset(&self) {
+        // SAFETY: live event handle owned by `self`.
+        let _ = unsafe { windows::Win32::System::Threading::ResetEvent(self.0) };
+    }
+
     fn handle(&self) -> windows::Win32::Foundation::HANDLE {
         self.0
     }
@@ -1300,6 +1308,7 @@ impl Presenting {
             sent: 0,
             lists: Vec::new(),
             pictures: None,
+            over_ui: None,
             feature: None,
             refused: None,
             warp_field: None,
@@ -1413,6 +1422,18 @@ impl Presenting {
         let (size, format) = self.window;
         // Copied where it has the window's size, drawn stretched where not.
         let whole = [pictures.made_for.0, pictures.made_for.1] == size;
+        let over_ui = self.over_ui.clone();
+        let single_ui: Option<(&ID3D12Resource, DXGI_FORMAT)> = if let Some(ref ui) = over_ui {
+            Some((&ui.color_alpha, DXGI_FORMAT_R8G8B8A8_UNORM))
+        } else if pictures.over.len() == 1 {
+            Some((&pictures.over[0].0, pictures.over[0].1))
+        } else {
+            None
+        };
+        let can_skip_copy = whole
+            && crate::planes::uses_hdr_backdrop(format, true)
+            && single_ui.is_some()
+            && over_ui.as_ref().is_none_or(|ui| ui.size == size);
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
         let mut plane_leases = Vec::new();
@@ -1427,22 +1448,56 @@ impl Presenting {
                 }
             };
             // SAFETY: an open list of ours, the swap chain's current buffer
-            // and textures of ours in their states of rest.
+            // and textures of ours in their states of rest (`source` rests in
+            // PICTURE_REST = COPY_SOURCE | PIXEL_SHADER_RESOURCE).
             unsafe {
-                if whole {
+                if whole && !can_skip_copy {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                     list.CopyResource(&back, source);
                 }
-                if !whole || !pictures.over.is_empty() {
+                if !whole || single_ui.is_some() || !pictures.over.is_empty() {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                     if !whole {
                         if let Some(lease) = crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false) {
                             plane_leases.push(lease);
                         }
                     }
-                    for (plane, viewed) in &pictures.over {
-                        if let Some(lease) = crate::planes::record(host, list, &back, size, format, plane, *viewed, true) {
+                    if can_skip_copy && let Some((plane, viewed)) = single_ui {
+                        if let Some(lease) = crate::planes::record_with_backdrop(
+                            host,
+                            list,
+                            &back,
+                            size,
+                            format,
+                            plane,
+                            viewed,
+                            true,
+                            Some((source, format)),
+                        ) {
                             plane_leases.push(lease);
+                        } else {
+                            // Never leave `back` unwritten if the HDR draw declined.
+                            to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                            list.CopyResource(&back, source);
+                        }
+                    } else if let Some(ref ui) = over_ui {
+                        if let Some(lease) = crate::planes::record(
+                            host,
+                            list,
+                            &back,
+                            size,
+                            format,
+                            &ui.color_alpha,
+                            DXGI_FORMAT_R8G8B8A8_UNORM,
+                            true,
+                        ) {
+                            plane_leases.push(lease);
+                        }
+                    } else {
+                        for (plane, viewed) in &pictures.over {
+                            if let Some(lease) = crate::planes::record(host, list, &back, size, format, plane, *viewed, true) {
+                                plane_leases.push(lease);
+                            }
                         }
                     }
                 }
@@ -1453,6 +1508,9 @@ impl Presenting {
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
             }
         });
+        if let Some(ui) = over_ui {
+            self.retire(Box::new(ui));
+        }
         if !plane_leases.is_empty() {
             self.retire(Box::new(plane_leases));
         }
@@ -1860,6 +1918,8 @@ pub(crate) fn present(
     let mut failure: Option<String> = None;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = clamp_step(p.step).as_secs_f32() * 1000.0;
+    let batch_over = crate::planes::uses_hdr_backdrop(format, true) && over.len() > 1;
+    let mut composed_over: Option<crate::ui_surface::Composed> = None;
     let ran = p.run(host, |list| {
         if feature.is_none() {
             made = Some(make_feature(wanted).map(Arc::new));
@@ -1870,21 +1930,51 @@ pub(crate) fn present(
         // one does (`crate::barriers::bracket`); our pictures and copies in
         // their states of rest, which they are left in.
         unsafe {
-            let (mut read, mut unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
-            for plane in over {
-                let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_COPY_SOURCE);
-                read.extend(there);
-                unread.extend(from);
-            }
-            crate::barriers::record_textures(list, &read);
+            let (shown_read, shown_unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
+            crate::barriers::record_textures(list, &shown_read);
             list.ResourceBarrier(&[transition(&pictures.kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
             list.CopyResource(&pictures.kept, &shown.texture);
-            for ((ours, _), plane) in pictures.over.iter().zip(over) {
-                list.ResourceBarrier(&[transition(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
-                list.CopyResource(ours, &plane.0.texture);
-                list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)]);
+            crate::barriers::record_textures(list, &shown_unread);
+            let over_access = if batch_over {
+                crate::barriers::ACCESS_SHADER_RESOURCE
+            } else {
+                crate::barriers::ACCESS_COPY_SOURCE
+            };
+            let mut over_read = Vec::new();
+            let mut over_unread = Vec::new();
+            for plane in over {
+                let (there, from) = crate::barriers::bracket(plane.0, over_access);
+                over_read.extend(there);
+                over_unread.extend(from);
             }
-            crate::barriers::record_textures(list, &unread);
+            crate::barriers::record_textures(list, &over_read);
+            if batch_over {
+                composed_over = crate::ui_surface::compose(host, list, window, over, false, false);
+                crate::barriers::record_textures(list, &over_unread);
+                if composed_over.is_none() {
+                    let mut copy_read = Vec::new();
+                    let mut copy_unread = Vec::new();
+                    for plane in over {
+                        let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_COPY_SOURCE);
+                        copy_read.extend(there);
+                        copy_unread.extend(from);
+                    }
+                    crate::barriers::record_textures(list, &copy_read);
+                    for ((ours, _), plane) in pictures.over.iter().zip(over) {
+                        list.ResourceBarrier(&[transition(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                        list.CopyResource(ours, &plane.0.texture);
+                        list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)]);
+                    }
+                    crate::barriers::record_textures(list, &copy_unread);
+                }
+            } else {
+                for ((ours, _), plane) in pictures.over.iter().zip(over) {
+                    list.ResourceBarrier(&[transition(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                    list.CopyResource(ours, &plane.0.texture);
+                    list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)]);
+                }
+                crate::barriers::record_textures(list, &over_unread);
+            }
             list.ResourceBarrier(&[transition(
                 &pictures.kept,
                 D3D12_RESOURCE_STATE_COPY_DEST,
@@ -1931,7 +2021,13 @@ pub(crate) fn present(
     });
     // What the list names, until it has run (including title textures and UI
     // planes, since `Presenting::fence` is independent of `host::retire`).
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone())));
+    let next_over_ui = composed_over.as_ref().map(|c| c.surface.clone());
+    p.retire(Box::new((
+        pictures.clone(),
+        inputs.copies.clone(),
+        feature.clone(),
+        composed_over.map(|c| c.hold),
+    )));
     p.retire(Box::new(shown.texture.clone()));
     for plane in over {
         p.retire(Box::new(plane.0.texture.clone()));
@@ -1950,6 +2046,10 @@ pub(crate) fn present(
         give_up(generator, format_args!("a list of ours did not run"));
         return aside(p, failed);
     }
+    if let Some(old) = p.over_ui.take() {
+        p.retire(Box::new(old));
+    }
+    p.over_ui = next_over_ui;
     if feature.is_none() || failure.is_some() {
         failed.fetch_add(1, Relaxed);
         if let Some(why) = failure {
@@ -1992,9 +2092,9 @@ pub(crate) fn present(
                 p.waiting.push_back((sent_at + step * k, Shown::Generated(k as usize)));
             }
             p.waiting.push_back((sent_at + step * each, Shown::Kept));
+            wake_pacer();
         }
     }
-    wake_pacer();
     true
 }
 
@@ -2716,6 +2816,9 @@ pub(crate) fn before_resize() {
     p.anchor = None;
     p.anew = true;
     p.earlier = None;
+    if let Some(old) = p.over_ui.take() {
+        p.retire(Box::new(old));
+    }
     wake_pacer();
     p.wait();
 }
@@ -2778,6 +2881,10 @@ fn pacer() {
                 // SAFETY: live fence and auto-reset Win32 event handle.
                 let armed = unsafe { fence.SetEventOnCompletion(value, fev.handle()) }.is_ok();
                 if armed {
+                    // Clear any latched wake while holding `PRESENTING`. Every
+                    // caller of `wake_pacer()` holds `PRESENTING`, so no wake
+                    // arriving after this reset can be lost before waiting.
+                    wev.reset();
                     drop(presenting);
                     let handles = [fev.handle(), wev.handle()];
                     // SAFETY: both handles remain alive for the entire call.
