@@ -1276,4 +1276,6 @@ export default {
   "Midnight indigo & sunset pink": "한밤의 인디고와 노을빛 핑크",
   "Search logs": "로그 검색",
   "No matching lines": "일치하는 줄 없음",
+  "Neural Rendering (DLSS 5)": "뉴럴 렌더링 (DLSS 5)",
+  "Neural Rendering resolution": "뉴럴 렌더링 해상도",
 } satisfies Record<string, string>

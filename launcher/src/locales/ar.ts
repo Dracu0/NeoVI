@@ -1060,4 +1060,6 @@ export default {
   "Midnight indigo & sunset pink": "نيلي ليلي ووردي الغروب",
   "Search logs": "البحث في السجلات",
   "No matching lines": "لا توجد أسطر مطابقة",
+  "Neural Rendering (DLSS 5)": "العرض العصبي (DLSS 5)",
+  "Neural Rendering resolution": "دقة العرض العصبي",
 } satisfies Record<string, string>

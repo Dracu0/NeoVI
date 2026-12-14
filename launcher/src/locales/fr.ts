@@ -1308,4 +1308,6 @@ export default {
   "Midnight indigo & sunset pink": "Indigo nuit et rose crépuscule",
   "Search logs": "Rechercher dans les journaux",
   "No matching lines": "Aucune ligne correspondante",
+  "Neural Rendering (DLSS 5)": "Rendu neuronal (DLSS 5)",
+  "Neural Rendering resolution": "Résolution du rendu neuronal",
 } satisfies Record<string, string>

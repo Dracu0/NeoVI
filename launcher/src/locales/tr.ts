@@ -1060,4 +1060,6 @@ export default {
   "Midnight indigo & sunset pink": "Gece çividi ve gün batımı pembesi",
   "Search logs": "Günlüklerde ara",
   "No matching lines": "Eşleşen satır yok",
+  "Neural Rendering (DLSS 5)": "Nöral işleme (DLSS 5)",
+  "Neural Rendering resolution": "Nöral işleme çözünürlüğü",
 } satisfies Record<string, string>

@@ -1305,4 +1305,6 @@ export default {
   "Midnight indigo & sunset pink": "午夜靛藍與晚霞粉",
   "Search logs": "搜尋記錄",
   "No matching lines": "沒有符合的行",
+  "Neural Rendering (DLSS 5)": "神經渲染（DLSS 5）",
+  "Neural Rendering resolution": "神經渲染解析度",
 } satisfies Record<string, string>

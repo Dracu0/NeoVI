@@ -1060,4 +1060,6 @@ export default {
   "Midnight indigo & sunset pink": "Indaco notturno e rosa del tramonto",
   "Search logs": "Cerca nei log",
   "No matching lines": "Nessuna riga corrispondente",
+  "Neural Rendering (DLSS 5)": "Rendering neurale (DLSS 5)",
+  "Neural Rendering resolution": "Risoluzione del rendering neurale",
 } satisfies Record<string, string>
