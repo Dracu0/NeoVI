@@ -434,8 +434,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float4 topWeight = 0.0f;
     int    bestFallbackIdx   = -1;
     float  bestFallbackScore = 0.0f;
+    uint3  fbRaw             = 0u;
     int    risIdx            = -1;
     float  risWeightSum      = 0.0f;
+    uint3  risRaw            = 0u;
 
     if (maxLayers > 0)
     {
@@ -495,6 +497,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 {
                     bestFallbackScore = fbScore;
                     bestFallbackIdx   = (int)probeIdx;
+                    fbRaw             = pRaw;
                 }
 
                 if (w > 0.0f)
@@ -504,6 +507,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                     if (u < (w / risWeightSum))
                     {
                         risIdx = (int)probeIdx;
+                        risRaw = pRaw;
                     }
 
                     uint  minSlot = 0u;
@@ -528,8 +532,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         }
     }
 
-    const bool noProbeFound  = (risWeightSum == 0.0f);
-    const int  selectedProbe = select(risIdx != -1, risIdx, bestFallbackIdx);
+    const bool  noProbeFound  = (risWeightSum == 0.0f);
+    const int   selectedProbe = select(risIdx != -1, risIdx, bestFallbackIdx);
+    const uint3 selProbeRaw   = (selectedProbe < 0) ? uint3(0u, 0u, 0u) : ((risIdx != -1) ? risRaw : fbRaw);
 
     // 7. 5-tap bent-normal cross filter and cone-clamped L2 SH basis.
     float3 bnR = mad(bentNormTex.Load(int3(pixX + 1u, pixY,      0)).xyz, 2.0f, -1.0f);
@@ -758,12 +763,6 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     if (!doSpec1)
     {
         outSpec1Tex[pix] = 0.0f;
-    }
-
-    uint3 selProbeRaw = 0u;
-    if (doSpec1 | doSpec2 | isEvenPix)
-    {
-        selProbeRaw = probeBuf.Load3(raw_off(probeBase, asuint(selectedProbe) * 12u));
     }
 
     if (doSpec1 | doSpec2)

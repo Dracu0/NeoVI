@@ -68,7 +68,9 @@ uint table_slot(uint table, uint b) { return min(table_entry(table, b), NULL_SLO
 // The view slot of the descriptor the console loads from the resource heap at byte `b` (s[6:7] + b).
 uint heap_slot(uint b) { return min(min(b >> 5u, TITLE_SLOTS_END), NULL_SLOT); }
 
-uint shifted(uint slot, uint off) { uint s = view_shifts.Load(min(slot, 2097151u) * 4u); uint b = off + s; return b < s ? off : b; }
+uint view_shift(uint slot) { return view_shifts.Load(min(slot, 2097151u) * 4u); }
+uint at_s(uint s, uint off) { uint b = off + s; return min(b < s ? off : b, MAX_BYTE); }
+uint shifted(uint slot, uint off) { uint s = view_shift(slot); uint b = off + s; return b < s ? off : b; }
 uint at(uint slot, uint off) { return min(shifted(slot, off), MAX_BYTE); }
 
 ByteAddressBuffer srv(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
@@ -116,14 +118,15 @@ uint3 triangle_indices(uint w0, uint tri)
     // 0x328-0x600: a packed buffer: a header, a dword per triangle (its group and three 7-bit
     // offsets), per group a base, and 16-bit indices.
     ByteAddressBuffer b = srv_nu(s);
-    uint e = b.Load(at(s, (((b.Load(at(s, 0u)) << 4u) & 0x1ffff0u) | 12u) + (tri << 2u)));
-    uint2 h0 = b.Load2(at(s, 0u));
-    uint2 h1 = b.Load2(at(s, ((e >> 17u) & 0x7ff0u) + 12u));
+    uint s_shift = view_shift(s);
+    uint2 h0 = b.Load2(at_s(s_shift, 0u));
+    uint e = b.Load(at_s(s_shift, (((h0.x << 4u) & 0x1ffff0u) | 12u) + (tri << 2u)));
+    uint2 h1 = b.Load2(at_s(s_shift, ((e >> 17u) & 0x7ff0u) + 12u));
     uint base = (((h0.x << 4u) & 0x1ffff0u) | 12u) + (h0.y << 2u) + ((((h1.x << 2u) & 0x10000u) | (h1.y & 0xffffu)) << 1u);
     uint3 off = base + uint3((e << 1u) & 0xfeu, (e >> 6u) & 0xfeu, (e >> 13u) & 0xfeu);
     uint3 idx;
     [unroll] for (uint k = 0u; k < 3u; k++) {
-        uint w = b.Load(at(s, off[k] & 0x7ffffffcu));
+        uint w = b.Load(at_s(s_shift, off[k] & 0x7ffffffcu));
         idx[k] = ((off[k] >> 1u) & 1u) == 1u ? (w >> 16u) : (w & 0xffffu);
     }
     return idx;
@@ -135,6 +138,7 @@ uint3 triangle_indices(uint w0, uint tri)
 struct Vertices
 {
     uint slot;
+    uint shift;
     uint pos_word, nrm_word;
     float3 qbase; uint qorder; float3 qscale;
 };
@@ -147,9 +151,9 @@ float3 vertex_position(Vertices v, uint i)
     uint fmt = v.pos_word & 31u;
     uint off = ((v.pos_word >> 3u) & 60u) * i + ((v.pos_word >> 7u) & 0x1fffffcu);
     ByteAddressBuffer b = srv_nu(v.slot);
-    if (fmt == 3u) return asfloat(b.Load3(at(v.slot, off)));
+    if (fmt == 3u) return asfloat(b.Load3(at_s(v.shift, off)));
     if (fmt != 2u) return float3(0.0f, 0.0f, 0.0f);
-    uint2 r = b.Load2(at(v.slot, off));
+    uint2 r = b.Load2(at_s(v.shift, off));
     float x = mad(float(r.x >> 8u), v.qscale.x, v.qbase.x);
     float y = mad(float((r.x & 0xffu) | ((r.y & 0xffffu) << 8u)), v.qscale.y, v.qbase.y); // v_perm_b32 0x0c060500
     float z = mad(float(r.y >> 16u), v.qscale.z, v.qbase.z);
@@ -179,7 +183,7 @@ float3 vertex_normal(Vertices v, uint i)
     uint fmt = v.nrm_word & 31u;
     if (fmt != 1u && fmt != 7u) return float3(0.0f, 0.0f, 0.0f);
     uint off = ((v.nrm_word >> 3u) & 60u) * i + ((v.nrm_word >> 7u) & 0x1fffffcu);
-    uint n = srv_nu(v.slot).Load(at(v.slot, off));
+    uint n = srv_nu(v.slot).Load(at_s(v.shift, off));
     const float k10 = asfloat(0x3b002008u); // 2 / 1023
     const float k8 = asfloat(0x3c008081u);  // 2 / 255
     if (fmt == 7u)
@@ -201,15 +205,18 @@ bool pixel_hit(Bindings g, uint px, uint py, uint tile_texture)
 
     // 0x110-0x1b8.
     uint obj = (vis.y & 0xffffu) - 1u;
+    uint objects_shift = view_shift(g.objects);
+    RWByteAddressBuffer obj_buf = uav(g.objects);
     uint key = srv(g.instances).Load(at(g.instances, (vis.y >> 16u) * 48u + 32u)) & 0xffffu;
-    uint fields = uav(g.objects).Load(at(g.objects, obj * 12u + 8u));
+    uint fields = obj_buf.Load(at_s(objects_shift, obj * 12u + 8u));
     uint view = srv(g.key_views).Load(at(g.key_views, key * 8u));
     uint mask_set = (fields & g.c1.x) >> (firstbitlow(g.c1.x) & 31u);
     if (!(key != 0u && view != 0xffffffffu && mask_set < 64u)) return false;
 
     // 0x1bc-0x238.
-    uint w0 = uav(g.objects).Load(at(g.objects, obj * 12u));
-    uint w1 = uav(g.objects).Load(at(g.objects, obj * 12u + 4u));
+    uint2 w01 = obj_buf.Load2(at_s(objects_shift, obj * 12u));
+    uint w0 = w01.x;
+    uint w1 = w01.y;
     const float k24 = asfloat(0x33800001u);
     float bz = float(vis.z & 0xffffffu);
     float bw = float(vis.w & 0xffffffu);
@@ -222,14 +229,15 @@ bool pixel_hit(Bindings g, uint px, uint py, uint tile_texture)
 
     Vertices v;
     v.slot = heap_slot(w1 << 5u);
+    v.shift = view_shift(v.slot);
     ByteAddressBuffer vb = srv_nu(v.slot);
-    v.pos_word = vb.Load(at(v.slot, 0u));
-    v.nrm_word = vb.Load(at(v.slot, 8u));
+    v.pos_word = vb.Load(at_s(v.shift, 0u));
+    v.nrm_word = vb.Load(at_s(v.shift, 8u));
     v.qbase = 0.0f; v.qorder = 0u; v.qscale = 0.0f;
     if ((v.pos_word & 31u) == 2u) {
-        uint4 q = vb.Load4(at(v.slot, 96u));
+        uint4 q = vb.Load4(at_s(v.shift, 96u));
         v.qbase = asfloat(q.xyz); v.qorder = q.w;
-        v.qscale = asfloat(vb.Load3(at(v.slot, 112u)));
+        v.qscale = asfloat(vb.Load3(at_s(v.shift, 112u)));
     }
 
     // 0x13ec-0x1490: position and normal at the pixel.
@@ -244,11 +252,12 @@ bool pixel_hit(Bindings g, uint px, uint py, uint tile_texture)
     // 0x13ec-0x14cc: the view's record: the decal mask chosen by mask_set (448), the origin (128) and
     // extent (144) of the boxes' packed positions, the first decal of the mask (160).
     uint vr = view * 1472u;
+    uint views_shift = view_shift(g.views);
     ByteAddressBuffer views = srv(g.views);
-    uint4 mask = views.Load4(at(g.views, vr + (mask_set << 4u) + 448u));
-    float3 origin = asfloat(views.Load3(at(g.views, vr + 128u)));
-    float3 extent = asfloat(views.Load3(at(g.views, vr + 144u)));
-    uint first_decal = views.Load(at(g.views, vr + 160u));
+    uint4 mask = views.Load4(at_s(views_shift, vr + (mask_set << 4u) + 448u));
+    float3 origin = asfloat(views.Load3(at_s(views_shift, vr + 128u)));
+    float3 extent = asfloat(views.Load3(at_s(views_shift, vr + 144u)));
+    uint first_decal = views.Load(at_s(views_shift, vr + 160u));
     float3 rel = pos - origin;
     float3 cell = float3(mul_legacy(extent.x, asfloat(0x3a001002u)),   // 1 / 2047
                                  mul_legacy(extent.y, asfloat(0x3a802008u)),   // 1 / 1023
@@ -256,6 +265,7 @@ bool pixel_hit(Bindings g, uint px, uint py, uint tile_texture)
     uint part = 0xc0u + 0x5cu * decal_part;
 
     // 0x14d8-0x1680: each set bit of the mask, lowest first; the first hit ends it.
+    uint decals_shift = view_shift(g.decals);
     ByteAddressBuffer decals = srv(g.decals);
     Texture2D<float4> boxes = tex(g.decal_boxes);
     [loop] for (uint word = 0u; word < 4u; word++) {
@@ -264,9 +274,9 @@ bool pixel_hit(Bindings g, uint px, uint py, uint tile_texture)
             uint bit = firstbitlow(bits);
             bits ^= 1u << bit;
             uint r = (bit + first_decal + (word << 5u)) * 420u;
-            int bx = int(asfloat(decals.Load(at(g.decals, r))));
-            uint half_word = decals.Load(at(g.decals, r + part));
-            float scale = asfloat(decals.Load(at(g.decals, r + 12u)));
+            int bx = int(asfloat(decals.Load(at_s(decals_shift, r))));
+            uint half_word = decals.Load(at_s(decals_shift, r + part));
+            float scale = asfloat(decals.Load(at_s(decals_shift, r + 12u)));
             float rad = mad(f16tof32(half_word), scale, 0.0f);
             float inv = (rad == 0.0f) ? asfloat(0x7f800000u) : (1.0f / rad);   // v_fma_mix_f32, v_rcp_f32
             uint box = asuint(boxes.Load(int3(bx, view, 0)).x);
@@ -275,7 +285,7 @@ bool pixel_hit(Bindings g, uint px, uint py, uint tile_texture)
             float dz = mul_legacy(mad(float(box & 0x7ffu) + 0.5f, -cell.z, rel.z), inv);
             float d2 = mad(dz, dz, mad(dx, dx, mul_legacy(dy, dy)));
             if (1.0f > d2) {
-                float3 dir = asfloat(decals.Load3(at(g.decals, r + 16u)));
+                float3 dir = asfloat(decals.Load3(at_s(decals_shift, r + 16u)));
                 float facing = mad(dir.z, nrm.z, mad(dir.x, nrm.x, mul_legacy(dir.y, nrm.y)));
                 bool faces = !(0.0f >= facing);   // v_cmp_nge_f32: a NaN is a hit
                 if (faces) return true;
@@ -293,10 +303,12 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
     uint table0 = ud[1].x, table1 = ud[1].y;
 
     // 0x1c-0x68: the tile's word, at the constants' z * w - 1 - group in the list.
-    uint4 c0 = table_cbv(table_entry(table1, 128u), 0u);
+    uint c_entry = table_entry(table1, 128u);
+    uint4 c0 = table_cbv(c_entry, 0u);
     uint tiles = table_slot(table1, 96u);
+    uint tiles_shift = view_shift(tiles);
     uint tile = c0.w * c0.z + ~(group_id.x + ud[1].w);
-    uint word = uav(tiles).Load(at(tiles, tile * 4u));
+    uint word = uav(tiles).Load(at_s(tiles_shift, tile * 4u));
     if (word == 0xffffffffu) return;
 
     // 0x6c-0xdc: the pixel; the group ends when no pixel of the tile is inside the target (c0.x, c0.y).
@@ -314,7 +326,7 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
         g.views = table_slot(table0, 1280u);
         g.decals = table_slot(table0, 544u);
         g.decal_boxes = table_slot(table0, 1888u);
-        g.c1 = table_cbv(table_entry(table1, 128u), 1u);
+        g.c1 = table_cbv(c_entry, 1u);
         hit = pixel_hit(g, px, py, table_slot(table1, 32u));
 
         // 0x16c0-0x16e8: the tile's mask, all ones.
@@ -330,6 +342,6 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
     if (t == 0u) {
         uint any_hit = 0u;
         [unroll] for (uint i = 0u; i < 64u; i++) any_hit |= pixel_hit_of[i];
-        if (any_hit == 0u) uav(tiles).Store(at(tiles, tile * 4u), 0xffffffffu);
+        if (any_hit == 0u) uav(tiles).Store(at_s(tiles_shift, tile * 4u), 0xffffffffu);
     }
 }

@@ -149,10 +149,16 @@ void main(uint3 group_id : SV_GroupID)
     uint group = group_id.x + u.z;              // s6
 
     // The translation's numbering of the console's threads: host wave by host wave, in the order they come.
-    lds[928u] = 0u;
+    if (WaveGetLaneIndex() == 0u)
+    {
+        lds[928u] = 0u;
+    }
     GroupMemoryBarrierWithGroupSync();
-    uint first;
-    InterlockedAdd(lds[928u], (WaveGetLaneIndex() == 0u) ? 32u : 0u, first);
+    uint first = 0u;
+    if (WaveGetLaneIndex() == 0u)
+    {
+        InterlockedAdd(lds[928u], 32u, first);
+    }
     uint t = (WaveReadLaneFirst(first) + WaveGetLaneIndex()) % 1024u;   // v0
     uint lane = WaveGetLaneIndex();
     uint host_wave = t >> 5u;                   // 0..31

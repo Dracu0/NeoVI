@@ -1414,30 +1414,16 @@ void comp_main()
                                                                 float _15346 = _15345 + _15344;
                                                                 uint _15347 = asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_14851 + 52u) >> 2u) * 4 + 0)))) << 5u;
                                                                 uint _15351;
+                                                                uint _15394;
                                                                 // The lane's own texture (on the console a waterfall loop over the wave's textures).
                                                                 {
                                                                     uint _15352 = _15347;
                                                                     uint _15358_dummy_parameter;
                                                                     uint2 _15358 = spvTextureSize(heap_tex2d(NonUniformResourceIndex((min((_15352 >> 5u), 606782u)))), 0u, _15358_dummy_parameter);
-                                                                    uint _15361 = _15358.x - 1u;
-                                                                    _15351 = ((_15361 << 30u) >> 30u) | ((((_15361 >> 2u) & 16383u) | ((_15358.y - 1u) << 14u)) << 2u);
+                                                                    _15351 = (_15358.x - 1u) & 0xFFFFu;
+                                                                    _15394 = (_15358.y - 1u) & 0xFFFFu;
                                                                 }
-                                                                uint _15394;
-                                                                // The lane's own texture (on the console a waterfall loop over the wave's textures).
-                                                                {
-                                                                    uint _15378 = _15347;
-                                                                    uint _15384_dummy_parameter;
-                                                                    uint2 _15384 = spvTextureSize(heap_tex2d(NonUniformResourceIndex((min((_15378 >> 5u), 606782u)))), 0u, _15384_dummy_parameter);
-                                                                    _15394 = (((((_15384.x - 1u) >> 2u) & 16383u) | ((_15384.y - 1u) << 14u)) >> 14u) & 65535u;
-                                                                }
-                                                                uint _15411;
-                                                                // The lane's own texture (on the console a waterfall loop over the wave's textures).
-                                                                {
-                                                                    uint _15400 = _15347;
-                                                                    uint _15406;
-                                                                    spvTextureSize(heap_tex2d(NonUniformResourceIndex((min((_15400 >> 5u), 606782u)))), 0u, _15406);
-                                                                    _15411 = ((2415923116u | ((_15406 - 1u) << 16u)) >> 12u) & 15u;
-                                                                }
+                                                                uint _15411 = 0u;
                                                                 uint _15414 = _15411 & 31u;
                                                                 float _15417 = _15346 + _15346;
                                                                 float _15419 = float(int((((_15351 << 16u) >> 16u) + 1u) >> _15414));
@@ -3461,30 +3447,16 @@ void comp_main()
                                                                     float _19969 = _19968 + _19967;
                                                                     uint _19970 = asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_19474 + 52u) >> 2u) * 4 + 0)))) << 5u;
                                                                     uint _19974;
+                                                                    uint _20017;
                                                                     // The lane's own texture (on the console a waterfall loop over the wave's textures).
                                                                     {
                                                                         uint _19975 = _19970;
                                                                         uint _19981_dummy_parameter;
                                                                         uint2 _19981 = spvTextureSize(heap_tex2d(NonUniformResourceIndex((min((_19975 >> 5u), 606782u)))), 0u, _19981_dummy_parameter);
-                                                                        uint _19984 = _19981.x - 1u;
-                                                                        _19974 = ((_19984 << 30u) >> 30u) | ((((_19984 >> 2u) & 16383u) | ((_19981.y - 1u) << 14u)) << 2u);
+                                                                        _19974 = (_19981.x - 1u) & 0xFFFFu;
+                                                                        _20017 = (_19981.y - 1u) & 0xFFFFu;
                                                                     }
-                                                                    uint _20017;
-                                                                    // The lane's own texture (on the console a waterfall loop over the wave's textures).
-                                                                    {
-                                                                        uint _20001 = _19970;
-                                                                        uint _20007_dummy_parameter;
-                                                                        uint2 _20007 = spvTextureSize(heap_tex2d(NonUniformResourceIndex((min((_20001 >> 5u), 606782u)))), 0u, _20007_dummy_parameter);
-                                                                        _20017 = (((((_20007.x - 1u) >> 2u) & 16383u) | ((_20007.y - 1u) << 14u)) >> 14u) & 65535u;
-                                                                    }
-                                                                    uint _20034;
-                                                                    // The lane's own texture (on the console a waterfall loop over the wave's textures).
-                                                                    {
-                                                                        uint _20023 = _19970;
-                                                                        uint _20029;
-                                                                        spvTextureSize(heap_tex2d(NonUniformResourceIndex((min((_20023 >> 5u), 606782u)))), 0u, _20029);
-                                                                        _20034 = ((2415923116u | ((_20029 - 1u) << 16u)) >> 12u) & 15u;
-                                                                    }
+                                                                    uint _20034 = 0u;
                                                                     uint _20037 = _20034 & 31u;
                                                                     float _20040 = _19969 + _19969;
                                                                     float _20042 = float(int((_20017 + 1u) >> _20037));
@@ -4154,30 +4126,16 @@ void comp_main()
                                                                                 float _22992 = _22991 + _22990;
                                                                                 uint _22993 = asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_22497 + 52u) >> 2u) * 4 + 0)))) << 5u;
                                                                                 uint _22997;
+                                                                                uint _23040;
                                                                                 // The lane's own texture (on the console a waterfall loop over the wave's textures).
                                                                                 {
                                                                                     uint _22998 = _22993;
                                                                                     uint _23004_dummy_parameter;
                                                                                     uint2 _23004 = spvTextureSize(heap_tex2d(NonUniformResourceIndex((min((_22998 >> 5u), 606782u)))), 0u, _23004_dummy_parameter);
-                                                                                    uint _23007 = _23004.x - 1u;
-                                                                                    _22997 = ((_23007 << 30u) >> 30u) | ((((_23007 >> 2u) & 16383u) | ((_23004.y - 1u) << 14u)) << 2u);
+                                                                                    _22997 = (_23004.x - 1u) & 0xFFFFu;
+                                                                                    _23040 = (_23004.y - 1u) & 0xFFFFu;
                                                                                 }
-                                                                                uint _23040;
-                                                                                // The lane's own texture (on the console a waterfall loop over the wave's textures).
-                                                                                {
-                                                                                    uint _23024 = _22993;
-                                                                                    uint _23030_dummy_parameter;
-                                                                                    uint2 _23030 = spvTextureSize(heap_tex2d(NonUniformResourceIndex((min((_23024 >> 5u), 606782u)))), 0u, _23030_dummy_parameter);
-                                                                                    _23040 = (((((_23030.x - 1u) >> 2u) & 16383u) | ((_23030.y - 1u) << 14u)) >> 14u) & 65535u;
-                                                                                }
-                                                                                uint _23057;
-                                                                                // The lane's own texture (on the console a waterfall loop over the wave's textures).
-                                                                                {
-                                                                                    uint _23046 = _22993;
-                                                                                    uint _23052;
-                                                                                    spvTextureSize(heap_tex2d(NonUniformResourceIndex((min((_23046 >> 5u), 606782u)))), 0u, _23052);
-                                                                                    _23057 = ((2415923116u | ((_23052 - 1u) << 16u)) >> 12u) & 15u;
-                                                                                }
+                                                                                uint _23057 = 0u;
                                                                                 uint _23060 = _23057 & 31u;
                                                                                 float _23063 = _22992 + _22992;
                                                                                 float _23065 = float(int((_23040 + 1u) >> _23060));
@@ -6017,30 +5975,16 @@ void comp_main()
                                                                     float _3692 = _3691 + _3686;
                                                                     uint _3694 = _3660 << 5u;
                                                                     uint _3698;
+                                                                    uint _3742;
                                                                     // The lane's own texture (on the console a waterfall loop over the wave's textures).
                                                                     {
                                                                         uint _3699 = _3694;
                                                                         uint _3705_dummy_parameter;
                                                                         uint2 _3705 = spvTextureSize(heap_tex2d(NonUniformResourceIndex((min((_3699 >> 5u), 606782u)))), 0u, _3705_dummy_parameter);
-                                                                        uint _3708 = _3705.x - 1u;
-                                                                        _3698 = ((_3708 << 30u) >> 30u) | ((((_3708 >> 2u) & 16383u) | ((_3705.y - 1u) << 14u)) << 2u);
+                                                                        _3698 = (_3705.x - 1u) & 0xFFFFu;
+                                                                        _3742 = (_3705.y - 1u) & 0xFFFFu;
                                                                     }
-                                                                    uint _3742;
-                                                                    // The lane's own texture (on the console a waterfall loop over the wave's textures).
-                                                                    {
-                                                                        uint _3726 = _3694;
-                                                                        uint _3732_dummy_parameter;
-                                                                        uint2 _3732 = spvTextureSize(heap_tex2d(NonUniformResourceIndex((min((_3726 >> 5u), 606782u)))), 0u, _3732_dummy_parameter);
-                                                                        _3742 = (((((_3732.x - 1u) >> 2u) & 16383u) | ((_3732.y - 1u) << 14u)) >> 14u) & 65535u;
-                                                                    }
-                                                                    uint _3760;
-                                                                    // The lane's own texture (on the console a waterfall loop over the wave's textures).
-                                                                    {
-                                                                        uint _3748 = _3694;
-                                                                        uint _3754;
-                                                                        spvTextureSize(heap_tex2d(NonUniformResourceIndex((min((_3748 >> 5u), 606782u)))), 0u, _3754);
-                                                                        _3760 = ((2415923116u | ((_3754 - 1u) << 16u)) >> 12u) & 15u;
-                                                                    }
+                                                                    uint _3760 = 0u;
                                                                     uint _3763 = _3760 & 31u;
                                                                     float _3766 = float(int((((_3698 << 16u) >> 16u) + 1u) >> _3763));
                                                                     float _3768 = float(int((_3742 + 1u) >> _3763));
@@ -7890,30 +7834,16 @@ void comp_main()
                                                                         float _7988 = _7987 + _7981;
                                                                         uint _7989 = asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_7469 + 52u) >> 2u) * 4 + 0)))) << 5u;
                                                                         uint _7993;
+                                                                        uint _8036;
                                                                         // The lane's own texture (on the console a waterfall loop over the wave's textures).
                                                                         {
                                                                             uint _7994 = _7989;
                                                                             uint _8000_dummy_parameter;
                                                                             uint2 _8000 = spvTextureSize(heap_tex2d(NonUniformResourceIndex((min((_7994 >> 5u), 606782u)))), 0u, _8000_dummy_parameter);
-                                                                            uint _8003 = _8000.x - 1u;
-                                                                            _7993 = ((_8003 << 30u) >> 30u) | ((((_8003 >> 2u) & 16383u) | ((_8000.y - 1u) << 14u)) << 2u);
+                                                                            _7993 = (_8000.x - 1u) & 0xFFFFu;
+                                                                            _8036 = (_8000.y - 1u) & 0xFFFFu;
                                                                         }
-                                                                        uint _8036;
-                                                                        // The lane's own texture (on the console a waterfall loop over the wave's textures).
-                                                                        {
-                                                                            uint _8020 = _7989;
-                                                                            uint _8026_dummy_parameter;
-                                                                            uint2 _8026 = spvTextureSize(heap_tex2d(NonUniformResourceIndex((min((_8020 >> 5u), 606782u)))), 0u, _8026_dummy_parameter);
-                                                                            _8036 = (((((_8026.x - 1u) >> 2u) & 16383u) | ((_8026.y - 1u) << 14u)) >> 14u) & 65535u;
-                                                                        }
-                                                                        uint _8053;
-                                                                        // The lane's own texture (on the console a waterfall loop over the wave's textures).
-                                                                        {
-                                                                            uint _8042 = _7989;
-                                                                            uint _8048;
-                                                                            spvTextureSize(heap_tex2d(NonUniformResourceIndex((min((_8042 >> 5u), 606782u)))), 0u, _8048);
-                                                                            _8053 = ((2415923116u | ((_8048 - 1u) << 16u)) >> 12u) & 15u;
-                                                                        }
+                                                                        uint _8053 = 0u;
                                                                         uint _8056 = _8053 & 31u;
                                                                         float _8059 = float(int((_8036 + 1u) >> _8056));
                                                                         float _8061 = float(int((((_7993 << 16u) >> 16u) + 1u) >> _8056));
@@ -8668,30 +8598,16 @@ void comp_main()
                                                                                     float _11018 = _11017 + _11012;
                                                                                     uint _11020 = asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_10502 + 52u) >> 2u) * 4 + 0)))) << 5u;
                                                                                     uint _11024;
+                                                                                    uint _11067;
                                                                                     // The lane's own texture (on the console a waterfall loop over the wave's textures).
                                                                                     {
                                                                                         uint _11025 = _11020;
                                                                                         uint _11031_dummy_parameter;
                                                                                         uint2 _11031 = spvTextureSize(heap_tex2d(NonUniformResourceIndex((min((_11025 >> 5u), 606782u)))), 0u, _11031_dummy_parameter);
-                                                                                        uint _11034 = _11031.x - 1u;
-                                                                                        _11024 = ((_11034 << 30u) >> 30u) | ((((_11034 >> 2u) & 16383u) | ((_11031.y - 1u) << 14u)) << 2u);
+                                                                                        _11024 = (_11031.x - 1u) & 0xFFFFu;
+                                                                                        _11067 = (_11031.y - 1u) & 0xFFFFu;
                                                                                     }
-                                                                                    uint _11067;
-                                                                                    // The lane's own texture (on the console a waterfall loop over the wave's textures).
-                                                                                    {
-                                                                                        uint _11051 = _11020;
-                                                                                        uint _11057_dummy_parameter;
-                                                                                        uint2 _11057 = spvTextureSize(heap_tex2d(NonUniformResourceIndex((min((_11051 >> 5u), 606782u)))), 0u, _11057_dummy_parameter);
-                                                                                        _11067 = (((((_11057.x - 1u) >> 2u) & 16383u) | ((_11057.y - 1u) << 14u)) >> 14u) & 65535u;
-                                                                                    }
-                                                                                    uint _11084;
-                                                                                    // The lane's own texture (on the console a waterfall loop over the wave's textures).
-                                                                                    {
-                                                                                        uint _11073 = _11020;
-                                                                                        uint _11079;
-                                                                                        spvTextureSize(heap_tex2d(NonUniformResourceIndex((min((_11073 >> 5u), 606782u)))), 0u, _11079);
-                                                                                        _11084 = ((2415923116u | ((_11079 - 1u) << 16u)) >> 12u) & 15u;
-                                                                                    }
+                                                                                    uint _11084 = 0u;
                                                                                     uint _11087 = _11084 & 31u;
                                                                                     float _11090 = float(int((_11067 + 1u) >> _11087));
                                                                                     float _11092 = float(int((((_11024 << 16u) >> 16u) + 1u) >> _11087));

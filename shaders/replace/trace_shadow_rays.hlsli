@@ -124,14 +124,7 @@ struct ShadowRaysHit
 uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s0, uint kind, float bound)
 {
     uint _10174 = c.contribution; // instance +52 (0x2484)
-    uint _10176 = 16383u & _10174;
-    uint _10272 = c.geometry; // triangle +48 >> 8 (0x24E8; instance +60, 0x24B8, only its base)
-    uint _10278 = _10272 + _10176; // r (0x250C)
     uint _10280 = ((16777215u & _10174) >> 20u) & 15u;
-    uint _10316 = _10278 * 116u;
-    ByteAddressBuffer records = heap_srv_raw(p.records);
-    uint records_shift = shadow_rays_view_shift(p.records);
-    uint _10329 = records.Load<uint>(shadow_rays_shift_off(records_shift, (min(_10316, 2147483584u) >> 2u) * 4)); // R[r] +0 (0x2524)
     uint _10331 = 16777215u & c.instance_id; // instance +48 & 0xFFFFFF (0x2518)
     uint _10336 = (((_10331 >> 7u) & 131071u) << 4u) | _10280;
     // The owner match (0x2510-0x2574).
@@ -146,6 +139,13 @@ uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s
     {
         return 0u;
     }
+    uint _10176 = 16383u & _10174;
+    uint _10272 = c.geometry; // triangle +48 >> 8 (0x24E8; instance +60, 0x24B8, only its base)
+    uint _10278 = _10272 + _10176; // r (0x250C)
+    uint _10316 = _10278 * 116u;
+    ByteAddressBuffer records = heap_srv_raw(p.records);
+    uint records_shift = shadow_rays_view_shift(p.records);
+    uint _10329 = records.Load<uint>(shadow_rays_shift_off(records_shift, (min(_10316, 2147483584u) >> 2u) * 4)); // R[r] +0 (0x2524)
     uint _11558 = _10329;
     // Registers the body writes and the walk carries between candidates; nothing reads them after it.
     uint _11559 = 0u;
@@ -352,15 +352,11 @@ uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s
                 // The texture's size and levels (console 0x2D60-0x2E80, a waterfall loop over the lanes'
                 // descriptors): the lane's own texture, indexed per lane.
                 uint _12242;
-                uint2 _12192 = spvTextureSize(heap_tex2d(NonUniformResourceIndex(min(min((_12178 >> 5u), 606782u), 999999u))), 0u, _12242);
-                uint _12195 = _12192.x - 1u;
-                uint _12184 = ((_12195 << 30u) >> 30u) | ((((_12195 >> 2u) & 16383u) | ((_12192.y - 1u) << 14u)) << 2u);
-                uint _12229 = (((((_12192.x - 1u) >> 2u) & 16383u) | ((_12192.y - 1u) << 14u)) >> 14u) & 65535u;
-                uint _12247 = ((2415923116u | ((_12242 - 1u) << 16u)) >> 12u) & 15u;
-                uint _12250 = _12247 & 31u;
+                Texture2D<float4> tex_12178 = heap_tex2d(NonUniformResourceIndex(min(_12178 >> 5u, 606782u)));
+                uint2 _12192 = spvTextureSize(tex_12178, 0u, _12242);
                 precise float _12253 = _12175 + _12175;
-                float _12254 = float(int((_12229 + 1u) >> _12250));
-                float _12256 = float(int((((_12184 << 16u) >> 16u) + 1u) >> _12250));
+                float _12254 = float(int(((_12192.y - 1u) & 0xFFFFu) + 1u));
+                float _12256 = float(int(((_12192.x - 1u) & 0xFFFFu) + 1u));
                 uint _12260 = asuint(_12256) | asuint(_12254);
                 precise float _12266 = 7.0f + log2(_12253);
                 float _12271 = ((asuint(_12266) & 2147483647u) == 0u) ? 0.0f : max(0.0f, _12266);
@@ -369,7 +365,7 @@ uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s
                 float _12279 = ((asuint(_12274) & 2147483647u) == 0u) ? 0.0f : max(0.0f, _12274);
                 uint _12282 = asuint(_12271) | asuint(_12279);
                 float _12286 = ((_12282 & 2147483647u) == 0u) ? asfloat(_12282) : min(_12271, _12279);
-                float4 _12294 = heap_tex2d(NonUniformResourceIndex(min(min((_12178 >> 5u), 606782u), 999999u))).SampleLevel(s0, float2(_12177, _12180), _12286);
+                float4 _12294 = tex_12178.SampleLevel(s0, float2(_12177, _12180), _12286);
                 float _12296 = _12294.w;
                 bool _12299 = _12296 >= _r84;
                 bool _12301 = 1u == (1u & (_11689 >> 18u));

@@ -102,6 +102,11 @@ float4 main(PSInput input) : SV_Target0
     float alpha;
     float3 dofParams = float3(0.0f, 0.0f, 0.0f);
     bool haveDofParams = false;
+    uint4 cb_dc_mode = uint4(0u, 0u, 0u, 0u);
+    float2 artisticScale = float2(0.0f, 0.0f);
+    float4 cb_lens = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    bool haveFarCb = false;
+    bool haveCbLens = false;
     // Win 1B: Whenever cocBias < -0.5, since |physCoc| >= 0 > cocBias, min(cocBias, |physCoc|) == cocBias
     // unconditionally. Compute alpha directly and skip dofBuf, depthTex, and all physCoc math.
     [branch]
@@ -135,9 +140,10 @@ float4 main(PSInput input) : SV_Target0
         float linDepth = depthProj.x * rcp(depthProj.y + (1.0f - rawDepth));
 
         // Load cb_dc (0xdc) and dofMode (0xe8) in a single Load4 at +220.
-        uint4 cb_dc_mode = cb1.Load4(min(cb1Base + 220u, RAW_MAX_OFFSET));
+        cb_dc_mode = cb1.Load4(min(cb1Base + 220u, RAW_MAX_OFFSET));
         uint dofMode = cb_dc_mode.w;
-        float2 artisticScale = asfloat(cb1.Load2(min(cb1Base + 144u, RAW_MAX_OFFSET))); // 0x90 (.xy)
+        artisticScale = asfloat(cb1.Load2(min(cb1Base + 144u, RAW_MAX_OFFSET))); // 0x90 (.xy)
+        haveFarCb = true;
 
         float coc = 0.0f;
         [branch]
@@ -159,7 +165,8 @@ float4 main(PSInput input) : SV_Target0
         else
         {
             // Load sensorScale (0xa8) and cb_b4 (0xb4) in a single Load4 at +168.
-            float4 cb_lens = asfloat(cb1.Load4(min(cb1Base + 168u, RAW_MAX_OFFSET)));
+            cb_lens = asfloat(cb1.Load4(min(cb1Base + 168u, RAW_MAX_OFFSET)));
+            haveCbLens = true;
             const float sensorScale = cb_lens.x;
             const float cb_b4       = cb_lens.w;
             const float cb_dc       = asfloat(cb_dc_mode.x);
@@ -234,15 +241,17 @@ float4 main(PSInput input) : SV_Target0
         [branch]
         if (focalLen < focusDist)
         {
-            uint4 cb_dc_mode = cb1.Load4(min(cb1Base + 220u, RAW_MAX_OFFSET));
+            if (!haveFarCb)
+                cb_dc_mode = cb1.Load4(min(cb1Base + 220u, RAW_MAX_OFFSET));
             float rawMax;
             if (cb_dc_mode.w != 0u)
             {
-                rawMax = asfloat(cb1.Load(min(cb1Base + 148u, RAW_MAX_OFFSET)));
+                rawMax = haveFarCb ? artisticScale.y : asfloat(cb1.Load(min(cb1Base + 148u, RAW_MAX_OFFSET)));
             }
             else
             {
-                float4 cb_lens = asfloat(cb1.Load4(min(cb1Base + 168u, RAW_MAX_OFFSET)));
+                if (!haveCbLens)
+                    cb_lens = asfloat(cb1.Load4(min(cb1Base + 168u, RAW_MAX_OFFSET)));
                 float infCocNorm = clamp(cb_lens.x * ((focalLen * aperInv) * rcp(focusDist - focalLen)), -1.0f, 1.0f);
                 rawMax = cb_lens.w * (0.5f * (asfloat(cb_dc_mode.x) * infCocNorm));
             }

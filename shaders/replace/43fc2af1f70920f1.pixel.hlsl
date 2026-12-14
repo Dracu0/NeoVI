@@ -143,10 +143,8 @@ PSOutput main(PSInput input)
     float2 normSample = normTex.Sample(samp67, input.tc5).xy;
     float3 specSample = specTex.Sample(samp67, input.tc5).xyz;
 
-    // 4. Load remaining uniform parameters (instance, material CBV, screen size, camera offset).
-    float  normalScale       = asfloat(cbC.Load(min(cbCBase + 44u, RAW_MAX_OFFSET)));
+    // 4. Load alpha-test parameter (defer normalScale / grazingRoughBoost past discard #3).
     float4 cbC176            = asfloat(cbC.Load4(min(cbCBase + 176u, RAW_MAX_OFFSET)));
-    float  grazingRoughBoost = asfloat(cbC.Load(min(cbCBase + 256u, RAW_MAX_OFFSET)));
 
     uint alphaBase;
     ByteAddressBuffer alphaBuf = open_raw(tabA, 1600u, alphaBase);
@@ -185,6 +183,7 @@ PSOutput main(PSInput input)
     float3 B = bSign * cross(T, N);
     float3 Nfaced = input.isFrontFace ? N : -N;
 
+    float  normalScale = asfloat(cbC.Load(min(cbCBase + 44u, RAW_MAX_OFFSET)));
     float2 nxy = normSample * 2.0f - 1.0f;
     float  nzMap = sqrt(max(1e-4f, 1.0f - nxy.y * nxy.y - nxy.x * nxy.x));
     float3 mappedN = (normalScale * nxy.x) * T + (normalScale * nxy.y) * B + nzMap * Nfaced;
@@ -204,6 +203,7 @@ PSOutput main(PSInput input)
     float3 camOffset = asfloat(cbB288.Load3(min(cbB288Base + 192u, RAW_MAX_OFFSET)));
     float3 viewDir = normalize(input.tc6 + camOffset);
 
+    float  grazingRoughBoost = asfloat(cbC.Load(min(cbCBase + 256u, RAW_MAX_OFFSET)));
     float rough0 = saturate(input.tc2.w + specSample.y);
     float fres   = saturate(1.0f + dot(worldN, viewDir));
     float fres2  = fres * fres;

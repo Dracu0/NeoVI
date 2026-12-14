@@ -209,21 +209,21 @@ PSOutput main(PSInput input)
     float3 Nn = normalize(N);
 
     // 7. Optional detail texture layer (with optional UV rotation & stochastic tiling).
-    float2 detUV = input.tc0;
-    if (asuint(cbC192.w) != 0u)
-    {
-        float ang = cbC192.w * 0.00277777761f;
-        float fracAng = ang - trunc(ang);
-        float rad = (fracAng - round(fracAng)) * 6.28318548f;
-        float sRot, cRot;
-        sincos(rad, sRot, cRot);
-        detUV = float2(mad(cRot, input.tc0.x, -sRot * input.tc0.y), mad(cRot, input.tc0.y, sRot * input.tc0.x));
-    }
-
     float  detH    = 0.5f;
     float2 detNegN = float2(0.0f, 0.0f);
     if (!(cbC176.z == 24.0f && cbC176.w == 24.0f))
     {
+        float2 detUV = input.tc0;
+        if (asuint(cbC192.w) != 0u)
+        {
+            float ang = cbC192.w * 0.00277777761f;
+            float fracAng = ang - trunc(ang);
+            float rad = (fracAng - round(fracAng)) * 6.28318548f;
+            float sRot, cRot;
+            sincos(rad, sRot, cRot);
+            detUV = float2(mad(cRot, input.tc0.x, -sRot * input.tc0.y), mad(cRot, input.tc0.y, sRot * input.tc0.x));
+        }
+
         float detMask = (cbC192.x < 0.0f) ? maskS.x : cbC192.x;
         float sliceIdx = cbC192.y;
         if (cbC192.y < 0.0f)

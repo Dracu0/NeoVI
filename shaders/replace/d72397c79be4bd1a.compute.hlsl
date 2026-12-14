@@ -169,17 +169,32 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
             for (uint k = 1u;; ++k)             // 0x13c, 0x1b8
             {
                 uint o = k * 44u;               // 0x1bc
-                uint d0 = shifted_load(vols, vs, o);                                    // 0x1c0
-                uint d1 = shifted_load(vols, vs, o + 4u);
-                uint d2 = shifted_load(vols, vs, o + 8u);
-                float d3 = asfloat(shifted_load(vols, vs, o + 12u));
-                float d4 = asfloat(shifted_load(vols, vs, o + 16u));
-                uint d5 = shifted_load(vols, vs, o + 20u);
-                float d6 = asfloat(shifted_load(vols, vs, o + 24u));
-                uint d7 = shifted_load(vols, vs, o + 28u);
-                float d8 = asfloat(shifted_load(vols, vs, o + 32u));                    // 0x1cc
-                uint d9 = shifted_load(vols, vs, o + 36u);
-                float d10 = asfloat(shifted_load(vols, vs, o + 40u));
+                uint d0, d1, d2, d5, d7, d9;
+                float d3, d4, d6, d8, d10;
+                uint base = o + vs;
+                [branch] if ((vs & 3u) == 0u && o <= 0xFFFFFFFFu - 40u && base >= vs && base <= MAX_BYTE - 40u)
+                {
+                    uint4 w0 = vols.Load4(base);                                        // 0x1c0
+                    uint4 w1 = vols.Load4(base + 16u);
+                    uint3 w2 = vols.Load3(base + 32u);                                  // 0x1cc
+                    d0 = w0.x; d1 = w0.y; d2 = w0.z; d3 = asfloat(w0.w);
+                    d4 = asfloat(w1.x); d5 = w1.y; d6 = asfloat(w1.z); d7 = w1.w;
+                    d8 = asfloat(w2.x); d9 = w2.y; d10 = asfloat(w2.z);
+                }
+                else
+                {
+                    d0 = shifted_load(vols, vs, o);                                     // 0x1c0
+                    d1 = shifted_load(vols, vs, o + 4u);
+                    d2 = shifted_load(vols, vs, o + 8u);
+                    d3 = asfloat(shifted_load(vols, vs, o + 12u));
+                    d4 = asfloat(shifted_load(vols, vs, o + 16u));
+                    d5 = shifted_load(vols, vs, o + 20u);
+                    d6 = asfloat(shifted_load(vols, vs, o + 24u));
+                    d7 = shifted_load(vols, vs, o + 28u);
+                    d8 = asfloat(shifted_load(vols, vs, o + 32u));                      // 0x1cc
+                    d9 = shifted_load(vols, vs, o + 36u);
+                    d10 = asfloat(shifted_load(vols, vs, o + 40u));
+                }
                 float pa = mad(f16tof32(d0 >> 16u), px, mad(f16tof32(d1 >> 16u), py, mad(f16tof32(d2 >> 16u), pz, d3)));   // 0x1d8, 0x1f8, 0x210
                 float pb = mad(f16tof32(d0), px, mad(f16tof32(d1), py, mad(f16tof32(d2), pz, d4)));                         // 0x1e0, 0x200, 0x218
                 float pc = mad(f16tof32(d5 >> 16u), px, mad(f16tof32(d5), py, d6));      // 0x1e8, 0x208

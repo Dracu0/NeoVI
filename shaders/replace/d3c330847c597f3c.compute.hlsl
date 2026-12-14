@@ -141,7 +141,21 @@ float hi16(uint w) { return f16tof32(w >> 16u); }
 Volume load_volume(ByteAddressBuffer records, uint shift, uint r)
 {
     uint w[11];
-    [unroll] for (uint i = 0u; i < 11u; ++i) w[i] = records.Load(shifted(r * RECORD_BYTES + 4u * i, shift));
+    uint o = r * RECORD_BYTES;
+    uint base = o + shift;
+    [branch] if ((shift & 3u) == 0u && o <= 0xFFFFFFFFu - 40u && base >= shift && base <= MAX_BYTE - 40u)
+    {
+        uint4 a = records.Load4(base);
+        uint4 b = records.Load4(base + 16u);
+        uint3 c = records.Load3(base + 32u);
+        w[0] = a.x; w[1] = a.y; w[2] = a.z; w[3] = a.w;
+        w[4] = b.x; w[5] = b.y; w[6] = b.z; w[7] = b.w;
+        w[8] = c.x; w[9] = c.y; w[10] = c.z;
+    }
+    else
+    {
+        [unroll] for (uint i = 0u; i < 11u; ++i) w[i] = records.Load(shifted(o + 4u * i, shift));
+    }
     Volume v;
     v.a = float3(hi16(w[5]), lo16(w[5]), asfloat(w[6]));
     v.b = float3(hi16(w[7]), lo16(w[7]), asfloat(w[8]));

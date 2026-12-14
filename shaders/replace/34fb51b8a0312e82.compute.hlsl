@@ -84,8 +84,6 @@ RWTexture2D<float4> uavTab1_768 : register(u8, space2);
 RWTexture2D<float4> uavTab1_800 : register(u9, space2);
 RWTexture2D<float4> uavTab1_832 : register(u10, space2);
 
-ByteAddressBuffer t_tables : register(t252, space1);
-
 SamplerState s0 : register(s0, space0);
 SamplerState s1 : register(s1, space0);
 
@@ -96,11 +94,6 @@ static const float3 LUMA_WEIGHTS = float3(0.212500006f, 0.715399981f, 0.07209999
 uint srv_bias(uint idx)
 {
     return ((ud[1].w >> (idx << 1u)) & 3u) << 2u;
-}
-
-uint table_word_at(uint table_dw_base, uint entry_byte_off)
-{
-    return t_tables.Load(table_dw_base + (entry_byte_off >> 3u));
 }
 
 float3 decode_oct(float2 e)
@@ -157,7 +150,6 @@ void main(uint3 dtid : SV_DispatchThreadID)
 {
     const uint2 pix = dtid.xy;
     const float2 pixF = float2(pix);
-    const uint t1Base = (ud[1].y >> 5u) << 2u;
 
     // 1. Load main CBV and screen-bounds early-out.
     float4 screenParams = asfloat(cbMain_d[1]);
@@ -271,7 +263,6 @@ void main(uint3 dtid : SV_DispatchThreadID)
     float  blendFactor = 0.0f;
     float  specHistFactor = 1.0f;
     int    effHistCount = 1;
-    float  negMaxPrevDepth = asfloat(0x80000000u);
     float  prevExp = 0.0f;
 
     bool reprojInBounds = (enableReproj != 0u) &
@@ -298,9 +289,6 @@ void main(uint3 dtid : SV_DispatchThreadID)
         float uvDiff = sqrt(du * du + dv * dv);
         float motionFactor = saturate(999.999939f * uvDiff);
         float normalMotionTerm = saturate(250.0f * uvDiff);
-
-        float maxPrevDepth = max(max(gPrevDepth.w, gPrevDepth.z), max(gPrevDepth.x, gPrevDepth.y));
-        negMaxPrevDepth = -maxPrevDepth;
 
         float2 cbMain256 = asfloat(cbMain_d[16].zw); // +256 .zw
         float  depthRejSlow = asfloat(cbMain_d[7].w); // +112 .w
@@ -393,11 +381,12 @@ void main(uint3 dtid : SV_DispatchThreadID)
                     halfF.x * halfOmf.y,
                     halfOmf.x * halfOmf.y);
 
+                float hwSum = hw.x + hw.y + hw.z + hw.w;
                 float halfAo = 1.0f;
-                if (any(hw > 0.0f))
+                if (hwSum > 0.0f)
                 {
                     float4 gHalfAo = halfDepthAoTex.GatherRed(s1, uv);
-                    halfAo = dot(gHalfAo, hw) / (hw.x + hw.y + hw.z + hw.w);
+                    halfAo = dot(gHalfAo, hw) / hwSum;
                 }
 
                 float ao1 = saturate(halfAo);
@@ -475,9 +464,9 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 mad(pr0.x, prevNdc.x, mad(pr0.y, prevNdc.y, pr0.z)),
                 mad(pr1.x, prevNdc.x, mad(pr1.y, prevNdc.y, pr1.z)),
                 mad(pr2.x, prevNdc.x, mad(pr2.y, prevNdc.y, pr2.z)));
-            float3 prevDir = normalize(prevRay * negMaxPrevDepth);
+            float3 prevDir = normalize(prevRay);
             float3 curDir  = normalize(pos);
-            viewAlign = saturate((-dot(curDir, prevDir) - 0.995000005f) * 200.000198f);
+            viewAlign = saturate((dot(curDir, prevDir) - 0.995000005f) * 200.000198f);
         }
     }
 
@@ -564,7 +553,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
             saturate((float)((cur16 >> 6u) & 31u) * 0.0322580636f),
             saturate((float)((cur16 >> 11u) & 31u) * 0.0322580636f));
 
-        if ((saturate(prevUV.x) == prevUV.x) & (saturate(prevUV.y) == prevUV.y))
+        if (blendFactor != 0.0f)
         {
             int2 maxHalfPix = int2(maxCoord) >> 1;
             int2 prevHalfPix = clamp(int2(round(prevPixF * 0.5f)), int2(0, 0), maxHalfPix);

@@ -455,7 +455,7 @@ void main(
     precise float3 swB = sw1 + swA;
     precise float3 svWorldPos = sw0 + swB;
 
-    float3 worldPos     = mad(curM2,  curPos.z,  mad(curM1,  curPos.y,  mad(curM0,  curPos.x,  curM3)));
+    float3 worldPos     = svWorldPos;
     float3 prevWorldPos = mad(prevM2, prevPos.z, mad(prevM1, prevPos.y, mad(prevM0, prevPos.x, prevM3)));
     float3 worldN       = mad(curM2,  skinN.z,   mad(curM1,  skinN.y,   curM0 * skinN.x));
     float3 worldT       = mad(curM2,  skinT.z,   mad(curM1,  skinT.y,   curM0 * skinT.x));

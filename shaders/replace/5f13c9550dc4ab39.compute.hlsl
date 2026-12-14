@@ -79,7 +79,6 @@ struct SPIRV_Cross_Input
     uint gl_LocalInvocationIndex : SV_GroupIndex;
 };
 
-groupshared uint _41[512];
 static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _531;
 
 void comp_main()
@@ -125,7 +124,7 @@ void comp_main()
         uint _245 = _229 + _244;
         uint _248 = min(_235, 999999u);
         uint _251 = min(((_245 < _244) ? _229 : _245), 2147483584u) >> 2u;
-        float4 _264 = asfloat(uint4(heap_ByteAddressBuffer(_248).Load<uint>(_251 * 4 + 0), heap_ByteAddressBuffer(_248).Load<uint>((_251 + 1u) * 4 + 0), heap_ByteAddressBuffer(_248).Load<uint>((_251 + 2u) * 4 + 0), heap_ByteAddressBuffer(_248).Load<uint>((_251 + 3u) * 4 + 0)));
+        float4 _264 = asfloat(heap_ByteAddressBuffer(_248).Load4(_251 * 4));
         float _268 = _264.w;
         uint _269 = 1520u + _228;
         uint _271 = _269 + _244;
@@ -177,7 +176,6 @@ void comp_main()
         float _472 = 0.5f + float((_288 <= _423) ? (_423 - _288) : _423);
         float _473 = 0.5f + float((_343 <= (_418 ? (_415 - _343) : _415)) ? (1u + _421) : _421);
         float _474 = _469 * _346;
-        _41[(countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u] = 4294967295u;
         float _481 = _472 * _349;
         float _485 = _473 * _349;
         float _492 = 0.0f - asfloat(heap_ByteAddressBuffer(_304).Load<uint>((min(((_323 < _313) ? 276u : _323), 2147483584u) >> 2u) * 4 + 0));
@@ -202,7 +200,7 @@ void comp_main()
         {
             _538 = false;
         }
-        uint _545 = asuint(asfloat(table_lists.Load<uint>((_434 >> 2u) * 4 + 0)));
+        uint _545 = _439;
         bool _547 = (_545 >> 31u) != 0u;
         uint _551 = min((_547 ? 606783u : _545), 999999u);
         heap_RWBuffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_71 + 192u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u))[min(((asuint(asfloat(uint2(_160, heap_ByteAddressBuffer(_551).Load<uint>(((min(((_547 ? (_545 << 4u) : 0u) + 16u), 2147483584u) >> 2u) + 1u) * 4 + 0))).y) * _227) + _226), 134217727u)] = asfloat((0u == uint(_538)) ? 1056964608u : 0u).xxxx;

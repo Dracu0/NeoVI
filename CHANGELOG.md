@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.8 — Active HLSL replacement shader optimizations
+
+> **Note:** Build and verification deferred until the Final Gate after Phase 6 (`v0.4.11`).
+
+- **R6 `H-11` (48 active CS):** Remove 32 dead `groupshared uint _NN[512]` arrays (`-2 KiB` TGSM/wg each) and 45 dead writes; guard entry LDS zero-init + `InterlockedAdd(..., 32u, first)` on `WaveGetLaneIndex() == 0u` across 10 CS (`-992` atomics/wg in `b8f3f797`, `-62`/wg in 9 others); collapse 55 duplicate `spvTextureSize` queries (`86 → 31`) across 13 CS.
+- **R6 `H-9` (`trace_shadow_rays.hlsli`):** Move owner-match early reject before `records` load, drop always-zero `0x90000FAC` mip-shift repack, and fetch `heap_tex2d(NonUniformResourceIndex(...))` once.
+- **R6 `H-10` (`191ecaed66eea3b1.compute.hlsl`):** Sink `geo_n`/`d_nx`/`d_ny` into `if (do_geo_off)`, guard lines `435-764` on sky `stencil_lo != 7u` (keeping Barrier 2 and `WaveActiveAnyTrue` at depth `1`), simplify `do_contact` and `saturate(pmax(x, x))`, sink 36 conditional `list_word`s + 6 `view_shift`s, coalesce contiguous `view_float`/`view_dword` rows with `Load2/3/4`, and share `half_x`/`half_y` while preserving fused `fmad`.
+- **R6 `H-12` (`34fb51b8a0312e82.compute.hlsl`):** Use bit-identical `if (blendFactor != 0.0f)`, replace `normalize(prevRay * negMaxPrevDepth)` + `-dot(...)` with `normalize(prevRay)` + `+dot(...)`, reuse `hwSum`, and drop dead `t_tables`/`table_word_at`/`t1Base`.
+- **R6 `M-14` (`2dc364df`, `940c2635`):** Cache `risRaw`/`fbRaw` to remove redundant `probeBuf.Load3` (guarding `selectedProbe < 0`).
+- **R6 `M-15` (targeted + bulk across 81 active non-hero shaders):** Complete all 13 targeted duplicate-load/hoisting/44 B `Load4+Load4+Load3` volume-loader fixes (with uniform `(vs & 3u) == 0u` + wrap/`MAX_BYTE` guards), remove **4,647** dominated duplicate `table_lists.Load`/`t252` loads across 57 files (`518` `_tl_` temps), and coalesce **2,750** safe scalarized `Load<uint>` runs (**-4,868** scalar loads across 55 files).
+- **R6 `L-10` (opt-in: `f841ad74ec6e7367.mesh.hlsl`, `5bd95fdec765c0d6.mesh.hlsl`):** Reuse `svWorldPos` in place of redundant `mad` reconstruction.
+
 ## 0.4.7 — larp-gpu shader tiling, Frame Warp, FG/NR and CPU optimizations
 
 > **Note:** Build and verification deferred until the Final Gate after Phase 6 (`v0.4.11`).

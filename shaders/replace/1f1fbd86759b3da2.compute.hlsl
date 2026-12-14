@@ -180,8 +180,8 @@ uint3 triangle_indices(uint w0, uint tri)
     // offsets), per group a base, and 16-bit indices.
     View s = view_of(heap_slot(w0 << 5u));
     ByteAddressBuffer b = srv_nu(s.slot);
-    uint e = b.Load(near(s, (((b.Load(near(s, 0u)) << 4u) & 0x1ffff0u) | 12u) + (tri << 2u)));
     uint2 h0 = b.Load2(near(s, 0u));
+    uint e = b.Load(near(s, (((h0.x << 4u) & 0x1ffff0u) | 12u) + (tri << 2u)));
     uint2 h1 = b.Load2(near(s, ((e >> 17u) & 0x7ff0u) + 12u));
     uint base = (((h0.x << 4u) & 0x1ffff0u) | 12u) + (h0.y << 2u) + ((((h1.x << 2u) & 0x10000u) | (h1.y & 0xffffu)) << 1u);
     uint3 off = base + uint3((e << 1u) & 0xfeu, (e >> 6u) & 0xfeu, (e >> 13u) & 0xfeu);
@@ -254,8 +254,9 @@ bool pixel_position(uint table0, uint table1, uint consts, uint px, uint py, out
     // 0x1d4-0x250.
     uint w0 = 0u, w1 = 0u;
     if (has_obj) {
-        w0 = ob.Load(near(objects, obj * 12u));
-        w1 = ob.Load(near(objects, obj * 12u + 4u));
+        uint2 w01 = ob.Load2(near(objects, obj * 12u));
+        w0 = w01.x;
+        w1 = w01.y;
     }
     const float k24 = asfloat(0x33800001u);
     float bz = float(vis.z & 0xffffffu);
@@ -353,24 +354,43 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
     GroupMemoryBarrierWithGroupSync();
 
     if (inside) {
-        // 0xfb4, 0x1044: the valid lanes' count and the first of them.
-        uint count = 0u, first = 64u;
-        [loop] for (uint j = 0u; j < 64u; j++) {
-            uint w = lane_pos[j].w;
-            count += w;
-            if (w != 0u && first == 64u) first = j;
+        // 0xec4-0xfc8, 0xfb4, 0x1044: single pass over lane_pos[0..63] for valid mask, count, first, and tree sum.
+        uint valid_lo = 0u, valid_hi = 0u;
+        float3 s8[8];
+        [unroll] for (uint g = 0u; g < 8u; g++) {
+            float3 x[8];
+            [unroll] for (uint k = 0u; k < 8u; k++) {
+                uint j = 8u * g + k;
+                uint4 r = lane_pos[j];
+                x[k] = asfloat(r.xyz);
+                if (r.w != 0u) {
+                    if (j < 32u) valid_lo |= 1u << j;
+                    else valid_hi |= 1u << (j - 32u);
+                }
+            }
+            s8[g] = ((x[0] + x[1]) + (x[2] + x[3])) + ((x[4] + x[5]) + (x[6] + x[7]));
         }
+        uint count = countbits(valid_lo) + countbits(valid_hi);
         // 0x108c-0x1098: the decals are tested when a lane is valid.
         if (count != 0u) {
+            uint first = (valid_lo != 0u) ? firstbitlow(valid_lo) : (32u + firstbitlow(valid_hi));
             // 0xec4-0xfc8: the mean position.
-            float3 sum = tree_sum();
+            float3 sum = ((s8[0] + s8[1]) + (s8[2] + s8[3])) + ((s8[4] + s8[5]) + (s8[6] + s8[7]));
             float rc = 1.0f / float(count & 0xffu);   // v_cvt_f32_ubyte0, v_rcp_iflag_f32
             float3 mean = sum * rc;
             // 0xfcc-0x1038, 0x1058: the radius, the largest distance of a valid lane from the mean.
             float far2 = asfloat(0xff800000u);
-            [loop] for (uint k = 0u; k < 64u; k++) {
-                uint4 r = lane_pos[k];
-                if (r.w != 0u) far2 = max(far2, squared_distance(asfloat(r.xyz), mean));
+            uint vm = valid_lo;
+            [loop] while (vm != 0u) {
+                uint b = firstbitlow(vm);
+                vm &= vm - 1u;
+                far2 = max(far2, squared_distance(asfloat(lane_pos[b].xyz), mean));
+            }
+            vm = valid_hi;
+            [loop] while (vm != 0u) {
+                uint b = firstbitlow(vm);
+                vm &= vm - 1u;
+                far2 = max(far2, squared_distance(asfloat(lane_pos[32u + b].xyz), mean));
             }
             float radius = sqrt(far2);
             // 0x1060-0x1068: the first valid lane's mask set, view and decal part.
