@@ -1,15 +1,22 @@
 # Changelog
 
-## Unreleased — VODKA v0.7.2 merge
+## 0.4.0 — VODKA v0.7.2 merge & upstream port wave
 
-> **Caches:** VODKA 0.7.2 changes the VSH shader cache (promoted bindings are stored in it). Expect a one-time rebuild of CPU shader translations.
+> **Caches:** VODKA 0.7.2 changes the VSH shader cache (promoted bindings are stored in it) and this release also batches `larp-shader` fixes. Expect a one-time rebuild of CPU shader translations and pipeline blobs.
 >
-> **Scope:** upstream `skuza-oss/vodka` v0.7.2 merged into NeoVI. Where NeoVI's own engine changes and upstream's overlapped, upstream's 0.7.2 code is used; NeoVI's launcher, branding, release tooling and packaging are kept.
+> **Scope:** upstream `skuza-oss/vodka` v0.7.2 merged into NeoVI (upstream first in overlapping engine conflicts; NeoVI's launcher, branding, release tooling and packaging are kept), followed by safe targeted ports from `VictoryX-dev/Revive`, `larpcity/larp`, `niansi12580/kestrel-next`, `larpcity/larpcity-neo` and `ka1qux/clancy-larp`.
 
 ### Taken from VODKA v0.7.2
 - Direct shader bindings (`LARP_PROMOTE_BINDINGS`) and the `.cbvs`, `.srvs`, `.tsrvs`, `.tuavs` shader sidecars, now shipped by `build-release.ps1`, the launcher build and the PC Setup shader audit.
 - Shared constant-buffer pool, early-depth recovery, lane-paired shadow shaders, barrier coalescing, ray-tracing lifetime fixes, pager and compaction changes, DLSS 5 Neural Rendering (experimental), upstream's descriptor, direct-write and sweep rewrites, and the upstream shader-cache and pipeline-prepare code.
 - The Linux scripts and native launcher support (`linux/`), rebranded to `neovi`.
+
+### Ported fixes (`larp-gpu`, `larp-hle`, `larp-game`, `larp-shader`, `apps/larp`)
+- **Memory, paging & stability:** pager yields instead of parking on refusal streaks (`larpcity/larp#6659`, opt-in `LARP_REFUSAL_PARK=1`); `pager::unblock` releases pieces/RT before dropping blocks (`clancy 50eb1f7`); `write_told` forwards to `heapfeed::layer_wrote` (`#6653`); retryable zero-buffer fallbacks for unset root CBVs/SRVs and unset heap tables plus VB/IB clamping (`Revive #142` / `#6324` / `clancy 05231d0`); `pieces::meets` range-overlap guard (`cfb21b3`); `CARDED` registration before publishing `entry.shadow` (`04766f2`); re-check free pieces after `CreateHeap`; checked 32-bit directory offsets (`#4974`); `texevents::read_late` byte-budget return on release (`da609f0`).
+- **D3D12, barriers & descriptors:** `global_takes` non-COMMON→COMMON guard (`#2911`); final GPU compare sent in its own `ExecuteCommandLists` (`larp-amd 3b762b7`); self-`CopyResource`, zero-flag `ClearDepthStencilView` and checked `ResolveQueryData` guards (`#6533`); recovered `host_barrier` resource/twin retention (`2db8e277`); `copy_into_block` fail-closed subresource check (`#2259`); descriptor-table `from_before` length guard (`#3844`); second-chance LRU for ownerless views (`a9bd049`) with pre-eviction generation capture.
+- **Upscaling, frame pacing, samplers & pipeline hold:** 4096 px render-size cap (`#6127`); non-finite camera dispatch guard in `dlssfg::View::of` (`183675df`); recovered `LARP_EVEN_PACING` (default on while FSR FG generates); console sampler secondary LOD bias (skipped when `LARP_MIP_BIAS` is active, preserving `-0.0` bits when zero) and opt-in `LARP_ANISOTROPY` floor; 180 s `HOLD_STUCK` startup pipeline hold release.
+- **HLE, input & game hooks:** DirectStorage transient Win32 read retries (`Revive #133`); DSP convolver IR/gain non-finite scrubbing; XMA queued-input selection and split-frame decoding; suppress/release `ClipCursor` during `WM_ENTERSIZEMOVE..WM_EXITSIZEMOVE` (`Kestrel #4`); 9 pool-reallocating `Page::Untested` settings changed to `When::Start` (`Kestrel #2`); verified 72-byte null-safe `EntityColumnGuard` at `title+0x56ed70` (`Kestrel 0.18.0`).
+- **Batched shader fixes (`larp-shader`):** re-wired `ROUNDED_POINT_SAMPLES` (`#4426`); `keep_integer_calls` for `0xc1eee35dbc50a9ef` (`Neo #324/#325`); `inline64` for 64-bit inline float constants (`#5918`); single-select `readfirstlane` workaround (`clancy 69d6dba`); Wave32-on-Wave64 AMD PS/VS ballot/`v_readlane`/`v_mbcnt` and non-waterfall compute `v_readfirstlane` wave size (`Revive #146`); `_cl` min-LOD clamp on non-pixel `SampleLevel` (`4300e9fc`); `keep_first_lane`/`keep_non_uniform` for AMD pixel heap reads (`Revive #132`).
 
 ### Not merged (NeoVI keeps its own)
 - The 0.7.2 launcher redesign and its new modules: NeoVI's launcher is unchanged.
