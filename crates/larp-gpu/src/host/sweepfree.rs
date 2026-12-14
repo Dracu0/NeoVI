@@ -2,9 +2,9 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::atomic::{
     AtomicBool,
-    Ordering::{AcqRel, Acquire, Release},
+    Ordering::{Acquire, Release},
 };
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use super::Retired;
 
@@ -33,164 +33,8 @@ struct Deferred {
     tag: u64,
     objects: Vec<Retired>,
 }
-
-struct PendingQueue {
-    batches: Mutex<VecDeque<Deferred>>,
-    has_pending: AtomicBool,
-}
-
-impl PendingQueue {
-    const fn new() -> Self {
-        Self {
-            batches: Mutex::new(VecDeque::new()),
-            has_pending: AtomicBool::new(false),
-        }
-    }
-
-    fn push(&self, tag: u64, objects: Vec<Retired>) {
-        if objects.is_empty() {
-            return;
-        }
-        let mut pending = self.batches.lock().unwrap_or_else(|e| e.into_inner());
-        pending.push_back(Deferred { tag, objects });
-        self.has_pending.store(true, Release);
-    }
-
-    fn take_due(&self, finished: u64) -> Vec<Deferred> {
-        if !self.has_pending.load(Acquire) {
-            return Vec::new();
-        }
-        let mut pending = self.batches.lock().unwrap_or_else(|e| e.into_inner());
-        let count = pending
-            .iter()
-            .take_while(|batch| batch.tag <= finished)
-            .count();
-        let due: Vec<_> = pending.drain(..count).collect();
-        self.has_pending.store(!pending.is_empty(), Release);
-        due
-    }
-}
-
-static PENDING: PendingQueue = PendingQueue::new();
-
-/// Coalesced single-slot trigger for the background 1-second sweep worker:
-/// at most one sweep job is queued at a time so requests never pile up.
-struct SweepTrigger {
-    pending: AtomicBool,
-    stop: AtomicBool,
-    lock: Mutex<()>,
-    wake: Condvar,
-}
-
-impl SweepTrigger {
-    const fn new() -> Self {
-        Self {
-            pending: AtomicBool::new(false),
-            stop: AtomicBool::new(false),
-            lock: Mutex::new(()),
-            wake: Condvar::new(),
-        }
-    }
-
-    /// Requests a background sweep, returning `true` if a new job was queued or
-    /// `false` if one was already pending and coalesced.
-    fn request(&self) -> bool {
-        if self.pending.swap(true, AcqRel) {
-            return false;
-        }
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.wake.notify_one();
-        true
-    }
-
-    /// Blocks until a pending sweep is ready and claims it, or returns `false`
-    /// once stopped.
-    fn wait_next(&self) -> bool {
-        let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            if self.pending.swap(false, AcqRel) {
-                return true;
-            }
-            if self.stop.load(Acquire) {
-                return false;
-            }
-            guard = self.wake.wait(guard).unwrap_or_else(|e| e.into_inner());
-        }
-    }
-
-    #[cfg(test)]
-    fn stop(&self) {
-        self.stop.store(true, Release);
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.wake.notify_all();
-    }
-}
-
-static TRIGGER: SweepTrigger = SweepTrigger::new();
-static WORKER_STARTED: OnceLock<bool> = OnceLock::new();
-
-struct SweepRetiredGuard;
-
-impl SweepRetiredGuard {
-    fn enter() -> Self {
-        SWEEP_RETIRED.with(|retired| *retired.borrow_mut() = Some(Vec::new()));
-        Self
-    }
-
-    fn take(self) -> Vec<Retired> {
-        let objects = SWEEP_RETIRED
-            .with(|retired| retired.borrow_mut().take())
-            .unwrap_or_default();
-        std::mem::forget(self);
-        objects
-    }
-}
-
-impl Drop for SweepRetiredGuard {
-    fn drop(&mut self) {
-        let _ = SWEEP_RETIRED.try_with(|retired| *retired.borrow_mut() = None);
-    }
-}
-
-fn run_sweep_once() {
-    let retired = SweepRetiredGuard::enter();
-    super::sweep_idle(super::now_ms());
-    let objects = retired.take();
-    if objects.is_empty() {
-        return;
-    }
-    let tag = super::started().saturating_add(lag());
-    PENDING.push(tag, objects);
-}
-
-fn worker_loop() {
-    super::background_thread(true);
-    // SAFETY: sets only this background maintenance thread's scheduling priority.
-    unsafe {
-        use windows::Win32::System::Threading::{
-            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-        };
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-    }
-    while TRIGGER.wait_next() {
-        run_sweep_once();
-    }
-}
-
-fn ensure_worker() -> bool {
-    *WORKER_STARTED.get_or_init(|| {
-        std::thread::Builder::new()
-            .name("larp-sweep".into())
-            .spawn(worker_loop)
-            .inspect_err(|e| {
-                tracing::warn!(
-                    error = %e,
-                    "sweepfree: failed to spawn background sweep worker; falling back to inline sweep"
-                );
-            })
-            .is_ok()
-    })
-}
+static PENDING: Mutex<VecDeque<Deferred>> = Mutex::new(VecDeque::new());
+static HAS_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// Capture retirements from this thread's sweep before the normal
 /// retirement path can drop them or hand them to the reaper.
@@ -206,126 +50,81 @@ pub(super) fn capture<T: 'static>(object: T) -> Option<T> {
     object
 }
 
-/// Signals the background worker once a second without running D3D12 trims or
-/// direct `Release()` drops synchronously inside `self.submitted.lock()`.
-/// Unlinked objects captured via [`capture`] stay alive behind the current
-/// flights and the extra submission lag.
+impl super::Host {
+    /// All the sweep's shadows wait for the same tag. Keep their existing
+    /// vector as one captured object. Like individual shadows, it drops at
+    /// burial and never enters the raw D3D12 resource reaper.
+    pub(crate) fn retire_idle_shadows(shadows: Vec<Arc<crate::shadow::Shadow>>) {
+        retire_idle_batch(shadows, super::retire);
+    }
+}
+
+fn retire_idle_batch<T: Send + Sync + 'static>(shadows: Vec<Arc<T>>, retire: impl FnMut(Arc<T>)) {
+    // Outside a captured sweep, preserve each object's normal fence check,
+    // retirement count and target-view invalidation.
+    if let Some(shadows) = capture(shadows) {
+        shadows.into_iter().for_each(retire);
+    }
+}
+
+/// Runs under the submission lock. The sweep's own idle and reference
+/// checks still apply. After unlinking the objects, keep them alive behind
+/// the current flights and the extra submission lag.
 pub(super) fn sweep() {
-    if !super::sweep_due(super::now_ms()) {
+    SWEEP_RETIRED.with(|retired| *retired.borrow_mut() = Some(Vec::new()));
+    super::sweep();
+    let objects =
+        SWEEP_RETIRED.with(|retired| retired.borrow_mut().take().expect("the sweep's objects"));
+    if objects.is_empty() {
         return;
     }
-    if ensure_worker() {
-        let _ = TRIGGER.request();
-    } else {
-        run_sweep_once();
-    }
+    let tag = super::started().saturating_add(lag());
+    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    pending.push_back(Deferred { tag, objects });
+    HAS_PENDING.store(true, Release);
 }
 
 /// Take fence-complete batches under the lock and release them outside it.
 pub(super) fn bury(finished: u64) {
-    let due = PENDING.take_due(finished);
-    if due.is_empty() {
+    if !HAS_PENDING.load(Acquire) {
         return;
     }
+    let due = {
+        let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        let count = pending
+            .iter()
+            .take_while(|batch| batch.tag <= finished)
+            .count();
+        let due: Vec<_> = pending.drain(..count).collect();
+        HAS_PENDING.store(!pending.is_empty(), Release);
+        due
+    };
     super::drop_retired(due.into_iter().flat_map(|batch| batch.objects));
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-
+mod idle_sweep_tests {
     use super::*;
 
     #[test]
-    fn coalesced_trigger_never_queues_more_than_one_pending_sweep() {
-        let trigger = Arc::new(SweepTrigger::new());
-        let runs = Arc::new(AtomicUsize::new(0));
-        let entered = Arc::new(std::sync::Barrier::new(2));
-        let release = Arc::new(std::sync::Barrier::new(2));
-
-        let worker = {
-            let trigger = Arc::clone(&trigger);
-            let runs = Arc::clone(&runs);
-            let entered = Arc::clone(&entered);
-            let release = Arc::clone(&release);
-            std::thread::spawn(move || {
-                while trigger.wait_next() {
-                    let count = runs.fetch_add(1, Relaxed) + 1;
-                    if count == 1 {
-                        entered.wait();
-                        release.wait();
-                    }
-                }
-            })
-        };
-
-        assert!(trigger.request());
-        entered.wait();
-
-        // While job #1 is running, 50 triggers must coalesce into at most 1 follow-up.
-        assert!(trigger.request());
-        for _ in 0..49 {
-            assert!(!trigger.request());
-        }
-
-        release.wait();
-        trigger.stop();
-        worker.join().expect("sweep worker panicked");
-        assert_eq!(runs.load(Relaxed), 2);
-    }
-
-    #[test]
-    fn coalesced_trigger_collapses_burst_before_worker_starts() {
-        let trigger = Arc::new(SweepTrigger::new());
-        assert!(trigger.request());
-        for _ in 0..32 {
-            assert!(!trigger.request());
-        }
-        assert!(trigger.wait_next());
-        trigger.stop();
-        assert!(!trigger.wait_next());
-    }
-
-    #[test]
-    fn pending_queue_takes_only_due_batches_and_tracks_has_pending() {
-        let queue = PendingQueue::new();
-        assert!(queue.take_due(100).is_empty());
-
-        queue.push(10, vec![Retired(Box::new(1u32))]);
-        queue.push(20, vec![Retired(Box::new(2u32))]);
-        assert!(queue.has_pending.load(Acquire));
-
-        assert!(queue.take_due(9).is_empty());
-        assert!(queue.has_pending.load(Acquire));
-
-        let due = queue.take_due(10);
-        assert_eq!(due.len(), 1);
-        assert_eq!(due[0].tag, 10);
-        assert!(queue.has_pending.load(Acquire));
-
-        let rest = queue.take_due(20);
-        assert_eq!(rest.len(), 1);
-        assert_eq!(rest[0].tag, 20);
-        assert!(!queue.has_pending.load(Acquire));
-    }
-
-    #[test]
-    fn sweep_retired_guard_captures_and_clears_tls_even_on_panic() {
-        assert!(capture(42u32).is_some());
-
-        let retired = SweepRetiredGuard::enter();
-        assert!(capture(99u32).is_none());
-        let captured = retired.take();
-        assert_eq!(captured.len(), 1);
-        assert!(capture(77u32).is_some());
-
-        let panicked = std::panic::catch_unwind(|| {
-            let _guard = SweepRetiredGuard::enter();
-            assert!(capture(123u32).is_none());
-            panic!("simulated sweep panic");
+    fn one_capture_keeps_every_window_alive_until_burial() {
+        let windows = vec![Arc::new(1), Arc::new(2)];
+        let weak: Vec<_> = windows.iter().map(Arc::downgrade).collect();
+        SWEEP_RETIRED.with(|slot| {
+            assert!(slot.replace(Some(Vec::new())).is_none());
+            retire_idle_batch(windows, |_| panic!("bypassed sweep capture"));
+            let captured = slot.take().unwrap();
+            assert_eq!(captured.len(), 1);
+            assert!(weak.iter().all(|w| w.strong_count() == 1));
+            drop(captured);
+            assert!(weak.iter().all(|w| w.strong_count() == 0));
         });
-        assert!(panicked.is_err());
-        assert!(capture(55u32).is_some());
+    }
+
+    #[test]
+    fn uncaptured_sweep_retires_each_window_normally() {
+        let mut retired = Vec::new();
+        retire_idle_batch(vec![Arc::new(1), Arc::new(2)], |window| retired.push(*window));
+        assert_eq!(retired, [1, 2]);
     }
 }

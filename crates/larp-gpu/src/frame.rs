@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
 
+pub mod mip_limits;
+
 /// What a wait returns when its time is up first.
 const TIMEOUT: HRESULT = S_FALSE;
 /// The frame-origin event: the one that starts frames and makes tokens.
@@ -67,143 +69,77 @@ struct Clock {
     first: u64,
 }
 
-static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
+// Change the cap and restart the clock under the same lock. A concurrent
+// SetFrameIntervalX must not restore an interval chosen before an F10 edit.
+#[derive(Default)]
+struct FrameClock {
+    timer: Option<Clock>,
+    configured_fps: Option<u32>,
+    live: Option<(Duration, u64)>,
+    mip_sample: Option<mip_limits::Sample>,
+}
+
+static CLOCK: Mutex<FrameClock> = Mutex::new(FrameClock {
+    timer: None,
+    configured_fps: None,
+    live: None,
+    mip_sample: None,
+});
 static FRAME: AtomicU64 = AtomicU64::new(0);
-/// When the last frame began, for even pacing ([`even_pacing`]).
-static LAST_BEGIN: Mutex<Option<Instant>> = Mutex::new(None);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EvenPacingMode {
-    Always,
-    Never,
-    WithFsr,
+/// Remember the effective setting at boot without starting the title's clock.
+pub fn configure_fps(fps: Option<u32>) {
+    clock().configured_fps = fps;
 }
 
-fn parse_even_pacing_mode(value: Option<&str>) -> EvenPacingMode {
-    let Some(v) = value.map(str::trim).filter(|s| !s.is_empty()) else {
-        return EvenPacingMode::WithFsr;
-    };
-    let lower = v.to_ascii_lowercase();
-    match lower.as_str() {
-        "1" | "on" | "true" | "yes" => EvenPacingMode::Always,
-        "0" | "off" | "false" | "no" => EvenPacingMode::Never,
-        _ => EvenPacingMode::WithFsr,
-    }
-}
-
-fn even_pacing_for(mode: EvenPacingMode, fsr_generating: bool) -> bool {
-    match mode {
-        EvenPacingMode::Always => true,
-        EvenPacingMode::Never => false,
-        EvenPacingMode::WithFsr => fsr_generating,
-    }
-}
-
-/// Even pacing: frames begin at least one interval apart, never sooner to catch up (see
-/// [`wait`]). `LARP_EVEN_PACING=1`/`on`/`true` always, `0`/`off`/`false` never; unset,
-/// while AMD's FSR 3.1 frame generation generates (`clancy` `0e56937`: −22% worst step,
-/// +60% slowest 1% frames).
-fn even_pacing() -> bool {
-    static MODE: std::sync::OnceLock<EvenPacingMode> = std::sync::OnceLock::new();
-    let mode = *MODE.get_or_init(|| {
-        let raw = std::env::var("LARP_EVEN_PACING").ok();
-        let mode = parse_even_pacing_mode(raw.as_deref());
-        match mode {
-            EvenPacingMode::Always => tracing::info!(
-                "frame pacing: even (a frame begins at least one interval after the last, never sooner to catch up; LARP_EVEN_PACING)"
-            ),
-            EvenPacingMode::Never => tracing::info!(
-                "frame pacing: grid (even pacing disabled by LARP_EVEN_PACING)"
-            ),
-            EvenPacingMode::WithFsr => {
-                if let Some(v) = raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    tracing::warn!(
-                        value = v,
-                        "frame pacing: unrecognized LARP_EVEN_PACING value; defaulting to even while FSR frame generation generates (1 always, 0/off/false never)"
-                    );
-                } else {
-                    tracing::info!(
-                        "frame pacing: even while AMD's frame generation generates (LARP_EVEN_PACING=1 always, 0/off/false never)"
-                    );
-                }
-            }
-        }
-        mode
-    });
-    even_pacing_for(mode, crate::dlssfg::fsr_generating())
-}
-
-fn even_wait_duration(last_begin: Option<Instant>, now: Instant, interval: Duration) -> Duration {
-    last_begin.map_or(Duration::ZERO, |b| {
-        b.checked_add(interval)
-            .map_or(Duration::ZERO, |target| target.saturating_duration_since(now))
-    })
-}
-
-fn even_next_begin(last_begin: Option<Instant>, now: Instant, interval: Duration) -> Instant {
-    let target = last_begin.and_then(|b| b.checked_add(interval)).unwrap_or(now);
-    if now.saturating_duration_since(target) < Duration::from_millis(2) {
-        target
-    } else {
-        now
-    }
-}
-/// Live `frame_rate` override from F10 (`larp_hle::settings::asking`, issue #219):
-/// `(interval_us, until_frame)`. When the title commits a live `frame_rate` change,
-/// its `frame_settings_apply_display_q` reads the previous value and calls
-/// `SetFrameIntervalX` with the stale interval right before committing the new
-/// block. Applying the new interval immediately and correcting any stale
-/// `SetFrameIntervalX` during that commit window eliminates the 1-change lag.
-static LIVE_OVERRIDE_US: AtomicU64 = AtomicU64::new(0);
-static LIVE_OVERRIDE_UNTIL: AtomicU64 = AtomicU64::new(0);
-
-/// Applies a live `frame_rate` cap from the layer's F10 settings menu immediately
-/// and shields the clock against the title's stale `SetFrameIntervalX` calls
-/// emitted during the same settings commit (#219).
+/// Apply a live F10 cap immediately, including the title's commit window.
 pub fn apply_live_fps(fps: Option<u32>) {
-    let Some(fps) = fps.filter(|&f| f > 0) else {
-        LIVE_OVERRIDE_US.store(0, Ordering::Relaxed);
-        LIVE_OVERRIDE_UNTIL.store(0, Ordering::Relaxed);
-        return;
-    };
-    let us = (1_000_000u64 + u64::from(fps) / 2) / u64::from(fps);
-    let until = FRAME.load(Ordering::Relaxed).saturating_add(4);
-    LIVE_OVERRIDE_US.store(us, Ordering::Relaxed);
-    LIVE_OVERRIDE_UNTIL.store(until, Ordering::Release);
-    let interval = Duration::from_micros(us);
-    tracing::info!(fps, ?interval, "frame interval: applied live frame_rate setting");
-    set_clock_interval(interval);
+    clock().apply(fps, None, current());
 }
 
-fn set_clock_interval(interval: Duration) {
-    // A new interval starts from now, after the last tick handed out.
-    let first = LAST
-        .iter()
-        .map(|t| t.load(Ordering::Relaxed))
-        .max()
-        .unwrap_or(0);
-    *clock() = Some(Clock {
-        start: Instant::now(),
-        interval,
-        first,
-    });
+/// Returning to the title's own value still needs the brief commit
+/// protection, but must not leave a configured cap behind.
+pub fn restore_title_fps(fps: Option<u32>) {
+    clock().apply(None, fps, current());
 }
 
-fn effective_interval_us(asked_us: u32) -> Duration {
-    let override_us = LIVE_OVERRIDE_US.load(Ordering::Relaxed);
-    if override_us != 0 && FRAME.load(Ordering::Relaxed) <= LIVE_OVERRIDE_UNTIL.load(Ordering::Acquire) {
-        return Duration::from_micros(override_us);
+impl FrameClock {
+    fn apply(&mut self, configured: Option<u32>, title: Option<u32>, frame: u64) {
+        self.configured_fps = configured;
+        let Some(fps) = configured.or(title).filter(|&f| f > 0) else {
+            self.live = None;
+            return;
+        };
+        let us = (1_000_000u64 + u64::from(fps) / 2) / u64::from(fps);
+        let interval = Duration::from_micros(us);
+        // The title reads the previous value just before committing the
+        // changed settings block. Absorb stale requests for four frames (#219).
+        self.live = Some((interval, frame.saturating_add(4)));
+        self.restart(interval);
+        tracing::info!(fps, ?interval, "frame interval: applied live frame_rate setting");
     }
-    if override_us != 0 {
-        LIVE_OVERRIDE_US.store(0, Ordering::Relaxed);
+
+    fn restart(&mut self, interval: Duration) {
+        // A new interval starts from now, after the last tick handed out.
+        let first = LAST.iter().map(|t| t.load(Ordering::Relaxed)).max().unwrap_or(0);
+        self.timer = Some(Clock { start: Instant::now(), interval, first });
     }
-    match asked_us {
-        0 => SIXTIETH,
-        us => Duration::from_micros(u64::from(us)),
+
+    fn effective_interval_us(&self, asked_us: u32, frame: u64) -> Duration {
+        if let Some((interval, until)) = self.live && frame <= until {
+            return interval;
+        }
+        // Adapted from @Anon0ne's #1073. Series S can request 60 Hz for a
+        // configured 40 FPS at boot and on later display commits (#1023).
+        match asked_us {
+            16_667 if self.configured_fps == Some(40) => Duration::from_micros(25_000),
+            0 => SIXTIETH,
+            us => Duration::from_micros(u64::from(us)),
+        }
     }
 }
 
-fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
+fn clock() -> std::sync::MutexGuard<'static, FrameClock> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -217,16 +153,40 @@ pub(crate) extern "system" fn set_interval(
     _period: u32,
     _flags: u32,
 ) -> HRESULT {
-    let interval = effective_interval_us(length);
+    let interval = {
+        let mut clock = clock();
+        let interval = clock.effective_interval_us(length, current());
+        clock.restart(interval);
+        interval
+    };
     tracing::info!(?interval, asked_us = length, "frame interval: asked by the title");
-    set_clock_interval(interval);
     S_OK
 }
 
 /// The clock's interval now (a sixtieth before the title set one).
-#[allow(dead_code)]
 fn clock_interval() -> Duration {
-    clock().as_ref().map_or(SIXTIETH, |c| c.interval)
+    clock().timer.as_ref().map_or(SIXTIETH, |c| c.interval)
+}
+
+// The title can request 16,667 us even with a higher frame_rate override.
+// Measure host headroom without changing its settings or simulation step.
+// Only full waits are synthetic. Polls keep their original timeout and
+// TOKEN_ON_TIMEOUT behavior, and a successful wait still consumes one tick.
+#[cfg(feature = "replay")]
+fn diagnostic_wait(unpaced: bool, blocking: bool, wait: Duration) -> Duration {
+    if unpaced && blocking { Duration::ZERO } else { wait }
+}
+
+#[cfg(feature = "replay")]
+fn unpaced() -> bool {
+    static ACTIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ACTIVE.get_or_init(|| {
+        let active = std::env::var("LARP_REPLAY_UNPACED").as_deref() == Ok("1");
+        if active {
+            tracing::warn!("CPU diagnostic: bypassing blocking frame-event waits, title simulation unchanged");
+        }
+        active
+    })
 }
 
 /// Device method: events are scheduled at every tick.
@@ -255,25 +215,22 @@ fn last(kind: u32) -> &'static AtomicU64 {
 
 /// The next tick after now and after the last one a wait for `kind` ended
 /// on (an event happens once per tick: a wait woken a little early must not
-/// let the next one end on the same tick), how long until it, and the active
-/// clock interval.
-fn next_tick(kind: u32) -> (u64, Duration, Duration) {
+/// let the next one end on the same tick), and how long until it.
+fn next_tick(kind: u32) -> (u64, Duration) {
     let mut clock = clock();
-    let c = clock.get_or_insert_with(|| Clock {
+    let c = clock.timer.get_or_insert_with(|| Clock {
         start: Instant::now(),
         interval: SIXTIETH,
         first: 0,
     });
     let elapsed = c.start.elapsed().as_nanos();
-    let interval_dur = c.interval;
-    let interval = interval_dur.as_nanos().max(1);
+    let interval = c.interval.as_nanos().max(1);
     let tick =
         (c.first + (elapsed / interval + 1) as u64).max(last(kind).load(Ordering::Relaxed) + 1);
     let at = u128::from(tick - c.first) * interval;
     (
         tick,
         Duration::from_nanos(at.saturating_sub(elapsed) as u64),
-        interval_dur,
     )
 }
 
@@ -292,10 +249,11 @@ pub(crate) extern "system" fn wait(
     larp_tracy::title_thread_name("title: waits for frame events");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
     let origin = kind == ORIGIN;
-    let (mut tick, mut wait, interval) = next_tick(kind);
+    let (mut tick, mut wait) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
     // A poll: its time is up before the clock's next tick can come.
-    let _timed = crate::framewaits::call(if limit < interval {
+    let poll = limit < clock_interval();
+    let _timed = crate::framewaits::call(if poll {
         crate::framewaits::Call::EventPoll
     } else {
         crate::framewaits::Call::EventWait
@@ -305,20 +263,14 @@ pub(crate) extern "system" fn wait(
     // tick that passed: sleeping on to the next one cost 17 ms of every
     // 730 ms frame (one run: "2.0 frame waits sleeping 16.8 ms"). Polls (a
     // time-out shorter than a tick) answer as before.
-    let even = origin && even_pacing() && limit >= interval;
-    if even {
-        // Even pacing: a frame begins one interval after the last one began,
-        // or at once if it is late, but never sooner. On the grid a late frame
-        // is followed by one begun at once to catch up, which FSR frame
-        // generation shows as a judder.
-        let begun = *LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
-        wait = even_wait_duration(begun, Instant::now(), interval);
-    } else if limit >= wait
+    if limit >= wait
         && tick > last(kind).load(Ordering::Relaxed) + 1
     {
         tick -= 1;
         wait = Duration::ZERO;
     }
+    #[cfg(feature = "replay")]
+    let wait = diagnostic_wait(unpaced(), !poll, wait);
     let wait_us = wait.min(limit).as_micros() as u64;
     crate::framewaits::slept(wait_us);
     crate::host::note_hitch_us(crate::host::HITCH_FRAME_WAIT, wait_us);
@@ -328,13 +280,6 @@ pub(crate) extern "system" fn wait(
     } else {
         sleep_then_spin(wait);
         last(kind).fetch_max(tick, Ordering::Relaxed);
-        if even {
-            // Keep the begin on the even schedule when on time (minor tail
-            // overshoot does not add up); move to now when late.
-            let now = Instant::now();
-            let mut begun = LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
-            *begun = Some(even_next_begin(*begun, now, interval));
-        }
         S_OK
     };
     #[cfg(feature = "diagnostics")]
@@ -351,6 +296,7 @@ pub(crate) extern "system" fn wait(
         larp_tracy::frame_mark_named!("title frame (origin event)");
         crate::host::tick();
         crate::cardmem::pressure_tick(frame);
+        mip_limits::frame();
         crate::stall::start();
         crate::reflex::submit_begin();
         if !token.is_null() {
@@ -391,6 +337,17 @@ pub(crate) extern "system" fn statistics(
 mod tests {
     use super::*;
 
+    #[cfg(feature = "replay")]
+    #[test]
+    fn unpaced_probe_leaves_poll_timeouts_and_normal_waits_alone() {
+        for wait in [Duration::ZERO, Duration::from_nanos(100), SIXTIETH, Duration::from_secs(2)] {
+            assert_eq!(diagnostic_wait(false, false, wait), wait);
+            assert_eq!(diagnostic_wait(false, true, wait), wait);
+            assert_eq!(diagnostic_wait(true, false, wait), wait);
+            assert_eq!(diagnostic_wait(true, true, wait), Duration::ZERO);
+        }
+    }
+
     #[test]
     fn sleep_spin_split_keeps_zero_overhead_and_caps_spin_tail_at_1500us() {
         assert_eq!(sleep_spin_split(Duration::ZERO), (Duration::ZERO, Duration::ZERO));
@@ -420,73 +377,47 @@ mod tests {
 
     #[test]
     fn live_fps_override_absorbs_stale_title_set_interval_during_commit() {
-        let saved_frame = FRAME.load(Ordering::Relaxed);
-        FRAME.store(100, Ordering::Relaxed);
-
-        // Live 30 -> 60 change: stale 33.333ms from the title during commit is overridden to 16.667ms.
-        apply_live_fps(Some(60));
-        assert_eq!(effective_interval_us(33_333), Duration::from_micros(16_667));
-        // Live 60 -> 30 change: stale 16.667ms is overridden to 33.333ms.
-        apply_live_fps(Some(30));
-        assert_eq!(effective_interval_us(16_667), Duration::from_micros(33_333));
-        // Once the commit window passes, the title's own SetFrameIntervalX takes effect normally.
-        FRAME.store(105, Ordering::Relaxed);
-        assert_eq!(effective_interval_us(25_000), Duration::from_micros(25_000));
-
-        apply_live_fps(None);
-        FRAME.store(saved_frame, Ordering::Relaxed);
+        let mut clock = FrameClock::default();
+        clock.apply(Some(60), None, 100);
+        assert_eq!(clock.effective_interval_us(33_333, 100), SIXTIETH);
+        clock.apply(Some(30), None, 100);
+        assert_eq!(clock.effective_interval_us(16_667, 104), Duration::from_micros(33_333));
+        assert_eq!(clock.effective_interval_us(25_000, 105), Duration::from_millis(25));
     }
 
     #[test]
-    fn even_pacing_defaults_to_fsr_and_respects_kill_switches() {
-        for unset in [None, Some(""), Some("  "), Some("\t"), Some("unexpected")] {
-            let mode = parse_even_pacing_mode(unset);
-            assert_eq!(mode, EvenPacingMode::WithFsr, "{unset:?}");
-            assert!(!even_pacing_for(mode, false));
-            assert!(even_pacing_for(mode, true));
+    fn configured_40_corrects_only_the_reported_interval_at_boot_and_later() {
+        let clock = FrameClock { configured_fps: Some(40), ..Default::default() };
+        assert!(clock.timer.is_none());
+        assert_eq!(clock.effective_interval_us(16_667, 0), Duration::from_millis(25));
+        assert_eq!(clock.effective_interval_us(0, 1), SIXTIETH);
+        for us in [8_333, 16_666, 20_000, 25_000, 33_333, 50_000] {
+            assert_eq!(clock.effective_interval_us(us, 100), Duration::from_micros(u64::from(us)));
         }
-        for off in ["0", "off", "OFF", "false", "FALSE", "no", " 0 ", " off\r\n"] {
-            let mode = parse_even_pacing_mode(Some(off));
-            assert_eq!(mode, EvenPacingMode::Never, "{off:?}");
-            assert!(!even_pacing_for(mode, false));
-            assert!(!even_pacing_for(mode, true));
-        }
-        for on in ["1", "on", "ON", "true", "yes", " 1 "] {
-            let mode = parse_even_pacing_mode(Some(on));
-            assert_eq!(mode, EvenPacingMode::Always, "{on:?}");
-            assert!(even_pacing_for(mode, false));
-            assert!(even_pacing_for(mode, true));
+        assert_eq!(clock.effective_interval_us(16_667, 200), Duration::from_millis(25));
+        for configured_fps in [None, Some(0), Some(20), Some(30), Some(45), Some(60)] {
+            let clock = FrameClock { configured_fps, ..Default::default() };
+            assert_eq!(clock.effective_interval_us(16_667, 0), SIXTIETH);
         }
     }
 
     #[test]
-    fn even_pacing_math_never_catches_up_early_after_slow_frame() {
-        let interval = Duration::from_millis(33);
-        let t0 = Instant::now();
-
-        // First frame begins immediately.
-        assert_eq!(even_wait_duration(None, t0, interval), Duration::ZERO);
-        let b0 = even_next_begin(None, t0, interval);
-        assert_eq!(b0, t0);
-
-        // Next frame arriving early waits the full remainder of `interval`.
-        assert_eq!(
-            even_wait_duration(Some(b0), t0 + Duration::from_millis(10), interval),
-            Duration::from_millis(23)
-        );
-        // Minor sleep overshoot (< 2 ms) keeps the schedule aligned without drift.
-        let b1 = even_next_begin(Some(b0), t0 + Duration::from_millis(33) + Duration::from_micros(600), interval);
-        assert_eq!(b1, t0 + Duration::from_millis(33));
-
-        // Late frame (45 ms > 33 ms): starts immediately (0 wait) and advances anchor to `now`,
-        // so the following frame still gets a full 33 ms interval instead of catching up early.
-        let late_now = b1 + Duration::from_millis(45);
-        assert_eq!(even_wait_duration(Some(b1), late_now, interval), Duration::ZERO);
-        let b2 = even_next_begin(Some(b1), late_now, interval);
-        assert_eq!(b2, late_now);
-        assert_eq!(
-            even_wait_duration(Some(b2), late_now + Duration::from_millis(5), interval),
-            Duration::from_millis(28)
-        );
+    fn live_40_survives_display_commits_until_changed_or_cleared() {
+        let mut clock = FrameClock::default();
+        clock.apply(Some(40), None, 100);
+        assert_eq!(clock.timer.as_ref().unwrap().interval, Duration::from_millis(25));
+        assert_eq!(clock.effective_interval_us(33_333, 104), Duration::from_millis(25));
+        assert_eq!(clock.effective_interval_us(33_333, 105), Duration::from_micros(33_333));
+        assert_eq!(clock.effective_interval_us(16_667, 200), Duration::from_millis(25));
+        clock.apply(Some(60), None, 201);
+        assert_eq!(clock.effective_interval_us(25_000, 201), SIXTIETH);
+        assert_eq!(clock.effective_interval_us(16_667, 300), SIXTIETH);
+        clock.apply(Some(40), None, 301);
+        clock.apply(None, None, 302);
+        assert_eq!(clock.effective_interval_us(16_667, 302), SIXTIETH);
+        clock.apply(Some(40), None, 303);
+        clock.apply(None, Some(40), 304);
+        assert_eq!(clock.effective_interval_us(16_667, 304), Duration::from_millis(25));
+        assert_eq!(clock.effective_interval_us(16_667, 309), SIXTIETH);
     }
 }

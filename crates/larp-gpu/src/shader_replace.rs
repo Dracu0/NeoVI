@@ -4,7 +4,7 @@
 //! The folder ([`folder`]) is `LARP_SHADER_REPLACE=<folder>` when that is
 //! set, else the first that exists of `shader-replace` in the executable's
 //! folder (a distribution's layout) and `..\..\shader-replace` from it (the
-//! build tree: the executable is `target\<target>\<profile>\neovi.exe`,
+//! build tree: the executable is `target\<target>\<profile>\vodka.exe`,
 //! and the build compiles the replacements into `target\shader-replace`).
 //! `larp run` and `translate` stop at their start, with the folders
 //! they looked for, when none is found or it cannot be read ([`open`]):
@@ -46,14 +46,10 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use larp_shader::emit::sites::{RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, USER_RTAS, is_rtas_slot};
 use larp_shader::emit::{
-    HostShader, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, StaticSampler,
-    USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_ZERO,
-    UserData,
+    HostShader, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, StaticSampler, USER_DATA_SPACE,
+    USER_GROUP_BASE, UserData,
 };
 use larp_shader::{Container, DxilProgram, FourCC, HwStage, NativeProgram, ResourceType, RootType, ShaderKind};
-use windows::Win32::Graphics::Direct3D12::{
-    D3D12_FEATURE_D3D12_OPTIONS4, D3D12_FEATURE_DATA_D3D12_OPTIONS4, ID3D12Device,
-};
 
 /// The stages a replacement can be for, as the layer names them.
 const STAGES: [(&str, ShaderKind); 4] = [
@@ -166,19 +162,82 @@ struct File {
     /// validation) and was set.
     digest_set: bool,
     bindings: Vec<Binding>,
-    /// Its program uses native 16-bit types ([`uses_native_16bit`]).
-    native_16bit: bool,
     /// The structure views its `.views` file declares (none without one).
     views: Vec<View>,
     /// Its `.views` file has a `heap` line: it picks structures from the view heap.
     heap: bool,
+    /// Native root CBVs declared by `<hash>.<stage>.cbvs`: `(b_reg, table_slot, entry)`.
+    cbvs: Vec<(u8, u8, u32)>,
+    /// Native root SRVs declared by `<hash>.<stage>.srvs`: `(t_reg, table_slot, entry, max_bytes)`.
+    srvs: Vec<(u8, u8, u32, u32)>,
+    /// User-data dword index for `USER_PROMOTED_SRV_SHIFTS` declared by `.srvs` or `.tsrvs`.
+    srv_shift_dword: Option<u32>,
+    /// Tier-3 1-DWORD descriptor-table SRVs declared by `<hash>.<stage>.tsrvs`:
+    /// `(t_reg, table_slot, entry, encoded_shape)` in `PROMOTED_TABLE_SRV_SPACE`.
+    tsrvs: Vec<(u8, u8, u32, u8)>,
+    /// Optional `shift <dword>` declared by `.tsrvs` when `.srvs` is absent.
+    tsrv_shift_dword: Option<u32>,
+    /// 1-DWORD descriptor-table texture UAVs declared by
+    /// `<hash>.<stage>.tuavs`: `(u_reg, table_slot, entry, encoded_shape)` in
+    /// `PROMOTED_TABLE_SRV_SPACE` (`HostShader::promoted_table_uavs`).
+    tuavs: Vec<(u8, u8, u32, u8)>,
     /// Its `.interface` file, for a program that does not translate.
     interface: Option<Interface>,
+}
+
+impl File {
+    /// Older updaters copied the DXIL but skipped promotion declarations. Check
+    /// each register before selecting a replacement or hashing it into the manifest.
+    fn missing_promotion(&self) -> Option<&Binding> {
+        use larp_shader::emit::{PROMOTED_CBV_BASE, PROMOTED_SRV_BASE, PROMOTED_TABLE_SRV_SPACE};
+
+        fn covered(first: u32, last: u32, has: impl Fn(u8) -> bool) -> bool {
+            (first..=last).all(|r| u8::try_from(r).is_ok_and(&has))
+        }
+
+        self.bindings.iter().find(|b| {
+            match (b.space, b.kind) {
+                (ROOT_CBV_SPACE, 2) => {
+                    !covered(b.lower.max(PROMOTED_CBV_BASE.into()), b.upper, |r| self.cbvs.iter().any(|v| v.0 == r))
+                }
+                // Higher slots are reserved for structures and the host's own tables.
+                (ROOT_CBV_SPACE, 4) if !b.structure => {
+                    let first = b.lower.max(PROMOTED_SRV_BASE.into());
+                    let last = b.upper.min(u32::from(SLOT_RTAS) - 1);
+                    !covered(first, last, |r| self.srvs.iter().any(|v| v.0 == r))
+                }
+                (PROMOTED_TABLE_SRV_SPACE, 3 | 4) => {
+                    b.structure || !covered(b.lower, b.upper, |r| {
+                        self.tsrvs.iter().any(|&(t, _, _, shape)| t == r && (shape & 0x7f == 11) == (b.kind == 4))
+                    })
+                }
+                (PROMOTED_TABLE_SRV_SPACE, 6) => !covered(b.lower, b.upper, |r| self.tuavs.iter().any(|v| v.0 == r)),
+                (PROMOTED_TABLE_SRV_SPACE, 5 | 7..=9) => true,
+                _ => false,
+            }
+        })
+    }
+
+    fn uses_promoted_bindings(&self) -> bool {
+        !self.cbvs.is_empty()
+            || !self.srvs.is_empty()
+            || !self.tsrvs.is_empty()
+            || !self.tuavs.is_empty()
+    }
 }
 
 // #585 (KleynArt): compiling the old flat tiled-shadow shader can exhaust
 // system memory on Blackwell with the 616-620 Windows drivers (#552, #576).
 const SHADOW: ReplacementKey = (ReplacementHash(0x191e_caed_66ee_a3b1), "compute");
+
+// iws322112 via lucasreis1 (vodka-rdna #51) and m0rsec (VODKA #1192,
+// RX 7900 GRE on RADV). The portable CS_FormulaOperation uses the
+// null slot and shared constant-buffer view from view_heap_layout.hlsli.
+const FACE_RIG: ReplacementKey = (ReplacementHash(0x0aa7_9340_9479_4dbf), "compute");
+
+fn face_rig_supported(amd: bool, wine: bool, wave: u32, null: u32, heap_view: u32) -> bool {
+    amd && wine && wave == 64 && null == 999_999 && heap_view == 606_783
+}
 
 // #939 (ly05010419, LarpCity #5603): only bypass the Blackwell workaround
 // for the known structured -O3 build (DXC 1.8.2502.11, cs_6_6, -Qstrip_reflect).
@@ -277,10 +336,7 @@ fn files() -> &'static Replacements {
 /// and `.interface`), for the pipeline warm manifest (`pipeline::manifest`).
 pub(crate) fn identity() -> [u8; 32] {
     match FOLDER.get() {
-        Some(Ok(files)) => {
-            let native_16bit = files.files.values().any(|f| f.native_16bit).then(native_16bit_ops).flatten();
-            files.identity_with(crate::host::shadow_od(), native_16bit)
-        }
+        Some(Ok(files)) => files.identity(crate::host::shadow_od()),
         _ => *blake3::hash(b"no shader replacements").as_bytes(),
     }
 }
@@ -294,6 +350,18 @@ impl Replacements {
     /// must agree. A missing or refused sidecar never falls back to -O3.
     fn active(&self, key: ReplacementKey, use_od: bool) -> Option<&File> {
         let base = self.files.get(&key)?;
+        if base.uses_promoted_bindings() && !larp_shader::emit::promote_bindings_enabled() {
+            return None;
+        }
+        if key == FACE_RIG && !face_rig_supported(
+            larp_shader::emit::host_is_amd(),
+            crate::host::on_wine(),
+            larp_shader::emit::host_max_wave(),
+            larp_shader::emit::view_heap_limit(),
+            larp_shader::emit::heap_view_slot(),
+        ) {
+            return None;
+        }
         if !self.needs_sidecar(key, use_od) {
             return Some(base);
         }
@@ -318,27 +386,26 @@ impl Replacements {
             .as_ref()
     }
 
-    #[cfg(test)]
     fn identity(&self, use_od: bool) -> [u8; 32] {
-        self.identity_with(use_od, None)
-    }
-
-    fn identity_with(&self, use_od: bool, native_16bit: Option<bool>) -> [u8; 32] {
         let mut hash = blake3::Hasher::new();
-        let mut keys: Vec<_> = self.files.keys().copied().collect();
-        keys.sort_unstable_by_key(|k| (k.0.0, k.1));
-        hash.update(&(keys.len() as u64).to_le_bytes());
-        for key in keys {
+        // A replacement for another adapter must not change even the file
+        // count. A missing required sidecar still needs its refusal marker.
+        let mut selected = Vec::with_capacity(self.files.len());
+        for &key in self.files.keys() {
             let file = self.active(key, use_od);
-            if self.needs_sidecar(key, use_od) {
+            let guarded = self.needs_sidecar(key, use_od);
+            if file.is_some() || guarded {
+                selected.push((key, file, guarded));
+            }
+        }
+        selected.sort_unstable_by_key(|(key, _, _)| (key.0.0, key.1));
+        hash.update(&(selected.len() as u64).to_le_bytes());
+        for (key, file, guarded) in selected {
+            if guarded {
                 hash.update(b"nvidia-od");
                 hash.update(&[u8::from(file.is_some())]);
             }
             let Some(file) = file else { continue };
-            if device_refusal(file.native_16bit, native_16bit).is_some() {
-                hash.update(b"no-native-16bit");
-                continue;
-            }
             hash.update(&key.0.0.to_le_bytes());
             hash.update(&(key.1.len() as u64).to_le_bytes());
             hash.update(key.1.as_bytes());
@@ -350,6 +417,31 @@ impl Replacements {
                 hash.update(&v.slot.to_le_bytes());
                 hash.update(&v.dword.to_le_bytes());
                 hash.update(&[u8::from(v.positions)]);
+            }
+            hash.update(&(file.cbvs.len() as u64).to_le_bytes());
+            for &(b_reg, slot, entry) in &file.cbvs {
+                hash.update(&[b_reg, slot]);
+                hash.update(&entry.to_le_bytes());
+            }
+            hash.update(&(file.srvs.len() as u64).to_le_bytes());
+            for &(t_reg, slot, entry, max_bytes) in &file.srvs {
+                hash.update(&[t_reg, slot]);
+                hash.update(&entry.to_le_bytes());
+                hash.update(&max_bytes.to_le_bytes());
+            }
+            hash.update(&[u8::from(file.srv_shift_dword.is_some())]);
+            hash.update(&file.srv_shift_dword.unwrap_or(0).to_le_bytes());
+            hash.update(&(file.tsrvs.len() as u64).to_le_bytes());
+            for &(t_reg, slot, entry, shape) in &file.tsrvs {
+                hash.update(&[t_reg, slot, shape]);
+                hash.update(&entry.to_le_bytes());
+            }
+            hash.update(&[u8::from(file.tsrv_shift_dword.is_some())]);
+            hash.update(&file.tsrv_shift_dword.unwrap_or(0).to_le_bytes());
+            hash.update(&(file.tuavs.len() as u64).to_le_bytes());
+            for &(u_reg, slot, entry, shape) in &file.tuavs {
+                hash.update(&[u_reg, slot, shape]);
+                hash.update(&entry.to_le_bytes());
             }
             match &file.interface {
                 Some(iface) => {
@@ -411,6 +503,14 @@ fn read(dir: &Path) -> Result<Replacements, String> {
     paths.sort();
     let (declarations, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "views"));
+    let (cbv_decls, paths): (Vec<PathBuf>, Vec<PathBuf>) =
+        paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "cbvs"));
+    let (srv_decls, paths): (Vec<PathBuf>, Vec<PathBuf>) =
+        paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "srvs"));
+    let (tsrv_decls, paths): (Vec<PathBuf>, Vec<PathBuf>) =
+        paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "tsrvs"));
+    let (tuav_decls, paths): (Vec<PathBuf>, Vec<PathBuf>) =
+        paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "tuavs"));
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
     for path in paths {
@@ -461,6 +561,115 @@ fn read(dir: &Path) -> Result<Replacements, String> {
             tracing::warn!(file = %path.display(), "shader replacement refused: {why}; the translation is used");
         }
     }
+    for path in cbv_decls {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let declared = key(name, ".cbvs")
+            .ok_or_else(|| "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.cbvs".to_owned())
+            .and_then(|(hash, stage, _)| {
+                let key = (hash, stage);
+                if !files.contains_key(&key) {
+                    return Err(format!("a .cbvs declaration with no usable {}.{}.dxil beside it", key.0, key.1));
+                }
+                match read_cbvs(&path) {
+                    Ok(cbvs) => {
+                        files.get_mut(&key).expect("checked above").cbvs = cbvs;
+                        Ok(())
+                    }
+                    Err(why) => {
+                        let name = files.remove(&key).map(|f| f.path.display().to_string()).unwrap_or_default();
+                        Err(format!("{why}; the replacement {name} beside it is not used"))
+                    }
+                }
+            });
+        if let Err(why) = declared {
+            refused += 1;
+            tracing::warn!(file = %path.display(), "shader replacement refused: {why}; the translation is used");
+        }
+    }
+    for path in srv_decls {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let declared = key(name, ".srvs")
+            .ok_or_else(|| "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.srvs".to_owned())
+            .and_then(|(hash, stage, _)| {
+                let key = (hash, stage);
+                if !files.contains_key(&key) {
+                    return Err(format!("a .srvs declaration with no usable {}.{}.dxil beside it", key.0, key.1));
+                }
+                match read_srvs(&path) {
+                    Ok((shift_dword, srvs)) => {
+                        let f = files.get_mut(&key).expect("checked above");
+                        f.srv_shift_dword = Some(shift_dword);
+                        f.srvs = srvs;
+                        Ok(())
+                    }
+                    Err(why) => {
+                        let name = files.remove(&key).map(|f| f.path.display().to_string()).unwrap_or_default();
+                        Err(format!("{why}; the replacement {name} beside it is not used"))
+                    }
+                }
+            });
+        if let Err(why) = declared {
+            refused += 1;
+            tracing::warn!(file = %path.display(), "shader replacement refused: {why}; the translation is used");
+        }
+    }
+    for path in tsrv_decls {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let declared = key(name, ".tsrvs")
+            .ok_or_else(|| "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.tsrvs".to_owned())
+            .and_then(|(hash, stage, _)| {
+                let key = (hash, stage);
+                if !files.contains_key(&key) {
+                    return Err(format!("a .tsrvs declaration with no usable {}.{}.dxil beside it", key.0, key.1));
+                }
+                match read_tsrvs(&path) {
+                    Ok((shift_dword, tsrvs)) => {
+                        let f = files.get_mut(&key).expect("checked above");
+                        f.tsrv_shift_dword = shift_dword;
+                        f.tsrvs = tsrvs;
+                        Ok(())
+                    }
+                    Err(why) => {
+                        let name = files.remove(&key).map(|f| f.path.display().to_string()).unwrap_or_default();
+                        Err(format!("{why}; the replacement {name} beside it is not used"))
+                    }
+                }
+            });
+        if let Err(why) = declared {
+            refused += 1;
+            tracing::warn!(file = %path.display(), "shader replacement refused: {why}; the translation is used");
+        }
+    }
+    for path in tuav_decls {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let declared = key(name, ".tuavs")
+            .ok_or_else(|| "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.tuavs".to_owned())
+            .and_then(|(hash, stage, kind)| {
+                let key = (hash, stage);
+                if !files.contains_key(&key) {
+                    return Err(format!("a .tuavs declaration with no usable {}.{}.dxil beside it", key.0, key.1));
+                }
+                let read = if matches!(kind, ShaderKind::Compute | ShaderKind::Pixel) {
+                    read_tuavs(&path)
+                } else {
+                    Err("table UAVs are for compute and pixel programs".to_owned())
+                };
+                match read {
+                    Ok(tuavs) => {
+                        files.get_mut(&key).expect("checked above").tuavs = tuavs;
+                        Ok(())
+                    }
+                    Err(why) => {
+                        let name = files.remove(&key).map(|f| f.path.display().to_string()).unwrap_or_default();
+                        Err(format!("{why}; the replacement {name} beside it is not used"))
+                    }
+                }
+            });
+        if let Err(why) = declared {
+            refused += 1;
+            tracing::warn!(file = %path.display(), "shader replacement refused: {why}; the translation is used");
+        }
+    }
     for path in interfaces {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
         let declared = key(name, ".interface")
@@ -479,6 +688,16 @@ fn read(dir: &Path) -> Result<Replacements, String> {
             tracing::warn!(file = %path.display(), "shader replacement interface refused: {why}");
         }
     }
+    files.retain(|_, file| {
+        let Some(binding) = file.missing_promotion() else { return true };
+        refused += 1;
+        tracing::warn!(
+            file = %file.path.display(),
+            "shader replacement refused: missing or incompatible binding sidecar for {binding}. \
+             Using the translation. Reinstall with NeoVI-Setup.exe or extract the full neovi-win64.zip."
+        );
+        false
+    });
     REFUSED.fetch_add(refused, Relaxed);
     tracing::info!(
         folder = %dir.display(),
@@ -551,6 +770,215 @@ fn views(path: &Path) -> Result<(Vec<View>, bool), String> {
     Ok((views, heap))
 }
 
+/// Native root CBVs a `.cbvs` sidecar declares: one per line,
+/// `<b_reg> <table_root_slot> <entry_index>` (decimal; `#` begins a comment),
+/// `b_reg >= PROMOTED_CBV_BASE` and each at most once.
+fn read_cbvs(path: &Path) -> Result<Vec<(u8, u8, u32)>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("unreadable: {e}"))?;
+    let mut out: Vec<(u8, u8, u32)> = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or_default().trim();
+        if line.is_empty() {
+            continue;
+        }
+        let bad = |what: &str| format!("line {}: {what} (expected `<b_reg> <table_slot> <entry>`)", n + 1);
+        let words: Vec<u32> = line
+            .split_whitespace()
+            .map(str::parse)
+            .collect::<Result<_, _>>()
+            .map_err(|_| bad("not three decimal numbers"))?;
+        let &[b_reg, slot, entry] = words.as_slice() else {
+            return Err(bad("not three numbers"));
+        };
+        let b_reg = u8::try_from(b_reg)
+            .ok()
+            .filter(|&r| r >= larp_shader::emit::PROMOTED_CBV_BASE)
+            .ok_or_else(|| bad("b_reg out of promoted CBV range"))?;
+        let slot = u8::try_from(slot).map_err(|_| bad("root parameter slot out of range"))?;
+        if out.iter().any(|&(r, _, _)| r == b_reg) {
+            return Err(bad(&format!("root CBV b{b_reg} declared twice")));
+        }
+        out.push((b_reg, slot, entry));
+    }
+    if out.is_empty() {
+        return Err("it declares no root CBV".to_owned());
+    }
+    Ok(out)
+}
+
+/// Native root SRVs a `.srvs` sidecar declares:
+/// - `shift <user_data_dword>` (required once; holds packed 2-bit 4-byte biases);
+/// - `<t_reg> <table_root_slot> <entry_index> <max_bytes>` (decimal; `#` begins a comment),
+///   `t_reg` in `PROMOTED_SRV_BASE..PROMOTED_SRV_BASE + 16`, `max_bytes` in `16..=65536`.
+fn read_srvs(path: &Path) -> Result<(u32, Vec<(u8, u8, u32, u32)>), String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("unreadable: {e}"))?;
+    let mut shift_dword: Option<u32> = None;
+    let mut out: Vec<(u8, u8, u32, u32)> = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or_default().trim();
+        if line.is_empty() {
+            continue;
+        }
+        let bad = |what: &str| {
+            format!("line {}: {what} (expected `shift <dword>` or `<t_reg> <table_slot> <entry> <max_bytes>`)", n + 1)
+        };
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if let ["shift", dw] = parts.as_slice() {
+            let dw: u32 = dw.parse().map_err(|_| bad("shift dword not a decimal number"))?;
+            if dw >= 32 {
+                return Err(bad("shift dword out of range (< 32)"));
+            }
+            if shift_dword.replace(dw).is_some() {
+                return Err(bad("shift dword declared twice"));
+            }
+            continue;
+        }
+        let words: Vec<u32> = parts
+            .into_iter()
+            .map(str::parse)
+            .collect::<Result<_, _>>()
+            .map_err(|_| bad("not four decimal numbers"))?;
+        let &[t_reg, slot, entry, max_bytes] = words.as_slice() else {
+            return Err(bad("not four numbers"));
+        };
+        let t_reg = u8::try_from(t_reg)
+            .ok()
+            .filter(|&r| {
+                r >= larp_shader::emit::PROMOTED_SRV_BASE
+                    && r < larp_shader::emit::PROMOTED_SRV_BASE + 16
+                    && r < larp_shader::emit::sites::SLOT_RTAS
+            })
+            .ok_or_else(|| bad("t_reg out of promoted SRV range"))?;
+        let slot = u8::try_from(slot).map_err(|_| bad("root parameter slot out of range"))?;
+        if !(16..=0x1_0000).contains(&max_bytes) {
+            return Err(bad("max_bytes out of range (16..=65536)"));
+        }
+        if out.iter().any(|&(r, _, _, _)| r == t_reg) {
+            return Err(bad(&format!("root SRV t{t_reg} declared twice")));
+        }
+        out.push((t_reg, slot, entry, max_bytes));
+    }
+    if out.is_empty() {
+        return Err("it declares no root SRV".to_owned());
+    }
+    let Some(shift) = shift_dword else {
+        return Err("missing `shift <dword>` line".to_owned());
+    };
+    Ok((shift, out))
+}
+
+/// Tier-3 1-DWORD descriptor-table SRVs a `.tsrvs` sidecar declares (`space2`).
+fn read_tsrvs(path: &Path) -> Result<(Option<u32>, Vec<(u8, u8, u32, u8)>), String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("unreadable: {e}"))?;
+    let mut shift_dword: Option<u32> = None;
+    let mut out: Vec<(u8, u8, u32, u8)> = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or_default().trim();
+        if line.is_empty() {
+            continue;
+        }
+        let bad = |what: &str| {
+            format!(
+                "line {}: {what} (expected `shift <dword>` or `<t_reg> <table_slot> <entry> <shape>`)",
+                n + 1
+            )
+        };
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if let ["shift", dw] = parts.as_slice() {
+            let dw: u32 = dw.parse().map_err(|_| bad("shift dword not a decimal number"))?;
+            if dw >= 32 {
+                return Err(bad("shift dword out of range (< 32)"));
+            }
+            if shift_dword.replace(dw).is_some() {
+                return Err(bad("shift dword declared twice"));
+            }
+            continue;
+        }
+        let &[t_s, slot_s, entry_s, shape_s] = parts.as_slice() else {
+            return Err(bad("expected four tokens"));
+        };
+        let t_reg: u8 = t_s.parse().map_err(|_| bad("t_reg out of range"))?;
+        let slot: u8 = slot_s.parse().map_err(|_| bad("root parameter slot out of range"))?;
+        let entry: u32 = entry_s.parse().map_err(|_| bad("entry index out of range"))?;
+        let shape: u8 = match shape_s {
+            "raw" => 11,
+            "buf" => 10,
+            "bufu" => 10 | 0x80,
+            "tex1d" => 1,
+            "tex1du" => 1 | 0x80,
+            "tex2d" => 2,
+            "tex2du" => 2 | 0x80,
+            "tex3d" => 4,
+            "tex3du" => 4 | 0x80,
+            "texcube" => 5,
+            "tex1darray" => 6,
+            "tex2darray" => 7,
+            "tex2darrayu" => 7 | 0x80,
+            _ => return Err(bad("unknown SRV shape")),
+        };
+        if shape == 11 && t_reg >= 16 {
+            return Err(bad("raw table SRV t_reg must be < 16"));
+        }
+        if out.iter().any(|&(r, _, _, _)| r == t_reg) {
+            return Err(bad(&format!("table SRV t{t_reg} space2 declared twice")));
+        }
+        out.push((t_reg, slot, entry, shape));
+    }
+    if out.is_empty() {
+        return Err("it declares no table SRV".to_owned());
+    }
+    Ok((shift_dword, out))
+}
+
+const MOST_TABLE_UAVS: usize = 16;
+
+/// 1-DWORD descriptor-table texture UAVs a `.tuavs` sidecar declares (`space2`).
+fn read_tuavs(path: &Path) -> Result<Vec<(u8, u8, u32, u8)>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("unreadable: {e}"))?;
+    tuavs_of(&text)
+}
+
+fn tuavs_of(text: &str) -> Result<Vec<(u8, u8, u32, u8)>, String> {
+    let mut out: Vec<(u8, u8, u32, u8)> = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or_default().trim();
+        if line.is_empty() {
+            continue;
+        }
+        let bad = |what: &str| format!("line {}: {what} (expected `<u_reg> <table_slot> <entry> <shape>`)", n + 1);
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        let &[u_s, slot_s, entry_s, shape_s] = parts.as_slice() else {
+            return Err(bad("expected four tokens"));
+        };
+        let u_reg: u8 = u_s.parse().map_err(|_| bad("u_reg out of range"))?;
+        let slot: u8 = slot_s.parse().map_err(|_| bad("root parameter slot out of range"))?;
+        let entry: u32 = entry_s.parse().map_err(|_| bad("entry index out of range"))?;
+        let shape: u8 = match shape_s {
+            "tex1d" => 1,
+            "tex1du" => 1 | 0x80,
+            "tex2d" => 2,
+            "tex2du" => 2 | 0x80,
+            "tex3d" => 4,
+            "tex3du" => 4 | 0x80,
+            "tex1darray" => 6,
+            "tex2darray" => 7,
+            "tex2darrayu" => 7 | 0x80,
+            _ => return Err(bad("unknown UAV shape")),
+        };
+        if out.iter().any(|&(r, _, _, _)| r == u_reg) {
+            return Err(bad(&format!("table UAV u{u_reg} space2 declared twice")));
+        }
+        out.push((u_reg, slot, entry, shape));
+    }
+    if out.is_empty() {
+        return Err("it declares no table UAV".to_owned());
+    }
+    if out.len() > MOST_TABLE_UAVS {
+        return Err(format!("it declares {} table UAVs, more than {MOST_TABLE_UAVS}", out.len()));
+    }
+    Ok(out)
+}
+
 /// What an `.interface` file declares ([`Interface`]).
 fn read_interface(path: &Path) -> Result<Interface, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("unreadable: {e}"))?;
@@ -620,7 +1048,6 @@ fn load(path: &Path) -> Result<(ReplacementKey, File), String> {
         return Err("it has a root signature of its own (RTS0); the host's is made from the translation".to_owned());
     }
     let bindings = bindings(&c)?;
-    let native_16bit = uses_native_16bit(&c);
     let digest = larp_shader::emit::container_digest(&bytes);
     let digest_set = bytes[4..20] != digest;
     if digest_set {
@@ -631,81 +1058,17 @@ fn load(path: &Path) -> Result<(ReplacementKey, File), String> {
         bytes,
         digest_set,
         bindings,
-        native_16bit,
         views: Vec::new(),
         heap: false,
+        cbvs: Vec::new(),
+        srvs: Vec::new(),
+        srv_shift_dword: None,
+        tsrvs: Vec::new(),
+        tsrv_shift_dword: None,
+        tuavs: Vec::new(),
         interface: None,
     };
     Ok(((hash, stage), file))
-}
-
-/// `SFI0`'s feature bit for native 16-bit (low precision) types, which dxc
-/// sets for a program compiled with `-enable-16bit-types` that uses them
-/// (`float16_t`, `uint16_t`).
-const SFI0_NATIVE_LOW_PRECISION: u64 = 1 << 18;
-
-/// Whether the container's program uses native 16-bit types (its `SFI0`
-/// feature bits), which only a device with native 16-bit shader operations
-/// runs.
-fn uses_native_16bit(c: &Container) -> bool {
-    c.part(FourCC::SFI0)
-        .and_then(|p| p.data.get(..8))
-        .is_some_and(|b| u64::from_le_bytes(b.try_into().expect("8 bytes")) & SFI0_NATIVE_LOW_PRECISION != 0)
-}
-
-/// Whether `device` runs native 16-bit shader operations
-/// (`D3D12_OPTIONS4.Native16BitShaderOpsSupported`), `None` if the query
-/// fails.
-fn native_16bit_supported(device: &ID3D12Device) -> Option<bool> {
-    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
-    // SAFETY: a plain query into a struct of its size.
-    let asked = unsafe {
-        device.CheckFeatureSupport(
-            D3D12_FEATURE_D3D12_OPTIONS4,
-            (&raw mut options).cast(),
-            size_of_val(&options) as u32,
-        )
-    };
-    asked.is_ok().then_some(options.Native16BitShaderOpsSupported.as_bool())
-}
-
-/// [`native_16bit_supported`] of the host device, queried once when first needed.
-static NATIVE_16BIT: OnceLock<Option<bool>> = OnceLock::new();
-
-/// Whether the host device runs native 16-bit shader operations: `None`
-/// when no host device is available or when the query failed.
-fn native_16bit_ops() -> Option<bool> {
-    *NATIVE_16BIT.get_or_init(|| {
-        let supported = crate::host::host().and_then(|host| native_16bit_supported(&host.device));
-        if supported == Some(false) {
-            tracing::warn!("{}", native_16bit_missing(crate::host::on_wine()));
-        }
-        supported
-    })
-}
-
-/// The warning a run on a device without native 16-bit shader operations
-/// goes on with.
-fn native_16bit_missing(wine: bool) -> String {
-    const WINE_SHADER_CAPS: &str = " Under Wine/Proton these capabilities come from vkd3d-proton: check that \
-                                    vkd3d-proton and the Vulkan driver are current.";
-    format!(
-        "host device: no native 16-bit shader operations (D3D12_OPTIONS4.Native16BitShaderOpsSupported): \
-         the shader replacements that use 16-bit floats are not used, and their programs run as translated, \
-         which can be slower.{}",
-        if wine { WINE_SHADER_CAPS } else { "" }
-    )
-}
-
-/// Why a replacement cannot run on the host device, if it cannot: its
-/// program uses native 16-bit types (`uses`) and the device reports no
-/// native 16-bit shader operations (`device`).
-/// An unknown answer (no host device yet, as offline, or a failed query)
-/// refuses nothing: the pipeline's creation is then the test.
-fn device_refusal(uses: bool, device: Option<bool>) -> Option<&'static str> {
-    (uses && device == Some(false)).then_some(
-        "it uses native 16-bit types (float16_t) and the host device has no native 16-bit shader operations",
-    )
 }
 
 /// The resources a container binds by register (`PSV0`: the runtime
@@ -751,11 +1114,28 @@ fn bindings(c: &Container) -> Result<Vec<Binding>, String> {
 /// (`t<SLOT_RTAS + k>`), and nothing else does.
 fn declared(host: &HostShader, b: &Binding, register: u32) -> bool {
     let root = |slots: &[u8]| b.space == ROOT_CBV_SPACE && u8::try_from(register).is_ok_and(|r| slots.contains(&r));
+    let table_srv = |raw: bool| {
+        b.space == larp_shader::emit::PROMOTED_TABLE_SRV_SPACE
+            && u8::try_from(register).is_ok_and(|r| {
+                host.promoted_table_srvs
+                    .iter()
+                    .any(|&(tr, _, _, sh)| tr == r && ((sh & 0x7F) == 11) == raw)
+            })
+    };
     match b.kind {
         2 => {
             (b.space == USER_DATA_SPACE && register == 0 && host.user_data_dwords() > 0) || root(&host.root_cbvs)
         }
-        4 => root(&host.root_srvs) && u8::try_from(register).is_ok_and(is_rtas_slot) == b.structure,
+        3 => table_srv(false),
+        4 => {
+            (root(&host.root_srvs) && u8::try_from(register).is_ok_and(is_rtas_slot) == b.structure)
+                || (!b.structure && table_srv(true))
+        }
+        // A typed UAV: a promoted table UAV (`.tuavs`), at its register.
+        6 => {
+            b.space == larp_shader::emit::PROMOTED_TABLE_SRV_SPACE
+                && u8::try_from(register).is_ok_and(|r| host.promoted_table_uavs.iter().any(|&(ur, _, _, _)| ur == r))
+        }
         7 => root(&host.root_uavs),
         1 => b.space == SAMPLER_SPACE && (register as usize) < host.static_samplers.len(),
         _ => false,
@@ -817,95 +1197,6 @@ fn fnv1(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| h.wrapping_mul(0x0000_0100_0000_01b3) ^ u64::from(b))
 }
 
-/// The user-data dword index (`ud[4].x`, `b0 space0`) reserved for
-/// [`USER_ZERO`] in hand-written graphics-stage replacements (`#2811`).
-/// Console graphics stages have at most 16 user SGPRs (`0..15`), so index
-/// 16 follows every layout parameter.
-const GRAPHICS_USER_ZERO_INDEX: u32 = 16;
-
-fn binds_raw_srv(file: &File, register: u8) -> bool {
-    file.bindings.iter().any(|b| {
-        b.kind == 4
-            && b.space == ROOT_CBV_SPACE
-            && !b.structure
-            && (b.lower..=b.upper).contains(&u32::from(register))
-    })
-}
-
-fn binds_raw_uav(file: &File) -> bool {
-    file.bindings.iter().any(|b| b.kind == 7 && b.space == ROOT_CBV_SPACE)
-}
-
-fn binds_any_rtas(file: &File) -> bool {
-    file.bindings.iter().any(|b| {
-        b.kind == 4
-            && b.space == ROOT_CBV_SPACE
-            && b.structure
-            && (b.lower..=b.upper).any(|r| u8::try_from(r).is_ok_and(is_rtas_slot))
-    })
-}
-
-/// Whether a host-computed `RootType::Other(kind)` dword in the translation
-/// is unused by `file` and may be relocated if it occupies
-/// [`GRAPHICS_USER_ZERO_INDEX`].
-fn unused_host_word(file: &File, kind: u32) -> bool {
-    if kind == USER_MEMORY_BASE {
-        return !binds_raw_srv(file, SLOT_MEMORY);
-    }
-    if kind == USER_VIEW_BIAS {
-        return !binds_raw_uav(file);
-    }
-    if kind == USER_VIEW_ADDRESS || kind == USER_VIEW_ADDRESS + 1 {
-        return !binds_raw_srv(file, SLOT_MEMORY) && file.views.is_empty() && !binds_any_rtas(file);
-    }
-    if kind.wrapping_sub(USER_RTAS) < u32::from(RTAS_VIEWS) {
-        return file.views.is_empty() && !binds_any_rtas(file);
-    }
-    kind == USER_QUAD_MASK
-}
-
-/// Ensures a graphics-stage replacement has [`USER_ZERO`] bound at
-/// [`GRAPHICS_USER_ZERO_INDEX`] (`ud[4].x`), matching how translated graphics
-/// shaders bind `USER_ZERO` on NVIDIA (`lower.rs`), so `#2811` dynamic row
-/// indexing works on every GPU and backend.
-fn with_user_zero(host: &mut HostShader, file: &File) -> Result<(), String> {
-    if host.stage == HwStage::Cs {
-        return Ok(());
-    }
-    // Drop any translation-placed USER_ZERO (whose index varies by shader);
-    // the replacement reads GRAPHICS_USER_ZERO_INDEX exclusively.
-    host.user_data.retain(|u| u.root != RootType::Other(USER_ZERO));
-    if let Some(pos) = host.user_data.iter().position(|u| u.index == GRAPHICS_USER_ZERO_INDEX) {
-        let conflict = host.user_data[pos];
-        match conflict.root {
-            RootType::Other(kind) if unused_host_word(file, kind) => {
-                let next = host
-                    .user_data
-                    .iter()
-                    .map(|u| u.index + 1)
-                    .max()
-                    .unwrap_or(0)
-                    .max(GRAPHICS_USER_ZERO_INDEX + 1);
-                host.user_data[pos].index = next;
-            }
-            _ => {
-                return Err(format!(
-                    "user-data dword {} is already bound as {:?}, cannot place USER_ZERO",
-                    GRAPHICS_USER_ZERO_INDEX, conflict.root
-                ));
-            }
-        }
-    }
-    host.user_data.push(UserData {
-        index: GRAPHICS_USER_ZERO_INDEX,
-        slot: 0,
-        root: RootType::Other(USER_ZERO),
-        dword: 0,
-    });
-    host.user_data.sort_by_key(|u| u.index);
-    Ok(())
-}
-
 /// `host` with the structure views `views` declared as the translation of a
 /// substituted walk declares them (`emit::sites`): root SRV `SLOT_RTAS + k`,
 /// and a user-data dword of kind `USER_RTAS + k` naming the view's table and
@@ -948,39 +1239,7 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let file = file(hash, stage)?;
-    let device_16bit = file.native_16bit.then(native_16bit_ops).flatten();
-    apply_file(hash, stage, file, host, device_16bit)
-}
-
-fn apply_file<'a>(
-    hash: &str,
-    stage: &str,
-    file: &'a File,
-    host: &mut HostShader,
-    device_16bit: Option<bool>,
-) -> Option<&'a Path> {
-    if let Some(why) = device_refusal(file.native_16bit, device_16bit) {
-        REFUSED.fetch_add(1, Relaxed);
-        tracing::warn!(
-            hash,
-            stage,
-            file = %file.path.display(),
-            "shader replacement refused: {why}; the translation is used"
-        );
-        return None;
-    }
-    let mut with = host.clone();
-    if let Err(why) = with_user_zero(&mut with, file) {
-        REFUSED.fetch_add(1, Relaxed);
-        tracing::warn!(
-            hash,
-            stage,
-            file = %file.path.display(),
-            "shader replacement refused: {why}; the translation is used"
-        );
-        return None;
-    }
-    let with = match with_views(&with, &file.views) {
+    let mut with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
             REFUSED.fetch_add(1, Relaxed);
@@ -993,6 +1252,99 @@ fn apply_file<'a>(
             return None;
         }
     };
+    // Hand-written replacements read table CBVs/SRVs through `t252` (`SLOT_TABLES`)
+    // and view shifts through `t253` (`SLOT_SHIFTS`), not promoted root CBVs/SRVs or
+    // packed shifts. Normalize `with` BEFORE validating replacement bindings so
+    // stock `.dxil` replacements are never refused on promoted caches.
+    let had_abi_opt = !with.promoted_cbvs.is_empty()
+        || !with.promoted_srvs.is_empty()
+        || !with.promoted_table_srvs.is_empty()
+        || with.packed_shifts;
+    if !with.promoted_cbvs.is_empty() {
+        with.root_cbvs.retain(|&s| s < larp_shader::emit::PROMOTED_CBV_BASE);
+        if !with.root_srvs.contains(&larp_shader::emit::SLOT_TABLES) {
+            with.root_srvs.push(larp_shader::emit::SLOT_TABLES);
+        }
+        with.promoted_cbvs.clear();
+    }
+    if !with.promoted_srvs.is_empty() || !with.promoted_table_srvs.is_empty() {
+        with.root_srvs.retain(|&s| {
+            !(s >= larp_shader::emit::PROMOTED_SRV_BASE && s < larp_shader::emit::sites::SLOT_RTAS)
+        });
+        with.user_data.retain(|u| u.root != RootType::Other(larp_shader::emit::USER_PROMOTED_SRV_SHIFTS));
+        if !with.root_srvs.contains(&larp_shader::emit::SLOT_TABLES) {
+            with.root_srvs.push(larp_shader::emit::SLOT_TABLES);
+        }
+        with.promoted_srvs.clear();
+        with.promoted_table_srvs.clear();
+    }
+    with.promoted_bundle = 0;
+    with.promoted_samplers.clear();
+    with.promoted_table_uavs.clear();
+    if had_abi_opt {
+        with.packed_shifts = false;
+        if with.root_srvs.contains(&larp_shader::emit::SLOT_TABLES)
+            && !with.root_srvs.contains(&larp_shader::emit::SLOT_SHIFTS)
+        {
+            with.root_srvs.push(larp_shader::emit::SLOT_SHIFTS);
+        }
+    }
+    let binds_shifts = file.bindings.iter().any(|b| {
+        b.kind == 4
+            && b.space == ROOT_CBV_SPACE
+            && (b.lower..=b.upper).contains(&u32::from(larp_shader::emit::SLOT_SHIFTS))
+    });
+    if !binds_shifts {
+        with.root_srvs.retain(|&s| s != larp_shader::emit::SLOT_SHIFTS);
+    }
+    let binds_tables = file.bindings.iter().any(|b| {
+        b.kind == 4
+            && b.space == ROOT_CBV_SPACE
+            && (b.lower..=b.upper).contains(&u32::from(larp_shader::emit::SLOT_TABLES))
+    });
+    if !binds_tables {
+        with.root_srvs.retain(|&s| s != larp_shader::emit::SLOT_TABLES);
+    }
+    for &(b_reg, table_slot, entry) in &file.cbvs {
+        if !with.root_cbvs.contains(&b_reg) {
+            with.root_cbvs.push(b_reg);
+        }
+        with.promoted_cbvs.push((b_reg, table_slot, entry));
+    }
+    let needs_raw_shift = !file.srvs.is_empty() || file.tsrvs.iter().any(|&(_, _, _, sh)| sh == 11);
+    if needs_raw_shift {
+        let Some(shift_dw) = file.srv_shift_dword.or(file.tsrv_shift_dword) else {
+            REFUSED.fetch_add(1, Relaxed);
+            return None;
+        };
+        if with.user_data.iter().any(|u| u.index == shift_dw) {
+            REFUSED.fetch_add(1, Relaxed);
+            tracing::warn!(
+                hash,
+                stage,
+                file = %file.path.display(),
+                shift_dw,
+                "shader replacement refused: .srvs/.tsrvs shift dword {shift_dw} collides with existing user_data; the translation is used"
+            );
+            return None;
+        }
+        with.user_data.push(UserData {
+            index: shift_dw,
+            slot: 0,
+            root: RootType::Other(larp_shader::emit::USER_PROMOTED_SRV_SHIFTS),
+            dword: 0,
+        });
+    }
+    for &(t_reg, table_slot, entry, max_bytes) in &file.srvs {
+        if !with.root_srvs.contains(&t_reg) {
+            with.root_srvs.push(t_reg);
+        }
+        with.promoted_srvs.push((t_reg, table_slot, entry, max_bytes));
+    }
+    for &(t_reg, table_slot, entry, shape) in &file.tsrvs {
+        with.promoted_table_srvs.push((t_reg, table_slot, entry, shape));
+    }
+    with.promoted_table_uavs.extend_from_slice(&file.tuavs);
     let undeclared = file.bindings.iter().find_map(|b| {
         let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
         (unbounded || (b.lower..=b.upper).any(|r| !declared(&with, b, r))).then_some(b)
@@ -1119,6 +1471,14 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        promoted_cbvs: Vec::new(),
+        promoted_srvs: Vec::new(),
+        promoted_table_srvs: Vec::new(),
+        promoted_bundle: 0,
+        promoted_samplers: Vec::new(),
+        promoted_table_uavs: Vec::new(),
+        raw_uav_shift_base: 0,
+        packed_shifts: false,
     };
     for p in &native.layout {
         match p.root {
@@ -1222,6 +1582,23 @@ mod tests {
     use std::sync::OnceLock;
 
     #[test]
+    fn facial_rig_requires_wave64_on_wine_and_the_portable_heap_layout() {
+        use super::face_rig_supported;
+        assert!(face_rig_supported(true, true, 64, 999_999, 606_783));
+        for (amd, wine, wave, null, heap_view) in [
+            (false, true, 64, 999_999, 606_783),
+            (true, false, 64, 999_999, 606_783),
+            (true, true, 32, 999_999, 606_783),
+            (true, true, 0, 999_999, 606_783),
+            (true, true, 64, 0, 1),
+            (true, true, 64, 2_097_151, 1_703_935),
+            (true, true, 64, 999_999, 606_782),
+        ] {
+            assert!(!face_rig_supported(amd, wine, wave, null, heap_view));
+        }
+    }
+
+    #[test]
     fn shadow_guard_requires_native_blackwell_and_an_affected_driver() {
         let name = "NVIDIA GeForce RTX 5070 Ti";
         let umd = |revision: u64| (32u64 << 48) | (16u64 << 16) | revision;
@@ -1240,18 +1617,41 @@ mod tests {
         }
     }
 
+    fn packaged_dir() -> std::path::PathBuf {
+        std::env::var_os("LARP_SHADER_REPLACE").map(std::path::PathBuf::from).unwrap_or_else(|| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dist/neovi-win64/shader-replace")
+        })
+    }
+
+    // #1107: verify the actual DXIL and its fixed bindings even on a
+    // build machine where the Radeon/Wine replacement stays inactive.
+    #[test]
+    #[ignore = "requires the unpacked release or LARP_SHADER_REPLACE"]
+    fn packaged_facial_rig_uses_only_user_data_and_the_table_srv() {
+        let replacements = super::read(&packaged_dir()).expect("read packaged shader replacements");
+        let file = replacements.files.get(&super::FACE_RIG).expect("packaged CS_FormulaOperation");
+        let mut bindings: Vec<_> = file.bindings
+            .iter()
+            .map(|b| (b.kind, b.space, b.lower, b.upper, b.structure))
+            .collect();
+        bindings.sort_unstable();
+        let tables = u32::from(super::SLOT_TABLES);
+        assert_eq!(
+            bindings,
+            [
+                (2, super::USER_DATA_SPACE, 0, 0, false),
+                (4, super::ROOT_CBV_SPACE, tables, tables, false),
+            ]
+        );
+        assert!(file.views.is_empty() && !file.heap && file.interface.is_none());
+    }
+
     // Packaging checks file names and digests. Also run both actual files
     // through the runtime parser and selector for the system in #894.
     #[test]
     #[ignore = "requires the unpacked Windows release from scripts/build-release.ps1"]
     fn packaged_shadow_variant_for_blackwell_616_92() {
-        let dir = std::env::var_os("LARP_SHADER_REPLACE").map(std::path::PathBuf::from).unwrap_or_else(|| {
-            let workspace = std::env::var_os("NEOVI_WORKSPACE").map(std::path::PathBuf::from).unwrap_or_else(|| {
-                let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
-                repo.with_file_name(format!("{}-workspace", repo.file_name().unwrap().to_string_lossy()))
-            });
-            workspace.join("run/current/shader-replace")
-        });
+        let dir = packaged_dir();
         let replacements = super::read(&dir).expect("read packaged shader replacements");
         let selected = |revision| {
             let umd = (32u64 << 48) | (16u64 << 16) | revision;
@@ -1320,9 +1720,14 @@ mod tests {
             bytes: vec![byte],
             digest_set: false,
             bindings: vec![],
-            native_16bit: false,
             views: vec![],
             heap: false,
+            cbvs: Vec::new(),
+            srvs: Vec::new(),
+            srv_shift_dword: None,
+            tsrvs: Vec::new(),
+            tsrv_shift_dword: None,
+            tuavs: Vec::new(),
             interface: None,
         };
         let pixel = (SHADOW.0, "pixel");
@@ -1331,6 +1736,13 @@ mod tests {
             files: [(SHADOW, file(base)), (pixel, file(3)), (other, file(4))].into(),
             shadow_od: od.map_or_else(OnceLock::new, |byte| OnceLock::from(Some(file(byte)))),
         };
+        let mut portable = folder(1, None);
+        let without_face = portable.identity(false);
+        portable.files.insert(super::FACE_RIG, file(9));
+        assert_eq!(
+            portable.identity(false) != without_face,
+            portable.active(super::FACE_RIG, false).is_some()
+        );
         let mut structured = folder(1, None);
         let base = structured.files.get_mut(&SHADOW).unwrap();
         base.bytes.resize(40_636, 0);
@@ -1375,41 +1787,6 @@ mod tests {
     }
 
     #[test]
-    fn all_eleven_restored_graphics_shaders_are_unretired_and_seven_stay_retired() {
-        let restored = [
-            "1d7b30217b395cd8.vertex",
-            "23f70fe3863757dc.vertex",
-            "25ebc92075b62822.vertex",
-            "72c739b61097456d.vertex",
-            "e732a8b4bea4c0dd.vertex",
-            "43e24028d4a1faef.pixel",
-            "43fc2af1f70920f1.pixel",
-            "456f02b52910aabc.pixel",
-            "2d0cace65bc05bb2.pixel",
-            "f841ad74ec6e7367.mesh",
-            "5bd95fdec765c0d6.mesh",
-        ];
-        for name in restored {
-            assert!(!super::RETIRED.contains(&name), "{name} should be un-retired");
-            assert!(!retired(&format!("{name}.dxil")), "{name}.dxil should be un-retired");
-        }
-        let kept_retired = [
-            "adc5c689b0552cc2.mesh",
-            "89a622617919c92a.mesh",
-            "a6a6702e5c2a8ba9.mesh",
-            "b7a81f5b96f4ca93.mesh",
-            "64ea0f3428db6a24.pixel",
-            "6539386abadf88c7.pixel",
-            "6697dff15287e544.compute",
-        ];
-        assert_eq!(super::RETIRED.len(), kept_retired.len());
-        for name in kept_retired {
-            assert!(super::RETIRED.contains(&name), "{name} must stay retired");
-            assert!(retired(&format!("{name}.dxil")), "{name}.dxil must stay retired");
-        }
-    }
-
-    #[test]
     fn replacement_hash_preserves_the_filename_format() {
         let (hash, stage, _) = key("0000caed66eea3b1.compute.dxil", ".dxil").unwrap();
         assert_eq!(hash, ReplacementHash(0x0000_caed_66ee_a3b1));
@@ -1419,257 +1796,126 @@ mod tests {
             assert!(ReplacementHash::parse(invalid).is_none());
         }
     }
-}
 
-#[cfg(test)]
-mod user_zero_tests {
-    use super::{Binding, File, GRAPHICS_USER_ZERO_INDEX, View, apply_file};
-    use larp_shader::emit::{HostShader, ROOT_CBV_SPACE, USER_DATA_SPACE, USER_MEMORY_BASE, USER_ZERO, UserData};
-    use larp_shader::emit::sites::{SLOT_RTAS, USER_RTAS};
-    use larp_shader::{HwStage, RootType};
-    use std::path::PathBuf;
-
-    fn base_host(stage: HwStage, user_data: Vec<UserData>) -> HostShader {
-        HostShader {
-            stage,
-            dxil: vec![1, 2, 3],
-            user_data,
-            samplers: Vec::new(),
-            static_samplers: Vec::new(),
-            root_cbvs: Vec::new(),
-            root_srvs: vec![252, 253],
-            root_uavs: Vec::new(),
-            root_indexed_views: Vec::new(),
-            half_views: Vec::new(),
-            half_accesses: 0,
-            lds_meetings: [0; 2],
-            constant_reads: Vec::new(),
-            slot_views: Vec::new(),
+    #[test]
+    fn a_tuavs_sidecar_declares_table_uavs() {
+        let text = "# outputs\n0 1 16 tex2d\n1 1 17 tex2du # packed\n\n2 0 3 tex3d\n3 1 20 tex2darray\n";
+        assert_eq!(super::tuavs_of(text), Ok(vec![(0, 1, 16, 2), (1, 1, 17, 0x82), (2, 0, 3, 4), (3, 1, 20, 7)]));
+        for bad in [
+            "",
+            "# nothing\n",
+            "0 1 16",
+            "0 1 16 raw",
+            "0 1 16 texcube",
+            "0 1 16 buf",
+            "256 1 16 tex2d",
+            "0 1 16 tex2d\n0 1 17 tex2d",
+            "u0 1 16 tex2d",
+        ] {
+            assert!(super::tuavs_of(bad).is_err(), "{bad:?}");
         }
-    }
-
-    fn replacement_file(bindings: Vec<Binding>, views: Vec<View>) -> File {
-        File {
-            path: PathBuf::from("test.dxil"),
-            bytes: vec![9, 9, 9, 9],
-            digest_set: false,
-            bindings,
-            native_16bit: false,
-            views,
-            heap: false,
-            interface: None,
-        }
-    }
-
-    fn b0_binding() -> Binding {
-        Binding { kind: 2, space: USER_DATA_SPACE, lower: 0, upper: 0, structure: false }
+        let lines = |n: u32| (0..n).map(|k| format!("{k} 1 {k} tex2d\n")).collect::<String>();
+        assert_eq!(super::tuavs_of(&lines(16)).map(|v| v.len()), Ok(16));
+        assert!(super::tuavs_of(&lines(17)).is_err());
     }
 
     #[test]
-    fn graphics_replacements_bind_user_zero_at_dword_16_and_compute_skips_it() {
-        let base_ud = vec![
-            UserData { index: 8, slot: 0, root: RootType::Table, dword: 0 },
-            UserData { index: 9, slot: 1, root: RootType::Table, dword: 0 },
-            UserData { index: 14, slot: 4, root: RootType::Constants, dword: 1 },
-        ];
-        let file = replacement_file(vec![b0_binding()], Vec::new());
-
-        // Non-NVIDIA / translated without USER_ZERO: graphics stages gain USER_ZERO at index 16 (20 dwords).
-        for (stage, name) in [(HwStage::Vs, "vertex"), (HwStage::Ps, "pixel"), (HwStage::Ms, "mesh")] {
-            let mut host = base_host(stage, base_ud.clone());
-            assert!(apply_file("0123456789abcdef", name, &file, &mut host, None).is_some());
-            assert_eq!(host.dxil, [9, 9, 9, 9]);
-            assert_eq!(host.user_data_dwords(), 20);
-            let zeros: Vec<_> = host
-                .user_data
-                .iter()
-                .filter(|u| u.root == RootType::Other(USER_ZERO))
-                .collect();
-            assert_eq!(
-                zeros,
-                vec![&UserData { index: GRAPHICS_USER_ZERO_INDEX, slot: 0, root: RootType::Other(USER_ZERO), dword: 0 }]
-            );
-        }
-
-        // NVIDIA translation already emitted USER_ZERO at another index (15): replaced cleanly at 16.
-        let mut with_old_zero = base_ud.clone();
-        with_old_zero.push(UserData { index: 15, slot: 0, root: RootType::Other(USER_ZERO), dword: 0 });
-        let mut host = base_host(HwStage::Ps, with_old_zero);
-        assert!(apply_file("0123456789abcdef", "pixel", &file, &mut host, None).is_some());
-        let zeros: Vec<_> = host
-            .user_data
-            .iter()
-            .filter(|u| u.root == RootType::Other(USER_ZERO))
-            .collect();
-        assert_eq!(zeros.len(), 1);
-        assert_eq!(zeros[0].index, GRAPHICS_USER_ZERO_INDEX);
-
-        // Compute shaders do not inject USER_ZERO.
-        let mut cs_host = base_host(HwStage::Cs, base_ud.clone());
-        assert!(apply_file("0123456789abcdef", "compute", &file, &mut cs_host, None).is_some());
-        assert!(!cs_host.user_data.iter().any(|u| u.root == RootType::Other(USER_ZERO)));
-        assert_eq!(cs_host.user_data_dwords(), 16);
-
-        // Unused translation USER_MEMORY_BASE at 16 is relocated so USER_ZERO still lands at 16.
-        let mut mem_ud = base_ud.clone();
-        mem_ud.push(UserData { index: 16, slot: 0, root: RootType::Other(USER_MEMORY_BASE), dword: 0 });
-        let mut mem_host = base_host(HwStage::Ps, mem_ud);
-        assert!(apply_file("0123456789abcdef", "pixel", &file, &mut mem_host, None).is_some());
-        assert!(mem_host
-            .user_data
-            .contains(&UserData { index: 16, slot: 0, root: RootType::Other(USER_ZERO), dword: 0 }));
-        assert!(mem_host
-            .user_data
-            .contains(&UserData { index: 17, slot: 0, root: RootType::Other(USER_MEMORY_BASE), dword: 0 }));
-
-        // If index 16 holds a live parameter the replacement actually reads, refuse cleanly.
-        let mut conflict_ud = base_ud.clone();
-        conflict_ud.push(UserData { index: 16, slot: 5, root: RootType::Constants, dword: 0 });
-        let mut conflict_host = base_host(HwStage::Ps, conflict_ud);
-        let before = conflict_host.clone();
-        assert!(apply_file("0123456789abcdef", "pixel", &file, &mut conflict_host, None).is_none());
-        assert_eq!(conflict_host, before);
-
-        // Declared .views USER_RTAS goes after USER_ZERO (at index 17).
-        let rtas_file = replacement_file(
-            vec![
-                b0_binding(),
-                Binding {
-                    kind: 4,
-                    space: ROOT_CBV_SPACE,
-                    lower: u32::from(SLOT_RTAS),
-                    upper: u32::from(SLOT_RTAS),
-                    structure: true,
-                },
-            ],
-            vec![View { k: 0, slot: 1, dword: 24, positions: false }],
-        );
-        let mut rtas_host = base_host(HwStage::Ps, base_ud);
-        assert!(apply_file("0123456789abcdef", "pixel", &rtas_file, &mut rtas_host, None).is_some());
-        assert!(rtas_host
-            .user_data
-            .contains(&UserData { index: 16, slot: 0, root: RootType::Other(USER_ZERO), dword: 0 }));
-        assert!(rtas_host
-            .user_data
-            .contains(&UserData { index: 17, slot: 1, root: RootType::Other(USER_RTAS), dword: 24 }));
-    }
-}
-
-#[cfg(test)]
-mod native_16bit_tests {
-    use super::{Container, File, ReplacementHash, Replacements, apply_file, device_refusal, native_16bit_missing, uses_native_16bit};
-    use larp_shader::HwStage;
-    use larp_shader::emit::HostShader;
-    use std::path::PathBuf;
-    use std::sync::OnceLock;
-
-    /// A container of one `SFI0` part holding `flags`.
-    fn with_features(flags: u64) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(b"DXBC");
-        bytes.extend_from_slice(&[0; 16]);
-        bytes.extend_from_slice(&1u16.to_le_bytes());
-        bytes.extend_from_slice(&0u16.to_le_bytes());
-        bytes.extend_from_slice(&52u32.to_le_bytes());
-        bytes.extend_from_slice(&1u32.to_le_bytes());
-        bytes.extend_from_slice(&36u32.to_le_bytes());
-        bytes.extend_from_slice(b"SFI0");
-        bytes.extend_from_slice(&8u32.to_le_bytes());
-        bytes.extend_from_slice(&flags.to_le_bytes());
-        bytes
-    }
-
-    #[test]
-    fn the_native_low_precision_feature_bit_is_read_from_sfi0() {
-        // What dxc 1.10 writes for a cs_6_6 program using float16_t with
-        // -enable-16bit-types (0x40000), alone and with other feature bits beside it.
-        for flags in [0x4_0000, 0x4_0000 | 0x4000 | 0x2] {
-            let bytes = with_features(flags);
-            assert!(uses_native_16bit(&Container::parse(&bytes).unwrap()), "{flags:#x}");
-        }
-        for flags in [0, 0x4000 | 0x2, 0x10] {
-            let bytes = with_features(flags);
-            assert!(!uses_native_16bit(&Container::parse(&bytes).unwrap()), "{flags:#x}");
-        }
-        // No SFI0 part: nothing is required.
-        let mut none = with_features(0);
-        none.truncate(32);
-        none[24..28].copy_from_slice(&32u32.to_le_bytes());
-        none[28..32].copy_from_slice(&0u32.to_le_bytes());
-        assert!(!uses_native_16bit(&Container::parse(&none).unwrap()));
-    }
-
-    #[test]
-    fn only_a_device_known_to_lack_native_16bit_ops_refuses_a_16bit_replacement() {
-        assert!(device_refusal(true, Some(false)).is_some_and(|why| why.contains("16-bit")));
-        assert_eq!(device_refusal(true, Some(true)), None);
-        // Unknown (no host device yet, offline translate, failed query): not refused here.
-        assert_eq!(device_refusal(true, None), None);
-        for device in [Some(false), Some(true), None] {
-            assert_eq!(device_refusal(false, device), None);
-        }
-    }
-
-    #[test]
-    fn missing_native_16bit_warning_names_capability_and_wine_hint() {
-        let native = native_16bit_missing(false);
-        for part in ["Native16BitShaderOpsSupported", "shader replacements", "run as translated"] {
-            assert!(native.contains(part), "{part:?} in {native}");
-        }
-        assert!(!native.contains("vkd3d"), "{native}");
-        assert!(native_16bit_missing(true).contains("vkd3d-proton"));
-    }
-
-    #[test]
-    fn apply_file_and_identity_gate_native_16bit_replacements() {
-        let file = File {
-            path: PathBuf::from("1234567890abcdef.compute.dxil"),
-            bytes: vec![7, 7, 7, 7],
-            digest_set: false,
-            bindings: Vec::new(),
-            native_16bit: true,
-            views: Vec::new(),
-            heap: false,
-            interface: None,
-        };
-        let empty_host = || HostShader {
-            stage: HwStage::Cs,
-            dxil: vec![1, 2],
+    fn a_typed_uav_binds_only_at_a_declared_table_uav() {
+        use larp_shader::emit::{HostShader, PROMOTED_TABLE_SRV_SPACE};
+        let host = HostShader {
+            stage: larp_shader::HwStage::Cs,
+            dxil: Vec::new(),
             user_data: Vec::new(),
             samplers: Vec::new(),
             static_samplers: Vec::new(),
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
-            root_uavs: Vec::new(),
+            root_uavs: vec![5],
             root_indexed_views: Vec::new(),
             half_views: Vec::new(),
             half_accesses: 0,
             lds_meetings: [0; 2],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
+            promoted_cbvs: Vec::new(),
+            promoted_srvs: Vec::new(),
+            promoted_table_srvs: vec![(0, 0, 3, 2)],
+            promoted_bundle: 0,
+            promoted_samplers: Vec::new(),
+            promoted_table_uavs: vec![(0, 1, 16, 2), (2, 1, 18, 2)],
+            raw_uav_shift_base: 0,
+            packed_shifts: false,
         };
+        let binding = |kind, space| super::Binding { kind, space, lower: 0, upper: 0, structure: false };
+        let typed_uav = binding(6, PROMOTED_TABLE_SRV_SPACE);
+        assert!(super::declared(&host, &typed_uav, 0));
+        assert!(super::declared(&host, &typed_uav, 2));
+        assert!(!super::declared(&host, &typed_uav, 1));
+        assert!(!super::declared(&host, &binding(6, super::ROOT_CBV_SPACE), 0));
+        assert!(!super::declared(&host, &binding(7, PROMOTED_TABLE_SRV_SPACE), 0));
+        assert!(super::declared(&host, &binding(3, PROMOTED_TABLE_SRV_SPACE), 0));
+        assert!(!super::declared(&host, &binding(3, PROMOTED_TABLE_SRV_SPACE), 2));
+    }
 
-        let mut refused_host = empty_host();
-        assert!(apply_file("1234567890abcdef", "compute", &file, &mut refused_host, Some(false)).is_none());
-        assert_eq!(refused_host.dxil, [1, 2]);
+    #[test]
+    fn promoted_replacements_bypass_cleanly_when_disabled_and_repo_sidecars_parse() {
+        let promoted_key = (ReplacementHash(0x2dc3_64df_5d32_78b8), "compute");
+        let plain_key = (ReplacementHash(0x1111_2222_3333_4444), "compute");
+        let make_file = |name: &str, cbvs: Vec<(u8, u8, u32)>, tuavs: Vec<(u8, u8, u32, u8)>| super::File {
+            path: std::path::PathBuf::from(name),
+            bytes: vec![1],
+            digest_set: false,
+            bindings: Vec::new(),
+            views: Vec::new(),
+            interface: None,
+            heap: false,
+            cbvs,
+            srvs: Vec::new(),
+            srv_shift_dword: None,
+            tsrvs: Vec::new(),
+            tsrv_shift_dword: None,
+            tuavs,
+        };
+        let mut promoted_file = make_file("2dc364df5d3278b8.compute.dxil", vec![(128, 0, 0)], Vec::new());
+        let plain_file = make_file("1111222233334444.compute.dxil", Vec::new(), Vec::new());
+        let tuav_file = make_file("2dc364df5d3278b8.compute.dxil", Vec::new(), vec![(0, 1, 16, 2)]);
+        // A nonempty sidecar covering only the first register is still incomplete.
+        promoted_file.bindings.push(super::Binding { kind: 2, space: 1, lower: 128, upper: 129, structure: false });
+        assert!(promoted_file.missing_promotion().is_some());
+        promoted_file.cbvs.push((129, 0, 1));
+        assert!(promoted_file.missing_promotion().is_none());
+        assert!(promoted_file.uses_promoted_bindings());
+        assert!(!plain_file.uses_promoted_bindings());
+        assert!(tuav_file.uses_promoted_bindings());
 
-        for device in [Some(true), None] {
-            let mut ok_host = empty_host();
-            assert!(apply_file("1234567890abcdef", "compute", &file, &mut ok_host, device).is_some());
-            assert_eq!(ok_host.dxil, [7, 7, 7, 7]);
-        }
-
-        let replacements = Replacements {
-            files: [((ReplacementHash(0x1234_5678_90ab_cdef), "compute"), file)].into(),
+        let folder = Replacements {
+            files: std::collections::HashMap::from([(promoted_key, promoted_file), (plain_key, plain_file)]),
             shadow_od: OnceLock::new(),
         };
-        assert_ne!(
-            replacements.identity_with(false, Some(false)),
-            replacements.identity_with(false, Some(true))
-        );
+        // With promotions disabled on this thread, the promoted replacement is cleanly
+        // bypassed (`None`, zero refusals) while non-promoted replacements stay active.
+        larp_shader::emit::with_promote_cbvs_disabled(|| {
+            assert!(folder.active(promoted_key, false).is_none());
+            assert!(folder.active(plain_key, false).is_some());
+        });
+        // With promotions enabled (unless `LARP_PROMOTE_BINDINGS=0` in process env), active matches flag.
         assert_eq!(
-            replacements.identity_with(false, None),
-            replacements.identity_with(false, Some(true))
+            folder.active(promoted_key, false).is_some(),
+            larp_shader::emit::promote_bindings_enabled()
         );
+
+        // Validate all 16 sidecar files for the 4 promoted replacements in `shaders/replace/`.
+        let replace_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        for hash in ["2dc364df5d3278b8", "34fb51b8a0312e82", "940c2635dc1312f4", "f0c91b4d2578f5bf"] {
+            let cbvs = super::read_cbvs(&replace_dir.join(format!("{hash}.compute.cbvs")))
+                .unwrap_or_else(|e| panic!("{hash}.cbvs: {e}"));
+            let (_, srvs) = super::read_srvs(&replace_dir.join(format!("{hash}.compute.srvs")))
+                .unwrap_or_else(|e| panic!("{hash}.srvs: {e}"));
+            let (_, tsrvs) = super::read_tsrvs(&replace_dir.join(format!("{hash}.compute.tsrvs")))
+                .unwrap_or_else(|e| panic!("{hash}.tsrvs: {e}"));
+            let tuavs = super::read_tuavs(&replace_dir.join(format!("{hash}.compute.tuavs")))
+                .unwrap_or_else(|e| panic!("{hash}.tuavs: {e}"));
+            assert!(!cbvs.is_empty() && !srvs.is_empty() && !tsrvs.is_empty() && !tuavs.is_empty());
+        }
     }
 }

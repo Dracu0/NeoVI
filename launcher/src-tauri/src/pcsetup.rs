@@ -643,7 +643,7 @@ pub(crate) fn release_shader_name(name: &str) -> bool {
     hash.len() == 16
         && hash.bytes().all(|b| b.is_ascii_hexdigit())
         && matches!(parts.next(), Some("compute" | "pixel" | "vertex" | "mesh"))
-        && matches!(parts.next(), Some("dxil" | "views" | "interface"))
+        && matches!(parts.next(), Some("dxil" | "views" | "interface" | "cbvs" | "srvs" | "tsrvs" | "tuavs"))
         && parts.next().is_none()
 }
 

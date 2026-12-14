@@ -76,10 +76,6 @@ namespace D3D12MA {
 extern std::atomic<bool> g_LarpTlsfNarrowSearch;
 }
 
-// VODKA #971: true while `cardmem` sees VRAM at or above target, so emptied pool heaps are freed
-// immediately rather than kept around as one empty block per pool.
-static std::atomic<bool> g_over_budget{false};
-
 // `larp_d3d12ma_create`'s flags.
 static const UINT32 LARP_D3D12MA_INFO_CACHE = 1;
 static const UINT32 LARP_D3D12MA_NARROW_SEARCH = 2;
@@ -122,10 +118,6 @@ struct Heaps {
     std::shared_mutex infoLock;
     std::unordered_map<InfoKey, D3D12_RESOURCE_ALLOCATION_INFO, InfoKeyHash> infos;
     D3D12MA::Allocator* allocator;
-    // Guards `pools[p]` swaps / `BeginDefragmentation(ALGORITHM_FAST)` sorting (which modifies
-    // `BlockVector::m_Blocks` order without taking `BlockVector::m_Mutex`) against concurrent
-    // pool allocations, releases, and statistics reads. Always acquired BEFORE `lock`.
-    std::shared_mutex poolLock;
     // Size-segregated pools to bound external fragmentation:
     // [0] medium non-RT (<= 1 MiB, 64 KiB aligned)       -> block / 2 (16 MiB on 8 GB, 32 MiB on 12+ GB)
     // [1] RT / DS targets (<= block)                      -> block     (32 MiB on 8 GB, 64 MiB on 12+ GB)
@@ -135,7 +127,6 @@ struct Heaps {
     // In compact mode the xlarge pool still covers a full 4K BC7 mip chain (~21 MiB).
     // With larger blocks, non-RT textures above 16 MiB use dedicated heaps.
     D3D12MA::Pool* pools[5];
-    D3D12MA::POOL_DESC poolDescs[5];
     UINT64 block;
     // Each pool's heap size, by pool.
     UINT64 sizes[5];
@@ -147,9 +138,11 @@ struct Heaps {
         int pool;
     };
     std::unordered_map<ID3D12Heap*, Held> taken;
+    // Under lock, including equal-size replacements and actual destruction
+    // after GPU retirement. Rejected trial placements never become pieces.
+    UINT64 revision[5] = {};
+    std::atomic<UINT64> sparse_scan{0};
 };
-
-static UINT64 trim_pool_empty_blocks_locked(Heaps* heaps, int pool_idx);
 
 static const UINT64 MEDIUM_MOST = 1ULL << 20;   // 1 MiB
 static const UINT64 LARGE_MOST  = 4ULL << 20;   // 4 MiB
@@ -195,6 +188,7 @@ struct Piece final : IUnknown {
             Heaps::Held& held = heaps->taken[heap];
             held.taken += size;
             held.pool = pool;
+            ++heaps->revision[pool];
         }
     }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override {
@@ -210,33 +204,17 @@ struct Piece final : IUnknown {
     ULONG STDMETHODCALLTYPE Release() override {
         const ULONG left = --refs;
         if (left == 0) {
-            bool freed_heap = false;
-            int release_pool = pool;
-            Heaps* owner = heaps;
-            if (release_pool >= 0) {
-                std::shared_lock<std::shared_mutex> poolRead(owner->poolLock);
-                {
-                    std::lock_guard<std::mutex> g(owner->lock);
-                    auto it = owner->taken.find(heap);
-                    if (it != owner->taken.end()) {
-                        it->second.taken -= (std::min)(it->second.taken, size);
-                        if (it->second.taken == 0) {
-                            owner->taken.erase(it);
-                            freed_heap = true;
-                        }
-                    }
+            if (pool >= 0) {
+                std::lock_guard<std::mutex> g(heaps->lock);
+                auto it = heaps->taken.find(heap);
+                if (it != heaps->taken.end()) {
+                    it->second.taken -= (std::min)(it->second.taken, size);
+                    if (it->second.taken == 0) heaps->taken.erase(it);
+                    ++heaps->revision[pool];
                 }
-                allocation->Release();
-            } else {
-                allocation->Release();
             }
+            allocation->Release();
             delete this;
-            // Under over-budget VRAM pressure, eagerly reclaim empty retained pool blocks
-            // outside `poolRead` (must not upgrade shared_lock to unique_lock).
-            if (freed_heap && release_pool >= 0 && g_over_budget.load(std::memory_order_relaxed)) {
-                std::unique_lock<std::shared_mutex> poolWrite(owner->poolLock);
-                trim_pool_empty_blocks_locked(owner, release_pool);
-            }
         }
         return left;
     }
@@ -284,8 +262,6 @@ static HRESULT create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block,
         pool.HeapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
         pool.HeapFlags = holds(i == 1) | D3D12MA_RECOMMENDED_HEAP_FLAGS;
         pool.BlockSize = made->sizes[i];
-        pool.MinBlockCount = 0;
-        made->poolDescs[i] = pool;
         hr = made->allocator->CreatePool(&pool, &made->pools[i]);
     }
     if (FAILED(hr)) {
@@ -400,7 +376,6 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
     const UINT64 compact_block = 32ULL << 20;
     const UINT64 committed_over = target || heaps->block <= compact_block ? heaps->block : XLARGE_MOST;
     int pool = -1;
-    Piece* piece = nullptr;
     if (info->SizeInBytes > committed_over || desc->SampleDesc.Count > 1) {
         D3D12MA::ALLOCATION_DESC own = {};
         own.HeapType = D3D12_HEAP_TYPE_DEFAULT;
@@ -408,11 +383,8 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
         own.Flags = D3D12MA::ALLOCATION_FLAG_COMMITTED;
         hr = heaps->allocator->AllocateMemory(&own, info, &allocation);
         *how = 2;
-        if (FAILED(hr)) return hr;
-        piece = piece_for(heaps, allocation, pool);
     } else {
         pool = pool_for(target, on_small, info->SizeInBytes);
-        std::shared_lock<std::shared_mutex> poolRead(heaps->poolLock);
         D3D12MA::ALLOCATION_DESC in = {};
         in.CustomPool = heaps->pools[pool];
         in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY |
@@ -423,9 +395,9 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
             hr = heaps->allocator->AllocateMemory(&in, info, &allocation);
             *how = 1;
         }
-        if (FAILED(hr)) return hr;
-        piece = piece_for(heaps, allocation, pool);
     }
+    if (FAILED(hr)) return hr;
+    Piece* piece = piece_for(heaps, allocation, pool);
     if (!piece) return E_OUTOFMEMORY;
     return made_at(heaps, device, piece, desc, state, texture);
 }
@@ -469,7 +441,6 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
 // The bytes of the allocator's heaps of the card's own memory, and those of them in pieces taken (the
 // allocator's own counts; no pass over its heaps).
 extern "C" void larp_d3d12ma_bytes(Heaps* heaps, UINT64* all, UINT64* taken) {
-    std::shared_lock<std::shared_mutex> poolRead(heaps->poolLock);
     D3D12MA::Budget own = {};
     heaps->allocator->GetBudget(&own, nullptr);
     *all = own.Stats.BlockBytes;
@@ -498,185 +469,114 @@ extern "C" void larp_d3d12ma_where(Heaps* heaps, ID3D12Resource* texture, UINT64
     piece->Release();
 }
 
-// The heaps of the pools for textures that are no targets that hold no more than
-// `most` thousandths of their size, those that hold least first, at most `cap` of them into
-// `sparse` (as numbers, as `larp_d3d12ma_where` gives them); `count` is how many. `free` is the free
-// bytes of the other heaps of those pools: what moving the textures out of the sparse ones can take.
-// Where the list could not be grown (memory there was not), no heap is found and nothing is free:
-// nothing is moved this time, and the next look tries again. (LarpCity PR #5691.)
+// Supplemental results for the synchronous texheap calls. Keep their ABI
+// intact. Each caller (submission or worker) copies its own snapshot before
+// another scan. No resource or allocator pointers escape in the snapshot.
+struct SparseStats {
+    UINT64 pooled, taken, page;
+    UINT64 revisions[64]; // one per returned heap, up to mips::COMPACT_HEAPS
+};
+static thread_local SparseStats last_sparse;
+extern "C" BOOL larp_d3d12ma_sparse_stats(UINT64* pooled, UINT64* taken, UINT64* page, UINT64* revisions, UINT64 count) noexcept {
+    if (count > 64) return FALSE;
+    *pooled = last_sparse.pooled;
+    *taken = last_sparse.taken;
+    *page = last_sparse.page;
+    std::copy_n(last_sparse.revisions, count, revisions);
+    return TRUE;
+}
+
+struct PoolSpace {
+    UINT64 pooled, taken, elsewhere, revision;
+    bool sparse;
+    constexpr bool movable() const { return sparse && elsewhere != 0; }
+};
+static_assert(!PoolSpace{100, 20, 0, 0, true}.movable());
+static_assert(!PoolSpace{100, 80, 20, 0, false}.movable());
+static_assert(PoolSpace{200, 100, 20, 0, true}.movable());
+
+// The last page can be short. Keep it separate so a permanently blocked
+// prefix cannot consume the refusal budget again before the tail is tried.
+extern "C" UINT64 larp_d3d12ma_sparse_page(UINT64 scan, UINT64 count, UINT64 cap) noexcept {
+    if (!cap || count <= cap) return 0;
+    return scan % (1 + (count - 1) / cap);
+}
+
+// JamesCicada #1675 and hodenbaer #1580. Only a pool with both a sparse
+// source and space in a fuller heap can contribute to the fragmentation
+// gate. Empty retained heaps are absent from taken and cannot absorb moves.
 extern "C" void larp_d3d12ma_sparse(Heaps* heaps, UINT64 most, UINT64* sparse, UINT64 cap, UINT64* count, UINT64* free) {
     *count = 0;
     *free = 0;
+    last_sparse = {};
     guarded([&]() -> HRESULT {
-        struct Entry {
-            UINT64 ratio_milli;
-            UINT64 taken;
-            ID3D12Heap* heap;
-        };
-        std::vector<std::pair<UINT64, ID3D12Heap*>> by_pool[5];
+        struct Candidate { UINT64 taken, heap; int pool; };
+        std::vector<Candidate> found;
+        PoolSpace pools[5] = {};
         {
             std::lock_guard<std::mutex> g(heaps->lock);
             for (const auto& [heap, held] : heaps->taken) {
-                // A target's heap is in the map too; its pieces are never moved.
-                if (held.pool < 0 || held.pool == 1 || held.pool >= 5 || held.taken == 0) continue;
-                growth();
-                by_pool[held.pool].emplace_back(held.taken, heap);
-            }
-        }
-        std::vector<Entry> found;
-        UINT64 elsewhere = 0;
-        for (int p = 0; p < 5; ++p) {
-            if (p == 1 || by_pool[p].empty()) continue;
-            auto& list = by_pool[p];
-            // VODKA #971: evaluate sparsity per pool so two sparse heaps in the same pool
-            // can consolidate into the fuller peer, and single-heap pools do not stall
-            // compaction unless a diagnostic test explicitly queries `most >= 1000`.
-            if (list.size() < 2) {
-                const UINT64 size = heaps->sizes[p];
-                if (most >= 1000 && size > 0 && list[0].first * 1000 <= size * most) {
+                if (held.pool == 1) continue; // Targets never move.
+                auto& pool = pools[held.pool];
+                const UINT64 size = heaps->sizes[held.pool];
+                pool.pooled += size;
+                pool.taken += held.taken;
+                pool.revision = heaps->revision[held.pool];
+                if (held.taken * 1000 <= size * most) {
                     growth();
-                    found.push_back(Entry{ (list[0].first * 1000) / size, list[0].first, list[0].second });
+                    found.push_back({held.taken, reinterpret_cast<UINT64>(heap), held.pool});
+                    pool.sparse = true;
+                } else {
+                    pool.elsewhere += size - (std::min)(held.taken, size);
                 }
-                continue;
-            }
-            // Sort by (taken, heap pointer) ascending so the last element is the fullest
-            // (and tie-broken highest pointer) consolidation target in this pool.
-            std::sort(list.begin(), list.end(), [](const auto& a, const auto& b) {
-                if (a.first != b.first) return a.first < b.first;
-                return reinterpret_cast<uintptr_t>(a.second) < reinterpret_cast<uintptr_t>(b.second);
-            });
-            const UINT64 size = heaps->sizes[p];
-            if (size == 0) continue;
-            size_t sparse_count = 0;
-            for (const auto& [taken, heap] : list) {
-                (void)heap;
-                if (taken * 1000 <= size * most) ++sparse_count;
-            }
-            if (sparse_count == 0) continue;
-            // When every heap in the pool is sparse, keep the fullest heap as the target
-            // so the remaining sparse heaps can consolidate into it.
-            const size_t evacuate = sparse_count == list.size() ? list.size() - 1 : sparse_count;
-            for (size_t i = 0; i < evacuate; ++i) {
-                growth();
-                const UINT64 taken = list[i].first;
-                found.push_back(Entry{ (taken * 1000) / size, taken, list[i].second });
-            }
-            // Any heap denser than the sparsest evacuated heap (indices >= 1) can receive
-            // relocated textures from sparser heaps in the same pool.
-            for (size_t i = 1; i < list.size(); ++i) {
-                elsewhere += size - (std::min)(list[i].first, size);
             }
         }
-        std::sort(found.begin(), found.end(), [](const Entry& a, const Entry& b) {
-            if (a.ratio_milli != b.ratio_milli) return a.ratio_milli < b.ratio_milli;
-            if (a.taken != b.taken) return a.taken < b.taken;
-            return reinterpret_cast<uintptr_t>(a.heap) < reinterpret_cast<uintptr_t>(b.heap);
+        std::sort(found.begin(), found.end(), [](const Candidate& a, const Candidate& b) {
+            return a.taken < b.taken || (a.taken == b.taken && a.heap < b.heap);
         });
-        // Written only once the list is whole: a failure above leaves the empty answer.
-        for (const Entry& e : found) {
-            if (*count == cap) break;
-            sparse[(*count)++] = reinterpret_cast<UINT64>(e.heap);
+        for (const auto& pool : pools) {
+            if (!pool.movable()) continue;
+            *free += pool.elsewhere;
+            last_sparse.pooled += pool.pooled;
+            last_sparse.taken += pool.taken;
         }
-        *free = elsewhere;
+        // Page only eligible sources. Preserve the diagnostic list when
+        // no pool has room (Rust requires nonzero free space to proceed).
+        if (*free) {
+            found.erase(std::remove_if(found.begin(), found.end(), [&](const Candidate& c) {
+                return !pools[c.pool].movable();
+            }), found.end());
+        }
+        if (cap && found.size() > cap) {
+            const auto scan = heaps->sparse_scan.fetch_add(1, std::memory_order_relaxed);
+            last_sparse.page = larp_d3d12ma_sparse_page(scan, found.size(), cap);
+        }
+        for (UINT64 i = last_sparse.page * cap; i < found.size() && *count < cap; ++i) {
+            const auto& c = found[i];
+            if (*count < 64) last_sparse.revisions[*count] = pools[c.pool].revision;
+            sparse[(*count)++] = c.heap;
+        }
         return S_OK;
     });
 }
 
-// Total order shared with `larp_d3d12ma_sparse`: move only into a non-empty peer heap in the same
-// pool that holds strictly more bytes, or equal bytes at a strictly higher heap pointer.
-static bool denser_peer(ID3D12Heap* dest, UINT64 there, ID3D12Heap* old_heap, UINT64 here) {
-    if (!dest || dest == old_heap || there == 0) return false;
-    return there > here || (there == here && reinterpret_cast<uintptr_t>(dest) > reinterpret_cast<uintptr_t>(old_heap));
+// Only the two expected allocator outcomes are safe to remember.
+// Everything else (including driver OOM during resource creation) retries.
+enum class Refusal : UINT32 { Other = 0, NoFit = 1, Rejected = 2 };
+static thread_local Refusal last_refusal;
+extern "C" UINT32 larp_d3d12ma_last_refusal() noexcept {
+    return static_cast<UINT32>(last_refusal);
 }
 
-// Reorders `pool`'s internal block list ascending by free size (fullest non-empty blocks first,
-// empty blocks last) using D3D12MA's fast defragmentation sort. Caller must hold unique `poolLock`.
-static void sort_pool_fullest_first(D3D12MA::Pool* pool) {
-    if (!pool) return;
-    D3D12MA::DEFRAGMENTATION_DESC d = {};
-    d.Flags = D3D12MA::DEFRAGMENTATION_FLAG_ALGORITHM_FAST;
-    D3D12MA::DefragmentationContext* ctx = nullptr;
-    if (SUCCEEDED(pool->BeginDefragmentation(&d, &ctx)) && ctx) {
-        ctx->Release();
-    }
-}
+static constexpr bool fuller(UINT64 there, UINT64 here) { return here != 0 && there > here; }
+static_assert(!fuller(10, 10) && !fuller(0, 10) && fuller(11, 10));
 
-// Releases empty retained blocks from `pools[pool_idx]` while keeping D3D12MA's `MinBlockCount`
-// at 0. Caller must hold unique `poolLock`. Returns bytes freed.
-static UINT64 trim_pool_empty_blocks_locked(Heaps* heaps, int pool_idx) {
-    if (!heaps || pool_idx < 0 || pool_idx >= 5) return 0;
-    D3D12MA::Pool* pool = heaps->pools[pool_idx];
-    if (!pool) return 0;
-
-    D3D12MA::Statistics before = {};
-    pool->GetStatistics(&before);
-    if (before.BlockCount == 0) return 0;
-
-    // If the pool has zero live allocations, swapping it with a fresh empty pool (`MinBlockCount = 0`)
-    // releases every retained idle block immediately (e.g. ~208 MiB across idle texture pools).
-    if (before.AllocationCount == 0) {
-        D3D12MA::Pool* fresh = nullptr;
-        if (SUCCEEDED(heaps->allocator->CreatePool(&heaps->poolDescs[pool_idx], &fresh)) && fresh) {
-            heaps->pools[pool_idx] = fresh;
-            pool->Release();
-            return before.BlockBytes;
-        }
-        return 0;
-    }
-
-    size_t non_empty = 0;
-    {
-        std::lock_guard<std::mutex> g(heaps->lock);
-        for (const auto& [heap, held] : heaps->taken) {
-            (void)heap;
-            if (held.pool == pool_idx && held.taken > 0) ++non_empty;
-        }
-    }
-    if (before.BlockCount <= non_empty) return 0;
-
-    // Pool has at least one non-empty block AND at least one retained empty block.
-    // Sort fullest-first so empty blocks move to `m_Blocks.back()`, then allocate and release
-    // a tiny 256 B probe inside a non-empty block so `BlockVector::Free` pops `m_Blocks.back()`.
-    UINT64 freed = 0;
-    D3D12MA::Statistics cur = before;
-    for (size_t pass = 0; cur.BlockCount > non_empty && pass < 8; ++pass) {
-        sort_pool_fullest_first(pool);
-        D3D12MA::ALLOCATION_DESC probeDesc = {};
-        probeDesc.CustomPool = pool;
-        probeDesc.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY | D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
-        D3D12_RESOURCE_ALLOCATION_INFO probeInfo = { 256, 256 };
-        D3D12MA::Allocation* probe = nullptr;
-        if (FAILED(heaps->allocator->AllocateMemory(&probeDesc, &probeInfo, &probe)) || !probe) {
-            break;
-        }
-        bool in_non_empty = false;
-        {
-            std::lock_guard<std::mutex> g(heaps->lock);
-            auto it = heaps->taken.find(probe->GetHeap());
-            in_non_empty = it != heaps->taken.end() && it->second.taken > 0;
-        }
-        probe->Release();
-        if (!in_non_empty) {
-            break;
-        }
-        D3D12MA::Statistics after = {};
-        pool->GetStatistics(&after);
-        if (after.BlockCount >= cur.BlockCount) {
-            break;
-        }
-        freed += cur.BlockBytes - after.BlockBytes;
-        cur = after;
-    }
-    return freed;
-}
-
-// A texture like `old` (its description and pool) in `state`, placed in the free space of an
-// existing non-empty heap in the same pool that is strictly denser (or tied at higher heap pointer)
-// than `old`'s heap: no heap is made for it. `old` is left as it is; the caller copies it into the
-// new texture and lets it go. Fails (E_FAIL) where there is no such place, or `old` was not placed
-// in a pool's heap. (LarpCity PR #5691, VODKA #971.)
+// A texture like `old` (its description and pool) in `state`, placed in the free space of a heap
+// there is that holds more than `old`'s heap holds: no heap is made for it. `old` is left as it is;
+// the caller copies it into the new texture and lets it go. Fails (E_FAIL) where there is no such
+// place, or `old` was not placed in a pool's heap. (LarpCity PR #5691.)
 static HRESULT relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old, D3D12_RESOURCE_STATES state,
-                       ID3D12Resource** texture, UINT64* bytes) {
+                       ID3D12Resource** texture, UINT64* bytes, Refusal& refusal) {
     Piece* from = piece_of(old);
     if (!from) return E_FAIL;
     const int pool = from->pool;
@@ -691,146 +591,52 @@ static HRESULT relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old,
 #endif
     const D3D12_RESOURCE_ALLOCATION_INFO info = allocation_info(heaps, device, &desc);
     if (info.SizeInBytes == UINT64_MAX || info.SizeInBytes == 0) return E_FAIL;
-
-    const UINT64 pool_size = heaps->sizes[pool];
-    auto has_target_peer = [&](UINT64& out_here) -> bool {
-        std::lock_guard<std::mutex> g(heaps->lock);
-        auto was = heaps->taken.find(old_heap);
-        if (was == heaps->taken.end() || was->second.taken == 0) return false;
-        out_here = was->second.taken;
-        for (const auto& [h, held] : heaps->taken) {
-            if (held.pool != pool) continue;
-            if (!denser_peer(h, held.taken, old_heap, out_here)) continue;
-            if (pool_size - (std::min)(held.taken, pool_size) >= info.SizeInBytes) return true;
-        }
-        return false;
-    };
-
-    Piece* piece = nullptr;
-    {
-        std::shared_lock<std::shared_mutex> poolRead(heaps->poolLock);
-        UINT64 here = 0;
-        if (!has_target_peer(here)) return E_FAIL;
-
-        D3D12MA::ALLOCATION_DESC in = {};
-        in.CustomPool = heaps->pools[pool];
-        in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY | D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
-        D3D12MA::Allocation* allocation = nullptr;
-        HRESULT hr = heaps->allocator->AllocateMemory(&in, &info, &allocation);
-        if (FAILED(hr) || !allocation) return FAILED(hr) ? hr : E_FAIL;
-
-        bool denser = false;
-        try {
+    D3D12MA::ALLOCATION_DESC in = {};
+    in.CustomPool = heaps->pools[pool];
+    in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY | D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
+    D3D12MA::Allocation* allocation = nullptr;
+    HRESULT hr = heaps->allocator->AllocateMemory(&in, &info, &allocation);
+    if (FAILED(hr)) {
+        if (hr == E_OUTOFMEMORY) refusal = Refusal::NoFit; // NEVER_ALLOCATE
+        return hr;
+    }
+    // Only into a heap that holds more than the one it leaves, or the move frees nothing.
+    bool denser = false;
+    try {
+        if (allocation->GetHeap() != old_heap) {
             std::lock_guard<std::mutex> g(heaps->lock);
             auto at = heaps->taken.find(allocation->GetHeap());
             auto was = heaps->taken.find(old_heap);
             const UINT64 there = at == heaps->taken.end() ? 0 : at->second.taken;
-            const UINT64 cur_here = was == heaps->taken.end() ? 0 : was->second.taken;
-            denser = cur_here > 0 && denser_peer(allocation->GetHeap(), there, old_heap, cur_here);
-        } catch (...) {
-            allocation->Release();
-            throw;
+            const UINT64 here = was == heaps->taken.end() ? 0 : was->second.taken;
+            denser = fuller(there, here);
         }
-        if (denser) {
-            *bytes = allocation->GetSize();
-            piece = piece_for(heaps, allocation, pool);
-            if (!piece) {
-                *bytes = 0;
-                return E_OUTOFMEMORY;
-            }
-        } else {
-            // Release before upgrading lock: D3D12MA's default incremental sort may have left a
-            // sparser or source block ahead of denser peers in `m_Blocks`.
-            allocation->Release();
-        }
+    } catch (...) {
+        // Nothing holds the allocation yet.
+        allocation->Release();
+        throw;
     }
-
+    if (!denser) {
+        refusal = Refusal::Rejected;
+        allocation->Release();
+        return E_FAIL;
+    }
+    *bytes = allocation->GetSize();
+    Piece* piece = piece_for(heaps, allocation, pool);
     if (!piece) {
-        std::unique_lock<std::shared_mutex> poolWrite(heaps->poolLock);
-        UINT64 here = 0;
-        if (!has_target_peer(here)) return E_FAIL;
-        sort_pool_fullest_first(heaps->pools[pool]);
-
-        struct ReleaseAll {
-            std::vector<D3D12MA::Allocation*> items;
-            ~ReleaseAll() {
-                for (D3D12MA::Allocation* a : items) {
-                    if (a) a->Release();
-                }
-            }
-        } rejected;
-
-        D3D12MA::ALLOCATION_DESC in = {};
-        in.CustomPool = heaps->pools[pool];
-        in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY | D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
-        D3D12MA::Allocation* chosen = nullptr;
-
-        for (int attempt = 0; attempt < 12; ++attempt) {
-            D3D12MA::Allocation* cand = nullptr;
-            HRESULT hr = heaps->allocator->AllocateMemory(&in, &info, &cand);
-            if (FAILED(hr) || !cand) break;
-
-            UINT64 there = 0;
-            bool ok = false;
-            try {
-                std::lock_guard<std::mutex> g(heaps->lock);
-                auto at = heaps->taken.find(cand->GetHeap());
-                auto was = heaps->taken.find(old_heap);
-                there = at == heaps->taken.end() ? 0 : at->second.taken;
-                const UINT64 cur_here = was == heaps->taken.end() ? 0 : was->second.taken;
-                ok = cur_here > 0 && denser_peer(cand->GetHeap(), there, old_heap, cur_here);
-                if (ok) here = cur_here;
-            } catch (...) {
-                cand->Release();
-                throw;
-            }
-            if (ok) {
-                chosen = cand;
-                break;
-            }
-            // Sorted fullest-first: reaching an empty or strictly sparser block means no denser
-            // block had contiguous aligned free space for `info`.
-            if (there < here) {
-                cand->Release();
-                break;
-            }
-            rejected.items.push_back(cand);
-        }
-
-        if (!chosen) return E_FAIL;
-        *bytes = chosen->GetSize();
-        piece = piece_for(heaps, chosen, pool);
-        if (!piece) {
-            *bytes = 0;
-            return E_OUTOFMEMORY;
-        }
+        *bytes = 0;
+        return E_OUTOFMEMORY;
     }
-
     return made_at(heaps, device, piece, &desc, state, texture);
-}
-
-extern "C" void larp_d3d12ma_set_over_budget(int over) {
-    g_over_budget.store(over != 0, std::memory_order_relaxed);
-}
-
-extern "C" UINT64 larp_d3d12ma_trim_empty(Heaps* heaps) {
-    if (!heaps) return 0;
-    UINT64 freed = 0;
-    guarded([&]() -> HRESULT {
-        std::unique_lock<std::shared_mutex> poolWrite(heaps->poolLock);
-        for (int p = 0; p < 5; ++p) {
-            freed += trim_pool_empty_blocks_locked(heaps, p);
-        }
-        return S_OK;
-    });
-    return freed;
 }
 
 extern "C" HRESULT larp_d3d12ma_relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old,
                                          D3D12_RESOURCE_STATES state, ID3D12Resource** texture, UINT64* bytes) {
     *texture = nullptr;
     *bytes = 0;
-    HRESULT hr = guarded([&] { return relocate(heaps, device, old, state, texture, bytes); });
+    Refusal refusal = Refusal::Other;
+    HRESULT hr = guarded([&] { return relocate(heaps, device, old, state, texture, bytes, refusal); });
+    last_refusal = refusal;
     if (FAILED(hr)) *bytes = 0;
     return hr;
 }
@@ -840,7 +646,6 @@ extern "C" HRESULT larp_d3d12ma_relocate(Heaps* heaps, ID3D12Device* device, ID3
 extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes) {
     *count = 0;
     *bytes = 0;
-    std::shared_lock<std::shared_mutex> poolRead(heaps->poolLock);
     for (D3D12MA::Pool* pool : heaps->pools) {
         D3D12MA::Statistics s = {};
         pool->GetStatistics(&s);

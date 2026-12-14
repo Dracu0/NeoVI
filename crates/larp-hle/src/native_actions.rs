@@ -2,7 +2,7 @@
 //!
 //! Keeps our proven pad-emulation layer (`gameinput::mnk`), 1:1 `look_pull` mouse
 //! aiming (`mouselook`), Darner map/menu mouse, `VehicleAutoCenter`, and full
-//! Xbox/PS5 controller coexistence completely intact, while hooking GTA VI's
+//! Xbox/PS5 controller coexistence completely intact, while hooking the title's
 //! per-frame input update (`0x142232ff0`) for two targeted purposes:
 //!
 //! 1. **Instant (0 ms) read-only active-context minigame detection:** inspects
@@ -795,7 +795,7 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
     });
 }
 
-/// Subscribes GTA VI's control system to KBM device index `0` once a pad (`1..0x20`)
+/// Subscribes the title's control system to KBM device index `0` once a pad (`1..0x20`)
 /// is present in one of the 8 subscription slots.
 unsafe fn subscribe_keyboard(base: usize) {
     let slots: [u8; 8] = std::array::from_fn(|n| unsafe {
@@ -903,23 +903,27 @@ unsafe fn update_control_indices(base: u64, st: &mut EngineState, seat: Option<S
 
 /// Reads the currently active single-button alternatives for a mapping. A source
 /// paired with another source or a stick direction cannot stand in for a key.
-unsafe fn active_pad_sources(base: u64, m: u64) -> u16 {
+/// Inactive records are absent. An active but unusable set contributes no button.
+unsafe fn active_pad_sources(base: u64, m: u64, enabled: bool) -> Option<u16> {
     if unsafe { ((m + 0x41) as *const u8).read() } != 1 {
-        return 0;
+        return None;
+    }
+    if !enabled {
+        return Some(0);
     }
     let class = unsafe { (m as *const u64).read_unaligned() }.wrapping_sub(base);
     if !matches!(class, CLASS_PLAIN | CLASS_STEPS | CLASS_THRESHOLD) {
-        return 0;
+        return Some(0);
     }
     let set = unsafe { ((m + 0x10) as *const u64).read_unaligned() };
     if !ptr_ok(set) {
-        return 0;
+        return Some(0);
     }
     let count = unsafe { ((set + 4) as *const u32).read_unaligned() } as usize;
     let entries = unsafe { ((set + 8) as *const u64).read_unaligned() };
     let capacity = unsafe { (set as *const u32).read_unaligned() } as usize;
     if count == 0 || count > 32 || count > capacity || !ptr_ok(entries) {
-        return 0;
+        return Some(0);
     }
 
     let mut sources = 0;
@@ -931,7 +935,7 @@ unsafe fn active_pad_sources(base: u64, m: u64) -> u16 {
             sources |= 1 << (source - 0x3000);
         }
     }
-    sources
+    Some(sources)
 }
 
 fn choose_pad_source(sources: u16, preferred: u8) -> Option<u8> {
@@ -956,12 +960,31 @@ impl LayoutMasks {
         masks[usize::from(target.source)] |= mask;
     }
 
-    fn resolve(&self) -> PadLayout {
+    fn resolve(&self, seat: Option<Seat>) -> PadLayout {
+        let foot = seat == Some(Seat::None);
+        // Standard moves sprint A -> LS, crouch LS -> B and jump X -> A.
+        // X is the only remaining destination for reload, even if the scene
+        // exposes only a chord, a disabled record or several alternatives.
+        // Never override a readable assignment that excludes X.
+        let standard = foot && self.common[6] == 1 << 10
+            && self.common[10] == 1 << 5 && self.common[7] == 1 << 6;
         let mut layout = PadLayout::default();
         for (from, (&common, &specific)) in self.common.iter().zip(&self.specific).enumerate() {
             let mask = if specific != 0 { specific } else { common };
-            if let Some(to) = choose_pad_source(mask, from as u8) {
+            if standard && from == 5 && (mask == 0 || mask & (1 << 7) != 0) {
+                layout.set(5, 7);
+            } else if let Some(to) = choose_pad_source(mask, from as u8) {
                 layout.set(from as u8, to);
+            } else if foot && mask != 0 {
+                return PadLayout::default();
+            }
+        }
+        // Include literal sources too. A permutation of all 16 inputs is
+        // both collision-free and invertible for the prompt renderer.
+        if foot {
+            let destinations = (0..16).fold(0u16, |bits, from| bits | (1 << layout.source(from)));
+            if destinations != u16::MAX {
+                return PadLayout::default();
             }
         }
         layout
@@ -974,12 +997,12 @@ unsafe fn read_layout(base: u64, count: usize, cptr: u64, st: &EngineState, cand
     for &mapping in candidates {
         let ctl = unsafe { ((mapping + 0x18) as *const u16).read_unaligned() };
         if let Some(&Some(target)) = st.layout_targets.get(usize::from(ctl))
-            && unsafe { control_enabled(cptr, count, ctl) }
+            && let Some(mask) = unsafe { active_pad_sources(base, mapping, control_enabled(cptr, count, ctl)) }
         {
-            masks.include(target, unsafe { active_pad_sources(base, mapping) });
+            masks.include(target, mask);
         }
     }
-    masks.resolve()
+    masks.resolve(st.layout_seat)
 }
 
 struct MinigameScan {
@@ -1711,6 +1734,7 @@ fn our_window_in_front() -> bool {
 fn vk_down(vk: u8) -> bool {
     match vk {
         0 => false,
+        0x79 | 0x1b if mnk::closing_key(vk, mnk::CLOSING_INPUTS.load(Ordering::Acquire)) => false,
         _ if mnk::is_mouse_button(vk) => mnk::mouse_button_held(vk, 0),
         // Generic Shift / Ctrl / Alt match either left or right side.
         0x10 => unsafe { GetAsyncKeyState(0xA0) < 0 || GetAsyncKeyState(0xA1) < 0 },
@@ -1819,13 +1843,123 @@ mod tests {
         mapping[0] = base + CLASS_PLAIN;
         mapping[2] = std::ptr::addr_of!(sources) as u64;
         let address = mapping.as_ptr() as u64;
-        assert_eq!(unsafe { active_pad_sources(base, address) }, 0);
+        assert_eq!(unsafe { active_pad_sources(base, address, true) }, None);
         mapping[8] = 1 << 8; // active flag at +0x41
-        let mask = unsafe { active_pad_sources(base, mapping.as_ptr() as u64) };
+        let mask = unsafe { active_pad_sources(base, mapping.as_ptr() as u64, true) }.unwrap();
         assert_eq!(mask, 1 << 7);
         assert_eq!(choose_pad_source(mask, 5), Some(7));
         assert_eq!(choose_pad_source(mask | (1 << 5), 5), Some(5));
         assert_eq!(choose_pad_source(mask | (1 << 6), 5), None);
+    }
+
+    fn standard_without_reload() -> LayoutMasks {
+        let mut masks = LayoutMasks::default();
+        for (from, to) in [(6, 10), (10, 5), (7, 6)] {
+            masks.include(LayoutTarget { source: from, specific: false }, 1 << to);
+        }
+        masks
+    }
+
+    #[test]
+    fn standard_interaction_keeps_reload_and_crouch_distinct_when_reload_is_absent() {
+        let layout = standard_without_reload().resolve(Some(Seat::None));
+        assert_eq!([7, 5, 10, 6].map(|from| layout.source(from)), [6, 7, 5, 10]);
+        let caps = larp_game::prompts::KeyCapLayout::foot(|from| layout.source(from));
+        assert_eq!(caps.foot_label(7), Some(5), "X shows the reload key");
+        assert_eq!(caps.foot_label(5), Some(10), "B shows the crouch key");
+        assert_eq!(caps.foot_label(6), Some(7), "A shows the jump key");
+    }
+
+    #[test]
+    fn standard_interaction_completes_unusable_reload_records() {
+        let base = 0x1_4000_0000;
+        let foot = Some(Seat::None);
+        let st = EngineState {
+            layout_seat: foot,
+            layout_targets: ["INPUT_SPRINT", "INPUT_DUCK", "INPUT_JUMP", "INPUT_RELOAD"]
+                .map(|name| layout_target(foot, joaat(name))).to_vec(),
+            ..Default::default()
+        };
+        let mut controls = [[0u8; CONTROL_SIZE]; 4];
+        let entries = [
+            [0x300a, NO_SOURCE, 0],
+            [0x3005, NO_SOURCE, 0],
+            [0x3006, NO_SOURCE, 0],
+            [0x3004, 0x3006, 0],
+        ];
+        let sets = entries.each_ref().map(|entry| [1u64 | (1 << 32), entry.as_ptr() as u64]);
+        let mut mappings = [[0u64; 9]; 4];
+        for (i, mapping) in mappings.iter_mut().enumerate() {
+            controls[i][CONTROL_FLAGS_OFFSET as usize] = CONTROL_ENABLED_BIT;
+            mapping[0] = base + CLASS_PLAIN;
+            mapping[2] = sets[i].as_ptr() as u64;
+            mapping[3] = i as u64;
+            mapping[8] = 1 << 8;
+        }
+        let scan = |controls: &[[u8; CONTROL_SIZE]; 4], mappings: &[[u64; 9]; 4]| {
+            let candidates = mappings.each_ref().map(|mapping| mapping.as_ptr() as u64);
+            unsafe { read_layout(base, controls.len(), controls.as_ptr() as u64, &st, &candidates) }
+        };
+        let standard = PadLayout::with_routes(&[(6, 10), (10, 5), (7, 6), (5, 7)]);
+        assert_eq!(scan(&controls, &mappings), standard, "active chord");
+        controls[3][CONTROL_FLAGS_OFFSET as usize] = 0;
+        assert_eq!(scan(&controls, &mappings), standard, "active but disabled");
+        controls[3][CONTROL_FLAGS_OFFSET as usize] = CONTROL_ENABLED_BIT;
+        mappings[3][2] = 0;
+        assert_eq!(scan(&controls, &mappings), standard, "unreadable source set");
+        mappings[3][8] = 0;
+        assert_eq!(scan(&controls, &mappings), standard, "no active reload");
+    }
+
+    #[test]
+    fn standard_interaction_respects_other_assignments_and_contexts() {
+        let foot = Some(Seat::None);
+        for seat in [None, Some(Seat::Driver), Some(Seat::BoatDriver)] {
+            assert_eq!(standard_without_reload().resolve(seat).source(5), 5);
+        }
+        let classic = PadLayout::default();
+        let standard = PadLayout::with_routes(&[(6, 10), (10, 5), (7, 6), (5, 7)]);
+        let mut masks = LayoutMasks::default();
+        for &(_, source) in FOOT {
+            masks.common[source as usize] = 1 << source;
+        }
+        assert_eq!(masks.resolve(foot), classic);
+        for (source, mask, expected) in [
+            (5, 0, standard),
+            (5, 1 << 7, standard),
+            (5, (1 << 7) | (1 << 6), standard), // only X is free
+            (5, 1 << 5, classic),
+            (5, 1 << 4, classic),
+            (5, (1 << 4) | (1 << 6), classic),
+            (11, 1 << 7, classic), // cover claims X
+            (9, 1 << 8, classic),  // collides with literal LB
+            (6, 1 << 4, classic),  // ambiguous sprint
+            (4, (1 << 9) | (1 << 11), classic), // unrelated ambiguity
+        ] {
+            let mut masks = standard_without_reload();
+            masks.include(LayoutTarget { source, specific: false }, mask);
+            assert_eq!(masks.resolve(foot), expected, "source {source}, mask {mask:#x}");
+        }
+        for missing in [6, 7, 10] {
+            let mut masks = standard_without_reload();
+            masks.common[missing] = 0;
+            assert_eq!(masks.resolve(foot), classic);
+        }
+    }
+
+    #[test]
+    fn every_primary_assignment_preserves_all_literal_and_remapped_destinations() {
+        let mut masks = LayoutMasks::default();
+        for mut combination in 0..5usize.pow(4) {
+            for from in [5, 6, 7, 10] {
+                masks.common[from] = [0, 1 << 5, 1 << 6, 1 << 7, 1 << 10][combination % 5];
+                combination /= 5;
+            }
+            let layout = masks.resolve(Some(Seat::None));
+            let mut actual = std::array::from_fn::<_, 16, _>(|from| layout.source(from as u8));
+            actual.sort_unstable();
+            assert_eq!(actual, std::array::from_fn(|i| i as u8));
+        }
     }
 
     #[test]
@@ -1839,21 +1973,21 @@ mod tests {
         assert_eq!(layout_target(None, joaat("INPUT_VEH_HORN")), None);
         let mut masks = LayoutMasks::default();
         masks.include(common, 1 << 5);
-        assert_eq!(masks.resolve().source(12), 5);
+        assert_eq!(masks.resolve(car).source(12), 5);
         masks.include(specific, 1 << 7);
         masks.include(layout_target(car, joaat("INPUT_VEH_HORN")).unwrap(), 1 << 6);
-        let active = masks.resolve();
+        let active = masks.resolve(car);
         assert_eq!((active.source(12), active.source(10)), (7, 6));
         let packed = PadLayout::tag(Seat::Driver) | active.0;
         assert_eq!(PadLayout::for_seat(packed, Seat::Driver), active);
         assert_eq!(PadLayout::for_seat(packed, Seat::None), PadLayout::default());
         assert_eq!(PadLayout::for_seat(packed, Seat::BoatDriver), PadLayout::default());
         masks.include(specific, 1 << 8);
-        assert_eq!(masks.resolve().source(12), 12, "ambiguous assignments stay literal");
+        assert_eq!(masks.resolve(car).source(12), 12, "ambiguous assignments stay literal");
     }
 
     #[test]
-    fn joaat_matches_known_gtavi_controls() {
+    fn joaat_matches_known_title_controls() {
         assert_eq!(joaat("INPUT_NEXT_WEAPON"), HASH_NEXT_WEAPON);
         assert_eq!(joaat("INPUT_PREV_WEAPON"), HASH_PREV_WEAPON);
         assert_eq!(joaat("INPUT_JUMP"), HASH_JUMP);

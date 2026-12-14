@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased — VODKA v0.7.2 merge
+
+> **Caches:** VODKA 0.7.2 changes the VSH shader cache (promoted bindings are stored in it). Expect a one-time rebuild of CPU shader translations.
+>
+> **Scope:** upstream `skuza-oss/vodka` v0.7.2 merged into NeoVI. Where NeoVI's own engine changes and upstream's overlapped, upstream's 0.7.2 code is used; NeoVI's launcher, branding, release tooling and packaging are kept.
+
+### Taken from VODKA v0.7.2
+- Direct shader bindings (`LARP_PROMOTE_BINDINGS`) and the `.cbvs`, `.srvs`, `.tsrvs`, `.tuavs` shader sidecars, now shipped by `build-release.ps1`, the launcher build and the PC Setup shader audit.
+- Shared constant-buffer pool, early-depth recovery, lane-paired shadow shaders, barrier coalescing, ray-tracing lifetime fixes, pager and compaction changes, DLSS 5 Neural Rendering (experimental), upstream's descriptor, direct-write and sweep rewrites, and the upstream shader-cache and pipeline-prepare code.
+- The Linux scripts and native launcher support (`linux/`), rebranded to `neovi`.
+
+### Not merged (NeoVI keeps its own)
+- The 0.7.2 launcher redesign and its new modules: NeoVI's launcher is unchanged.
+- `-WithLinux` packaging in `build-release.ps1`.
+- Where upstream and NeoVI rewrote the same engine code (Wave P1–P4 parts, VSH2 cache, offline pipeline prepare), upstream's version won and NeoVI's version is no longer wired in. See the merge notes for the file list.
+
 ## 0.3.6 — Whiskey Runtime Merge
 
 > **Caches:** no translator or cache-format change: the shader cache of 0.3.5 is kept.

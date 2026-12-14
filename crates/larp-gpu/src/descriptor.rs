@@ -76,28 +76,6 @@ pub(crate) fn heap<'a>(this: This) -> &'a Heap {
     unsafe { &*this.cast::<Heap>() }
 }
 
-/// Owned reference to a title view heap whose native list may be submitted
-/// after recording (or held at a queue wait).
-pub(crate) struct HeapRef(usize);
-
-impl HeapRef {
-    pub(crate) fn retain(heap: &Heap) -> Self {
-        let this = std::ptr::from_ref(heap).cast();
-        object::add_ref(this);
-        Self(this as usize)
-    }
-
-    pub(crate) fn get(&self) -> &Heap {
-        heap(self.0 as This)
-    }
-}
-
-impl Drop for HeapRef {
-    fn drop(&mut self) {
-        release(self.0 as This);
-    }
-}
-
 impl Heap {
     /// Whether this is a sampler heap.
     pub(crate) fn samplers(&self) -> bool {
@@ -166,16 +144,10 @@ const SAMPLERS: u32 = 1;
 const SHADER_VISIBLE: u32 = 1;
 
 #[cfg(test)]
-pub(crate) fn test_view_heap() -> HeapRef {
-    #[repr(C)]
-    struct Args(HeapDesc, Placement);
-    let args = Args(
-        HeapDesc { kind: VIEWS_KIND, count: 32, flags: SHADER_VISIBLE, nodes: 0 },
-        Placement { address: 0, size: 0 },
-    );
-    let mut this = std::ptr::null();
-    assert_eq!(create_heap(std::ptr::null(), &args.0, &HEAP_IIDS[0], &mut this), object::S_OK);
-    HeapRef(this as usize)
+pub(crate) fn test_view_heap() -> Box<Heap> {
+    Box::new(Heap { object: Object::new(&FUNCTIONS),
+        desc: HeapDesc { kind: VIEWS_KIND, count: 32, flags: SHADER_VISIBLE, nodes: 0 },
+        start: 0, memory: None, host: Default::default(), pending: Default::default() })
 }
 
 /// Shader-visible heaps by address range, for mirroring descriptor writes:
@@ -294,12 +266,14 @@ pub fn view_slot_freeing(handle: u64) {
 /// names no view from there on ([`view`]), and this is the only word of
 /// it: what keeps, from pass to pass, what a slot
 /// holding a buffer view reads (`crate::draw`'s pass over the buffer views
-/// shaders pick by index) is told the slot changed.
+/// shaders pick by index) is told the slot changed. On Radeon leave that
+/// notification to the drain while a GPU submission can still name it.
 pub fn view_slot_freed(handle: u64) {
     if let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
     {
-        host.buffer_slot_freed(index);
+        let held = host.amd && crate::slotfree::active();
+        host.buffer_slot_freed(index, held);
     }
 }
 
@@ -314,11 +288,12 @@ pub fn view_slot_freed(handle: u64) {
 /// it a slot that showed a texture object held it until the pool handed the
 /// slot out again. The title releases every render-size target at a change
 /// of its settings and makes the new ones while the old slots still wait
-/// here, so in other slots, and the old targets' memory stayed.
+/// here, so in other slots, and the old targets' memory stayed. On AMD
+/// even a deferred view with no kept resource can have metadata in t255.
 pub(crate) fn view_slot_returning(handle: u64) {
     if let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
-        && host.keeps(index)
+        && (host.amd || host.keeps(index))
     {
         mirror_now(handle);
     }
@@ -1373,7 +1348,7 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     let stripe = stripe(handle);
     #[cfg(feature = "diagnostics")]
     let mut again = false;
-    let mut spins = 0u32;
+    let mut spins = 0;
     loop {
         let before = stripe.load(Ordering::Acquire);
         if before & STRIPE_WRITERS == 0 {
@@ -1397,7 +1372,7 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
             wait_for_writer(stripe, before);
             spins = 0;
         }
-        spins = spins.saturating_add(1);
+        spins += 1;
         #[cfg(feature = "diagnostics")]
         {
             again = true;
@@ -1661,33 +1636,6 @@ pub(crate) fn view(handle: u64) -> Option<View> {
         return None;
     }
     view_at(i, generation)
-}
-
-/// Fast path for reading a constant buffer view `(address, size)` at `handle`:
-/// decodes inline `CONSTANT` records with zero locking, falling back to `VIEWS`
-/// only for oversized/unaligned constant views stored as kind 0.
-#[inline]
-pub(crate) fn constant_view(handle: u64) -> Option<(u64, u32)> {
-    if handle == 0 {
-        return None;
-    }
-    let [tag, i, generation] = read_record::<3>(handle);
-    if tag != VIEW_TAG {
-        return None;
-    }
-    match generation >> KIND_SHIFT {
-        CONSTANT => {
-            let payload = payload(i, generation);
-            let code = (payload >> CONSTANT_ADDRESS_BITS) as u32;
-            let size = if code >> 14 == 0 { code } else { (code & 0x3fff) << 8 };
-            Some((payload & ((1 << CONSTANT_ADDRESS_BITS) - 1), size))
-        }
-        0 => match view_at(i, generation) {
-            Some(View::Constant(address, size)) => Some((address, size)),
-            _ => None,
-        },
-        _ => None,
-    }
 }
 
 /// The address in the record words `i` and `generation`, if they name a

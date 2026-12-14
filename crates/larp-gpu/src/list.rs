@@ -116,7 +116,7 @@ struct List {
     /// calls record into (decision 0007), and the draw state the title set.
     uploads: std::sync::Mutex<Vec<Vec<u8>>>,
     host: Option<crate::host::HostList>,
-    state: std::sync::Mutex<ListState>,
+    state: std::sync::Mutex<crate::draw::State>,
     /// The parts of the recording before `host`, in order, each closed: the
     /// list is cut at its waits for memory values ([`cut`]).
     earlier: Vec<Part>,
@@ -136,6 +136,12 @@ struct List {
     thin: thin::Front,
 }
 
+impl Drop for List {
+    fn drop(&mut self) {
+        crate::dlssfg::discard_recording(std::ptr::from_ref(self).cast());
+    }
+}
+
 /// One part of a title list cut at its waits: the waits the queue stands
 /// at, then the host list that runs once they are met.
 struct Part {
@@ -145,69 +151,9 @@ struct Part {
 const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 
-trait ResettableState {
-    fn reset_state(&mut self, pipeline: This);
-    fn set_state_pipeline(&mut self, pipeline: This);
-}
-
-impl ResettableState for crate::draw::State {
-    #[inline]
-    fn reset_state(&mut self, pipeline: This) {
-        self.reset(pipeline);
-    }
-
-    #[inline]
-    fn set_state_pipeline(&mut self, pipeline: This) {
-        self.set_pipeline(pipeline);
-    }
-}
-
-/// Draw state wrapper tracking whether the state was just popped clean from
-/// [`SPARE_STATES`] (already cleared in [`recycle`]) and has not been mutated
-/// since, so an untouched [`reset`] skips a duplicate `State::clear` (`#4219`).
-#[derive(Default)]
-struct ListState<S = crate::draw::State> {
-    inner: S,
-    clean: bool,
-}
-
-impl<S> ListState<S> {
-    #[inline]
-    fn clean(inner: S) -> Self {
-        Self { inner, clean: true }
-    }
-
-    #[inline]
-    fn reset_with(&mut self, pipeline: This)
-    where
-        S: ResettableState,
-    {
-        if std::mem::take(&mut self.clean) {
-            self.inner.set_state_pipeline(pipeline);
-        } else {
-            self.inner.reset_state(pipeline);
-        }
-    }
-}
-
-impl<S> std::ops::Deref for ListState<S> {
-    type Target = S;
-
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        &self.inner
-    }
-}
-
-impl<S> std::ops::DerefMut for ListState<S> {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.clean = false;
-        &mut self.inner
-    }
-}
-
-fn with_state_raw(this: This, f: impl FnOnce(&crate::host::HostList, &mut ListState)) {
+/// Runs `f` with the host list and draw state of a title list, if there
+/// is a host GPU.
+pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     // A title list written down: the list of ours, its stream translated so far.
     let this = thin::for_external(this);
     if this.is_null() {
@@ -224,12 +170,6 @@ fn with_state_raw(this: This, f: impl FnOnce(&crate::host::HostList, &mut ListSt
     f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
-}
-
-/// Runs `f` with the host list and draw state of a title list, if there
-/// is a host GPU.
-pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
-    with_state_raw(this, |list, state| f(list, state));
 }
 
 /// The submission of `lists` has run: each gives its descriptor tables'
@@ -342,9 +282,8 @@ impl Detached {
 }
 
 /// A host list that has run and waits to be used again, and the bytes of
-/// device-local VRAM / scratch memory it retains (`HostList::retained_vram_bytes`).
-struct IdleItem<H>(H, u64);
-type Idle = IdleItem<crate::host::HostList>;
+/// upload memory it keeps.
+struct Idle(crate::host::HostList, u64);
 
 // SAFETY: D3D12 objects are free-threaded, and an idle list is touched by
 // nobody until it is taken out again.
@@ -366,9 +305,8 @@ static IDLE: std::sync::Mutex<([Vec<Idle>; 2], u64)> =
 // Insertion still checks both limits with IDLE locked.
 static IDLE_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The most host lists kept idle, and the most retained VRAM / scratch memory
-/// they may keep between them (`card_constants`, `indirect_args`, `card_budget`,
-/// and any held scratch chunks). The count is
+/// The most host lists kept idle, and the most upload memory they may keep
+/// between them (a list keeps no scratch chunks over a reset). The count is
 /// above what a frame's flights hold at once, not a budget: a list dropped
 /// here is made again at the next need, with its prelude's list and its
 /// budget and argument buffers, and on Microsoft's runtime each
@@ -379,24 +317,6 @@ static IDLE_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// larger allocations and 7 lists a frame were made).
 const IDLE_MOST: (usize, u64) = (1024, 256 << 20);
 
-/// Sums the device-local VRAM bytes retained by an idle `HostList` across
-/// resets (`card_constants` 1 MiB, `indirect_args` buffer capacity, `card_budget`
-/// 64 KiB, plus any scratch chunks still kept), so [`IDLE`] bounds actual VRAM.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn retained_vram_bytes_sum(
-    scratch_kept: u64,
-    has_card_constants: bool,
-    indirect_args_cap: Option<u64>,
-    has_card_budget: bool,
-) -> u64 {
-    const CARD_CONSTANTS_BYTES: u64 = 1 << 20;
-    const CARD_BUDGET_BYTES: u64 = 64 << 10;
-    scratch_kept
-        .saturating_add(if has_card_constants { CARD_CONSTANTS_BYTES } else { 0 })
-        .saturating_add(indirect_args_cap.unwrap_or(0))
-        .saturating_add(if has_card_budget { CARD_BUDGET_BYTES } else { 0 })
-}
-
 /// Keep enough cleared draw states for the observed ~100-list gameplay load,
 /// without inheriting the much larger host-list retention ceiling.
 const SPARE_STATES_MOST: usize = 128;
@@ -406,107 +326,23 @@ const SPARE_STATES_MOST: usize = 128;
 /// state taken new there grew its vectors and maps again in every
 /// recording. At most [`SPARE_STATES_MOST`] of them.
 static SPARE_STATES: std::sync::Mutex<Vec<crate::draw::State>> = std::sync::Mutex::new(Vec::new());
-static SPARE_STATES_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-fn pop_spare_state<S: Default>(
-    spare_mutex: &std::sync::Mutex<Vec<S>>,
-    full: &std::sync::atomic::AtomicBool,
-    most: usize,
-) -> ListState<S> {
-    let popped = {
-        let mut spare = spare_mutex.lock().unwrap_or_else(|e| e.into_inner());
-        let popped = spare.pop();
-        if popped.is_some() && spare.len() < most {
-            full.store(false, std::sync::atomic::Ordering::Release);
-        }
-        popped
-    };
-    match popped {
-        Some(inner) => ListState::clean(inner),
-        None => ListState::default(),
-    }
-}
-
-fn push_spare_states<S>(
-    states: &mut Vec<S>,
-    spare_mutex: &std::sync::Mutex<Vec<S>>,
-    full: &std::sync::atomic::AtomicBool,
-    most: usize,
-) {
-    if states.is_empty() {
-        return;
-    }
-    let mut overflow = Vec::new();
-    {
-        let mut spare = spare_mutex.lock().unwrap_or_else(|e| e.into_inner());
-        let room = most.saturating_sub(spare.len());
-        let take = states.len().min(room);
-        spare.extend(states.drain(..take));
-        if spare.len() >= most {
-            full.store(true, std::sync::atomic::Ordering::Release);
-        }
-        if !states.is_empty() {
-            overflow = std::mem::take(states);
-        }
-    }
-    drop(overflow);
-}
 
 /// A cleared draw state ([`SPARE_STATES`]), or a new one.
-fn spare_state() -> ListState {
-    pop_spare_state(&SPARE_STATES, &SPARE_STATES_FULL, SPARE_STATES_MOST)
-}
-
-fn pop_idle<H>(
-    idle_mutex: &std::sync::Mutex<([Vec<IdleItem<H>>; 2], u64)>,
-    full: &std::sync::atomic::AtomicBool,
-    most_count: usize,
-    compute: bool,
-) -> Option<H> {
-    let mut idle = idle_mutex.lock().unwrap_or_else(|e| e.into_inner());
-    let IdleItem(list, bytes) = idle.0[usize::from(compute)].pop()?;
-    if idle.0[0].len() + idle.0[1].len() < most_count {
-        full.store(false, std::sync::atomic::Ordering::Release);
-    }
-    idle.1 -= bytes;
-    Some(list)
-}
-
-fn push_idle_batch<H>(
-    to_idle: Vec<(H, usize, u64)>,
-    idle_mutex: &std::sync::Mutex<([Vec<IdleItem<H>>; 2], u64)>,
-    full: &std::sync::atomic::AtomicBool,
-    most: (usize, u64),
-) -> usize {
-    if to_idle.is_empty() {
-        return 0;
-    }
-    let mut overflow = Vec::new();
-    {
-        let mut idle = idle_mutex.lock().unwrap_or_else(|e| e.into_inner());
-        let mut kept = idle.0[0].len() + idle.0[1].len();
-        for (item, pool, bytes) in to_idle {
-            if kept < most.0 && idle.1.checked_add(bytes).is_some_and(|total| total <= most.1) {
-                idle.0[pool].push(IdleItem(item, bytes));
-                idle.1 += bytes;
-                kept += 1;
-                if kept >= most.0 {
-                    full.store(true, std::sync::atomic::Ordering::Release);
-                }
-            } else {
-                overflow.push(item);
-            }
-        }
-    }
-    let over = overflow.len();
-    drop(overflow);
-    over
+fn spare_state() -> crate::draw::State {
+    let spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).pop();
+    spare.unwrap_or_default()
 }
 
 /// A host list that has run and was given back ([`IDLE`]), if one of the
 /// type asked for (`compute`, as `HostList::compute`) is kept.
 fn idle_list(compute: bool) -> Option<crate::host::HostList> {
-    pop_idle(&IDLE, &IDLE_FULL, IDLE_MOST.0, compute)
+    let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    let Idle(list, bytes) = idle.0[usize::from(compute)].pop()?;
+    if idle.0[0].len() + idle.0[1].len() == IDLE_MOST.0 - 1 {
+        IDLE_FULL.store(false, std::sync::atomic::Ordering::Release);
+    }
+    idle.1 -= bytes;
+    Some(list)
 }
 
 /// Whether the host lists of a title list of `kind` are compute ones
@@ -543,22 +379,14 @@ fn spare_list(compute: bool) -> Option<crate::host::HostList> {
 /// (their allocators with them) and kept for [`fresh_list`] and
 /// [`spare_list`].
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
-    let mut states = Vec::with_capacity(lists.len().min(SPARE_STATES_MOST));
-    let mut to_idle = Vec::with_capacity(lists.len());
-    let mut states_full = SPARE_STATES_FULL.load(std::sync::atomic::Ordering::Acquire);
-    let idle_full = IDLE_FULL.load(std::sync::atomic::Ordering::Acquire);
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named
         // (the state cleared as dropping it did, and kept for another).
         if let Some(mut state) = _state {
-            if !states_full && states.len() < SPARE_STATES_MOST {
-                state.clear();
-                states.push(state);
-                if states.len() >= SPARE_STATES_MOST {
-                    states_full = true;
-                }
-            } else {
-                drop(state);
+            state.clear();
+            let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+            if spare.len() < SPARE_STATES_MOST {
+                spare.push(state);
             }
         }
         drop(_uploads);
@@ -567,7 +395,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
             continue;
         }
-        if idle_full || to_idle.len() >= IDLE_MOST.0 {
+        if IDLE_FULL.load(std::sync::atomic::Ordering::Acquire) {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsOver, 1);
             continue;
@@ -575,18 +403,21 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // As the title's reset does: what the list kept for its commands
         // goes; and its allocators' leases.
         host.release();
-        let bytes = host.retained_vram_bytes();
+        let bytes = host.scratch_kept();
         let pool = usize::from(host.compute);
-        to_idle.push((host, pool, bytes));
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let kept = idle.0[0].len() + idle.0[1].len();
+        if kept < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+            idle.0[pool].push(Idle(host, bytes));
+            idle.1 += bytes;
+            if kept + 1 == IDLE_MOST.0 {
+                IDLE_FULL.store(true, std::sync::atomic::Ordering::Release);
+            }
+        } else {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+        }
     }
-    push_spare_states(&mut states, &SPARE_STATES, &SPARE_STATES_FULL, SPARE_STATES_MOST);
-    let over = push_idle_batch(to_idle, &IDLE, &IDLE_FULL, IDLE_MOST);
-    #[cfg(feature = "diagnostics")]
-    if over > 0 {
-        crate::copystat::add(crate::copystat::C::HostListsOver, over as u64);
-    }
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = over;
 }
 
 /// A wait for a memory value recorded into list `this`: the list is cut
@@ -847,7 +678,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let spare = spare_state();
-        let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare).inner;
+        let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
         let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
             .into_iter()
@@ -945,7 +776,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         let earlier = std::mem::take(&mut list.earlier);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let spare = spare_state();
-        let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare).inner;
+        let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
         let start = taken.len();
         for part in earlier {
             taken.push(Detached {
@@ -1087,7 +918,7 @@ fn boxed(kind: u32, pipeline: This, made: Made) -> Box<List> {
         state: {
             let mut state = crate::draw::State::default();
             state.reset(pipeline);
-            std::sync::Mutex::new(ListState::clean(state))
+            std::sync::Mutex::new(state)
         },
         earlier: Vec::new(),
         gate: Vec::new(),
@@ -1130,83 +961,12 @@ extern "system" fn close(this: This) -> HRESULT {
     }
     S_OK
 }
-fn record_priority_flag(value: Option<&std::ffi::OsStr>) -> bool {
-    value
-        .and_then(|v| v.to_str())
-        .map(str::trim)
-        .is_none_or(|v| {
-            v != "0"
-                && !v.eq_ignore_ascii_case("off")
-                && !v.eq_ignore_ascii_case("false")
-                && !v.eq_ignore_ascii_case("no")
-        })
-}
-
-fn record_priority_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = record_priority_flag(std::env::var_os("LARP_RECORD_PRIORITY").as_deref());
-        tracing::info!(
-            on,
-            "perf: title recording threads at HIGHEST priority (LARP_RECORD_PRIORITY)"
-        );
-        on
-    })
-}
-
-#[cfg(any(windows, test))]
-#[inline]
-fn should_raise_priority(current: i32, target: i32) -> bool {
-    // `GetThreadPriority` returns `THREAD_PRIORITY_ERROR_RETURN` (`i32::MAX`) on failure;
-    // threads already at or above `target` (e.g., `TIME_CRITICAL` audio) are never lowered.
-    current != i32::MAX && current < target
-}
-
-/// `LARP_RECORD_PRIORITY` (default on; `0`/`off`/`false`/`no` disables):
-/// monotonically raises each thread that resets a command list once per thread
-/// to `THREAD_PRIORITY_HIGHEST` if its current priority is below it.
-fn raise_recording_thread() {
-    if !record_priority_enabled() {
-        return;
-    }
-    #[cfg(windows)]
-    {
-        use std::cell::Cell;
-        use windows::Win32::System::Threading::{
-            GetCurrentThread, GetCurrentThreadId, GetThreadPriority, SetThreadPriority,
-            THREAD_PRIORITY_HIGHEST,
-        };
-        thread_local! {
-            static CHECKED: Cell<bool> = const { Cell::new(false) };
-        }
-        CHECKED.with(|checked| {
-            if checked.get() {
-                return;
-            }
-            checked.set(true);
-            // SAFETY: the pseudo-handle and thread ID of the calling thread.
-            unsafe {
-                let thread = GetCurrentThread();
-                let now = GetThreadPriority(thread);
-                let raised = should_raise_priority(now, THREAD_PRIORITY_HIGHEST.0)
-                    && SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST).is_ok();
-                tracing::info!(
-                    thread = GetCurrentThreadId(),
-                    priority = now,
-                    "recording threads: a thread that records the title's lists {}",
-                    if raised { "raised to HIGHEST" } else { "left as it is" },
-                );
-            }
-        });
-    }
-}
-
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
     if allocator.is_null() {
         return E_INVALIDARG;
     }
+    crate::dlssfg::discard_recording(this);
     larp_tracy::title_thread_name("title: records lists");
-    raise_recording_thread();
     let _zone = larp_tracy::zone!("list: reset");
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.
@@ -1224,10 +984,10 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
         list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
     }
-    with_state_raw(this, |host, state| {
+    with_state(this, |host, state| {
         host.reset();
         crate::cardzones::own(host, crate::cardzones::START);
-        state.reset_with(pipeline);
+        state.reset(pipeline);
     });
     S_OK
 }
@@ -1245,111 +1005,62 @@ pub(crate) struct Barrier {
     last: u64,
 }
 
-enum LegacyBarrierHost<T, H> {
-    Null,
-    Owned(This, H),
-    Twin(This, T),
-}
-
-/// Resolves a legacy aliasing (`kind == 1`) or UAV (`kind == 2`) barrier to
-/// host resource pointers and commits list retention (`hold_twin` / `hold_owned`)
-/// only if every non-null resource on the barrier resolves.
-fn resolve_legacy_barrier<T, H>(
-    b: &Barrier,
-    mut resolve: impl FnMut(This, bool) -> Option<LegacyBarrierHost<T, H>>,
-    mut hold_twin: impl FnMut(T),
-    mut hold_owned: impl FnMut(H),
-) -> Option<Barrier> {
-    let mut commit = |resolved: Option<LegacyBarrierHost<T, H>>, fallback: This| -> This {
-        match resolved {
-            None => fallback,
-            Some(LegacyBarrierHost::Null) => std::ptr::null(),
-            Some(LegacyBarrierHost::Owned(ptr, owned)) => {
-                hold_owned(owned);
-                ptr
-            }
-            Some(LegacyBarrierHost::Twin(ptr, twin)) => {
-                hold_twin(twin);
-                ptr
-            }
-        }
-    };
-    match b.kind {
-        1 => {
-            let first = if b.first.is_null() { None } else { Some(resolve(b.first, false)?) };
-            let second = if b.second == 0 { None } else { Some(resolve(b.second as This, false)?) };
-            Some(Barrier {
-                first: commit(first, b.first),
-                second: commit(second, std::ptr::null()) as u64,
-                ..*b
-            })
-        }
-        2 => {
-            let first = if b.first.is_null() { None } else { Some(resolve(b.first, true)?) };
-            Some(Barrier {
-                first: commit(first, b.first),
-                ..*b
-            })
-        }
-        _ => None,
-    }
-}
-
 /// The barrier on host resources, or `None` if it names a resource the host
 /// GPU does not have (buffers so far), or is a transition of a texture:
 /// recorded here as the texture barrier it stands for
 /// (`crate::barriers::title_transition`).
 fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
     use windows::core::Interface;
-    if b.kind == 0 {
-        // A split barrier's first half: its second half transitions.
-        const BEGIN_ONLY: u32 = 1;
-        if b.flags & BEGIN_ONLY != 0 {
-            return None;
-        }
-        if crate::resource::host_side(b.first).is_some() {
-            let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
-            crate::barriers::title_transition(list, b.first as usize, subresource, before, b.last as u32);
-        }
-        return None;
-    }
     // A title texture's host texture is named by enhanced barriers alone
     // (`crate::barriers`): a legacy barrier that names one names no
-    // resource on the host. A texture of the layer's own (an object at a
-    // loaded handle) or a depth texture's colour twin is retained on the
-    // host list until reset so the host resource outlives any title release.
-    let resolve = |r: This, prefer_twin: bool| -> Option<
-        LegacyBarrierHost<
-            std::sync::Arc<crate::resource::Twin>,
-            std::sync::Arc<crate::resource::HostTexture>,
-        >,
-    > {
-        let (copy, twin) = crate::resource::host_side(r)?;
-        if prefer_twin
-            && let Some(twin) = twin
-        {
-            #[cfg(feature = "diagnostics")]
-            let _ = crate::resource::twin_resource(r);
-            return Some(LegacyBarrierHost::Twin(
-                twin.colour.texture.as_raw().cast_const().cast(),
-                twin,
-            ));
-        }
-        if copy.rest().is_some() {
-            Some(LegacyBarrierHost::Owned(
-                copy.texture.as_raw().cast_const().cast(),
-                copy,
-            ))
-        } else {
-            Some(LegacyBarrierHost::Null)
-        }
+    // resource on the host, which is every resource. A texture of the
+    // layer's own (an object at a loaded handle) is named as it is.
+    let host = |r: This| -> Option<This> {
+        let (copy, _) = crate::resource::host_side(r)?;
+        Some(if copy.rest().is_some() { copy.texture.as_raw().cast_const().cast() } else { std::ptr::null() })
     };
-    resolve_legacy_barrier(
-        b,
-        resolve,
-        |twin| list.holds_twin(&twin),
-        |copy| list.hold(Box::new(copy)),
-    )
+    match b.kind {
+        0 => {
+            // A split barrier's first half: its second half transitions.
+            const BEGIN_ONLY: u32 = 1;
+            if b.flags & BEGIN_ONLY != 0 {
+                return None;
+            }
+            if crate::resource::host_side(b.first).is_some() {
+                let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
+                crate::barriers::title_transition(list, b.first as usize, subresource, before, b.last as u32);
+            }
+            None
+        }
+        1 => Some(Barrier {
+            first: if b.first.is_null() {
+                b.first
+            } else {
+                host(b.first)?
+            },
+            second: if b.second == 0 {
+                0
+            } else {
+                host(b.second as This)? as u64
+            },
+            ..*b
+        }),
+        2 => Some(Barrier {
+            first: if b.first.is_null() {
+                b.first
+            } else {
+                // A depth texture's unordered access is its colour twin's
+                // (the host gives the depth texture none): the barrier is
+                // on the texture shaders write, one of the layer's own.
+                match crate::resource::twin_resource(b.first) {
+                    Some(twin) => twin.as_raw().cast_const().cast(),
+                    None => host(b.first)?,
+                }
+            },
+            ..*b
+        }),
+        _ => None,
+    }
 }
 
 /// An unordered access barrier on every resource: earlier shader writes
@@ -1471,9 +1182,12 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
         }
         return false;
     }
-    let (Some(from), Some(to), Some(host)) =
-        (crate::shadow::find(src, len), crate::shadow::find(dst, len), crate::host::host())
-    else {
+    // A failed initial upload cannot become a deferred title-memory
+    // copy. The caller can recycle the source as soon as recording ends.
+    // No command was recorded, and the next lookup may try again.
+    let Ok(from) = crate::shadow::try_find(src, len) else { return true };
+    let Ok(to) = crate::shadow::try_find(dst, len) else { return true };
+    let (Some(from), Some(to), Some(host)) = (from, to, crate::host::host()) else {
         // Only a buffer object's source: done in title memory, which holds
         // its bytes.
         if !owned_side {
@@ -1528,6 +1242,35 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
     }
     crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
     true
+}
+
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "requires an isolated D3D12 device and queued object uploads"]
+fn refused_initial_upload_never_defers_a_recyclable_source() {
+    use crate::shadow::{self, first_upload_tests::{refuse_once, with_object}};
+
+    let host = crate::host::host().expect("D3D12 device");
+    let list = host.new_list().unwrap();
+    with_object(|bytes| {
+        let src = bytes.as_ptr() as u64;
+        let mut destination = [0u8; 256];
+        let dst = destination.as_mut_ptr() as u64;
+        assert!(crate::bufobj::in_one(src as usize, destination.len()));
+        assert!(!crate::regions::owned(dst as usize, destination.len()));
+        // All three recording paths schedule a deferred CPU read on false.
+        let handled = refuse_once(|| copy_owned(&list, dst, src, destination.len() as u64));
+        assert!(handled, "deferred a read of memory the title is free to recycle");
+        assert!(!shadow::owned_sends_waiting());
+        bytes.fill(0x79);
+        assert_eq!(destination, [0; 256]);
+        let copy = shadow::try_find(src, 256).unwrap().unwrap();
+        let sends = shadow::owned_sends(0);
+        assert_eq!(sends.len(), 1);
+        assert!(std::sync::Arc::ptr_eq(&copy, &sends[0].copy));
+    });
+    list.close();
+    list.release();
 }
 
 /// Buffer to buffer: both are host memory, copied at submission (on the
@@ -2778,31 +2521,50 @@ extern "system" fn execute_indirect(
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
-    let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
-    let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
+    let buffer = |resource, offset| {
+        crate::resource::buffer_bytes(resource).map(|(p, width)| crate::indirect::Buffer {
+            base: p as u64,
+            width,
+            offset,
+        })
+    };
+    let source = buffer(arguments, offset);
+    let counter = buffer(count, count_offset);
     let mut ran = false;
-    if let ([[kind, ..]], Some(address)) = (args, address)
-        && (count.is_null() || counter.is_some())
-    {
+    if let [[kind, ..]] = args {
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
+        let spec = (kind, stride, max);
+        let records = source
+            .filter(|_| count.is_null() || counter.is_some())
+            .and_then(|src| crate::indirect::records(spec, src, counter));
+        // A valid zero-count command reads no argument records and cannot
+        // affect a query. In particular, offset == width needs no shadow.
+        if max == 0 && records.is_some() {
+            return;
+        }
+        #[cfg(feature = "diagnostics")]
+        if records.is_none() {
+            crate::pipeline::note_why(format!(
+                "invalid indirect buffers: kind {kind}, stride {stride}, max {max}, offset {offset}, width {:?}, count offset {count_offset}, count width {:?}",
+                source.map(|b| b.width),
+                counter.map(|b| b.width),
+            ));
+        }
         with_state(this, |list, s| {
-            ran = s.execute_indirect(list, (kind, stride, max), address, counter);
+            ran = records.is_some_and(|r| s.execute_indirect(list, spec, r));
             if kind != DISPATCH {
                 s.queried(list, ran);
             }
         });
-    } else {
-        #[cfg(feature = "diagnostics")]
-        crate::pipeline::note_why(format!(
-            "indirect signature {args:?}: arguments in a buffer {}, count in a buffer {}",
-            address.is_some(),
-            count.is_null() || counter.is_some()
-        ));
     }
     if ran {
         return;
+    }
+    #[cfg(feature = "diagnostics")]
+    if !matches!(args, [[_, ..]]) {
+        crate::pipeline::note_why(format!("unsupported indirect signature {args:?}"));
     }
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     thread_local! {
@@ -2823,7 +2585,9 @@ extern "system" fn execute_indirect(
             stride,
             ?args,
             max,
-            address = ?address.map(|a| format!("{a:#x}")),
+            address = ?source.and_then(|b| b.base.checked_add(b.offset)).map(|a| format!("{a:#x}")),
+            width = ?source.map(|b| b.width),
+            offset,
             counted = !count.is_null(),
             "indirect execution: dropped (said once per signature)"
         );
@@ -3236,6 +3000,11 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 
 mod thin;
 
+/// Configured Windows priority of the list translators, without starting them.
+pub fn translator_priority() -> i32 {
+    thin::priority()
+}
+
 /// Whether list calls are written down and translated by threads of ours
 /// (`LARP_DEFER_LISTS=1`/`auto`).
 pub(crate) fn thin_on() -> bool {
@@ -3287,368 +3056,3 @@ pub(crate) fn submitted_as(this: This) -> This {
 
 #[cfg(test)]
 mod wait_tests;
-
-#[cfg(test)]
-mod legacy_barrier_tests {
-    use super::{Barrier, LegacyBarrierHost, This, resolve_legacy_barrier};
-    use std::sync::Arc;
-
-    #[test]
-    fn uav_barrier_on_depth_twin_retains_twin_and_rewrites_pointer() {
-        let twin = Arc::new(10u32);
-        let title_depth = 0x1000usize as This;
-        let host_twin_ptr = 0x2000usize as This;
-        let b = Barrier { kind: 2, flags: 0, first: title_depth, second: 0, last: 0 };
-
-        let mut held_twins: Vec<Arc<u32>> = Vec::new();
-        let mut held_owned: Vec<Arc<u32>> = Vec::new();
-        let out = resolve_legacy_barrier(
-            &b,
-            |r, prefer_twin| {
-                assert_eq!(r, title_depth);
-                assert!(prefer_twin);
-                Some(LegacyBarrierHost::Twin(host_twin_ptr, Arc::clone(&twin)))
-            },
-            |t| held_twins.push(t),
-            |o| held_owned.push(o),
-        )
-        .expect("resolved UAV barrier");
-
-        assert_eq!(out.first, host_twin_ptr);
-        assert_eq!(held_twins.len(), 1);
-        assert!(held_owned.is_empty());
-
-        let weak = Arc::downgrade(&twin);
-        drop(twin);
-        assert!(weak.upgrade().is_some(), "twin must remain alive while list holds it");
-        held_twins.clear();
-        assert!(weak.upgrade().is_none(), "twin must drop once list clears");
-    }
-
-    #[test]
-    fn uav_and_aliasing_barriers_on_owned_textures_retain_owners() {
-        let owned_a = Arc::new(1u32);
-        let owned_b = Arc::new(2u32);
-        let title_a = 0x1000usize as This;
-        let title_b = 0x2000usize as This;
-        let host_a = 0xA000usize as This;
-        let host_b = 0xB000usize as This;
-
-        let alias = Barrier {
-            kind: 1,
-            flags: 0,
-            first: title_a,
-            second: title_b as u64,
-            last: 0,
-        };
-        let mut held_twins: Vec<Arc<u32>> = Vec::new();
-        let mut held_owned: Vec<Arc<u32>> = Vec::new();
-        let out_alias = resolve_legacy_barrier(
-            &alias,
-            |r, prefer_twin| {
-                assert!(!prefer_twin);
-                if r == title_a {
-                    Some(LegacyBarrierHost::Owned(host_a, Arc::clone(&owned_a)))
-                } else {
-                    Some(LegacyBarrierHost::Owned(host_b, Arc::clone(&owned_b)))
-                }
-            },
-            |t| held_twins.push(t),
-            |o| held_owned.push(o),
-        )
-        .expect("resolved aliasing barrier");
-
-        assert_eq!(out_alias.first, host_a);
-        assert_eq!(out_alias.second, host_b as u64);
-        assert!(held_twins.is_empty());
-        assert_eq!(held_owned.len(), 2);
-
-        let uav = Barrier { kind: 2, flags: 0, first: title_a, second: 0, last: 0 };
-        let out_uav = resolve_legacy_barrier(
-            &uav,
-            |r, prefer_twin| {
-                assert_eq!(r, title_a);
-                assert!(prefer_twin);
-                Some(LegacyBarrierHost::Owned(host_a, Arc::clone(&owned_a)))
-            },
-            |t| held_twins.push(t),
-            |o| held_owned.push(o),
-        )
-        .expect("resolved owned UAV barrier");
-
-        assert_eq!(out_uav.first, host_a);
-        assert_eq!(Arc::strong_count(&owned_a), 3);
-        assert_eq!(Arc::strong_count(&owned_b), 2);
-    }
-
-    #[test]
-    fn aliasing_barrier_rejecting_second_resource_retains_nothing() {
-        let owned_a = Arc::new(1u32);
-        let title_a = 0x1000usize as This;
-        let title_b = 0x2000usize as This;
-        let host_a = 0xA000usize as This;
-        let alias = Barrier {
-            kind: 1,
-            flags: 0,
-            first: title_a,
-            second: title_b as u64,
-            last: 0,
-        };
-
-        let mut held_twins: Vec<Arc<u32>> = Vec::new();
-        let mut held_owned: Vec<Arc<u32>> = Vec::new();
-        let out = resolve_legacy_barrier(
-            &alias,
-            |r, _| {
-                if r == title_a {
-                    Some(LegacyBarrierHost::Owned(host_a, Arc::clone(&owned_a)))
-                } else {
-                    None
-                }
-            },
-            |t| held_twins.push(t),
-            |o| held_owned.push(o),
-        );
-
-        assert!(out.is_none());
-        assert!(held_twins.is_empty());
-        assert!(held_owned.is_empty());
-        assert_eq!(Arc::strong_count(&owned_a), 1);
-    }
-
-    #[test]
-    fn null_and_title_managed_barriers_retain_nothing() {
-        let null_uav = Barrier { kind: 2, flags: 0, first: std::ptr::null(), second: 0, last: 0 };
-        let mut held_twins: Vec<Arc<u32>> = Vec::new();
-        let mut held_owned: Vec<Arc<u32>> = Vec::new();
-        let out_null = resolve_legacy_barrier(
-            &null_uav,
-            |_, _| -> Option<LegacyBarrierHost<Arc<u32>, Arc<u32>>> {
-                panic!("null barrier should not resolve")
-            },
-            |t| held_twins.push(t),
-            |o| held_owned.push(o),
-        )
-        .expect("null UAV barrier");
-        assert!(out_null.first.is_null());
-
-        let title_uav = Barrier { kind: 2, flags: 0, first: 0x3000usize as This, second: 0, last: 0 };
-        let out_title = resolve_legacy_barrier(
-            &title_uav,
-            |_, _| Some(LegacyBarrierHost::<Arc<u32>, Arc<u32>>::Null),
-            |t| held_twins.push(t),
-            |o| held_owned.push(o),
-        )
-        .expect("title-managed UAV barrier");
-        assert!(out_title.first.is_null());
-        assert!(held_twins.is_empty());
-        assert!(held_owned.is_empty());
-    }
-}
-
-#[cfg(test)]
-mod record_priority_tests {
-    use std::ffi::OsStr;
-
-    use super::{record_priority_flag, should_raise_priority};
-
-    #[test]
-    fn record_priority_defaults_on_and_honors_kill_switches() {
-        assert!(record_priority_flag(None));
-        for on in ["", "1", "on", "ON", "true", "yes", " 1 "] {
-            assert!(record_priority_flag(Some(OsStr::new(on))), "{on:?} should leave it ON");
-        }
-        for off in [
-            "0", "off", "OFF", "Off", "false", "FALSE", "False", "no", "NO", " 0 ", " off\r\n",
-            "\tfalse ",
-        ] {
-            assert!(
-                !record_priority_flag(Some(OsStr::new(off))),
-                "{off:?} must disable LARP_RECORD_PRIORITY"
-            );
-        }
-    }
-
-    #[test]
-    fn priority_only_raises_monotonically_below_highest() {
-        const HIGHEST: i32 = 2;
-        const TIME_CRITICAL: i32 = 15;
-        assert!(should_raise_priority(-2, HIGHEST));
-        assert!(should_raise_priority(-1, HIGHEST));
-        assert!(should_raise_priority(0, HIGHEST));
-        assert!(should_raise_priority(1, HIGHEST));
-        assert!(!should_raise_priority(HIGHEST, HIGHEST));
-        assert!(!should_raise_priority(TIME_CRITICAL, HIGHEST));
-        assert!(!should_raise_priority(i32::MAX, HIGHEST));
-    }
-}
-
-#[cfg(test)]
-mod recycle_tests {
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    use super::{
-        IDLE_MOST, IdleItem, ListState, ResettableState, This, pop_idle, pop_spare_state,
-        push_idle_batch, push_spare_states, retained_vram_bytes_sum,
-    };
-
-    #[derive(Default)]
-    struct FakeState {
-        resets: usize,
-        set_pipelines: usize,
-        pipeline: usize,
-        dirty_probe: bool,
-    }
-
-    impl ResettableState for FakeState {
-        fn reset_state(&mut self, pipeline: This) {
-            self.resets += 1;
-            self.dirty_probe = false;
-            self.pipeline = pipeline as usize;
-        }
-
-        fn set_state_pipeline(&mut self, pipeline: This) {
-            self.set_pipelines += 1;
-            self.pipeline = pipeline as usize;
-        }
-    }
-
-    #[test]
-    fn recycled_clean_state_skips_duplicate_clear_until_mutated() {
-        let p1 = 0x1000usize as This;
-        let p2 = 0x2000usize as This;
-        let p3 = 0x3000usize as This;
-
-        // Clean state from `SPARE_STATES`: skips `reset_state()` (`State::clear`) once.
-        let mut state = ListState::clean(FakeState {
-            dirty_probe: true,
-            ..Default::default()
-        });
-        state.reset_with(p1);
-        assert_eq!(state.inner.resets, 0);
-        assert_eq!(state.inner.set_pipelines, 1);
-        assert_eq!(state.inner.pipeline, p1 as usize);
-        assert!(state.inner.dirty_probe);
-
-        // Second consecutive reset is no longer untouched, so it runs full `reset_state()`.
-        state.reset_with(p2);
-        assert_eq!(state.inner.resets, 1);
-        assert_eq!(state.inner.set_pipelines, 1);
-        assert!(!state.inner.dirty_probe);
-
-        // Mutating via `DerefMut` dirties a clean recycled state.
-        let mut state = ListState::clean(FakeState::default());
-        state.dirty_probe = true;
-        state.reset_with(p3);
-        assert_eq!(state.inner.resets, 1);
-        assert_eq!(state.inner.set_pipelines, 0);
-        assert!(!state.inner.dirty_probe);
-
-        // Fresh `Default` (`clean == false`) runs full `reset_state()` to initialize.
-        let mut fresh = ListState::<FakeState>::default();
-        fresh.reset_with(p1);
-        assert_eq!(fresh.inner.resets, 1);
-        assert_eq!(fresh.inner.set_pipelines, 0);
-    }
-
-    #[test]
-    fn spare_state_pool_batches_caps_and_clears_full_flag() {
-        let pool: Mutex<Vec<crate::draw::State>> = Mutex::new(Vec::new());
-        let full = AtomicBool::new(false);
-
-        let mut batch = vec![
-            crate::draw::State::default(),
-            crate::draw::State::default(),
-            crate::draw::State::default(),
-        ];
-        push_spare_states(&mut batch, &pool, &full, 2);
-        assert!(batch.is_empty(), "excess states are drained and dropped outside lock");
-        assert!(full.load(Ordering::Acquire));
-        assert_eq!(pool.lock().unwrap().len(), 2);
-
-        let popped = pop_spare_state(&pool, &full, 2);
-        assert!(popped.clean);
-        assert!(!full.load(Ordering::Acquire));
-
-        let popped2 = pop_spare_state(&pool, &full, 2);
-        assert!(popped2.clean);
-
-        let empty = pop_spare_state(&pool, &full, 2);
-        assert!(!empty.clean);
-    }
-
-    #[test]
-    fn idle_pool_batches_enforces_count_and_byte_limits() {
-        let idle: Mutex<([Vec<IdleItem<u32>>; 2], u64)> = Mutex::new(([Vec::new(), Vec::new()], 0));
-        let full = AtomicBool::new(false);
-        let most = (3, 100);
-
-        let over = push_idle_batch(
-            vec![(1, 0, 40), (2, 1, 50), (3, 0, 20), (4, 1, 5), (5, 0, 5)],
-            &idle,
-            &full,
-            most,
-        );
-        // Item 3 (20 bytes) exceeds 100-byte cap (40+50=90), items 4 (5 bytes -> 95, count=3) fits,
-        // item 5 exceeds count cap (3). So 2 items overflowed.
-        assert_eq!(over, 2);
-        assert!(full.load(Ordering::Acquire));
-        {
-            let guard = idle.lock().unwrap();
-            assert_eq!(guard.0[0].len(), 1);
-            assert_eq!(guard.0[1].len(), 2);
-            assert_eq!(guard.1, 95);
-        }
-
-        assert_eq!(pop_idle(&idle, &full, most.0, true), Some(4));
-        assert!(!full.load(Ordering::Acquire));
-        assert_eq!(idle.lock().unwrap().1, 90);
-        assert_eq!(pop_idle(&idle, &full, most.0, false), Some(1));
-        assert_eq!(pop_idle(&idle, &full, most.0, true), Some(2));
-        assert_eq!(pop_idle(&idle, &full, most.0, false), None);
-        assert_eq!(idle.lock().unwrap().1, 0);
-    }
-
-    #[test]
-    fn retained_vram_bytes_sum_accounts_for_constants_indirect_and_budget() {
-        const MIB: u64 = 1 << 20;
-        const KIB64: u64 = 64 << 10;
-
-        assert_eq!(retained_vram_bytes_sum(0, false, None, false), 0);
-        assert_eq!(retained_vram_bytes_sum(0, true, None, false), MIB);
-        assert_eq!(retained_vram_bytes_sum(0, false, Some(2 * MIB), false), 2 * MIB);
-        assert_eq!(retained_vram_bytes_sum(0, false, None, true), KIB64);
-        assert_eq!(
-            retained_vram_bytes_sum(128 << 10, true, Some(KIB64), true),
-            (128 << 10) + MIB + KIB64 + KIB64
-        );
-    }
-
-    #[test]
-    fn idle_pool_vram_cap_bounds_retained_lists_below_256_mib() {
-        let idle: Mutex<([Vec<IdleItem<usize>>; 2], u64)> =
-            Mutex::new(([Vec::new(), Vec::new()], 0));
-        let full = AtomicBool::new(false);
-
-        // Each typical list retains 1 MiB card_constants + 64 KiB indirect_args + 64 KiB card_budget.
-        let per_list = retained_vram_bytes_sum(0, true, Some(64 << 10), true);
-        assert_eq!(per_list, (1 << 20) + (128 << 10));
-
-        let batch: Vec<_> = (0..IDLE_MOST.0)
-            .map(|i| (i, i % 2, per_list))
-            .collect();
-        let over = push_idle_batch(batch, &idle, &full, IDLE_MOST);
-
-        let expected_kept = (IDLE_MOST.1 / per_list) as usize;
-        assert_eq!(expected_kept, 227);
-        assert_eq!(over, IDLE_MOST.0 - expected_kept);
-        // Count cap (1024) is not reached so zero-VRAM lists can still pool.
-        assert!(!full.load(Ordering::Acquire));
-
-        let guard = idle.lock().unwrap();
-        assert_eq!(guard.0[0].len() + guard.0[1].len(), expected_kept);
-        assert_eq!(guard.1, expected_kept as u64 * per_list);
-        assert!(guard.1 <= IDLE_MOST.1);
-    }
-}
