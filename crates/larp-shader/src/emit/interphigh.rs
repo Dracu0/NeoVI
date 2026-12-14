@@ -14,16 +14,21 @@
 //!   scanned once and its `v_interp_p2_f16` counted (with op_sel[3], with
 //!   clamp, with an output modifier, reading the attribute's high half),
 //!   by stage, with the programs that have any high-half write ([`summary`]).
-//! - `1` (default): the same count, and the f16 interpolation is lowered as
-//!   the instruction says: the output modifier, then clamp, then one rounding
-//!   to 16 bits, written into the op_sel[3] half with the other kept.
+//! - `1` (default): the f16 interpolation is lowered as the instruction says:
+//!   the output modifier, then clamp, then one rounding to 16 bits, written
+//!   into the op_sel[3] half with the other kept. Bookkeeping/counting is
+//!   skipped (counts only in `report` mode).
 
 use std::collections::{BTreeMap, HashSet};
+use std::hash::BuildHasherDefault;
 use std::sync::Mutex;
 
+use super::bitcode::FxHasher;
 use crate::gfx10::Fields;
 use crate::ir::Program;
 use crate::native::HwStage;
+
+type FxHashSet<K> = HashSet<K, BuildHasherDefault<FxHasher>>;
 
 /// The mode of [`interp_high_half`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,18 +99,18 @@ struct Tally {
     by_stage: BTreeMap<HwStage, Counts>,
     /// The programs scanned (by hash): a program translated twice (its
     /// quad mask variant, another form) is counted once.
-    seen: HashSet<u64>,
+    seen: FxHashSet<u64>,
 }
 
 static TALLY: Mutex<Option<Tally>> = Mutex::new(None);
 
-/// Scans program `p` (hash `hash`, of `stage`) once, with the switch on.
+/// Scans program `p` (hash `hash`, of `stage`) once, in `report` mode.
 pub(super) fn scan(hash: u64, stage: HwStage, p: &Program) {
-    if interp_high_half() == InterpHigh::Off {
+    if interp_high_half() != InterpHigh::Report {
         return;
     }
     let mut t = TALLY.lock().unwrap_or_else(|e| e.into_inner());
-    let t = t.get_or_insert_with(|| Tally { by_stage: BTreeMap::new(), seen: HashSet::new() });
+    let t = t.get_or_insert_with(|| Tally { by_stage: BTreeMap::new(), seen: FxHashSet::default() });
     if !t.seen.insert(hash) {
         return;
     }
@@ -138,26 +143,33 @@ pub fn summary() -> Option<String> {
     if mode == InterpHigh::Off {
         return None;
     }
-    let t = TALLY.lock().unwrap_or_else(|e| e.into_inner());
-    let stages: Vec<String> = t
-        .as_ref()
-        .map(|t| {
-            t.by_stage
-                .iter()
-                .map(|(stage, c)| {
-                    format!(
-                        "{stage:?}: programs {} (with a high-half write {}), v_interp_p2_f16 {}: op_sel[3] high half {}, \
-                         clamp {}, omod {}, attribute high half read {}",
-                        c.programs, c.programs_high, c.p2_f16, c.dst_high, c.clamp, c.omod, c.attr_high
-                    )
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let stages: Vec<String> = if mode == InterpHigh::Report {
+        let t = TALLY.lock().unwrap_or_else(|e| e.into_inner());
+        t.as_ref()
+            .map(|t| {
+                t.by_stage
+                    .iter()
+                    .map(|(stage, c)| {
+                        format!(
+                            "{stage:?}: programs {} (with a high-half write {}), v_interp_p2_f16 {}: op_sel[3] high half {}, \
+                             clamp {}, omod {}, attribute high half read {}",
+                            c.programs, c.programs_high, c.p2_f16, c.dst_high, c.clamp, c.omod, c.attr_high
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     Some(format!(
         "interp high half (LARP_INTERP_HIGH_HALF={}, {}): programs translated this run by stage: {}",
         mode.name(),
-        if mode == InterpHigh::Live { "lowered into the op_sel half with clamp and omod" } else { "count only, output unchanged" },
+        if mode == InterpHigh::Live {
+            "lowered into the op_sel half with clamp and omod (counts only in report mode)"
+        } else {
+            "count only, output unchanged"
+        },
         if stages.is_empty() { "none yet".to_owned() } else { stages.join("; ") }
     ))
 }

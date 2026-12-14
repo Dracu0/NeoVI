@@ -1125,7 +1125,8 @@ impl Shader {
             let ty = self.m.named_struct("RootCbv", vec![blob]);
             let p = self.m.ptr(ty);
             let u = self.m.undef(p);
-            for (slot, _) in self.root_cbvs.clone() {
+            for i in 0..self.root_cbvs.len() {
+                let slot = self.root_cbvs[i].0;
                 let ops = vec![
                     Some(i32c(&mut self, cbv_list.len() as u32)),
                     Some(self.m.md_value(u)),
@@ -1154,15 +1155,20 @@ impl Shader {
                     .named_struct("struct.ByteAddressBuffer", vec![self.t.i32]);
                 let raw_p = self.m.ptr(raw_ty);
                 let raw_u = self.m.undef(raw_p);
-                let mut list = Vec::new();
-                for (slot, _) in self.root_srvs.clone() {
+                let mut list = Vec::with_capacity(self.root_srvs.len() + self.table_srvs.len());
+                let mut rtas_u: Option<V> = None;
+                for i in 0..self.root_srvs.len() {
+                    let slot = self.root_srvs[i].0;
                     let id = list.len() as u32;
                     let rtas = super::sites::is_rtas_slot(slot);
                     let (u, shape, extra) = if rtas {
-                        let ty = self.m.named_struct("struct.RaytracingAccelerationStructure", vec![self.t.i32]);
-                        let p = self.m.ptr(ty);
+                        let u = *rtas_u.get_or_insert_with(|| {
+                            let ty = self.m.named_struct("struct.RaytracingAccelerationStructure", vec![self.t.i32]);
+                            let p = self.m.ptr(ty);
+                            self.m.undef(p)
+                        });
                         let extra = vec![Some(i32c(&mut self, 0)), Some(i32c(&mut self, 4))];
-                        (self.m.undef(p), 16, Some(self.m.md_node(extra)))
+                        (u, 16, Some(self.m.md_node(extra)))
                     } else {
                         (raw_u, 11, None)
                     };
@@ -1185,13 +1191,13 @@ impl Shader {
                         dxil_kind: shape,
                     });
                 }
-                for (slot, shape, comp_type, _) in self.table_srvs.clone() {
+                let mut srv_undefs: Vec<(&'static str, bool, V)> = Vec::new();
+                for i in 0..self.table_srvs.len() {
+                    let (slot, shape, comp_type, _) = self.table_srvs[i];
                     let id = list.len() as u32;
                     let (u, extra, psv_kind) = if shape == 11 {
                         (raw_u, None, 4u32)
                     } else {
-                        let elem = if comp_type == 5 { self.t.i32 } else { self.t.f32 };
-                        let vec4 = self.m.vector(4, elem);
                         let cname = match (shape, comp_type) {
                             (1, 5) => "class.Texture1D<vector<uint, 4> >",
                             (1, _) => "class.Texture1D<vector<float, 4> >",
@@ -1208,13 +1214,25 @@ impl Shader {
                             (10, 5) => "class.Buffer<vector<uint, 4> >",
                             _ => "class.Buffer<vector<float, 4> >",
                         };
-                        let ty = self.m.named_struct(cname, vec![vec4]);
-                        let p = self.m.ptr(ty);
+                        let is_int = comp_type == 5;
+                        let u = if let Some(&(_, _, u)) =
+                            srv_undefs.iter().find(|&&(k, int, _)| k == cname && int == is_int)
+                        {
+                            u
+                        } else {
+                            let elem = if is_int { self.t.i32 } else { self.t.f32 };
+                            let vec4 = self.m.vector(4, elem);
+                            let ty = self.m.named_struct(cname, vec![vec4]);
+                            let p = self.m.ptr(ty);
+                            let u = self.m.undef(p);
+                            srv_undefs.push((cname, is_int, u));
+                            u
+                        };
                         let extra = vec![
                             Some(i32c(&mut self, 0)),
                             Some(i32c(&mut self, u32::from(comp_type))),
                         ];
-                        (self.m.undef(p), Some(self.m.md_node(extra)), 3u32)
+                        (u, Some(self.m.md_node(extra)), 3u32)
                     };
                     let ops = vec![
                         Some(i32c(&mut self, id)),
@@ -1241,18 +1259,22 @@ impl Shader {
             if !self.root_uavs.is_empty() || !self.table_uavs.is_empty() {
                 let no = self.m.bool(false);
                 let no = self.m.md_value(no);
-                let mut list = Vec::new();
-                for (reg, shape, comp_type, _) in self.table_uavs.clone() {
+                let mut list = Vec::with_capacity(self.table_uavs.len() + self.root_uavs.len());
+                let mut rw_raw_u: Option<V> = None;
+                let mut uav_undefs: Vec<(&'static str, bool, V)> = Vec::new();
+                for i in 0..self.table_uavs.len() {
+                    let (reg, shape, comp_type, _) = self.table_uavs[i];
                     let id = list.len() as u32;
                     let (u, extra, psv_kind) = if shape == 11 {
-                        let ty = self
-                            .m
-                            .named_struct("struct.RWByteAddressBuffer", vec![self.t.i32]);
-                        let p = self.m.ptr(ty);
-                        (self.m.undef(p), None, 7u32)
+                        let u = *rw_raw_u.get_or_insert_with(|| {
+                            let ty = self
+                                .m
+                                .named_struct("struct.RWByteAddressBuffer", vec![self.t.i32]);
+                            let p = self.m.ptr(ty);
+                            self.m.undef(p)
+                        });
+                        (u, None, 7u32)
                     } else {
-                        let elem = if comp_type == 5 { self.t.i32 } else { self.t.f32 };
-                        let vec4 = self.m.vector(4, elem);
                         let cname = match (shape, comp_type) {
                             (1, 5) => "class.RWTexture1D<vector<uint, 4> >",
                             (1, _) => "class.RWTexture1D<vector<float, 4> >",
@@ -1267,13 +1289,25 @@ impl Shader {
                             (_, 5) => "class.RWTexture2D<vector<uint, 4> >",
                             _ => "class.RWTexture2D<vector<float, 4> >",
                         };
-                        let ty = self.m.named_struct(cname, vec![vec4]);
-                        let p = self.m.ptr(ty);
+                        let is_int = comp_type == 5;
+                        let u = if let Some(&(_, _, u)) =
+                            uav_undefs.iter().find(|&&(k, int, _)| k == cname && int == is_int)
+                        {
+                            u
+                        } else {
+                            let elem = if is_int { self.t.i32 } else { self.t.f32 };
+                            let vec4 = self.m.vector(4, elem);
+                            let ty = self.m.named_struct(cname, vec![vec4]);
+                            let p = self.m.ptr(ty);
+                            let u = self.m.undef(p);
+                            uav_undefs.push((cname, is_int, u));
+                            u
+                        };
                         let extra = vec![
                             Some(i32c(&mut self, 0)),
                             Some(i32c(&mut self, u32::from(comp_type))),
                         ];
-                        (self.m.undef(p), Some(self.m.md_node(extra)), 6u32)
+                        (u, Some(self.m.md_node(extra)), 6u32)
                     };
                     let ops = vec![
                         Some(i32c(&mut self, id)),
@@ -1296,13 +1330,16 @@ impl Shader {
                         dxil_kind: u32::from(shape),
                     });
                 }
-                let ty = self
-                    .m
-                    .named_struct("struct.RWByteAddressBuffer", vec![self.t.i32]);
-                let p = self.m.ptr(ty);
-                let u = self.m.undef(p);
+                let u = *rw_raw_u.get_or_insert_with(|| {
+                    let ty = self
+                        .m
+                        .named_struct("struct.RWByteAddressBuffer", vec![self.t.i32]);
+                    let p = self.m.ptr(ty);
+                    self.m.undef(p)
+                });
                 let first = list.len();
-                for (n, (slot, _)) in self.root_uavs.clone().into_iter().enumerate() {
+                for n in 0..self.root_uavs.len() {
+                    let slot = self.root_uavs[n].0;
                     let n = first + n;
                     let ops = vec![
                         Some(i32c(&mut self, n as u32)),
@@ -1354,7 +1391,8 @@ impl Shader {
                     });
                 }
                 let mut declared: Vec<u8> = Vec::new();
-                for (reg, cmp, _) in self.table_samplers.clone() {
+                for i in 0..self.table_samplers.len() {
+                    let (reg, cmp, _) = self.table_samplers[i];
                     if declared.contains(&reg) {
                         continue;
                     }
@@ -1439,9 +1477,9 @@ impl Shader {
         }
 
         let sigs = if graphics {
-            let ins = self.signature_md(self.inputs.clone());
-            let outs = self.signature_md(self.outputs.clone());
-            let prims = self.signature_md(self.prims.clone());
+            let ins = Self::signature_md(&mut self.m, &self.inputs);
+            let outs = Self::signature_md(&mut self.m, &self.outputs);
+            let prims = Self::signature_md(&mut self.m, &self.prims);
             Some(self.m.md_node(vec![ins, outs, prims]))
         } else {
             None
@@ -1601,13 +1639,17 @@ impl Shader {
             deps: view_id_deps.as_deref(),
         });
         let hash = [0u8; 20];
-        let psg1 = program_signature(&self.prims, false);
-        let mut parts: Vec<(&[u8; 4], &[u8])> =
-            vec![(b"SFI0", &sfi0), (b"ISG1", &isg1), (b"OSG1", &osg1)];
-        if self.mesh.is_some() {
-            parts.push((b"PSG1", &psg1));
+        let psg1 = self.mesh.is_some().then(|| program_signature(&self.prims, false));
+        let mut parts: Vec<(&[u8; 4], &[u8])> = Vec::with_capacity(6 + usize::from(psg1.is_some()));
+        parts.push((b"SFI0", sfi0.as_slice()));
+        parts.push((b"ISG1", isg1.as_slice()));
+        parts.push((b"OSG1", osg1.as_slice()));
+        if let Some(psg1) = psg1.as_deref() {
+            parts.push((b"PSG1", psg1));
         }
-        parts.extend([(b"PSV0", &psv0[..]), (b"HASH", &hash), (b"DXIL", &dxil)]);
+        parts.push((b"PSV0", psv0.as_slice()));
+        parts.push((b"HASH", hash.as_slice()));
+        parts.push((b"DXIL", dxil.as_slice()));
         container::build(&parts)
     }
 
@@ -1629,44 +1671,44 @@ impl Shader {
         self.m.replace_const(old, new);
     }
 
-    fn signature_md(&mut self, elements: Vec<SigElement>) -> Option<Md> {
+    fn signature_md(m: &mut Module, elements: &[SigElement]) -> Option<Md> {
         if elements.is_empty() {
             return None;
         }
-        let mut list = Vec::new();
+        let mut list = Vec::with_capacity(elements.len());
         for (id, e) in elements.iter().enumerate() {
-            let c32 = |s: &mut Self, v: u32| {
-                let c = s.m.i32(v);
-                Some(s.m.md_value(c))
+            let c32 = |m: &mut Module, v: u32| {
+                let c = m.i32(v);
+                Some(m.md_value(c))
             };
-            let c8 = |s: &mut Self, v: u8| {
-                let c = s.m.i8(v);
-                Some(s.m.md_value(c))
+            let c8 = |m: &mut Module, v: u8| {
+                let c = m.i8(v);
+                Some(m.md_value(c))
             };
-            let idx = c32(self, e.index);
-            let indices = Some(self.m.md_node(vec![idx]));
+            let idx = c32(m, e.index);
+            let indices = Some(m.md_node(vec![idx]));
             let usage = if e.usage != 0 {
-                let (tag, mask) = (c32(self, 3), c32(self, u32::from(e.usage)));
-                Some(self.m.md_node(vec![tag, mask]))
+                let (tag, mask) = (c32(m, 3), c32(m, u32::from(e.usage)));
+                Some(m.md_node(vec![tag, mask]))
             } else {
                 None
             };
             let ops = vec![
-                c32(self, id as u32),
-                Some(self.m.md_str(&e.name)),
-                c8(self, e.comp),
-                c8(self, e.kind),
+                c32(m, id as u32),
+                Some(m.md_str(&e.name)),
+                c8(m, e.comp),
+                c8(m, e.kind),
                 indices,
-                c8(self, e.interp),
-                c32(self, 1),
-                c8(self, e.cols),
-                c32(self, e.row.unwrap_or(u32::MAX)),
-                c8(self, if e.row.is_some() { e.col } else { u8::MAX }),
+                c8(m, e.interp),
+                c32(m, 1),
+                c8(m, e.cols),
+                c32(m, e.row.unwrap_or(u32::MAX)),
+                c8(m, if e.row.is_some() { e.col } else { u8::MAX }),
                 usage,
             ];
-            list.push(Some(self.m.md_node(ops)));
+            list.push(Some(m.md_node(ops)));
         }
-        Some(self.m.md_node(list))
+        Some(m.md_node(list))
     }
 }
 

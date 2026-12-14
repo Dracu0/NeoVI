@@ -77,82 +77,131 @@ pub fn user_data(p: &mut Program, native: &NativeProgram) -> usize {
         return 0;
     };
 
+    let mut num_values = 0usize;
+    for &(_, v) in &p.inputs {
+        num_values = num_values.max(v.0 as usize + 1);
+    }
+    for block in &p.blocks {
+        for phi in &block.phis {
+            num_values = num_values.max(phi.value.0 as usize + 1);
+        }
+        for inst in &block.insts {
+            for &(_, v) in &inst.writes {
+                num_values = num_values.max(v.0 as usize + 1);
+            }
+        }
+    }
+    let mut next = num_values as u32;
+
     // The pointer's halves: `s0` and its copies, `s1 & 0xff` and its copies.
-    let mut lows = vec![low];
-    let mut highs: Vec<Value> = Vec::new();
-    let mut raw_highs = vec![high];
+    const LOW: u8 = 1;
+    const HIGH: u8 = 2;
+    const RAW_HIGH: u8 = 4;
+    let mut kind = vec![0u8; num_values];
+    kind[low.0 as usize] |= LOW;
+    kind[high.0 as usize] |= RAW_HIGH;
+    let mut has_high = false;
     // Instructions that only form the pointer: dropped when nothing reads
     // them any more.
     let mut forming: Vec<(usize, usize)> = Vec::new();
-    loop {
-        let mut changed = false;
-        for (b, block) in p.blocks.iter().enumerate() {
-            for (i, inst) in block.insts.iter().enumerate() {
-                let Fields::Sop { dst, src, .. } = &inst.fields else {
-                    continue;
-                };
-                let Some(Operand::Scalar { code: d, .. }) = *dst else {
-                    continue;
-                };
-                let Some(out) = inst.write(Reg::S(d)) else {
-                    continue;
-                };
-                let read = |op: &Operand| match *op {
-                    Operand::Scalar { code, .. } if code != NULL => inst.read(Reg::S(code)),
-                    _ => None,
-                };
-                let found = match (inst.name(), &src[..]) {
-                    ("s_mov_b32", [s]) => match read(s) {
-                        Some(v) if lows.contains(&v) => Some(&mut lows),
-                        Some(v) if highs.contains(&v) => Some(&mut highs),
-                        Some(v) if raw_highs.contains(&v) => Some(&mut raw_highs),
-                        _ => None,
-                    },
-                    ("s_and_b32", [x, y]) => {
-                        let masked = |a: &Operand, m: &Operand| {
-                            matches!(*m, Operand::Literal(0xff))
-                                && read(a).is_some_and(|v| raw_highs.contains(&v))
-                        };
-                        (masked(x, y) || masked(y, x)).then_some(&mut highs)
+    let mut mov_users: std::collections::HashMap<Value, Vec<(usize, usize, Value)>> =
+        Default::default();
+    let mut and_users: std::collections::HashMap<Value, Vec<(usize, usize, Value)>> =
+        Default::default();
+    for (b, block) in p.blocks.iter().enumerate() {
+        for (i, inst) in block.insts.iter().enumerate() {
+            let Fields::Sop { dst, src, .. } = &inst.fields else {
+                continue;
+            };
+            let Some(Operand::Scalar { code: d, .. }) = *dst else {
+                continue;
+            };
+            let Some(out) = inst.write(Reg::S(d)) else {
+                continue;
+            };
+            let read = |op: &Operand| match *op {
+                Operand::Scalar { code, .. } if code != NULL => inst.read(Reg::S(code)),
+                _ => None,
+            };
+            match (inst.name(), &src[..]) {
+                ("s_mov_b32", [s]) => {
+                    if let Some(v) = read(s) {
+                        mov_users.entry(v).or_default().push((b, i, out));
                     }
-                    _ => None,
-                };
-                if let Some(set) = found
-                    && !set.contains(&out)
-                {
-                    set.push(out);
+                }
+                ("s_and_b32", [x, y]) => {
+                    let src_val = if matches!(*y, Operand::Literal(0xff)) {
+                        read(x)
+                    } else if matches!(*x, Operand::Literal(0xff)) {
+                        read(y)
+                    } else {
+                        None
+                    };
+                    if let Some(v) = src_val {
+                        and_users.entry(v).or_default().push((b, i, out));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut work = vec![low, high];
+    while let Some(v) = work.pop() {
+        let k = kind[v.0 as usize];
+        let mov_bit = if k & LOW != 0 {
+            LOW
+        } else if k & HIGH != 0 {
+            HIGH
+        } else if k & RAW_HIGH != 0 {
+            RAW_HIGH
+        } else {
+            0
+        };
+        if mov_bit != 0
+            && let Some(users) = mov_users.get(&v)
+        {
+            for &(b, i, out) in users {
+                if kind[out.0 as usize] & mov_bit == 0 {
+                    kind[out.0 as usize] |= mov_bit;
+                    if mov_bit == HIGH {
+                        has_high = true;
+                    }
                     forming.push((b, i));
-                    changed = true;
+                    work.push(out);
                 }
             }
         }
-        if !changed {
-            break;
+        if k & RAW_HIGH != 0
+            && let Some(users) = and_users.get(&v)
+        {
+            for &(b, i, out) in users {
+                if kind[out.0 as usize] & HIGH == 0 {
+                    kind[out.0 as usize] |= HIGH;
+                    has_high = true;
+                    forming.push((b, i));
+                    work.push(out);
+                }
+            }
         }
     }
-    if highs.is_empty() {
+    if !has_high {
         return 0;
     }
 
     // Values some instruction or phi reads.
-    let mut read_somewhere = std::collections::HashSet::new();
+    let mut read_somewhere = vec![false; num_values];
     for block in &p.blocks {
-        read_somewhere.extend(block.phis.iter().flat_map(|phi| phi.args.iter().copied()));
-        read_somewhere.extend(block.insts.iter().flat_map(|i| i.reads.iter().map(|r| r.1)));
+        for phi in &block.phis {
+            for &a in &phi.args {
+                read_somewhere[a.0 as usize] = true;
+            }
+        }
+        for inst in &block.insts {
+            for &(_, r) in &inst.reads {
+                read_somewhere[r.0 as usize] = true;
+            }
+        }
     }
-    let mut next = p
-        .inputs
-        .iter()
-        .map(|i| i.1)
-        .chain(p.blocks.iter().flat_map(|b| {
-            b.phis
-                .iter()
-                .map(|phi| phi.value)
-                .chain(b.insts.iter().flat_map(|i| i.writes.iter().map(|w| w.1)))
-        }))
-        .map(|v| v.0 + 1)
-        .max()
-        .unwrap_or(0);
 
     // Each load through the pointer: its dwords become entry values.
     let mut replaced: std::collections::HashMap<Value, Value> = Default::default();
@@ -174,8 +223,8 @@ pub fn user_data(p: &mut Program, native: &NativeProgram) -> usize {
                 || !matches!(soffset, Operand::Scalar { code: NULL, .. } | Operand::Const(128))
                 || offset < 0
                 || offset % 4 != 0
-                || !inst.read(Reg::S(base)).is_some_and(|v| lows.contains(&v))
-                || !inst.read(Reg::S(base + 1)).is_some_and(|v| highs.contains(&v))
+                || !inst.read(Reg::S(base)).is_some_and(|v| kind[v.0 as usize] & LOW != 0)
+                || !inst.read(Reg::S(base + 1)).is_some_and(|v| kind[v.0 as usize] & HIGH != 0)
             {
                 continue;
             }
@@ -190,7 +239,7 @@ pub fn user_data(p: &mut Program, native: &NativeProgram) -> usize {
                 let index = FIRST + offset as u32 / 4 + u32::from(k);
                 let declared = spilled.iter().any(|&(at, n)| index >= at && index < at + n);
                 if !declared {
-                    if read_somewhere.contains(&v) {
+                    if read_somewhere[v.0 as usize] {
                         continue 'insts;
                     }
                     continue;
@@ -236,47 +285,72 @@ pub fn user_data(p: &mut Program, native: &NativeProgram) -> usize {
             inst.reads.iter_mut().for_each(|r| renamed(&mut r.1));
         }
     }
-    // The loads go, then what only formed the pointer (last first, so a
-    // copy goes before what it copied).
-    let mut drop = gone.clone();
-    loop {
-        let read_somewhere = {
-            let mut used = std::collections::HashSet::new();
-            for (b, block) in p.blocks.iter().enumerate() {
-                used.extend(block.phis.iter().flat_map(|phi| phi.args.iter().copied()));
-                for (i, inst) in block.insts.iter().enumerate() {
-                    if !drop.contains(&(b, i)) {
-                        used.extend(inst.reads.iter().map(|r| r.1));
+    // The loads go, then what only formed the pointer (O(N) use-count worklist).
+    let mut uses = vec![0u32; next as usize];
+    for block in &p.blocks {
+        for phi in &block.phis {
+            for &a in &phi.args {
+                uses[a.0 as usize] += 1;
+            }
+        }
+        for inst in &block.insts {
+            for &(_, r) in &inst.reads {
+                uses[r.0 as usize] += 1;
+            }
+        }
+    }
+    let mut forming_of = vec![u32::MAX; next as usize];
+    for (fi, &(b, i)) in forming.iter().enumerate() {
+        for &(_, w) in &p.blocks[b].insts[i].writes {
+            forming_of[w.0 as usize] = fi as u32;
+        }
+    }
+    let mut dropped: Vec<Vec<bool>> = p.blocks.iter().map(|b| vec![false; b.insts.len()]).collect();
+    let mut work: Vec<(usize, usize)> = Vec::with_capacity(gone.len() + forming.len());
+    for &(b, i) in &gone {
+        if !dropped[b][i] {
+            dropped[b][i] = true;
+            work.push((b, i));
+        }
+    }
+    for &(b, i) in &forming {
+        if !dropped[b][i] && p.blocks[b].insts[i].writes.iter().all(|w| uses[w.1.0 as usize] == 0) {
+            dropped[b][i] = true;
+            work.push((b, i));
+        }
+    }
+    while let Some((b, i)) = work.pop() {
+        for &(_, r) in &p.blocks[b].insts[i].reads {
+            let ri = r.0 as usize;
+            uses[ri] -= 1;
+            if uses[ri] == 0 {
+                let fi = forming_of[ri];
+                if fi != u32::MAX {
+                    let (fb, fi) = forming[fi as usize];
+                    if !dropped[fb][fi]
+                        && p.blocks[fb].insts[fi]
+                            .writes
+                            .iter()
+                            .all(|w| uses[w.1.0 as usize] == 0)
+                    {
+                        dropped[fb][fi] = true;
+                        work.push((fb, fi));
                     }
                 }
             }
-            used
-        };
-        let before = drop.len();
-        for &site in &forming {
-            let inst = &p.blocks[site.0].insts[site.1];
-            if !drop.contains(&site) && inst.writes.iter().all(|w| !read_somewhere.contains(&w.1)) {
-                drop.push(site);
-            }
-        }
-        if drop.len() == before {
-            break;
         }
     }
     for (b, block) in p.blocks.iter_mut().enumerate() {
         let mut i = 0;
+        let d = &dropped[b];
         block.insts.retain(|_| {
+            let keep = !d[i];
             i += 1;
-            !drop.contains(&(b, i - 1))
+            keep
         });
     }
     // The pointer's registers are no inputs once nothing reads them.
-    let mut read = std::collections::HashSet::new();
-    for block in &p.blocks {
-        read.extend(block.phis.iter().flat_map(|phi| phi.args.iter().copied()));
-        read.extend(block.insts.iter().flat_map(|i| i.reads.iter().map(|r| r.1)));
-    }
     p.inputs
-        .retain(|&(reg, v)| !matches!(reg, Reg::S(0 | 1)) || read.contains(&v));
+        .retain(|&(reg, v)| !matches!(reg, Reg::S(0 | 1)) || uses[v.0 as usize] > 0);
     gone.len()
 }

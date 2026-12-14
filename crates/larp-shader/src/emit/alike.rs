@@ -49,10 +49,10 @@ struct Loop {
 
 pub(super) struct Alike {
     /// Values (scalars, SCC, VGPR dwords) alike in every lane of the console wave where they
-    /// are written.
-    same: FxHashSet<Value>,
-    /// Block writing each value (none: a program input).
-    def: FxHashMap<Value, usize>,
+    /// are written, indexed by `Value.0`.
+    same: Vec<bool>,
+    /// Block writing each value, indexed by `Value.0` (`usize::MAX`: a program input or absent).
+    def: Vec<usize>,
     loops: Vec<Loop>,
     /// Per block: the loops it lies in.
     inside: Vec<Vec<usize>>,
@@ -66,20 +66,25 @@ pub(super) struct Alike {
     pub all: Vec<bool>,
     /// The `v_readfirstlane` results that are the lane's own value (`find`'s `own_reads`).
     own: Vec<Value>,
+    /// Whole-wave sections cached from [`find`] when available.
+    sections: FxHashMap<usize, HashMap<usize, wave::Section>>,
+    sections_built: bool,
 }
 
 impl Alike {
     /// Whether `v` is the same in every lane of the console wave that reads it in block `at`.
+    #[inline]
     pub(super) fn holds(&self, v: Value, at: usize) -> bool {
-        self.same.contains(&v) && self.one_round(v, at)
+        self.same.get(v.0 as usize).copied().unwrap_or(false) && self.one_round(v, at)
     }
 
     /// Whether the lanes in block `at` all hold `v` from the same round of every loop around
     /// its writer: `at` is in the loop, or the wave leaves the loop together.
+    #[inline]
     fn one_round(&self, v: Value, at: usize) -> bool {
-        match self.def.get(&v) {
-            None => true,
-            Some(&d) => self.inside[d].iter().all(|&l| self.loops[l].blocks[at] || self.left_together[l]),
+        match self.def.get(v.0 as usize).copied().unwrap_or(usize::MAX) {
+            usize::MAX => true,
+            d => self.inside[d].iter().all(|&l| self.loops[l].blocks[at] || self.left_together[l]),
         }
     }
 
@@ -167,7 +172,9 @@ impl Alike {
             if !seen.insert(v) {
                 continue;
             }
-            let Some(&d) = self.def.get(&v) else { continue };
+            let Some(&d) = self.def.get(v.0 as usize).filter(|&&d| d != usize::MAX) else {
+                continue;
+            };
             let block = &p.blocks[d];
             if let Some(phi) = block.phis.iter().find(|ph| ph.value == v) {
                 for (&q, &arg) in block.preds.iter().zip(&phi.args) {
@@ -188,8 +195,14 @@ impl Alike {
             let inst = &block.insts[i];
             // inside a whole-wave section: by what the simulation found the value to be, as
             // `find` judges it (before any rule)
-            let in_block = sections.entry(d).or_insert_with(|| wave::sections(p, d));
-            if let Some((_, sec)) = in_block.iter().find(|(s, sec)| i > **s && i < sec.end) {
+            let in_block = if self.sections_built {
+                self.sections.get(&d)
+            } else {
+                Some(&*sections.entry(d).or_insert_with(|| wave::sections(p, d)))
+            };
+            if let Some(in_block) = in_block
+                && let Some((_, sec)) = in_block.iter().find(|(s, sec)| i > **s && i < sec.end)
+            {
                 match sec.shapes.get(&v) {
                     Some(&Shape::Value(x)) => {
                         if !self.holds(x, d) {
@@ -230,7 +243,7 @@ impl Alike {
                     for &(r, x) in &inst.reads {
                         if exec(r) || is_mask(x) {
                             let lo = st.highs.get(&x).copied().unwrap_or(x);
-                            if let Some(&w) = self.def.get(&lo) {
+                            if let Some(&w) = self.def.get(lo.0 as usize).filter(|&&w| w != usize::MAX) {
                                 mark(w);
                             }
                         } else if !self.holds(x, d) {
@@ -269,9 +282,11 @@ struct Cache<'a> {
     st: &'a Structured,
     /// Per `Bool`: `Some(vals)` when its support has only `Atom::Uniform`/`Atom::Lane`, else `None`.
     support: FxHashMap<Bool, Option<Vec<Value>>>,
-    /// Per `(block, inst)`: pre-filtered operand reads (`vals`, `mask_bools`), or `None` if an
-    /// operand mask has no entry in `st.masks` (statically false).
-    operands: FxHashMap<(usize, usize), Option<(Vec<Value>, Vec<Bool>)>>,
+    /// Per `(block, inst)`: index into `operand_pool` (`u32::MAX` when uncomputed).
+    operand_slot: Vec<Vec<u32>>,
+    /// Pre-filtered operand reads (`vals`, `mask_bools`), or `None` if an operand mask has no
+    /// entry in `st.masks` (statically false).
+    operand_pool: Vec<Option<(Vec<Value>, Vec<Bool>)>>,
 }
 
 fn bool_alike_cached(
@@ -302,7 +317,8 @@ impl<'a> Cache<'a> {
             p,
             st,
             support: FxHashMap::default(),
-            operands: FxHashMap::default(),
+            operand_slot: vec![Vec::new(); p.blocks.len()],
+            operand_pool: Vec::new(),
         }
     }
 
@@ -311,14 +327,22 @@ impl<'a> Cache<'a> {
     }
 
     fn operands_alike(&mut self, a: &Alike, b: usize, i: usize, inst: &Inst) -> bool {
-        let p = self.p;
-        let st = self.st;
-        let entry = self.operands.entry((b, i)).or_insert_with(|| {
+        const UNSEEN: u32 = u32::MAX;
+        let row = &mut self.operand_slot[b];
+        if row.is_empty() {
+            row.resize(self.p.blocks[b].insts.len(), UNSEEN);
+        }
+        let idx = if row[i] != UNSEEN {
+            row[i] as usize
+        } else {
+            let p = self.p;
+            let st = self.st;
             let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
             let exec = |r: Reg| matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1);
             let regs = crate::ir::operand_reads(p, inst);
             let mut vals = Vec::new();
             let mut bools = Vec::new();
+            let mut ok = true;
             for &(reg, x) in &inst.reads {
                 if !regs.contains(&reg) || exec(reg) {
                     continue;
@@ -328,15 +352,21 @@ impl<'a> Cache<'a> {
                         let lo = st.highs.get(&x).copied().unwrap_or(x);
                         match st.masks.get(&lo) {
                             Some(&m) => bools.push(m),
-                            None => return None,
+                            None => {
+                                ok = false;
+                                break;
+                            }
                         }
                     }
                     _ => vals.push(x),
                 }
             }
-            Some((vals, bools))
-        });
-        let Some((vals, bools)) = entry.as_ref() else {
+            let slot = self.operand_pool.len();
+            self.operand_pool.push(ok.then_some((vals, bools)));
+            row[i] = slot as u32;
+            slot
+        };
+        let Some((vals, bools)) = self.operand_pool[idx].as_ref() else {
             return false;
         };
         if !vals.iter().all(|&x| a.holds(x, b)) {
@@ -344,7 +374,7 @@ impl<'a> Cache<'a> {
         }
         bools
             .iter()
-            .all(|&m| bool_alike_cached(st, &mut self.support, a, m, b))
+            .all(|&m| bool_alike_cached(self.st, &mut self.support, a, m, b))
     }
 }
 
@@ -363,7 +393,10 @@ pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<
             sections.insert(b, found);
         }
     }
-    find_with(p, st, own_reads, &order, &sections)
+    let mut a = find_with(p, st, own_reads, &order, &sections)?;
+    a.sections = sections;
+    a.sections_built = true;
+    Some(a)
 }
 
 /// [`find`] reusing precomputed reverse postorder and whole-wave sections.
@@ -543,37 +576,62 @@ pub(super) fn find_with(
     // ---- everything alike until a rule says otherwise ----
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
     let own_set: FxHashSet<Value> = own_reads.iter().copied().collect();
-    let mut def: FxHashMap<Value, usize> = FxHashMap::default();
-    let mut same: FxHashSet<Value> = FxHashSet::default();
+    let mut max_v: Option<u32> = None;
+    let mut note = |v: Value| {
+        if v != crate::ir::NONE {
+            max_v = Some(max_v.map_or(v.0, |m| m.max(v.0)));
+        }
+    };
+    for &(_, v) in &p.inputs {
+        note(v);
+    }
+    for block in &p.blocks {
+        for phi in &block.phis {
+            note(phi.value);
+        }
+        for inst in &block.insts {
+            for &(_, w) in &inst.writes {
+                note(w);
+            }
+        }
+    }
+    let val_len = max_v.map_or(0, |m| m as usize + 1);
+    let mut def: Vec<usize> = vec![usize::MAX; val_len];
+    let mut same: Vec<bool> = vec![false; val_len];
     for &(reg, v) in &p.inputs {
         // (the wave's scalars on entry; not the lanes' thread ids)
-        if matches!(reg, Reg::S(c) if c != EXEC && c != EXEC + 1) {
-            same.insert(v);
+        if matches!(reg, Reg::S(c) if c != EXEC && c != EXEC + 1) && v != crate::ir::NONE {
+            same[v.0 as usize] = true;
         }
     }
     for (b, block) in p.blocks.iter().enumerate() {
         let b_reached = reached(b);
         for phi in &block.phis {
-            def.insert(phi.value, b);
-            if b_reached
-                && !matches!(phi.reg, Reg::S(c) if c == EXEC || c == EXEC + 1)
-                && !is_mask(phi.value)
-            {
-                same.insert(phi.value);
+            if phi.value != crate::ir::NONE {
+                def[phi.value.0 as usize] = b;
+                if b_reached
+                    && !matches!(phi.reg, Reg::S(c) if c == EXEC || c == EXEC + 1)
+                    && !is_mask(phi.value)
+                {
+                    same[phi.value.0 as usize] = true;
+                }
             }
         }
         for inst in &block.insts {
             for &(reg, w) in &inst.writes {
-                def.insert(w, b);
-                // A lane mask is no number. One a compare wrote stands for the lanes' own bits
-                // of the compare (`Atom::Lane`), alike when what it compares is.
-                let compare =
-                    matches!(inst.fields, Fields::Valu(_)) && matches!(reg, Reg::S(_)) && is_mask(w);
-                if b_reached
-                    && (compare || !is_mask(w))
-                    && !matches!(reg, Reg::S(c) if c == EXEC || c == EXEC + 1)
-                {
-                    same.insert(w);
+                if w != crate::ir::NONE {
+                    def[w.0 as usize] = b;
+                    // A lane mask is no number. One a compare wrote stands for the lanes' own bits
+                    // of the compare (`Atom::Lane`), alike when what it compares is.
+                    let compare = matches!(inst.fields, Fields::Valu(_))
+                        && matches!(reg, Reg::S(_))
+                        && is_mask(w);
+                    if b_reached
+                        && (compare || !is_mask(w))
+                        && !matches!(reg, Reg::S(c) if c == EXEC || c == EXEC + 1)
+                    {
+                        same[w.0 as usize] = true;
+                    }
                 }
             }
         }
@@ -587,7 +645,12 @@ pub(super) fn find_with(
                 .phis
                 .iter()
                 .enumerate()
-                .filter_map(|(pi, phi)| same.contains(&phi.value).then_some(pi))
+                .filter_map(|(pi, phi)| {
+                    same.get(phi.value.0 as usize)
+                        .copied()
+                        .unwrap_or(false)
+                        .then_some(pi)
+                })
                 .collect();
             if !phis.is_empty() {
                 active_phi_blocks.push((b, phis));
@@ -595,7 +658,11 @@ pub(super) fn find_with(
         }
         let b_secs = sections.get(&b);
         for (i, inst) in block.insts.iter().enumerate() {
-            if !inst.writes.iter().any(|w| same.contains(&w.1)) {
+            if !inst
+                .writes
+                .iter()
+                .any(|w| same.get(w.1.0 as usize).copied().unwrap_or(false))
+            {
                 continue;
             }
             let sec = b_secs.and_then(|m| {
@@ -622,6 +689,8 @@ pub(super) fn find_with(
         regions,
         all: vec![true; n],
         own: own_reads.to_vec(),
+        sections: FxHashMap::default(),
+        sections_built: false,
     };
     let mut cache = Cache::new(p, st);
     let mut region_applied = vec![false; a.regions.len()];
@@ -678,7 +747,7 @@ pub(super) fn find_with(
             // inside a whole-wave section: by what the simulation found the value to be
             if let Some(sec) = sec {
                 for &(_, w) in &inst.writes {
-                    if !a.same.contains(&w) {
+                    if !a.same.get(w.0 as usize).copied().unwrap_or(false) {
                         continue;
                     }
                     let ok = match sec.shapes.get(&w) {
@@ -696,7 +765,7 @@ pub(super) fn find_with(
             }
             let (numbers, bits) = rule(st, &a, b, i, inst, &own_set, &mut cache);
             for &(reg, w) in &inst.writes {
-                if !a.same.contains(&w) {
+                if !a.same.get(w.0 as usize).copied().unwrap_or(false) {
                     continue;
                 }
                 let compare =
@@ -711,15 +780,20 @@ pub(super) fn find_with(
             return Some(a);
         }
         for v in struck.drain(..) {
-            a.same.remove(&v);
+            if let Some(slot) = a.same.get_mut(v.0 as usize) {
+                *slot = false;
+            }
         }
         active_phi_blocks.retain_mut(|(b, phi_idxs)| {
             let phis = &p.blocks[*b].phis;
-            phi_idxs.retain(|&pi| a.same.contains(&phis[pi].value));
+            phi_idxs.retain(|&pi| a.same.get(phis[pi].value.0 as usize).copied().unwrap_or(false));
             !phi_idxs.is_empty()
         });
         active_insts.retain(|&(b, i, _)| {
-            p.blocks[b].insts[i].writes.iter().any(|w| a.same.contains(&w.1))
+            p.blocks[b].insts[i]
+                .writes
+                .iter()
+                .any(|w| a.same.get(w.1.0 as usize).copied().unwrap_or(false))
         });
     }
 }
@@ -773,7 +847,11 @@ fn rule(
                 let ok = inst.reads.iter().all(|&(reg, x)| {
                     if exec(reg) || is_mask(x) {
                         let lo = st.highs.get(&x).copied().unwrap_or(x);
-                        a.def.get(&lo).is_none_or(|&d| a.all[d])
+                        a.def
+                            .get(lo.0 as usize)
+                            .copied()
+                            .filter(|&d| d != usize::MAX)
+                            .is_none_or(|d| a.all[d])
                     } else {
                         a.holds(x, b)
                     }

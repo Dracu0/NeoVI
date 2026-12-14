@@ -187,17 +187,23 @@ pub(crate) fn plan<'a>(candidates: &'a [Candidate], limits: Limits) -> Plan {
     });
     let mut left = limits.budget;
     let mut raw_left = limits.raw_views.min(RAW_VIEWS);
-    let views_all: Vec<&Candidate> = ranked.iter().copied().filter(|c| matches!(c.kind, Kind::View { .. })).collect();
     // Every view in one table: its DWORD is set aside first.
-    let bundle_all = limits.bundle == Bundle::All && views_all.len() >= 2 && left >= 1;
-    if bundle_all {
-        left -= 1;
-        for c in views_all.iter().take(MOST_BUNDLED) {
-            if let Kind::View { shape, props1 } = c.kind {
-                out.bundled.push((c.place, shape, props1));
+    let bundle_all = if limits.bundle == Bundle::All && left >= 1 {
+        let mut views = ranked.iter().copied().filter(|c| matches!(c.kind, Kind::View { .. }));
+        if let (Some(first), Some(second)) = (views.next(), views.next()) {
+            left -= 1;
+            for c in [first, second].into_iter().chain(views).take(MOST_BUNDLED) {
+                if let Kind::View { shape, props1 } = c.kind {
+                    out.bundled.push((c.place, shape, props1));
+                }
             }
+            true
+        } else {
+            false
         }
-    }
+    } else {
+        false
+    };
     let mut picked_views: Vec<&'a Candidate> = Vec::new();
     let mut spare: Vec<&'a Candidate> = Vec::new();
     let mut bundle_reserved = false;
@@ -505,28 +511,35 @@ pub(crate) fn loop_depths(blocks: &[Block]) -> Vec<u32> {
         }
     };
     // One body per header: loops that share a header are one loop.
-    let mut bodies: std::collections::BTreeMap<usize, Vec<bool>> = std::collections::BTreeMap::new();
-    for &b in &order {
-        for s in blocks[b].exit.successors() {
-            if index[s] == usize::MAX || !dominates(s, b) {
+    let mut seen = Vec::new();
+    let mut stack = Vec::new();
+    for &s in &order {
+        let stamp = s + 1;
+        for &b in &blocks[s].preds {
+            if index[b] == usize::MAX || !dominates(s, b) {
                 continue;
             }
-            let body = bodies.entry(s).or_insert_with(|| vec![false; n]);
-            body[s] = true;
-            let mut stack = vec![b];
-            while let Some(x) = stack.pop() {
-                if body[x] || index[x] == usize::MAX {
-                    continue;
-                }
-                body[x] = true;
-                stack.extend(blocks[x].preds.iter().copied());
+            if seen.is_empty() {
+                seen.resize(n, 0);
             }
-        }
-    }
-    for body in bodies.values() {
-        for (b, inside) in body.iter().enumerate() {
-            if *inside {
-                depth[b] += 1;
+            if seen[s] != stamp {
+                seen[s] = stamp;
+                depth[s] += 1;
+            }
+            if seen[b] == stamp {
+                continue;
+            }
+            seen[b] = stamp;
+            depth[b] += 1;
+            stack.push(b);
+            while let Some(x) = stack.pop() {
+                for &pred in &blocks[x].preds {
+                    if seen[pred] != stamp && index[pred] != usize::MAX {
+                        seen[pred] = stamp;
+                        depth[pred] += 1;
+                        stack.push(pred);
+                    }
+                }
             }
         }
     }

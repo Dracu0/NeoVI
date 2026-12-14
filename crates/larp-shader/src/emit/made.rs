@@ -38,11 +38,15 @@
 //! are dominated by the writers of those bits, and for a value carried around a loop by a
 //! join the writers must dominate the join.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+use std::hash::BuildHasherDefault;
 
+use super::bitcode::{FxHashMap, FxHasher};
 use crate::gfx10::{Fields, Operand};
 use crate::ir::{EXEC, Inst, Program, Reg, Value};
 use crate::structure::{Atom, Bool, LaneExit, Meets, Structured};
+
+type FxHashSet<K> = HashSet<K, BuildHasherDefault<FxHasher>>;
 
 /// What [`find`] proved.
 #[derive(Debug, Default)]
@@ -183,7 +187,7 @@ const STEPS: usize = 256;
 fn copied_from(
     p: &Program,
     st: &Structured,
-    def: &HashMap<Value, (usize, Option<usize>)>,
+    def: &FxHashMap<Value, (usize, Option<usize>)>,
     dominates: &dyn Fn(usize, usize) -> bool,
     x: Value,
 ) -> Option<(usize, Vec<(Bool, usize)>, bool)> {
@@ -237,7 +241,7 @@ fn copied_from(
 fn implied(
     p: &Program,
     st: &Structured,
-    def: &HashMap<Value, (usize, Option<usize>)>,
+    def: &FxHashMap<Value, (usize, Option<usize>)>,
     dominates: &dyn Fn(usize, usize) -> bool,
     (seen, steps): (&std::cell::RefCell<Meets>, &std::cell::Cell<usize>),
     (facts, at, through): (&[(Bool, bool)], usize, &[usize]),
@@ -249,9 +253,18 @@ fn implied(
         return false;
     }
     steps.set(steps.get() - 1);
-    let mut all: Vec<(Bool, bool)> = facts.to_vec();
-    all.push((t, false));
-    if !st.bools.meet_seen(&all, &mut seen.borrow_mut()) {
+    let mut all_buf = [(Bool::FALSE, false); 16];
+    let unmet = if facts.len() < all_buf.len() {
+        all_buf[..facts.len()].copy_from_slice(facts);
+        all_buf[facts.len()] = (t, false);
+        !st.bools.meet_seen(&all_buf[..=facts.len()], &mut seen.borrow_mut())
+    } else {
+        let mut all = Vec::with_capacity(facts.len() + 1);
+        all.extend_from_slice(facts);
+        all.push((t, false));
+        !st.bools.meet_seen(&all, &mut seen.borrow_mut())
+    };
+    if unmet {
         return true;
     }
     if depth == 0 {
@@ -268,10 +281,21 @@ fn implied(
         && let Some((head, outside, _)) = copied_from(p, st, def, dominates, x)
         && dominates(head, at)
     {
-        let mut through = through.to_vec();
-        through.push(head);
+        let mut through_buf = [0usize; DEPTH];
+        let mut through_heap = Vec::new();
+        let next_through: &[usize] = if through.len() < through_buf.len() {
+            through_buf[..through.len()].copy_from_slice(through);
+            through_buf[through.len()] = head;
+            &through_buf[..=through.len()]
+        } else {
+            through_heap.reserve(through.len() + 1);
+            through_heap.extend_from_slice(through);
+            through_heap.push(head);
+            &through_heap
+        };
         if outside.iter().all(|&(e, _)| {
-            !stale(e, &through) && implied(p, st, def, dominates, (seen, steps), (facts, at, &through), e, depth - 1)
+            !stale(e, next_through)
+                && implied(p, st, def, dominates, (seen, steps), (facts, at, next_through), e, depth - 1)
         }) {
             return true;
         }
@@ -294,17 +318,36 @@ fn implied(
         if !dominates(head, at) {
             return false;
         }
-        let mut through = through.to_vec();
-        through.push(head);
+        let mut through_buf = [0usize; DEPTH];
+        let mut through_heap = Vec::new();
+        let next_through: &[usize] = if through.len() < through_buf.len() {
+            through_buf[..through.len()].copy_from_slice(through);
+            through_buf[through.len()] = head;
+            &through_buf[..=through.len()]
+        } else {
+            through_heap.reserve(through.len() + 1);
+            through_heap.extend_from_slice(through);
+            through_heap.push(head);
+            &through_heap
+        };
         // (handed round a loop, the bit is as old as the loop's start: `t` must not be
         // built from bits written in the loop either)
-        if outside.iter().any(|&(e, _)| stale(e, &through)) || handed_round && stale(t, &through) {
+        if outside.iter().any(|&(e, _)| stale(e, next_through)) || handed_round && stale(t, next_through) {
             return false;
         }
         let with = |more: &[(Bool, bool)], at: usize| {
-            let mut f = facts.to_vec();
-            f.extend_from_slice(more);
-            implied(p, st, def, dominates, (seen, steps), (&f, at, &through), t, depth - 1)
+            let mut f_buf = [(Bool::FALSE, false); 16];
+            let total = facts.len() + more.len();
+            if total <= f_buf.len() {
+                f_buf[..facts.len()].copy_from_slice(facts);
+                f_buf[facts.len()..total].copy_from_slice(more);
+                implied(p, st, def, dominates, (seen, steps), (&f_buf[..total], at, next_through), t, depth - 1)
+            } else {
+                let mut f = Vec::with_capacity(total);
+                f.extend_from_slice(facts);
+                f.extend_from_slice(more);
+                implied(p, st, def, dominates, (seen, steps), (&f, at, next_through), t, depth - 1)
+            }
         };
         // (with the bit clear nothing new is known: only what already followed)
         with(&[(bit, false)], at) && outside.iter().all(|&(e, q)| with(&[(bit, true), (e, true)], q))
@@ -332,10 +375,10 @@ pub(super) fn find(p: &Program, st: &Structured, all: &[bool]) -> Made {
     };
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
     // where each value is written (program inputs: nowhere, before everything)
-    let mut def: HashMap<Value, (usize, Option<usize>)> = HashMap::new();
+    let mut def: FxHashMap<Value, (usize, Option<usize>)> = FxHashMap::default();
     // the VGPR values made of scalars, and the compares' answers (by the mask's low dword)
-    let mut tags: HashMap<Value, Tag> = HashMap::new();
-    let mut answers: HashMap<Value, Tag> = HashMap::new();
+    let mut tags: FxHashMap<Value, Tag> = FxHashMap::default();
+    let mut answers: FxHashMap<Value, Tag> = FxHashMap::default();
     for &b in &order {
         let block = &p.blocks[b];
         for phi in &block.phis {
@@ -368,9 +411,15 @@ pub(super) fn find(p: &Program, st: &Structured, all: &[bool]) -> Made {
     };
     // whether `t` holds in every lane that is in block `at` with all of `facts` holding
     // (asked again and again while the set settles: each question is answered once)
-    let asked: std::cell::RefCell<HashMap<(Vec<(Bool, bool)>, usize, Bool), bool>> = Default::default();
+    let asked: std::cell::RefCell<FxHashMap<([(Bool, bool); 2], u8, usize, Bool), bool>> = Default::default();
     let implies = |facts: &[(Bool, bool)], at: usize, t: Bool| {
-        let key = (facts.to_vec(), at, t);
+        debug_assert!(facts.len() <= 2);
+        let key = (
+            [facts[0], facts.get(1).copied().unwrap_or((Bool::FALSE, false))],
+            facts.len() as u8,
+            at,
+            t,
+        );
         if let Some(&known) = asked.borrow().get(&key) {
             return known;
         }
@@ -409,9 +458,11 @@ pub(super) fn find(p: &Program, st: &Structured, all: &[bool]) -> Made {
                     // block the edge leaves)
                     let over = |c: &dyn Fn(usize) -> Option<Bool>| {
                         args.iter().enumerate().all(|(k, &(t, q))| {
-                            let mut facts = vec![(st.reach[q], true)];
-                            facts.extend(c(k).map(|c| (c, true)));
-                            held(&facts, q, Some(t))
+                            let (facts_buf, n) = match c(k) {
+                                Some(c) => ([(st.reach[q], true), (c, true)], 2),
+                                None => ([(st.reach[q], true), (Bool::FALSE, false)], 1),
+                            };
+                            held(&facts_buf[..n], q, Some(t))
                         })
                     };
                     if over(&|_| None) {
@@ -450,21 +501,24 @@ pub(super) fn find(p: &Program, st: &Structured, all: &[bool]) -> Made {
                 if !there {
                     continue;
                 }
-                let mut facts = vec![(st.reach[b], true)];
-                facts.extend(st.guards[b][i].map(|g| (g, true)));
+                let (facts_buf, facts_len) = match st.guards[b][i] {
+                    Some(g) => ([(st.reach[b], true), (g, true)], 2),
+                    None => ([(st.reach[b], true), (Bool::FALSE, false)], 1),
+                };
+                let facts = &facts_buf[..facts_len];
                 let mask = select_mask(inst);
                 let mut ok = operands(p, inst).into_iter().all(|reg| match reg {
                     // (every vector instruction reads EXEC; [`kind`] takes none that names it)
                     Reg::S(c) if c == EXEC || c == EXEC + 1 => true,
                     Reg::S(c) if mask.is_some_and(|m| c == m || c == m + 1) => true,
                     Reg::S(_) => inst.read(reg).is_none_or(|x| !is_mask(x)),
-                    Reg::V(_) => held(&facts, b, inst.read(reg).and_then(|x| tags.get(&x).copied())),
+                    Reg::V(_) => held(facts, b, inst.read(reg).and_then(|x| tags.get(&x).copied())),
                     _ => false,
                 });
                 // a select: the lanes that run it ran the compare, whose answer is one for
                 // the wave
                 if let Kind::Select(_, m) = k {
-                    ok = ok && held(&facts, b, answers.get(&m).copied());
+                    ok = ok && held(facts, b, answers.get(&m).copied());
                 }
                 if !ok {
                     match k {
@@ -495,10 +549,13 @@ pub(super) fn find(p: &Program, st: &Structured, all: &[bool]) -> Made {
             };
             let Some(w) = inst.read(Reg::V(reg)) else { continue };
             let guard = st.guards[b][i];
-            let mut facts = vec![(st.reach[b], true)];
-            facts.extend(guard.map(|g| (g, true)));
+            let (facts_buf, facts_len) = match guard {
+                Some(g) => ([(st.reach[b], true), (g, true)], 2),
+                None => ([(st.reach[b], true), (Bool::FALSE, false)], 1),
+            };
+            let facts = &facts_buf[..facts_len];
             // a lane of EXEC here ran the instruction that made the value
-            if !held(&facts, b, tags.get(&w).copied()) {
+            if !held(facts, b, tags.get(&w).copied()) {
                 continue;
             }
             // and there is one
@@ -551,11 +608,11 @@ pub(super) fn find(p: &Program, st: &Structured, all: &[bool]) -> Made {
 /// the value the console's first lane of EXEC holds, whichever lane that is.
 fn alike(
     p: &Program,
-    def: &HashMap<Value, (usize, Option<usize>)>,
+    def: &FxHashMap<Value, (usize, Option<usize>)>,
     regions: &[(usize, Vec<bool>)],
     w: Value,
     at: usize,
-) -> Result<(HashSet<Value>, HashSet<(usize, usize)>), usize> {
+) -> Result<(FxHashSet<Value>, FxHashSet<(usize, usize)>), usize> {
     // made in `d`, used in `u`: `d` in a per-lane region that `u` is not in
     let apart = |d: usize, u: usize| regions.iter().any(|(_, r)| r[d] && !r[u]);
     // a join some of whose ways in a per-lane branch chose
@@ -570,8 +627,8 @@ fn alike(
             .filter_map(|r| inst.read(r))
             .collect::<Vec<Value>>()
     };
-    let (mut needed, mut compares) = (HashSet::new(), HashSet::new());
-    let mut seen: HashSet<(Value, usize)> = HashSet::new();
+    let (mut needed, mut compares) = (FxHashSet::default(), FxHashSet::default());
+    let mut seen: FxHashSet<(Value, usize)> = FxHashSet::default();
     let mut work = vec![(w, at)];
     while let Some((v, u)) = work.pop() {
         if !seen.insert((v, u)) {

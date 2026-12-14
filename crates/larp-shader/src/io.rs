@@ -246,38 +246,65 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
         }
         (StageIo::Ms(ms), HwStage::Ms) => {
             // The group input, and the phis that may carry it past a join.
-            let mut group: Vec<Value> = p
+            let seed: Vec<Value> = p
                 .inputs
                 .iter()
                 .filter(|i| i.0 == Reg::V(5))
                 .map(|i| i.1)
                 .collect();
-            // No lane is active over the EXEC-zero edge of s_cbranch_execz or
-            // _execnz, the same case as a partial-EXEC write below.
-            let no_lanes = |q: usize, b: usize| match (
-                p.blocks[q].insts.last().map(Inst::name),
-                p.blocks[q].exit,
-            ) {
-                (Some("s_cbranch_execz"), Exit::Branch { taken, not_taken }) => {
-                    taken == b && not_taken != b
+            let mut is_group: Vec<bool> = Vec::new();
+            if !seed.is_empty() {
+                let mut num_values = 0usize;
+                for &(_, v) in &p.inputs {
+                    num_values = num_values.max(v.0 as usize + 1);
                 }
-                (Some("s_cbranch_execnz"), Exit::Branch { taken, not_taken }) => {
-                    not_taken == b && taken != b
+                for block in &p.blocks {
+                    for phi in &block.phis {
+                        num_values = num_values.max(phi.value.0 as usize + 1);
+                    }
+                    for inst in &block.insts {
+                        for &(_, v) in &inst.writes {
+                            num_values = num_values.max(v.0 as usize + 1);
+                        }
+                    }
                 }
-                _ => false,
-            };
-            while let Some(v) = p
-                .blocks
-                .iter()
-                .enumerate()
-                .flat_map(|(b, k)| k.phis.iter().map(move |f| (b, f)))
-                .find_map(|(b, f)| {
-                    let mut args = f.args.iter().zip(&p.blocks[b].preds);
-                    let carried = args.any(|(a, &q)| group.contains(a) && !no_lanes(q, b));
-                    (carried && !group.contains(&f.value)).then_some(f.value)
-                })
-            {
-                group.push(v);
+                // No lane is active over the EXEC-zero edge of s_cbranch_execz or
+                // _execnz, the same case as a partial-EXEC write below.
+                let no_lanes = |q: usize, b: usize| match (
+                    p.blocks[q].insts.last().map(Inst::name),
+                    p.blocks[q].exit,
+                ) {
+                    (Some("s_cbranch_execz"), Exit::Branch { taken, not_taken }) => {
+                        taken == b && not_taken != b
+                    }
+                    (Some("s_cbranch_execnz"), Exit::Branch { taken, not_taken }) => {
+                        not_taken == b && taken != b
+                    }
+                    _ => false,
+                };
+                let mut users: Vec<Vec<Value>> = vec![Vec::new(); num_values];
+                for (b, block) in p.blocks.iter().enumerate() {
+                    for phi in &block.phis {
+                        for (&a, &q) in phi.args.iter().zip(&block.preds) {
+                            if !no_lanes(q, b) {
+                                users[a.0 as usize].push(phi.value);
+                            }
+                        }
+                    }
+                }
+                is_group.resize(num_values, false);
+                let mut work = seed;
+                for &v in &work {
+                    is_group[v.0 as usize] = true;
+                }
+                while let Some(v) = work.pop() {
+                    for &dst in &users[v.0 as usize] {
+                        if !is_group[dst.0 as usize] {
+                            is_group[dst.0 as usize] = true;
+                            work.push(dst);
+                        }
+                    }
+                }
             }
             // The group input holds the same value in every lane only as the
             // first lane reads it. A write to v5 reads its old value too, which
@@ -287,11 +314,14 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
             // v_writelane_b32, v_movreld_b32, DPP that skips lanes) and
             // partial-EXEC writes pass; check those too if a mesh program
             // writes v5 that way.
-            let per_lane = p.blocks.iter().flat_map(|b| &b.insts).find(|i| {
-                i.read(Reg::V(5)).is_some_and(|v| group.contains(&v))
-                    && i.name() != "v_readfirstlane_b32"
-                    && (i.write(Reg::V(5)).is_none() || operand_reads(p, i).contains(&Reg::V(5)))
-            });
+            let per_lane = (!is_group.is_empty()).then(|| {
+                p.blocks.iter().flat_map(|b| &b.insts).find(|i| {
+                    i.read(Reg::V(5))
+                        .is_some_and(|v| is_group.get(v.0 as usize).copied().unwrap_or(false))
+                        && i.name() != "v_readfirstlane_b32"
+                        && (i.write(Reg::V(5)).is_none() || operand_reads(p, i).contains(&Reg::V(5)))
+                })
+            }).flatten();
             if let Some(i) = per_lane {
                 return Err(unsupported(
                     i.machine.offset,
@@ -311,7 +341,6 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
         .iter()
         .filter_map(|&(reg, v)| loaded.iter().find(|l| l.0 == reg).map(|l| (v, l.1)))
         .collect();
-    let input_of = |v: Value| inputs.iter().find(|i| i.0 == v).map(|i| i.1);
     let attribute = |inst: &Inst, attr: &Operand| match *attr {
         Operand::Attr { index, chan, high } => ps_inputs
             .iter()
@@ -329,48 +358,24 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
         _ => Err(unsupported(inst.machine.offset, "an interpolation operand")),
     };
     // A VGPR value's barycentric kind and index, if it is one as loaded.
-    let barycentric = |v: Option<Value>| match v.and_then(input_of) {
-        Some(Input::Barycentric { kind, index }) => Some((kind, index)),
-        _ => None,
+    let barycentric = |inputs: &[(Value, Input)], v: Option<Value>| {
+        match v.and_then(|v| inputs.iter().find(|i| i.0 == v).map(|i| i.1)) {
+            Some(Input::Barycentric { kind, index }) => Some((kind, index)),
+            _ => None,
+        }
     };
 
     let mut io = Io {
-        inputs: inputs.clone(),
+        inputs,
         initialized_sgprs: match &native.io {
             StageIo::Cs(cs) => Some(cs.initialized_sgprs()),
             _ => None,
         },
         ..Io::default()
     };
-    let defs: std::collections::HashMap<Value, Site> = p
-        .blocks
-        .iter()
-        .enumerate()
-        .flat_map(|(b, block)| {
-            block
-                .insts
-                .iter()
-                .enumerate()
-                .flat_map(move |(i, inst)| inst.writes.iter().map(move |w| (w.1, (b, i))))
-        })
-        .collect();
-    let phis: std::collections::HashMap<Value, (usize, usize)> = p
-        .blocks
-        .iter()
-        .enumerate()
-        .flat_map(|(b, block)| {
-            block
-                .phis
-                .iter()
-                .enumerate()
-                .map(move |(i, phi)| (phi.value, (b, i)))
-        })
-        .collect();
-    let halves = Halves {
-        p,
-        defs: &defs,
-        phis: &phis,
-    };
+    // Built lazily on the first PS `v_interp_p2_*` (VS/CS/MS never read these).
+    let mut halves = Halves::new(p);
+    let mut seen_weighted: std::collections::HashSet<Site> = std::collections::HashSet::new();
     for (b, block) in p.blocks.iter().enumerate() {
         for (i, inst) in block.insts.iter().enumerate() {
             let site = (b, i);
@@ -395,10 +400,10 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                                     attr,
                                     inst.read(Reg::V(d)),
                                     inst.read(Reg::V(reg)),
-                                    &barycentric,
+                                    &|v| barycentric(&io.inputs, v),
                                 )
                                 .map_err(|what| unsupported(at, what))?;
-                            push_pair(&mut io, site, interp, attribute);
+                            push_pair(&mut io, &mut seen_weighted, site, interp, attribute);
                         }
                         _ => return Err(unsupported(at, "an interpolation form")),
                     }
@@ -412,9 +417,9 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                             _ => None,
                         };
                         let interp = halves
-                            .pair(&v.src[0], read(2), read(1), &barycentric)
+                            .pair(&v.src[0], read(2), read(1), &|v| barycentric(&io.inputs, v))
                             .map_err(|what| unsupported(at, what))?;
-                        push_pair(&mut io, site, interp, attribute);
+                        push_pair(&mut io, &mut seen_weighted, site, interp, attribute);
                     }
                     _ => return Err(unsupported(at, "an interpolation form")),
                 },
@@ -507,10 +512,16 @@ impl Pair {
 
 /// Records interpolation `pair` at `site`, and its first halves too when
 /// they evaluate on their own (computed barycentrics).
-fn push_pair(io: &mut Io, site: Site, pair: Pair, attribute: Attribute) {
+fn push_pair(
+    io: &mut Io,
+    seen_weighted: &mut std::collections::HashSet<Site>,
+    site: Site,
+    pair: Pair,
+    attribute: Attribute,
+) {
     if pair.barycentric.is_none() {
         for &f in &pair.first {
-            if !io.interps.iter().any(|(s, _)| *s == f) {
+            if seen_weighted.insert(f) {
                 io.interps.push((f, Interp::Weighted { attribute }));
             }
         }
@@ -518,26 +529,72 @@ fn push_pair(io: &mut Io, site: Site, pair: Pair, attribute: Attribute) {
     io.interps.push((site, pair.with(attribute)));
 }
 
+const NO_SITE: (u32, u32) = (u32::MAX, u32::MAX);
+
 /// Finds the first halves of interpolations.
 struct Halves<'a> {
     p: &'a Program,
-    defs: &'a std::collections::HashMap<Value, Site>,
-    phis: &'a std::collections::HashMap<Value, (usize, usize)>,
+    defs: Vec<(u32, u32)>,
+    phis: Vec<(u32, u32)>,
+    built: bool,
 }
 
-impl Halves<'_> {
+impl<'a> Halves<'a> {
+    fn new(p: &'a Program) -> Self {
+        Self {
+            p,
+            defs: Vec::new(),
+            phis: Vec::new(),
+            built: false,
+        }
+    }
+
+    fn ensure_tables(&mut self) {
+        if self.built {
+            return;
+        }
+        self.built = true;
+        let mut num_values = 0usize;
+        for &(_, v) in &self.p.inputs {
+            num_values = num_values.max(v.0 as usize + 1);
+        }
+        for block in &self.p.blocks {
+            for phi in &block.phis {
+                num_values = num_values.max(phi.value.0 as usize + 1);
+            }
+            for inst in &block.insts {
+                for &(_, v) in &inst.writes {
+                    num_values = num_values.max(v.0 as usize + 1);
+                }
+            }
+        }
+        self.defs.resize(num_values, NO_SITE);
+        self.phis.resize(num_values, NO_SITE);
+        for (b, block) in self.p.blocks.iter().enumerate() {
+            for (i, phi) in block.phis.iter().enumerate() {
+                self.phis[phi.value.0 as usize] = (b as u32, i as u32);
+            }
+            for (i, inst) in block.insts.iter().enumerate() {
+                for &(_, v) in &inst.writes {
+                    self.defs[v.0 as usize] = (b as u32, i as u32);
+                }
+            }
+        }
+    }
+
     /// The interpolation whose second half reads the first half's result
     /// `acc`, the barycentric `j`, and attribute `attr`: every first half
     /// must read the same attribute channel. With j and every first half's
     /// i loaded as one kind's, the pair interpolates with that kind;
     /// otherwise each half evaluates on its own (`Interp::Weighted`).
     fn pair(
-        &self,
+        &mut self,
         attr: &Operand,
         acc: Option<Value>,
         j: Option<Value>,
         barycentric: &impl Fn(Option<Value>) -> Option<(Barycentric, u8)>,
     ) -> Result<Pair, &'static str> {
+        self.ensure_tables();
         let mut first = Vec::new();
         self.sites(
             acc.ok_or("an interpolation without its first half")?,
@@ -583,19 +640,24 @@ impl Halves<'_> {
         seen: &mut Vec<Value>,
         out: &mut Vec<Site>,
     ) -> Result<(), &'static str> {
-        if let Some(&site) = self.defs.get(&v) {
+        if let Some(&(b, i)) = self.defs.get(v.0 as usize)
+            && b != u32::MAX
+        {
+            let site = (b as usize, i as usize);
             if !out.contains(&site) {
                 out.push(site);
             }
             return Ok(());
         }
-        let &(b, i) = self
-            .phis
-            .get(&v)
-            .ok_or("an interpolation without its first half")?;
+        let Some(&(b, i)) = self.phis.get(v.0 as usize) else {
+            return Err("an interpolation without its first half");
+        };
+        if b == u32::MAX {
+            return Err("an interpolation without its first half");
+        }
         if !seen.contains(&v) {
             seen.push(v);
-            for &a in &self.p.blocks[b].phis[i].args {
+            for &a in &self.p.blocks[b as usize].phis[i as usize].args {
                 self.sites(a, seen, out)?;
             }
         }

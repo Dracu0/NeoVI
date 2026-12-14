@@ -90,7 +90,7 @@ struct Ctx<'a> {
     /// Values an instruction reads, directly or through joins.
     live: HashSet<Value>,
     idom: Vec<usize>,
-    sections: Vec<HashMap<usize, wave::Section>>,
+    sections: &'a [HashMap<usize, wave::Section>],
 }
 
 /// The values instruction `i` of block `b` uses: what its operands read, without EXEC (lane
@@ -98,13 +98,14 @@ struct Ctx<'a> {
 /// lanes outside a guard keep.
 fn used(p: &Program, st: &Structured, b: usize, i: usize) -> Vec<Value> {
     let inst = &p.blocks[b].insts[i];
-    let ops = crate::ir::operand_reads(p, inst);
     let guarded = st.guards[b][i].is_some();
+    let need_ops = !guarded && inst.reads.iter().any(|&(r, _)| matches!(r, Reg::V(_)));
+    let ops = need_ops.then(|| crate::ir::operand_reads(p, inst));
     inst.reads
         .iter()
         .filter(|&&(r, _)| match r {
             Reg::S(c) if c == EXEC || c == EXEC + 1 => false,
-            Reg::V(_) => ops.contains(&r) || guarded,
+            Reg::V(_) => ops.as_deref().is_none_or(|o| o.contains(&r)),
             _ => true,
         })
         .map(|r| r.1)
@@ -176,8 +177,12 @@ fn effect(inst: &Inst) -> bool {
         || matches!(name, "s_barrier" | "s_sendmsg" | "s_sendmsghalt")
 }
 
-impl Ctx<'_> {
-    fn new<'a>(p: &'a Program, st: &'a Structured) -> Ctx<'a> {
+impl<'a> Ctx<'a> {
+    fn new(
+        p: &'a Program,
+        st: &'a Structured,
+        sections: &'a [HashMap<usize, wave::Section>],
+    ) -> Ctx<'a> {
         let mut users: HashMap<Value, Vec<User>> = HashMap::new();
         let mut def = HashMap::new();
         let mut live: HashSet<Value> = HashSet::new();
@@ -217,7 +222,6 @@ impl Ctx<'_> {
             index[b] = n;
         }
         let idom = crate::ir::idoms(&p.blocks, &order, &index);
-        let sections = (0..p.blocks.len()).map(|b| wave::sections(p, b)).collect();
         Ctx {
             p,
             st,
@@ -744,20 +748,24 @@ impl Ctx<'_> {
 /// notes).
 pub(super) fn find(p: &Program, st: &Structured) -> OwnBits {
     let mut out = OwnBits::default();
-    let mut ctx: Option<Ctx> = None;
-    for b in 0..p.blocks.len() {
-        let sections = wave::sections(p, b);
-        let mut starts: Vec<_> = sections.keys().copied().collect();
+    let sections: Vec<HashMap<usize, wave::Section>> =
+        (0..p.blocks.len()).map(|b| wave::sections(p, b)).collect();
+    let mut ctx: Option<Ctx<'_>> = None;
+    for (b, sec_map) in sections.iter().enumerate() {
+        if sec_map.is_empty() {
+            continue;
+        }
+        let mut starts: Vec<_> = sec_map.keys().copied().collect();
         starts.sort_unstable();
         for s in starts {
-            let sec = &sections[&s];
+            let sec = &sec_map[&s];
             let mut left: Vec<_> = sec.shapes.iter().collect();
             left.sort_unstable_by_key(|(v, _)| v.0);
             for (&t, &shape) in left {
                 let Shape::Active(Op::Or, x, mask, 0) = shape else {
                     continue;
                 };
-                let ctx = ctx.get_or_insert_with(|| Ctx::new(p, st));
+                let ctx = ctx.get_or_insert_with(|| Ctx::new(p, st, &sections));
                 // (values only the section itself reads are not results)
                 let inside = |u: &User| matches!(*u, User::Inst(b2, i) if b2 == b && i > s && i < sec.end);
                 if ctx.users.get(&t).is_none_or(|us| us.iter().all(inside)) {

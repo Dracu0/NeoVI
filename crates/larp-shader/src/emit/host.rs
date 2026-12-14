@@ -216,7 +216,7 @@ impl Host {
                 .iter()
                 .map(|&(s, vis)| (s.user_data_dwords().max(1), vis.0))
                 .collect(),
-            views: views.clone(),
+            views,
             samplers: stages
                 .iter()
                 .flat_map(|&(s, vis)| {
@@ -258,37 +258,48 @@ impl Host {
                 ShaderVisibility: vis,
             })
             .collect();
-        let mut table_ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
-        for (slot, kind) in views {
+        let mut table_ranges: Vec<D3D12_DESCRIPTOR_RANGE1> = Vec::new();
+        let mut table_params: Vec<(usize, usize)> = Vec::new();
+        let mut push_table = |params: &mut Vec<D3D12_ROOT_PARAMETER1>,
+                              range: D3D12_DESCRIPTOR_RANGE1,
+                              vis: D3D12_SHADER_VISIBILITY| {
+            let range_idx = table_ranges.len();
+            table_ranges.push(range);
+            table_params.push((params.len(), range_idx));
+            params.push(D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                        NumDescriptorRanges: 1,
+                        pDescriptorRanges: std::ptr::null(),
+                    },
+                },
+                ShaderVisibility: vis,
+            });
+        };
+        for &(slot, kind) in &key.views {
             let tabled = (kind == 1 && slot == super::SLOT_TABLES) || (kind == 2 && slot < 64);
             if tabled {
-                table_ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
-                    RangeType: if kind == 2 {
-                        D3D12_DESCRIPTOR_RANGE_TYPE_UAV
-                    } else {
-                        D3D12_DESCRIPTOR_RANGE_TYPE_SRV
-                    },
-                    NumDescriptors: 1,
-                    BaseShaderRegister: u32::from(slot),
-                    RegisterSpace: super::ROOT_CBV_SPACE,
-                    Flags: if kind == 2 {
-                        D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
-                    } else {
-                        D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
-                    },
-                    OffsetInDescriptorsFromTableStart: 0,
-                }));
-                let range: *const D3D12_DESCRIPTOR_RANGE1 = &**table_ranges.last().expect("pushed");
-                params.push(D3D12_ROOT_PARAMETER1 {
-                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
-                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
-                            NumDescriptorRanges: 1,
-                            pDescriptorRanges: range,
+                push_table(
+                    &mut params,
+                    D3D12_DESCRIPTOR_RANGE1 {
+                        RangeType: if kind == 2 {
+                            D3D12_DESCRIPTOR_RANGE_TYPE_UAV
+                        } else {
+                            D3D12_DESCRIPTOR_RANGE_TYPE_SRV
                         },
+                        NumDescriptors: 1,
+                        BaseShaderRegister: u32::from(slot),
+                        RegisterSpace: super::ROOT_CBV_SPACE,
+                        Flags: if kind == 2 {
+                            D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
+                        } else {
+                            D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+                        },
+                        OffsetInDescriptorsFromTableStart: 0,
                     },
-                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-                });
+                    D3D12_SHADER_VISIBILITY_ALL,
+                );
             } else {
                 params.push(D3D12_ROOT_PARAMETER1 {
                     ParameterType: match kind {
@@ -317,25 +328,18 @@ impl Host {
                 } else {
                     D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
                 };
-                table_ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
-                    RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-                    NumDescriptors: 1,
-                    BaseShaderRegister: u32::from(t_reg),
-                    RegisterSpace: super::PROMOTED_TABLE_SRV_SPACE,
-                    Flags: range_flags,
-                    OffsetInDescriptorsFromTableStart: 0,
-                }));
-                let range: *const D3D12_DESCRIPTOR_RANGE1 = &**table_ranges.last().expect("pushed");
-                params.push(D3D12_ROOT_PARAMETER1 {
-                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
-                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
-                            NumDescriptorRanges: 1,
-                            pDescriptorRanges: range,
-                        },
+                push_table(
+                    &mut params,
+                    D3D12_DESCRIPTOR_RANGE1 {
+                        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+                        NumDescriptors: 1,
+                        BaseShaderRegister: u32::from(t_reg),
+                        RegisterSpace: super::PROMOTED_TABLE_SRV_SPACE,
+                        Flags: range_flags,
+                        OffsetInDescriptorsFromTableStart: 0,
                     },
-                    ShaderVisibility: vis,
-                });
+                    vis,
+                );
             }
             if let Some((first_reg, count)) = s.bundle_range() {
                 let has_buf = bundled.iter().any(|e| matches!(e.3 & 0x7F, 10 | 11));
@@ -345,46 +349,32 @@ impl Host {
                 } else {
                     D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
                 };
-                table_ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
-                    RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-                    NumDescriptors: u32::from(count),
-                    BaseShaderRegister: u32::from(first_reg),
-                    RegisterSpace: super::PROMOTED_TABLE_SRV_SPACE,
-                    Flags: range_flags,
-                    OffsetInDescriptorsFromTableStart: 0,
-                }));
-                let range: *const D3D12_DESCRIPTOR_RANGE1 = &**table_ranges.last().expect("pushed");
-                params.push(D3D12_ROOT_PARAMETER1 {
-                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
-                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
-                            NumDescriptorRanges: 1,
-                            pDescriptorRanges: range,
-                        },
+                push_table(
+                    &mut params,
+                    D3D12_DESCRIPTOR_RANGE1 {
+                        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+                        NumDescriptors: u32::from(count),
+                        BaseShaderRegister: u32::from(first_reg),
+                        RegisterSpace: super::PROMOTED_TABLE_SRV_SPACE,
+                        Flags: range_flags,
+                        OffsetInDescriptorsFromTableStart: 0,
                     },
-                    ShaderVisibility: vis,
-                });
+                    vis,
+                );
             }
             for &(s_reg, _, _, count) in &s.promoted_samplers {
-                table_ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
-                    RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER,
-                    NumDescriptors: u32::from(count),
-                    BaseShaderRegister: u32::from(s_reg),
-                    RegisterSpace: super::PROMOTED_TABLE_SRV_SPACE,
-                    Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE,
-                    OffsetInDescriptorsFromTableStart: 0,
-                }));
-                let range: *const D3D12_DESCRIPTOR_RANGE1 = &**table_ranges.last().expect("pushed");
-                params.push(D3D12_ROOT_PARAMETER1 {
-                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
-                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
-                            NumDescriptorRanges: 1,
-                            pDescriptorRanges: range,
-                        },
+                push_table(
+                    &mut params,
+                    D3D12_DESCRIPTOR_RANGE1 {
+                        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER,
+                        NumDescriptors: u32::from(count),
+                        BaseShaderRegister: u32::from(s_reg),
+                        RegisterSpace: super::PROMOTED_TABLE_SRV_SPACE,
+                        Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE,
+                        OffsetInDescriptorsFromTableStart: 0,
                     },
-                    ShaderVisibility: vis,
-                });
+                    vis,
+                );
             }
             if !s.promoted_table_uavs.is_empty() {
                 let first_u = s.promoted_table_uavs.iter().map(|e| e.0).min().unwrap_or(0);
@@ -400,25 +390,26 @@ impl Host {
                 } else {
                     D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
                 };
-                table_ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
-                    RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
-                    NumDescriptors: count,
-                    BaseShaderRegister: u32::from(first_u),
-                    RegisterSpace: super::PROMOTED_TABLE_SRV_SPACE,
-                    Flags: flags,
-                    OffsetInDescriptorsFromTableStart: 0,
-                }));
-                let range: *const D3D12_DESCRIPTOR_RANGE1 = &**table_ranges.last().expect("pushed");
-                params.push(D3D12_ROOT_PARAMETER1 {
-                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
-                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
-                            NumDescriptorRanges: 1,
-                            pDescriptorRanges: range,
-                        },
+                push_table(
+                    &mut params,
+                    D3D12_DESCRIPTOR_RANGE1 {
+                        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+                        NumDescriptors: count,
+                        BaseShaderRegister: u32::from(first_u),
+                        RegisterSpace: super::PROMOTED_TABLE_SRV_SPACE,
+                        Flags: flags,
+                        OffsetInDescriptorsFromTableStart: 0,
                     },
-                    ShaderVisibility: vis,
-                });
+                    vis,
+                );
+            }
+        }
+        for (param_idx, range_idx) in table_params {
+            // SAFETY: `table_params` only records `DESCRIPTOR_TABLE` entries, and
+            // `table_ranges` is never mutated again before `desc` finishes being used.
+            unsafe {
+                params[param_idx].Anonymous.DescriptorTable.pDescriptorRanges =
+                    &table_ranges[range_idx];
             }
         }
         let mut samplers = Vec::new();
@@ -554,7 +545,7 @@ impl Host {
         let inputs = sig(vs, FourCC::ISG1)?;
         let names: Vec<CString> = inputs
             .iter()
-            .map(|e| CString::new(e.name.clone()).unwrap())
+            .map(|e| CString::new(e.name.as_str()).unwrap())
             .collect();
         let layout: Vec<D3D12_INPUT_ELEMENT_DESC> = inputs
             .iter()

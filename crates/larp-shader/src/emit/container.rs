@@ -66,16 +66,13 @@ impl SigElement {
 
 /// `ISG1`/`OSG1`: 32-byte rows, then the names.
 pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend((elements.len() as u32).to_le_bytes());
-    out.extend(8u32.to_le_bytes());
     // Validator 1.6 writes one name per element in element order, repeats
     // included, except that system values share theirs (it keys names by
     // the semantic's string, which is one static string per system value);
     // the rows sorted by register (unallocated last).
-    let mut offsets: Vec<u32> = Vec::new();
+    let mut offsets: Vec<u32> = Vec::with_capacity(elements.len());
     let mut next = 8 + 32 * elements.len() as u32;
-    let mut names = Vec::new();
+    let mut names = Vec::with_capacity(elements.len());
     for (i, e) in elements.iter().enumerate() {
         let shared = (e.kind != 0)
             .then(|| (0..i).find(|&j| elements[j].kind == e.kind))
@@ -89,6 +86,9 @@ pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
             }
         }
     }
+    let mut out = Vec::with_capacity(next as usize);
+    out.extend((elements.len() as u32).to_le_bytes());
+    out.extend(8u32.to_le_bytes());
     let mut order: Vec<usize> = (0..elements.len()).collect();
     order.sort_by_key(|&i| (elements[i].row.unwrap_or(u32::MAX), elements[i].col));
     for i in order {
@@ -177,7 +177,20 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
             .unwrap_or(0)
     };
     let (in_vectors, out_vectors) = (vectors(p.inputs), vectors(p.outputs));
-    let mut out = Vec::new();
+    let elem_count = p.inputs.len() + p.outputs.len() + p.prims.len();
+    let dep_words = if in_vectors > 0 && out_vectors > 0 {
+        let per = (out_vectors * 4).div_ceil(32) as usize;
+        (in_vectors as usize * 4).saturating_mul(per)
+    } else {
+        0
+    };
+    let cap = 52
+        + 4
+        + if p.bindings.is_empty() { 0 } else { 4 + p.bindings.len() * 24 }
+        + 8
+        + if elem_count == 0 { 0 } else { 4 + elem_count * 28 }
+        + dep_words.saturating_mul(4);
+    let mut out = Vec::with_capacity(cap);
     let u32s = |out: &mut Vec<u8>, vs: &[u32]| {
         for v in vs {
             out.extend(v.to_le_bytes());
@@ -235,17 +248,20 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
         }
     }
     // Names of arbitrary semantics (system values use ""), then indices.
-    let mut strings = vec![0u8];
-    let mut indices: Vec<u32> = Vec::new();
-    let mut elements = Vec::new();
+    let mut strings = Vec::with_capacity(if elem_count == 0 { 1 } else { 1 + elem_count * 12 });
+    strings.push(0u8);
+    let mut indices: Vec<u32> = Vec::with_capacity(elem_count.min(8));
+    let mut elements = Vec::with_capacity(elem_count);
     for e in p.inputs.iter().chain(p.outputs).chain(p.prims) {
         let name = if e.kind == 0 {
-            let needle: Vec<u8> = e.name.bytes().chain([0]).collect();
-            match find(&strings, &needle) {
+            let bytes = e.name.as_bytes();
+            match find_nul(&strings, bytes) {
                 Some(at) => at,
                 None => {
-                    strings.extend(&needle);
-                    strings.len() - needle.len()
+                    let at = strings.len();
+                    strings.extend_from_slice(bytes);
+                    strings.push(0);
+                    at
                 }
             }
         } else {
@@ -315,8 +331,10 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
     out
 }
 
-fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    hay.windows(needle.len()).position(|w| w == needle)
+fn find_nul(hay: &[u8], name: &[u8]) -> Option<usize> {
+    let n = name.len();
+    let limit = hay.len().checked_sub(n + 1)?;
+    (0..=limit).find(|&i| hay[i..i + n] == *name && hay[i + n] == 0)
 }
 
 /// The container: parts in order, hashed.

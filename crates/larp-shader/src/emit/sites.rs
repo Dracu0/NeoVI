@@ -57,12 +57,15 @@
 //! The table holds offsets in the program's code and small constants read from it, as
 //! [`crate::emit`]'s rules by hash do; the comments say in words what the code does.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
+use super::bitcode::{FxHashMap, FxHasher};
 use crate::gfx10::{Encoding, Fields, Instruction, Operand};
 use crate::ir::{Block, EXEC, Exit, Inst, Program, Reg, Value};
 use crate::structure::{Atom, Bool, Bools, Structured};
 use crate::ShaderError;
+
+type FxHashSet<K> = HashSet<K, std::hash::BuildHasherDefault<FxHasher>>;
 
 /// Whether the sites with a candidate body count their lanes, candidates, commits and hits
 /// and keep samples of the hits ([`SLOT_RT_COUNTS`]; diagnostics builds).
@@ -709,6 +712,8 @@ impl Planned {
 #[derive(Debug)]
 pub(crate) struct Plan {
     sites: Vec<Planned>,
+    /// Byte offsets of per-lane resource-loop compares proven on the original program.
+    proven_compares: FxHashSet<usize>,
 }
 
 impl Plan {
@@ -861,7 +866,17 @@ fn check_all(entry: &Entry, native: &crate::NativeProgram, p: &Program) -> Resul
         return Err(TOO_LARGE.into());
     }
     checked?;
-    Ok(Plan { sites })
+    let proven_compares = res
+        .as_ref()
+        .map(|r| {
+            r.waterfall
+                .compares
+                .iter()
+                .map(|&(b, i)| p.blocks[b].insts[i].machine.offset)
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(Plan { sites, proven_compares })
 }
 
 /// The checks made on the lane conditions of `lanes`: check 4, the reads of the node pointers
@@ -928,7 +943,7 @@ fn lane_checks(
     // and, in a program that lists field loads, by address arithmetic ([`memory_check`]
     // follows where that goes).
     let fields = entry.sites.iter().any(|s| !s.loads.is_empty() || s.body.is_some());
-    let pointers: HashSet<Reg> = entry
+    let pointers: FxHashSet<Reg> = entry
         .sites
         .iter()
         .flat_map(|s| s.outputs.iter().filter(|o| o.1.pointer()).map(|o| Reg::V(o.0)))
@@ -1221,8 +1236,8 @@ fn range_insts<'a>(p: &'a Program, range: &'a Range) -> impl Iterator<Item = &'a
 /// writes, unless the substitution keeps VCC around the loop (`vcc_kept`, [`vcc_keeper`]); not
 /// the phis, which join what the body left with what came into E (a
 /// register only the body writes holds what the body left).
-fn walk_defs(p: &Program, w: &[bool], body: Option<&Range>, vcc_kept: bool) -> HashSet<Reg> {
-    let mut defined = HashSet::new();
+fn walk_defs(p: &Program, w: &[bool], body: Option<&Range>, vcc_kept: bool) -> FxHashSet<Reg> {
+    let mut defined = FxHashSet::default();
     for (b, block) in p.blocks.iter().enumerate().filter(|(b, _)| w[*b]) {
         if body.is_none() {
             defined.extend(block.phis.iter().map(|ph| ph.reg));
@@ -1466,31 +1481,27 @@ fn exec_kept(p: &Program, w: &[bool], e: usize, x: usize) -> bool {
     {
         return true;
     }
-    let transfer = |held: &mut BTreeSet<Reg>, inst: &Inst| {
-        let name = inst.name();
-        let before = held.clone();
-        let src: Vec<Vec<Reg>> = match &inst.fields {
-            Fields::Sop { src, .. } => src.iter().map(regs_of).collect(),
-            _ => Vec::new(),
-        };
-        let single = |k: usize| match src.get(k).map(Vec::as_slice) {
-            Some(&[r]) => Some(r),
-            _ => None,
-        };
-        let dst = match &inst.fields {
-            Fields::Sop { dst: Some(d), .. } => match regs_of(d)[..] {
-                [r] => Some(r),
-                _ => None,
-            },
-            _ => None,
-        };
-        let carried = match name {
-            "s_mov_b32" => single(0).is_some_and(|s| before.contains(&s)),
-            "s_and_b32" | "s_or_b32" => {
-                single(0).is_some_and(|s| before.contains(&s)) && single(1).is_some_and(|s| before.contains(&s))
+    let single_reg = |op: &Operand| match *op {
+        Operand::Scalar { code, dwords: 1 } => Some(Reg::S(code)),
+        Operand::Vector { reg, dwords: 1 } => Some(Reg::V(reg)),
+        _ => None,
+    };
+    let transfer = |held: &mut FxHashSet<Reg>, inst: &Inst| {
+        let (carried, dst) = match &inst.fields {
+            Fields::Sop { dst, src, .. } => {
+                let name = inst.name();
+                let carried = match name {
+                    "s_mov_b32" => src.first().and_then(single_reg).is_some_and(|s| held.contains(&s)),
+                    "s_and_b32" | "s_or_b32" => {
+                        src.first().and_then(single_reg).is_some_and(|s| held.contains(&s))
+                            && src.get(1).and_then(single_reg).is_some_and(|s| held.contains(&s))
+                    }
+                    _ if name.contains("saveexec") => held.contains(&exec),
+                    _ => false,
+                };
+                (carried, dst.as_ref().and_then(single_reg))
             }
-            _ if name.contains("saveexec") => before.contains(&exec),
-            _ => false,
+            _ => (false, None),
         };
         for (r, _) in &inst.writes {
             held.remove(r);
@@ -1501,18 +1512,18 @@ fn exec_kept(p: &Program, w: &[bool], e: usize, x: usize) -> bool {
     };
     let order = crate::ir::reverse_postorder(&p.blocks);
     // `None`: not reached yet (every register).
-    let mut out: Vec<Option<BTreeSet<Reg>>> = vec![None; p.blocks.len()];
+    let mut out: Vec<Option<FxHashSet<Reg>>> = vec![None; p.blocks.len()];
     let mut changed = true;
     while changed {
         changed = false;
         for &b in order.iter().filter(|&&b| w[b]) {
-            let mut held: Option<BTreeSet<Reg>> = (b == e).then(|| BTreeSet::from([exec]));
+            let mut held: Option<FxHashSet<Reg>> = (b == e).then(|| FxHashSet::from_iter([exec]));
             for &q in p.blocks[b].preds.iter().filter(|&&q| w[q]) {
                 if let Some(o) = &out[q] {
-                    held = Some(match held {
-                        None => o.clone(),
-                        Some(h) => h.intersection(o).copied().collect(),
-                    });
+                    match &mut held {
+                        None => held = Some(o.clone()),
+                        Some(h) => h.retain(|r| o.contains(r)),
+                    }
                 }
             }
             let Some(mut held) = held else { continue };
@@ -1590,7 +1601,7 @@ struct Lanes<'a> {
     /// and whether over its taken edge (the first successor).
     incoming: Vec<Vec<(usize, bool)>>,
     /// Per loop header: its loop's blocks, by reverse-postorder index.
-    loops: HashMap<usize, Vec<bool>>,
+    loops: FxHashMap<usize, Vec<bool>>,
     /// Per block: the headers of the loops holding it.
     within: Vec<Vec<usize>>,
     /// Per block: its mask joins, each its variable and what each predecessor brings.
@@ -1600,10 +1611,10 @@ struct Lanes<'a> {
     /// Per block closed by a branch on a lane condition: when a lane takes it.
     when: Vec<Option<Bool>>,
     /// The block defining each value.
-    defs: HashMap<Value, usize>,
+    defs: FxHashMap<Value, usize>,
     /// The first-lane reads of the proven per-lane resource loops: each lane's own value
     /// (`lower.rs`).
-    own: HashSet<Value>,
+    own: FxHashSet<Value>,
     /// Per block: the site whose walk holds it.
     walk_of: Vec<Option<usize>>,
     /// Per site: its walk's blocks, by reverse-postorder index.
@@ -1618,7 +1629,7 @@ impl<'a> Lanes<'a> {
     fn new(p: &'a Program, st: &Structured, res: Option<&crate::resource::Resources>) -> Result<Self, String> {
         let mut b = st.bools.clone();
         let mut proven = Vec::new();
-        let mut own = HashSet::new();
+        let mut own = FxHashSet::default();
         if let Some(res) = res {
             own.extend(res.waterfall.reads.iter().copied());
             for &(blk, i) in &res.waterfall.compares {
@@ -1650,7 +1661,7 @@ impl<'a> Lanes<'a> {
             })
             .collect();
         let n = p.blocks.len();
-        let mut defs = HashMap::new();
+        let mut defs = FxHashMap::default();
         for (blk, block) in p.blocks.iter().enumerate() {
             defs.extend(block.phis.iter().map(|ph| (ph.value, blk)));
             defs.extend(block.insts.iter().flat_map(|i| i.writes.iter()).map(|w| (w.1, blk)));
@@ -1678,7 +1689,7 @@ impl<'a> Lanes<'a> {
         }
         // Natural loops: each back edge's header with the blocks that reach the edge's
         // source without passing the header (the graph is reducible: `structure`).
-        let mut loops: HashMap<usize, Vec<bool>> = HashMap::new();
+        let mut loops: FxHashMap<usize, Vec<bool>> = FxHashMap::default();
         for &q in &order {
             for s in p.blocks[q].exit.successors() {
                 if index[s] > index[q] {
@@ -1900,7 +1911,7 @@ impl<'a> Lanes<'a> {
     /// a choice per lane, the new value in the guard's lanes and the old one in the others;
     /// a write that keeps part of the old value or adds into it ([`old_reads`]) carries the
     /// old value in every lane. Only lanes that reach the block hold what it writes.
-    fn written(&mut self, of: &HashMap<Value, Bool>, inst: &Inst, blk: usize, i: usize, r: Reg, new: Bool) -> Bool {
+    fn written(&mut self, of: &FxHashMap<Value, Bool>, inst: &Inst, blk: usize, i: usize, r: Reg, new: Bool) -> Bool {
         let old = |s: &mut Self| match inst.read(r).and_then(|v| of.get(&v).map(|&c| (v, c))) {
             Some((v, c)) => s.at_use(c, v, blk),
             None => Bool::FALSE,
@@ -1926,7 +1937,7 @@ impl<'a> Lanes<'a> {
     /// The lanes in which the registers `data` that `inst` (in block `blk`) reads carry what
     /// `of` follows. An instruction that reads other lanes' registers carries it in every
     /// lane if any lane's does.
-    fn sources(&mut self, of: &HashMap<Value, Bool>, inst: &Inst, blk: usize, data: &[Reg]) -> Bool {
+    fn sources(&mut self, of: &FxHashMap<Value, Bool>, inst: &Inst, blk: usize, data: &[Reg]) -> Bool {
         let mut c = Bool::FALSE;
         for &(r, v) in &inst.reads {
             if let Some(&x) = of.get(&v).filter(|_| data.contains(&r)) {
@@ -1941,7 +1952,7 @@ impl<'a> Lanes<'a> {
     /// `of` gives, each with the lanes in which it does: the lanes `of` gives where `inst`
     /// reads its own lane's register, every lane where it reads other lanes' (a read
     /// across lanes is a read in any lane).
-    fn used(&mut self, of: &HashMap<Value, Bool>, inst: &Inst, blk: usize, operands: &[Reg]) -> Vec<(Reg, Bool)> {
+    fn used(&mut self, of: &FxHashMap<Value, Bool>, inst: &Inst, blk: usize, operands: &[Reg]) -> Vec<(Reg, Bool)> {
         let anywhere = other_lanes(inst, &self.own);
         let mut out = Vec::new();
         for &(r, v) in inst.reads.iter().filter(|(r, _)| operands.contains(r)) {
@@ -1953,7 +1964,7 @@ impl<'a> Lanes<'a> {
     }
 
     /// The lanes in which phi `ph` of block `blk` carries what `of` follows.
-    fn phi(&mut self, of: &HashMap<Value, Bool>, blk: usize, ph: &crate::ir::Phi) -> Bool {
+    fn phi(&mut self, of: &FxHashMap<Value, Bool>, blk: usize, ph: &crate::ir::Phi) -> Bool {
         let mut c = Bool::FALSE;
         for (n, a) in ph.args.iter().enumerate() {
             if let Some(&x) = of.get(a) {
@@ -1969,7 +1980,7 @@ impl<'a> Lanes<'a> {
 /// Whether `inst` reads other lanes' registers: a cross-lane read (`v_readlane`, a first-lane
 /// read other than a proven per-lane resource loop's, which the lowering makes the lane's
 /// own), DPP, a lane permute.
-fn other_lanes(inst: &Inst, own: &HashSet<Value>) -> bool {
+fn other_lanes(inst: &Inst, own: &FxHashSet<Value>) -> bool {
     let name = inst.name();
     match &inst.fields {
         Fields::Valu(v) => {
@@ -1984,7 +1995,7 @@ fn other_lanes(inst: &Inst, own: &HashSet<Value>) -> bool {
 }
 
 /// `of` with the lanes `c` added to value `v`'s; whether that changed it.
-fn raise(lanes: &mut Lanes, of: &mut HashMap<Value, Bool>, v: Value, c: Bool) -> bool {
+fn raise(lanes: &mut Lanes, of: &mut FxHashMap<Value, Bool>, v: Value, c: Bool) -> bool {
     if c == Bool::FALSE {
         return false;
     }
@@ -2224,7 +2235,7 @@ fn data_sources(inst: &Inst) -> Option<Vec<Reg>> {
 
 /// One step of following `tainted` forward through `block` (phis, then ALU results per
 /// [`data_sources`]); whether anything was added.
-fn follow(block: &Block, tainted: &mut HashSet<Value>) -> bool {
+fn follow(block: &Block, tainted: &mut FxHashSet<Value>) -> bool {
     let mut changed = false;
     for ph in &block.phis {
         if !tainted.contains(&ph.value) && ph.args.iter().any(|a| tainted.contains(a)) {
@@ -2244,7 +2255,7 @@ fn follow(block: &Block, tainted: &mut HashSet<Value>) -> bool {
 }
 
 /// The values the view load at `offset` writes (its descriptor's four dwords).
-fn view_words(p: &Program, offset: usize) -> Result<HashSet<Value>, String> {
+fn view_words(p: &Program, offset: usize) -> Result<FxHashSet<Value>, String> {
     let (_, view) = inst_at(p, offset).ok_or_else(|| format!("no instruction at the view load {offset:#x}"))?;
     if view.name() != "s_load_dwordx4" {
         return Err(format!("the view load at {offset:#x} is not s_load_dwordx4"));
@@ -2326,7 +2337,7 @@ impl Kept<'_> {
     /// not passed on: the query writes it before each pass of the body, which reads the
     /// candidate there, and check 4 finds that nothing reads it after X. With each value, the
     /// lanes in which a value it passes on carries what `of` follows.
-    fn through(&self, lanes: &mut Lanes, of: &HashMap<Value, Bool>) -> Vec<(Value, Bool)> {
+    fn through(&self, lanes: &mut Lanes, of: &FxHashMap<Value, Bool>) -> Vec<(Value, Bool)> {
         let mut out = Vec::new();
         for (k, (site, w)) in self.sites.iter().zip(self.walks).enumerate() {
             let Some(e) = block_at(self.p, site.entry) else { continue };
@@ -2373,8 +2384,8 @@ impl Kept<'_> {
     /// of a vector register written under a guard (in the lanes outside the guard,
     /// [`Lanes::written`]) and the walks ([`Self::through`]). Each condition errs toward
     /// "derived": it is the union of what every way to the value gives.
-    fn derive(&self, lanes: &mut Lanes, seeds: &HashSet<Value>) -> HashMap<Value, Bool> {
-        let mut of: HashMap<Value, Bool> = seeds.iter().map(|&v| (v, Bool::TRUE)).collect();
+    fn derive(&self, lanes: &mut Lanes, seeds: &FxHashSet<Value>) -> FxHashMap<Value, Bool> {
+        let mut of: FxHashMap<Value, Bool> = seeds.iter().map(|&v| (v, Bool::TRUE)).collect();
         let mut changed = true;
         // (past an overflow the conditions are wrong and the loop need not end: the caller
         // fails on it)
@@ -2410,7 +2421,7 @@ impl Kept<'_> {
     /// load's old destination value is not its address; its address register may be its
     /// destination), where some lane can run it so: in the lanes `of` gives, or in any lane
     /// for an instruction that reads other lanes' registers.
-    fn reads(&self, lanes: &mut Lanes, of: &HashMap<Value, Bool>, b: usize, i: usize) -> bool {
+    fn reads(&self, lanes: &mut Lanes, of: &FxHashMap<Value, Bool>, b: usize, i: usize) -> bool {
         let inst = &self.p.blocks[b].insts[i];
         let operands = crate::ir::operand_reads(self.p, inst);
         let c = lanes.used(of, inst, b, &operands).iter().fold(Bool::FALSE, |u, &(_, c)| lanes.or(u, c));
@@ -2441,8 +2452,8 @@ fn body_value_at_j(p: &Program, range: &Range, r: Reg) -> Option<Value> {
 }
 
 /// The values the part of a walk outside its body writes to the registers `regs`.
-fn walk_values(p: &Program, w: &[bool], body: Option<&Range>, regs: &[u8]) -> HashSet<Value> {
-    let mut out = HashSet::new();
+fn walk_values(p: &Program, w: &[bool], body: Option<&Range>, regs: &[u8]) -> FxHashSet<Value> {
+    let mut out = FxHashSet::default();
     let ours = |r: Reg| matches!(r, Reg::V(v) if regs.contains(&v));
     for (b, block) in p.blocks.iter().enumerate().filter(|(b, _)| w[*b]) {
         if body.is_none_or(|r| !r.phis(b)) {
@@ -2457,7 +2468,7 @@ fn walk_values(p: &Program, w: &[bool], body: Option<&Range>, regs: &[u8]) -> Ha
 
 /// Whether `inst` reads one of `values` as an operand (a load's old destination value is
 /// not its address; its address register may be its destination).
-fn reads_any(p: &Program, inst: &Inst, values: &HashSet<Value>) -> bool {
+fn reads_any(p: &Program, inst: &Inst, values: &FxHashSet<Value>) -> bool {
     let operands = crate::ir::operand_reads(p, inst);
     inst.reads.iter().any(|&(r, v)| values.contains(&v) && operands.contains(&r))
 }
@@ -2496,7 +2507,7 @@ fn memory_check(
     let order = crate::ir::reverse_postorder(&p.blocks);
     let kept = Kept { p, sites, walks, ranges, order: order.clone() };
     // The view each walk starts from.
-    let mut views: Vec<HashSet<Value>> = Vec::new();
+    let mut views: Vec<FxHashSet<Value>> = Vec::new();
     for site in sites {
         let words = view_words(p, site.view)?;
         let mut from = words.clone();
@@ -2520,7 +2531,7 @@ fn memory_check(
         views.push(words);
     }
     // The listed loads, each where and what it must be.
-    let mut at: HashMap<usize, (usize, Listed, usize, usize)> = HashMap::new();
+    let mut at: FxHashMap<usize, (usize, Listed, usize, usize)> = FxHashMap::default();
     for (o, k, what) in listed_loads(sites) {
         let (b, i) = unique_inst(p, o).ok_or_else(|| format!("no single instruction at the listed load {o:#x}"))?;
         let load = &p.blocks[b].insts[i];
@@ -2545,18 +2556,18 @@ fn memory_check(
             return Err(format!("the load at {o:#x} is listed twice"));
         }
     }
-    let loaded = |pick: &dyn Fn(usize, Listed) -> bool| -> HashSet<Value> {
+    let loaded = |pick: &dyn Fn(usize, Listed) -> bool| -> FxHashSet<Value> {
         at.values().filter(|&&(k, what, _, _)| pick(k, what)).map(|&(_, _, b, i)| p.blocks[b].insts[i].writes[0].1).collect()
     };
     // The node pointers: those the walk's part outside the body leaves in the committed
     // outputs, and in the candidate registers.
     let pointer_regs = |list: &[(u8, Meaning)]| -> Vec<u8> { list.iter().filter(|o| o.1.pointer()).map(|o| o.0).collect() };
-    let committed: Vec<HashSet<Value>> = sites
+    let committed: Vec<FxHashSet<Value>> = sites
         .iter()
         .enumerate()
         .map(|(k, s)| walk_values(p, &walks[k], ranges[k].as_ref(), &pointer_regs(s.outputs)))
         .collect();
-    let candidate: Vec<HashSet<Value>> = sites
+    let candidate: Vec<FxHashSet<Value>> = sites
         .iter()
         .enumerate()
         .map(|(k, s)| {
@@ -2567,7 +2578,7 @@ fn memory_check(
     let bases = loaded(&|_, what| what.field() == Some(Field::Base));
     // Every access through an address from the structures is listed: every one some lane
     // can run with its address so derived.
-    let mut seeds: HashSet<Value> = views.iter().flatten().copied().collect();
+    let mut seeds: FxHashSet<Value> = views.iter().flatten().copied().collect();
     seeds.extend(committed.iter().flatten());
     seeds.extend(candidate.iter().flatten());
     seeds.extend(bases.iter());
@@ -2599,29 +2610,62 @@ fn memory_check(
     // Each listed load's address from its own site: a root from its view (followed outside
     // the walks), a field from its site's (or pair's) pointers and the bases loaded through
     // them.
-    let group = |k: usize| -> Vec<usize> { std::iter::once(k).chain(sites[k].pair).collect() };
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    enum DeriveKey {
+        Committed(usize, Option<usize>),
+        Candidate(usize),
+    }
+    let group = |k: usize| -> (usize, Option<usize>) {
+        match sites[k].pair {
+            Some(m) if m < k => (m, Some(k)),
+            other => (k, other),
+        }
+    };
+    let in_group = |g: (usize, Option<usize>), s: usize| s == g.0 || g.1 == Some(s);
+    let mut derived_cache: FxHashMap<DeriveKey, FxHashMap<Value, Bool>> = FxHashMap::default();
+    let mut root_cache: FxHashMap<usize, FxHashSet<Value>> = FxHashMap::default();
     for (&o, &(k, what, b, i)) in &at {
-        let (from, whose) = match what {
-            Listed::Root => (views[k].clone(), "view"),
+        let (derived, whose) = match what {
+            Listed::Root => {
+                let from = root_cache.entry(k).or_insert_with(|| {
+                    let mut from = views[k].clone();
+                    while order
+                        .iter()
+                        .filter(|&&b| !inside(b))
+                        .fold(false, |c, &b| follow(&p.blocks[b], &mut from) | c)
+                    {}
+                    from
+                });
+                (reads_any(p, &p.blocks[b].insts[i], from), "view")
+            }
             Listed::Committed(_) => {
                 let g = group(k);
-                let mut from: HashSet<Value> = g.iter().flat_map(|&s| committed[s].iter().copied()).collect();
-                from.extend(loaded(&|s, w| g.contains(&s) && w == Listed::Committed(Field::Base)));
-                (from, "committed pointers")
+                let from = derived_cache
+                    .entry(DeriveKey::Committed(g.0, g.1))
+                    .or_insert_with(|| {
+                        let mut seeds = committed[g.0].clone();
+                        if let Some(m) = g.1 {
+                            seeds.extend(committed[m].iter().copied());
+                        }
+                        seeds.extend(loaded(&|s, w| {
+                            in_group(g, s) && w == Listed::Committed(Field::Base)
+                        }));
+                        kept.derive(lanes, &seeds)
+                    });
+                (kept.reads(lanes, from, b, i), "committed pointers")
             }
             Listed::Candidate(_) => {
-                let mut from = candidate[k].clone();
-                from.extend(loaded(&|s, w| s == k && w == Listed::Candidate(Field::Base)));
-                (from, "candidate's pointers")
+                let from = derived_cache
+                    .entry(DeriveKey::Candidate(k))
+                    .or_insert_with(|| {
+                        let mut seeds = candidate[k].clone();
+                        seeds.extend(loaded(&|s, w| {
+                            s == k && w == Listed::Candidate(Field::Base)
+                        }));
+                        kept.derive(lanes, &seeds)
+                    });
+                (kept.reads(lanes, from, b, i), "candidate's pointers")
             }
-        };
-        let derived = if what == Listed::Root {
-            let mut from = from;
-            while order.iter().filter(|&&b| !inside(b)).fold(false, |c, &b| follow(&p.blocks[b], &mut from) | c) {}
-            reads_any(p, &p.blocks[b].insts[i], &from)
-        } else {
-            let from = kept.derive(lanes, &from);
-            kept.reads(lanes, &from, b, i)
         };
         if !derived {
             return Err(match what {
@@ -2642,17 +2686,17 @@ fn pointer_uses(
     p: &Program,
     kept: &Kept,
     lanes: &mut Lanes,
-    at: &HashMap<usize, (usize, Listed, usize, usize)>,
-    committed: &[HashSet<Value>],
-    candidate: &[HashSet<Value>],
-    bases: &HashSet<Value>,
+    at: &FxHashMap<usize, (usize, Listed, usize, usize)>,
+    committed: &[FxHashSet<Value>],
+    candidate: &[FxHashSet<Value>],
+    bases: &FxHashSet<Value>,
 ) -> Result<(), String> {
     // Values made from a pointer; those that are not the pointer itself (a copy, or a join
     // with values not made from one); compare results that only choose. Each with its lanes.
-    let mut made: HashMap<Value, Bool> =
+    let mut made: FxHashMap<Value, Bool> =
         committed.iter().chain(candidate).flatten().chain(bases).map(|&v| (v, Bool::TRUE)).collect();
-    let mut inexact: HashMap<Value, Bool> = bases.iter().map(|&v| (v, Bool::TRUE)).collect();
-    let mut chooser: HashMap<Value, Bool> = HashMap::new();
+    let mut inexact: FxHashMap<Value, Bool> = bases.iter().map(|&v| (v, Bool::TRUE)).collect();
+    let mut chooser: FxHashMap<Value, Bool> = FxHashMap::default();
     let compare = |inst: &Inst| inst.name().starts_with("v_cmp") || inst.name().starts_with("s_cmp") || inst.name().starts_with("s_bitcmp");
     let select_condition = |inst: &Inst, r: Reg| {
         inst.name() == "v_cndmask_b32" && data_sources(inst).is_some_and(|d| !d.contains(&r))
@@ -2777,7 +2821,7 @@ fn unknown_bits(
     p: &Program,
     kept: &Kept,
     lanes: &mut Lanes,
-    at: &HashMap<usize, (usize, Listed, usize, usize)>,
+    at: &FxHashMap<usize, (usize, Listed, usize, usize)>,
 ) -> Result<(), String> {
     let mut loads: Vec<(usize, Listed, usize, usize)> = at.iter().map(|(&o, &(_, what, b, i))| (o, what, b, i)).collect();
     loads.sort_unstable_by_key(|l| l.0);
@@ -2789,7 +2833,7 @@ fn unknown_bits(
             continue;
         }
         // (the load's own value holds the field where it runs; elsewhere its old value)
-        let mut holds: HashMap<Value, Bool> = HashMap::new();
+        let mut holds: FxHashMap<Value, Bool> = FxHashMap::default();
         let mut changed = true;
         while changed && !lanes.b.overflowed() {
             changed = false;
@@ -3067,7 +3111,7 @@ pub(super) fn substituted_hashed(hash: u64, native: &crate::NativeProgram, p: &P
             None
         }
         Ok(plan) => match apply(&plan, p) {
-            Ok(q) if !loops_kept(native, p, &q) => {
+            Ok(q) if !loops_kept(native, &plan.proven_compares, &q) => {
                 note(hash, "translated with its walks: a per-lane resource loop proven on the program is not proven with the queries");
                 None
             }
@@ -3088,15 +3132,18 @@ pub(super) fn substituted_hashed(hash: u64, native: &crate::NativeProgram, p: &P
 /// which is the program the lowering emits. Copies of a block share their instructions'
 /// offsets and need not be proven alike, so every instruction of `q` at the offset of a
 /// compare proven on `p` must be proven on `q`.
-fn loops_kept(native: &crate::NativeProgram, p: &Program, q: &Program) -> bool {
-    let proven = |p: &Program| -> Option<BTreeSet<(usize, usize)>> {
-        let st = crate::structure::structure(p).ok()?;
-        let res = crate::resource::track(p, &native.layout, native.stage, Some(&st)).ok()?;
+fn loops_kept(native: &crate::NativeProgram, offsets: &FxHashSet<usize>, q: &Program) -> bool {
+    if offsets.is_empty() {
+        return true;
+    }
+    let proven = || -> Option<FxHashSet<(usize, usize)>> {
+        let st = crate::structure::structure(q).ok()?;
+        let res = crate::resource::track(q, &native.layout, native.stage, Some(&st)).ok()?;
         Some(res.waterfall.compares.iter().copied().collect())
     };
-    let Some(before) = proven(p) else { return true };
-    let offsets: BTreeSet<usize> = before.iter().map(|&(b, i)| p.blocks[b].insts[i].machine.offset).collect();
-    let Some(after) = proven(q) else { return offsets.is_empty() };
+    let Some(after) = proven() else {
+        return false;
+    };
     q.blocks.iter().enumerate().all(|(b, block)| {
         block
             .insts

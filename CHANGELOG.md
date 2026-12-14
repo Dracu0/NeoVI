@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.11 — larp-shader compile-time CPU and RAM optimizations
+
+> **Note:** Build and verification run at the Final Gate immediately following this commit (all Phase 1–6 edits complete across `v0.4.6` → `v0.4.11`).
+
+- **R6 `H-13`, `L-5`, `L-6` (`emit/mod.rs`, `by_hash.rs`, `shader.rs`, `container.rs`, `abi.rs`, `host.rs`, `made.rs`, `meshexact.rs`):** Compute `hash` / `ProgramMeta` once with `*_of(hash)` helpers and length-guarded `code_key`; cache `LARP_NO_LIVE_QUADS`, lazy `form1`, dedup `without_skips`/`constant_edges`, skip `psv_interps` on CS; eliminate `.clone()` loops, preallocate `container`/`shader` buffers, zero-alloc `find_nul`, lazy `abi` `views_all` & stamped `loop_depths`, flat `D3D12_DESCRIPTOR_RANGE1` vec, `FxHashMap`/`FxHashSet` + stack buffers in `made`/`meshexact`.
+- **R6 `H-14` Tier A + opted-in Tier B (`f16native.rs`, `interphigh.rs`, incl. `H-6` op-model sync):** Reuse internal `FxHasher` + `get_mut` fast path, gate bookkeeping/counting strictly on `Report` mode (zero counts in `Live`), and sync `f16native.rs` op models/counts (`41/26`, `22/20`, `18`).
+- **R6 `H-16`, `M-18`, `M-26` (`sites.rs`, `guarded.rs`, `wave.rs`, `own_bits.rs`, `alike.rs`):** `FxHashMap`/`FxHashSet`, saved `proven_compares`, zero-alloc `exec_kept`, memoized `kept.derive`; eligible-`Select` early-out, lightweight `natural_loop_blocks()` when `!allow_loops`, double-negation elimination; borrowed `Src<'a>` / `Tracked::Unknown`, shared `wave::sections`, skipped `operand_reads()`, dense `Vec` in `alike`.
+- **R6 `M-19`–`M-23`, `M-28`, `L-9` (`ir.rs`, `gfx10/*`, `resource.rs`, `structure.rs`, `io.rs`, `spill.rs`):** Generation-stamped `StallCtx` + dense worklists in `without_skips::stalls`, `Vec<u128>` + stack bitsets in `unspill`/`effects`/`build`; numeric opcode matching in `gfx10`; zero-alloc `SourceLeaves<'_>` + memoized `sum`/`carried` + `binary_search_by_key` in `resource.rs`; dense `Lanes` + `implies_with` + `all_atoms_with` in `structure.rs`; lazy PS `Halves` + worklist mesh propagation + `O(N)` `spill.rs`; Tarjan SCC, path-compressed phis, inline `Successors`, move `inputs`.
+- *Note:* `H-15`, `M-24`, `M-25`, `M-27`, `L-1`–`L-3` (`lower.rs`, `bitcode/opt.rs`) were committed in `v0.4.9`; `L-4` (`bitcode.rs`) was committed in `v0.4.10`.
+
 ## 0.4.10 — larp-shader strict-FP cone precision and dead class-check cleanup
 
 > **Note:** Build and verification deferred until the Final Gate after Phase 6 (`v0.4.11`). Because Phases 4–6 ran in parallel by disjoint file groups, `bitcode.rs` also carries Phase 4 `M-17` (safe subset) and Phase 6 `L-4`; `lower.rs` and `bitcode/opt.rs` Phase 5 items (`H-1` seeds, `M-16`) were committed with `v0.4.9`.

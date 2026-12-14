@@ -134,10 +134,34 @@ fn water_tap_rules(
 
 const S_NOP: u32 = 0xBF80_0000;
 
+fn code_lens() -> &'static [usize] {
+    static LENS: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
+    LENS.get_or_init(|| {
+        let mut lens: Vec<usize> = CODE.iter().map(|r| r.len).collect();
+        lens.sort_unstable();
+        lens.dedup();
+        lens
+    })
+}
+
+fn has_code_len(len: usize) -> bool {
+    code_lens().binary_search(&len).is_ok()
+        || (SUN_TILE_PACK.iter().any(|r| r.len == len) && sun_tile_pack())
+        || (WATER_TAPS.iter().any(|r| r.len == len) && water_taps_enabled())
+}
+
+fn has_lds_len(len: usize) -> bool {
+    LDS_BYTES.iter().any(|e| e.0 == len)
+}
+
 /// The rules for a program's GFX10 code as stored, on this host, in the table's
 /// order: a program may have several, each a stretch of its own.
 pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
-    code_rules_for(code.len(), code_key(code))
+    let len = code.len();
+    has_code_len(len)
+        .then(|| code_key(code))
+        .into_iter()
+        .flat_map(move |fnv| code_rules_for(len, fnv))
 }
 
 fn code_rules_for(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
@@ -162,8 +186,12 @@ fn code_rules_with(
 
 /// Apply the active rules to the program's GFX10 code as stored.
 pub(crate) fn replace_code(code: &mut [u8]) {
-    let rules: Vec<&Code> = code_rules(code).collect();
-    apply_code_rules(code, rules);
+    let len = code.len();
+    if !has_code_len(len) {
+        return;
+    }
+    let fnv = code_key(code);
+    apply_code_rules(code, code_rules_for(len, fnv));
 }
 
 fn apply_code_rules(code: &mut [u8], rules: impl IntoIterator<Item = &'static Code>) {
@@ -193,7 +221,7 @@ fn lds_rule(len: usize, fnv: u64) -> Option<u32> {
 
 /// Only hash candidates. This runs once per lowering attempt, on the original code.
 pub(super) fn lds_bytes(code: &[u8], cs: &crate::native::ComputeIo) -> u32 {
-    if !LDS_BYTES.iter().any(|e| e.0 == code.len()) {
+    if !has_lds_len(code.len()) {
         return cs.lds_bytes();
     }
     lds_rule(code.len(), code_key(code)).unwrap_or_else(|| cs.lds_bytes())
@@ -570,11 +598,12 @@ pub(crate) fn current_opt_profile() -> OptProfile {
 const IDLE_LDS_READS: &[u64] = include!("by_hash/idle_lds_reads.rs");
 
 /// Whether the program in `c` is one of [`IDLE_LDS_READS`].
+#[allow(dead_code)]
 pub(super) fn idle_lds_reads(c: &Container) -> bool {
     idle_lds_reads_of(hash(c))
 }
 
-fn idle_lds_reads_of(h: u64) -> bool {
+pub(super) fn idle_lds_reads_of(h: u64) -> bool {
     IDLE_LDS_READS.contains(&h)
 }
 
@@ -689,11 +718,12 @@ pub(super) struct Lowering {
 }
 
 /// The lowering details of the program in `c`.
+#[allow(dead_code)]
 pub(super) fn lowering(c: &Container) -> Lowering {
     lowering_of(hash(c))
 }
 
-fn lowering_of(h: u64) -> Lowering {
+pub(super) fn lowering_of(h: u64) -> Lowering {
     Lowering {
         alike: ALIKE.contains(&h),
         halves: HALF_WAVE_LDS.contains(&h),
@@ -814,16 +844,22 @@ pub(super) const LOOPS_OPEN: &[u64] = &[
 ];
 
 /// Whether the program in `c` is one of [`LOOPS_OPEN`].
+#[allow(dead_code)]
 pub(super) fn loops_open(c: &Container) -> bool {
-    LOOPS_OPEN.contains(&hash(c))
+    loops_open_of(hash(c))
+}
+
+pub(super) fn loops_open_of(h: u64) -> bool {
+    LOOPS_OPEN.contains(&h)
 }
 
 /// Whether the program in `c` is one of [`STRIPPED_GONE`].
+#[allow(dead_code)]
 pub(super) fn stripped_gone(c: &Container) -> bool {
     stripped_gone_of(hash(c))
 }
 
-fn stripped_gone_of(h: u64) -> bool {
+pub(super) fn stripped_gone_of(h: u64) -> bool {
     STRIPPED_GONE.contains(&h)
 }
 
@@ -834,11 +870,12 @@ pub(super) fn hash(c: &Container) -> u64 {
 }
 
 /// The rule for the program in `c`, if it has one.
+#[allow(dead_code)]
 pub(super) fn rule(c: &Container) -> Option<Rule> {
     rule_of(hash(c))
 }
 
-fn rule_of(h: u64) -> Option<Rule> {
+pub(super) fn rule_of(h: u64) -> Option<Rule> {
     if matches!(h, 0x922e1d0ee1e19a85 | 0xbe6ce5d849d51127 | 0x2620_6188_6907_2a85)
         && !crate::paired_shadows()
     {
@@ -920,8 +957,10 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let h = hash(&c);
     let mut f = Feed(blake3::Hasher::new());
     // Hash the stored code once for both the replacements and their LDS allocation.
-    let mut any = super::translated_program(&c)
-        .is_ok_and(|p| feed_code(&mut f, p.code.len(), code_key(&p.code)));
+    let mut any = super::translated_program(&c).is_ok_and(|p| {
+        let len = p.code.len();
+        (has_code_len(len) || has_lds_len(len)) && feed_code(&mut f, len, code_key(&p.code))
+    });
     // [`TABLE`], by the code's key
     let r = rules(&c);
     if r != Rules::default() {

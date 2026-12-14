@@ -96,17 +96,69 @@ pub enum Source {
     },
 }
 
+/// Zero-allocation iterator over the leaf [`Source`]s of a [`Source`] tree.
+pub struct SourceLeaves<'a> {
+    inline: [&'a Source; 16],
+    len: usize,
+    overflow: Vec<&'a Source>,
+}
+
+impl<'a> SourceLeaves<'a> {
+    #[inline]
+    fn push(&mut self, s: &'a Source) {
+        if self.len < self.inline.len() {
+            self.inline[self.len] = s;
+            self.len += 1;
+        } else {
+            self.overflow.push(s);
+        }
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<&'a Source> {
+        if let Some(s) = self.overflow.pop() {
+            return Some(s);
+        }
+        if self.len == 0 {
+            return None;
+        }
+        self.len -= 1;
+        Some(self.inline[self.len])
+    }
+}
+
+impl<'a> Iterator for SourceLeaves<'a> {
+    type Item = &'a Source;
+
+    fn next(&mut self) -> Option<&'a Source> {
+        while let Some(cur) = self.pop() {
+            match cur {
+                Source::Phi { args, .. }
+                | Source::Select { args, .. }
+                | Source::Lanes { args, .. } => {
+                    for a in args.iter().rev() {
+                        self.push(a);
+                    }
+                }
+                Source::LanePhi { args, .. } => {
+                    for a in args.iter().rev().flatten() {
+                        self.push(a);
+                    }
+                }
+                leaf => return Some(leaf),
+            }
+        }
+        None
+    }
+}
+
 impl Source {
     /// The sources this one picks from (itself unless a phi).
-    pub fn leaves(&self) -> Vec<&Source> {
-        match self {
-            Source::Phi { args, .. } | Source::Select { args, .. } | Source::Lanes { args, .. } => {
-                args.iter().flat_map(Source::leaves).collect()
-            }
-            Source::LanePhi { args, .. } => {
-                args.iter().flatten().flat_map(Source::leaves).collect()
-            }
-            s => vec![s],
+    pub fn leaves(&self) -> SourceLeaves<'_> {
+        SourceLeaves {
+            inline: [self; 16],
+            len: 1,
+            overflow: Vec::new(),
         }
     }
 }
@@ -236,18 +288,21 @@ pub fn track(
             let mut first_lane = Vec::new();
             let mut offset = Vec::new();
             let mut descriptor = |op: &Operand, role| -> Result<(), ShaderError> {
-                let source = t.descriptor(inst, op, site).map_err(fail)?;
-                if let Some(reads) = t.first_lane_words(inst, op) {
-                    if !t.kept_per_lane(inst, op) {
+                let (source, kept_per_lane) =
+                    t.descriptor_and_lane_copy(inst, op, site).map_err(fail)?;
+                if (!kept_per_lane || role == Role::Sampler)
+                    && let Some(reads) = t.first_lane_words(inst, op)
+                {
+                    if !kept_per_lane {
                         first_lane.extend(reads);
-                    } else if role == Role::Sampler && reads.len() == 4 {
+                    } else if reads.len() == 4 {
                         // The sampler handle comes from the already resolved load,
                         // but its four machine dwords may still steer a waterfall.
                         copied_samplers.push((site, reads));
                     }
                 }
                 if let Source::Loaded { load, .. } = source
-                    && out.scalar.iter().any(|s| s.0 == load)
+                    && out.scalar.binary_search_by_key(&load, |s| s.0).is_ok()
                     && let Some(v) = t.first_lane_offset(load)
                 {
                     offset.push((v, load));
@@ -394,8 +449,40 @@ enum Term {
     Value(Value),
 }
 
+/// FxHash for small integer memo keys in [`Tracer`].
+#[derive(Default)]
+struct Fx(u64);
+
+impl std::hash::Hasher for Fx {
+    fn finish(&self) -> u64 {
+        self.0.rotate_left(26)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+
+    fn write_u32(&mut self, n: u32) {
+        self.write_u64(u64::from(n));
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    fn write_usize(&mut self, n: usize) {
+        self.write_u64(n as u64);
+    }
+}
+
+type FxMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<Fx>>;
+type FxSet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<Fx>>;
+
 /// A 32-bit sum: optional root parameter (as its first dword), constant,
 /// optional computed term.
+#[derive(Clone, Copy)]
 struct Sum {
     base: Option<Value>,
     offset: u32,
@@ -419,6 +506,8 @@ struct Tracer<'a> {
     /// While set, [`Self::sum`] keeps the first-lane read of an index as
     /// the computed term instead of what the lanes hold.
     read_first_lane: std::cell::Cell<bool>,
+    /// Memoized [`Self::sum`] results, indexed by `read_first_lane` flag.
+    sum_cache: [std::cell::RefCell<FxMap<Value, Sum>>; 2],
     /// What the conditions asked of `lanes` so far came down to: the proofs
     /// of one program ask about the same blocks and masks again and again.
     meets: std::cell::RefCell<Meets>,
@@ -475,11 +564,9 @@ impl<'a> Tracer<'a> {
                 }
             }
         }
+        let order = crate::ir::reverse_postorder(&p.blocks);
         let mut rpo = vec![usize::MAX; p.blocks.len()];
-        for (n, b) in crate::ir::reverse_postorder(&p.blocks)
-            .into_iter()
-            .enumerate()
-        {
+        for (n, &b) in order.iter().enumerate() {
             rpo[b] = n;
         }
         let mut t = Tracer {
@@ -493,54 +580,64 @@ impl<'a> Tracer<'a> {
             lane_copied: Default::default(),
             lanes,
             read_first_lane: Default::default(),
+            sum_cache: Default::default(),
             meets: Default::default(),
             rpo,
             at: Default::default(),
             exec: Default::default(),
         };
-        t.origin = t.propagate_copies(n)?;
+        t.origin = t.propagate_copies(n, &order)?;
         Ok(t)
     }
 
     /// Optimistic copy propagation: a move's result is its source's
     /// origin, a phi's the one origin its arguments agree on.
-    fn propagate_copies(&self, n: usize) -> Result<Vec<Term>, ShaderError> {
+    fn propagate_copies(&self, n: usize, order: &[usize]) -> Result<Vec<Term>, ShaderError> {
         let mut o: Vec<Option<Term>> = vec![None; n];
         for &(_, v) in &self.p.inputs {
             o[v.0 as usize] = Some(Term::Value(v));
         }
-        let order = crate::ir::reverse_postorder(&self.p.blocks);
-        for _ in 0..MAX_ROUNDS {
-            let mut changed = false;
-            for &b in &order {
-                let block = &self.p.blocks[b];
-                for phi in &block.phis {
-                    let own = Term::Value(phi.value);
-                    let mut args = phi
-                        .args
-                        .iter()
-                        .filter_map(|a| o[a.0 as usize])
-                        .filter(|&t| t != own);
-                    let new = args
-                        .next()
-                        .map(|first| if args.all(|t| t == first) { first } else { own });
-                    if new.is_some() && new != o[phi.value.0 as usize] {
-                        o[phi.value.0 as usize] = new;
-                        changed = true;
+        // Precompute `copy_source` / `restored` once instead of every round.
+        let mut phis: Vec<(usize, usize)> = Vec::new();
+        let mut copies: Vec<(Value, Value)> = Vec::new();
+        for &b in order {
+            let block = &self.p.blocks[b];
+            for i in 0..block.phis.len() {
+                phis.push((b, i));
+            }
+            for inst in &block.insts {
+                for (k, &(_, v)) in inst.writes.iter().enumerate() {
+                    match copy_source(inst, k).or_else(|| self.restored(inst)) {
+                        Some(Moved::Const(c)) => o[v.0 as usize] = Some(Term::Const(c)),
+                        Some(Moved::Value(s)) => copies.push((v, s)),
+                        None => o[v.0 as usize] = Some(Term::Value(v)),
                     }
                 }
-                for inst in &block.insts {
-                    for (k, &(_, v)) in inst.writes.iter().enumerate() {
-                        let new = match copy_source(inst, k).or_else(|| self.restored(inst)) {
-                            Some(Moved::Const(c)) => Some(Term::Const(c)),
-                            Some(Moved::Value(s)) => o[s.0 as usize],
-                            None => Some(Term::Value(v)),
-                        };
-                        if new.is_some() && new != o[v.0 as usize] {
-                            o[v.0 as usize] = new;
-                            changed = true;
-                        }
-                    }
+            }
+        }
+        for _ in 0..MAX_ROUNDS {
+            let mut changed = false;
+            for &(b, i) in &phis {
+                let phi = &self.p.blocks[b].phis[i];
+                let own = Term::Value(phi.value);
+                let mut args = phi
+                    .args
+                    .iter()
+                    .filter_map(|a| o[a.0 as usize])
+                    .filter(|&t| t != own);
+                let new = args
+                    .next()
+                    .map(|first| if args.all(|t| t == first) { first } else { own });
+                if new.is_some() && new != o[phi.value.0 as usize] {
+                    o[phi.value.0 as usize] = new;
+                    changed = true;
+                }
+            }
+            for &(v, s) in &copies {
+                let new = o[s.0 as usize];
+                if new.is_some() && new != o[v.0 as usize] {
+                    o[v.0 as usize] = new;
+                    changed = true;
                 }
             }
             if !changed {
@@ -664,6 +761,16 @@ impl<'a> Tracer<'a> {
             }
             Term::Value(v) => v,
         };
+        let slot = usize::from(self.read_first_lane.get());
+        if let Some(&cached) = self.sum_cache[slot].borrow().get(&v) {
+            return cached;
+        }
+        let result = self.sum_uncached(v);
+        self.sum_cache[slot].borrow_mut().insert(v, result);
+        result
+    }
+
+    fn sum_uncached(&self, v: Value) -> Sum {
         let dynamic = Sum {
             base: None,
             offset: 0,
@@ -1022,15 +1129,23 @@ impl<'a> Tracer<'a> {
     /// `hi` adds something (with carry) to `high`: `s_addc_u32` or
     /// `v_add_co_ci_u32` with `high` as an operand.
     fn carried(&self, hi: Term, high: Value) -> bool {
+        let mut memo: FxMap<Value, bool> = FxMap::default();
+        self.carried_in(hi, high, &mut memo)
+    }
+
+    fn carried_in(&self, hi: Term, high: Value, memo: &mut FxMap<Value, bool>) -> bool {
         let Term::Value(v) = hi else { return false };
         if v == high {
             return true;
         }
-        // A join ([`Self::code_join`]): every path carries into the table's high half.
-        if let Some((b, i)) = self.phis[v.0 as usize] {
-            // A path may carry into another table's high half ([`Self::code_join`]).
+        if let Some(&cached) = memo.get(&v) {
+            return cached;
+        }
+        let res = if let Some((b, i)) = self.phis[v.0 as usize] {
+            // A join ([`Self::code_join`]): every path carries into the table's high half
+            // (a path may carry into another table's high half).
             let high_of = |t: Term| self.is_high(t, high) || self.code_high(t);
-            return self.p.blocks[b].phis[i].args.iter().all(|&a| {
+            self.p.blocks[b].phis[i].args.iter().all(|&a| {
                 let t = self.vorigin(a);
                 if t == Term::Value(v) || high_of(t) {
                     return true;
@@ -1054,24 +1169,23 @@ impl<'a> Tracer<'a> {
                     && f.src[..2.min(f.src.len())]
                         .iter()
                         .any(|o| self.vterm(inst, o).is_some_and(high_of))
-            });
-        }
-        if let Some(lane) = self.first_lane(v) {
-            return self.carried(self.vorigin(lane), high);
-        }
-        if let Some((_, [a, b])) = self.sop2(v, &["s_addc_u32"]) {
-            return self.carried(a, high) || self.carried(b, high);
-        }
-        let Some(inst) = self.def(v) else {
-            return false;
+            })
+        } else if let Some(lane) = self.first_lane(v) {
+            self.carried_in(self.vorigin(lane), high, memo)
+        } else if let Some((_, [a, b])) = self.sop2(v, &["s_addc_u32"]) {
+            self.carried_in(a, high, memo) || self.carried_in(b, high, memo)
+        } else if let Some(inst) = self.def(v)
+            && let Fields::Valu(f) = &inst.fields
+        {
+            inst.name() == "v_add_co_ci_u32"
+                && f.src[..2.min(f.src.len())]
+                    .iter()
+                    .any(|o| self.vterm(inst, o).is_some_and(|t| self.carried_in(t, high, memo)))
+        } else {
+            false
         };
-        let Fields::Valu(f) = &inst.fields else {
-            return false;
-        };
-        inst.name() == "v_add_co_ci_u32"
-            && f.src[..2.min(f.src.len())]
-                .iter()
-                .any(|o| self.vterm(inst, o).is_some_and(|t| self.carried(t, high)))
+        memo.insert(v, res);
+        res
     }
 
     fn why_no_base(&self, dynamic: Option<Value>) -> &'static str {
@@ -1081,10 +1195,7 @@ impl<'a> Tracer<'a> {
         if self.inputs[v.0 as usize].is_some() {
             return "an address in an SGPR that is no root parameter";
         }
-        if self
-            .leaves(v)
-            .any(|l| self.def(l).is_some_and(|i| i.name() == "s_getpc_b64"))
-        {
+        if self.has_getpc_leaf(v) {
             return "an address relative to the program counter";
         }
         match self.def(v).map(|i| i.name()) {
@@ -1094,15 +1205,31 @@ impl<'a> Tracer<'a> {
         }
     }
 
-    /// The terms of the additions that compute `v`.
-    fn leaves(&self, v: Value) -> Box<dyn Iterator<Item = Value> + '_> {
-        match self.sop2(v, &["s_add_u32", "s_add_i32"]) {
-            Some((_, terms)) => Box::new(terms.into_iter().flat_map(move |t| match t {
-                Term::Value(x) => self.leaves(x),
-                Term::Const(_) => Box::new(std::iter::empty()),
-            })),
-            None => Box::new(std::iter::once(v)),
+    /// Iterative DAG-safe check for whether any leaf of the additions computing `v` is
+    /// written by `s_getpc_b64`.
+    fn has_getpc_leaf(&self, v: Value) -> bool {
+        let mut seen: FxSet<Value> = FxSet::default();
+        let mut stack = vec![v];
+        while let Some(cur) = stack.pop() {
+            if !seen.insert(cur) {
+                continue;
+            }
+            match self.sop2(cur, &["s_add_u32", "s_add_i32"]) {
+                Some((_, terms)) => {
+                    for t in terms {
+                        if let Term::Value(x) = t {
+                            stack.push(x);
+                        }
+                    }
+                }
+                None => {
+                    if self.def(cur).is_some_and(|i| i.name() == "s_getpc_b64") {
+                        return true;
+                    }
+                }
+            }
         }
+        false
     }
 
     fn smem_address(
@@ -1130,8 +1257,14 @@ impl<'a> Tracer<'a> {
         self.address(lo, hi, extra)
     }
 
-    /// The source of the descriptor operand `op` of `inst`, the instruction at `site`.
-    fn descriptor(&self, inst: &Inst, op: &Operand, site: Site) -> Result<Source, &'static str> {
+    /// The source of the descriptor operand `op` of `inst`, the instruction at `site`, and
+    /// whether it resolved directly through [`Self::lane_copies`].
+    fn descriptor_and_lane_copy(
+        &self,
+        inst: &Inst,
+        op: &Operand,
+        site: Site,
+    ) -> Result<(Source, bool), &'static str> {
         let Operand::Scalar { code, dwords } = *op else {
             return Err("a descriptor not in SGPRs");
         };
@@ -1144,9 +1277,10 @@ impl<'a> Tracer<'a> {
         let mut known = Vec::from_iter(self.lanes.map(|l| (l.reach[at], true)));
         // and of those only the lanes in EXEC there ([`Self::phi`]).
         self.exec.set(self.lanes.and_then(|l| l.guards.get(at)?.get(i).copied().flatten()));
-        let source = self.classify(&words, &mut Vec::new(), &mut known);
+        let mut lane_copy = false;
+        let source = self.classify_inner(&words, &mut Vec::new(), &mut known, Some(&mut lane_copy));
         self.exec.set(None);
-        source
+        source.map(|s| (s, lane_copy))
     }
 
     /// The source of a descriptor's words; `joins` are the phi blocks
@@ -1156,6 +1290,16 @@ impl<'a> Tracer<'a> {
         words: &[Term],
         joins: &mut Vec<usize>,
         known: &mut Known,
+    ) -> Result<Source, &'static str> {
+        self.classify_inner(words, joins, known, None)
+    }
+
+    fn classify_inner(
+        &self,
+        words: &[Term],
+        joins: &mut Vec<usize>,
+        known: &mut Known,
+        lane_copy: Option<&mut bool>,
     ) -> Result<Source, &'static str> {
         if let Some(source) = self.phi(words, joins, known)? {
             return Ok(source);
@@ -1170,6 +1314,9 @@ impl<'a> Tracer<'a> {
         if let Some(sources) = words.iter().map(read).collect::<Option<Vec<_>>>() {
             // One descriptor the code keeps per lane: the lanes agree.
             if let Some(source) = self.lane_copies(words) {
+                if let Some(flag) = lane_copy {
+                    *flag = true;
+                }
                 return Ok(source);
             }
             // Read from the first active lane, as a waterfall loop does: the
@@ -1543,18 +1690,6 @@ impl<'a> Tracer<'a> {
             Term::Value(v) if self.first_lane_source(v).is_some() => Some(v),
             _ => None,
         }
-    }
-
-    /// Whether the descriptor operand `op` of `inst` is one the code keeps
-    /// per lane ([`Self::lane_copies`]).
-    fn kept_per_lane(&self, inst: &Inst, op: &Operand) -> bool {
-        let Operand::Scalar { code, dwords } = *op else {
-            return false;
-        };
-        (0..dwords)
-            .map(|k| inst.read(Reg::S(code + k)).map(|v| self.origin(v)))
-            .collect::<Option<Vec<_>>>()
-            .is_some_and(|words| self.lane_copies(&words).is_some())
     }
 
     /// The `v_readfirstlane_b32` results the descriptor operand `op` of
@@ -2147,12 +2282,21 @@ impl<'a> Tracer<'a> {
                 continue;
             }
             if inst.name().starts_with("s_load_")
-                && scalar.iter().any(|(s, a)| {
-                    *s == site && a.dynamic.is_none()
-                        && self.layout.get(a.param).is_some_and(|p| {
-                            matches!(p.root, RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap)
-                        })
-                })
+                && scalar
+                    .binary_search_by_key(&site, |s| s.0)
+                    .ok()
+                    .is_some_and(|idx| {
+                        let a = scalar[idx].1;
+                        a.dynamic.is_none()
+                            && self.layout.get(a.param).is_some_and(|p| {
+                                matches!(
+                                    p.root,
+                                    RootType::Table
+                                        | RootType::ResourceHeap
+                                        | RootType::SamplerHeap
+                                )
+                            })
+                    })
                 && !inst.reads.iter().any(|r| scratch.contains(&r.1))
             {
                 continue;

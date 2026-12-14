@@ -430,7 +430,11 @@ impl Instruction {
 
     fn valu(&self, name: &str, lanes: u8) -> Valu {
         // No operands; the console compiler stores a shader hash in their fields.
-        if matches!(name, "v_nop" | "v_pipeflush" | "v_clrexcp") {
+        // v_nop (0x00), v_pipeflush (0x1b), v_clrexcp (0x41) in VOP1 / VOP3 (+0x180).
+        if matches!(
+            (self.encoding, self.opcode),
+            (Encoding::Vop1, 0x000 | 0x01b | 0x041) | (Encoding::Vop3, 0x180 | 0x19b | 0x1c1)
+        ) {
             return Valu::default();
         }
         let w = |i: usize| self.words.get(i).copied().unwrap_or(0);
@@ -441,8 +445,19 @@ impl Instruction {
             Encoding::Vop3 => self.opcode < 0x100,
             _ => false,
         };
-        let vop3b = VOP3B.contains(&name);
-        let carry_in = name.ends_with("_co_ci_u32") || name == "v_cndmask_b32";
+        // VOP3B: v_add/sub/subrev_co_ci_u32 (0x128..=0x12a), v_div_scale_f32/f64
+        // (0x16d..=0x16e), v_mad_u64_u32/i64_i32 (0x176..=0x177),
+        // v_add/sub/subrev_co_u32 (0x30f, 0x310, 0x319).
+        let vop3b = self.encoding == Encoding::Vop3
+            && matches!(
+                self.opcode,
+                0x128..=0x12a | 0x16d | 0x16e | 0x176 | 0x177 | 0x30f | 0x310 | 0x319
+            );
+        // v_cndmask_b32 (0x001), v_add/sub/subrev_co_ci_u32 (0x028..=0x02a) in VOP2 / VOP3 (+0x100).
+        let carry_in = matches!(
+            (self.encoding, self.opcode),
+            (Encoding::Vop2, 0x001 | 0x028..=0x02a) | (Encoding::Vop3, 0x101 | 0x128..=0x12a)
+        );
         let mut v = Valu::default();
         match self.encoding {
             Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc => {
@@ -542,10 +557,8 @@ impl Instruction {
                 let field = |i: u32| w1 >> (9 * i) & 0x1FF;
                 let count = match self.opcode {
                     _ if self.encoding == Encoding::Vop3p => {
-                        if name.starts_with("v_pk_")
-                            && !name.contains("_fma_")
-                            && !name.contains("_mad_")
-                        {
+                        // Two-source packed ops (exclude v_pk_mad_*, v_pk_fma_*, dot, fma_mix).
+                        if matches!(self.opcode, 0x001..=0x008 | 0x00a..=0x00d | 0x00f..=0x012) {
                             2
                         } else {
                             3
@@ -554,7 +567,18 @@ impl Instruction {
                     0x000..0x100 => 2,
                     0x100..0x140 => 2 + usize::from(carry_in),
                     0x180..0x200 => 1,
-                    _ if VOP3_TWO_SOURCES.contains(&name) => 2,
+                    // VOP3-only two-source opcodes (formerly `VOP3_TWO_SOURCES`).
+                    0x164..=0x16c
+                    | 0x174
+                    | 0x2ff..=0x301
+                    | 0x303..=0x305
+                    | 0x307..=0x314
+                    | 0x319
+                    | 0x342
+                    | 0x360..=0x366
+                    | 0x368..=0x36b
+                    | 0x376
+                    | 0x37f => 2,
                     _ => 3,
                 };
                 v.src = (0..count)
@@ -602,69 +626,6 @@ impl Instruction {
         v
     }
 }
-
-/// VOP3-only opcodes that take two sources (the rest take three).
-const VOP3_TWO_SOURCES: &[&str] = &[
-    "v_add_f64",
-    "v_mul_f64",
-    "v_min_f64",
-    "v_max_f64",
-    "v_ldexp_f64",
-    "v_mul_lo_u32",
-    "v_mul_hi_u32",
-    "v_mul_lo_i32",
-    "v_mul_hi_i32",
-    "v_trig_preop_f64",
-    "v_lshlrev_b64",
-    "v_lshrrev_b64",
-    "v_ashrrev_i64",
-    "v_add_nc_u16",
-    "v_sub_nc_u16",
-    "v_mul_lo_u16",
-    "v_lshrrev_b16",
-    "v_ashrrev_i16",
-    "v_max_u16",
-    "v_max_i16",
-    "v_min_u16",
-    "v_min_i16",
-    "v_add_nc_i16",
-    "v_sub_nc_i16",
-    "v_add_co_u32",
-    "v_sub_co_u32",
-    "v_subrev_co_u32",
-    "v_pack_b32_f16",
-    "v_cvt_pknorm_i16_f16",
-    "v_cvt_pknorm_u16_f16",
-    "v_lshlrev_b16",
-    "v_interp_p1ll_f16",
-    "v_readlane_b32",
-    "v_writelane_b32",
-    "v_ldexp_f32",
-    "v_bfm_b32",
-    "v_bcnt_u32_b32",
-    "v_mbcnt_lo_u32_b32",
-    "v_mbcnt_hi_u32_b32",
-    "v_cvt_pknorm_i16_f32",
-    "v_cvt_pknorm_u16_f32",
-    "v_cvt_pk_u16_u32",
-    "v_cvt_pk_i16_i32",
-    "v_sub_nc_i32",
-    "v_add_nc_i32",
-];
-
-/// VOP3 opcodes whose bits 14:8 hold a scalar destination instead of `abs`/`opsel`.
-const VOP3B: &[&str] = &[
-    "v_add_co_u32",
-    "v_sub_co_u32",
-    "v_subrev_co_u32",
-    "v_add_co_ci_u32",
-    "v_sub_co_ci_u32",
-    "v_subrev_co_ci_u32",
-    "v_div_scale_f32",
-    "v_div_scale_f64",
-    "v_mad_u64_u32",
-    "v_mad_i64_i32",
-];
 
 fn scalar(code: u8, dwords: u8) -> Operand {
     Operand::Scalar { code, dwords }

@@ -21,10 +21,11 @@
 //!   plan keeps the maxima, counted by reason.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+use super::bitcode::FxHashMap;
 use super::container::SigElement;
 use crate::gfx10::{Fields, Operand};
 use crate::ir::{Exit, M0, Program, Reg, Value};
@@ -118,27 +119,26 @@ const SHAPE: &str = "m0 shape";
 /// The count plan of mesh program `p` whose exports lie in `export_blocks`,
 /// or why there is none.
 pub(super) fn plan(p: &Program, export_blocks: &HashSet<usize>, alloc_req: u16) -> Result<Plan, &'static str> {
-    let requests: Vec<(usize, usize)> = p
-        .blocks
-        .iter()
-        .enumerate()
-        .flat_map(|(b, blk)| blk.insts.iter().enumerate().map(move |(i, inst)| (b, i, inst)))
-        .filter(|(_, _, inst)| {
-            inst.name() == "s_sendmsg" && matches!(inst.fields, Fields::Sopp { imm } if imm & 0xF == alloc_req)
-        })
-        .map(|(b, i, _)| (b, i))
-        .collect();
-    let &[(a, ri)] = &requests[..] else {
-        return Err("requests");
-    };
-    let mut def: HashMap<Value, (usize, usize)> = HashMap::new();
+    let mut request: Option<(usize, usize)> = None;
+    let mut def: FxHashMap<Value, (usize, usize)> = FxHashMap::default();
     for (b, blk) in p.blocks.iter().enumerate() {
         for (i, inst) in blk.insts.iter().enumerate() {
+            if inst.name() == "s_sendmsg"
+                && matches!(inst.fields, Fields::Sopp { imm } if imm & 0xF == alloc_req)
+            {
+                if request.is_some() {
+                    return Err("requests");
+                }
+                request = Some((b, i));
+            }
             for &(_, w) in &inst.writes {
                 def.insert(w, (b, i));
             }
         }
     }
+    let Some((a, ri)) = request else {
+        return Err("requests");
+    };
     let inst_at = |(b, i): (usize, usize)| &p.blocks[b].insts[i];
     let scalar_src = |inst: &crate::ir::Inst, k: usize| -> Option<Value> {
         let Fields::Sop { src, .. } = &inst.fields else { return None };
@@ -178,9 +178,10 @@ pub(super) fn plan(p: &Program, export_blocks: &HashSet<usize>, alloc_req: u16) 
         _ => return Err(SHAPE),
     };
     // V and P: made outside the request block (not by its instructions, not by its joins)
-    let phis_a: HashSet<Value> = p.blocks[a].phis.iter().map(|phi| phi.value).collect();
     for v in [vertices, primitives] {
-        if def.get(&v).is_some_and(|d| d.0 == a) || phis_a.contains(&v) {
+        if def.get(&v).is_some_and(|d| d.0 == a)
+            || p.blocks[a].phis.iter().any(|phi| phi.value == v)
+        {
             return Err(SHAPE);
         }
     }
@@ -195,46 +196,41 @@ pub(super) fn plan(p: &Program, export_blocks: &HashSet<usize>, alloc_req: u16) 
         return Err("request in the entry");
     }
     // every block reached from the entry without passing D
-    let without_d = reached(p, 0, d);
-    if export_blocks.contains(&d) || export_blocks.iter().any(|&e| without_d[e]) {
+    if export_blocks.contains(&d) {
         return Err("export not behind");
     }
-    let ends = |b: usize| matches!(p.blocks[b].exit, Exit::End | Exit::Indirect);
-    if d != 0 && (0..p.blocks.len()).any(|b| without_d[b] && ends(b)) {
-        return Err("not every lane");
+    let mut seen = vec![false; p.blocks.len()];
+    let mut stack = Vec::new();
+    if d != 0 {
+        seen[0] = true;
+        stack.push(0);
+        while let Some(b) = stack.pop() {
+            for s in p.blocks[b].exit.successors() {
+                if s != d && !seen[s] {
+                    seen[s] = true;
+                    stack.push(s);
+                }
+            }
+        }
+        if export_blocks.iter().any(|&e| seen[e]) {
+            return Err("export not behind");
+        }
+        if (0..p.blocks.len()).any(|b| seen[b] && matches!(p.blocks[b].exit, Exit::End | Exit::Indirect)) {
+            return Err("not every lane");
+        }
+        seen.fill(false);
     }
     // D again from its own successors: a loop
-    let mut again = vec![false; p.blocks.len()];
-    let mut stack: Vec<usize> = p.blocks[d].exit.successors().to_vec();
+    stack.extend(p.blocks[d].exit.successors());
     while let Some(b) = stack.pop() {
         if b == d {
             return Err("in a loop");
         }
-        if !std::mem::replace(&mut again[b], true) {
+        if !std::mem::replace(&mut seen[b], true) {
             stack.extend(p.blocks[b].exit.successors());
         }
     }
     Ok(Plan { block: d, vertices, primitives })
-}
-
-/// The blocks reached from `from` without entering `avoid` (`from` itself
-/// counts unless it is `avoid`).
-fn reached(p: &Program, from: usize, avoid: usize) -> Vec<bool> {
-    let mut seen = vec![false; p.blocks.len()];
-    if from == avoid {
-        return seen;
-    }
-    let mut stack = vec![from];
-    seen[from] = true;
-    while let Some(b) = stack.pop() {
-        for s in p.blocks[b].exit.successors() {
-            if s != avoid && !seen[s] {
-                seen[s] = true;
-                stack.push(s);
-            }
-        }
-    }
-    seen
 }
 
 /// Whether host block `dom` dominates every block of `blocks` in the graph

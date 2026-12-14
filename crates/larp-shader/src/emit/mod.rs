@@ -640,13 +640,14 @@ fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
     let p = crate::spill::build(&native)?;
     // Host ray queries in place of listed structure walks ([`sites`]); as before if that
     // form does not translate.
-    if let Some(q) = sites::substituted(&c, &native, &p) {
-        match translate_built(&c, &native, &q) {
+    let hash = by_hash::hash(&c);
+    if let Some(q) = sites::substituted_hashed(hash, &native, &p) {
+        match translate_built(&c, hash, &native, &q) {
             Ok(shader) => return Ok(shader),
-            Err(e) => sites::note(by_hash::hash(&c), &format!("translated with its walks: {e}")),
+            Err(e) => sites::note(hash, &format!("translated with its walks: {e}")),
         }
     }
-    translate_built(&c, &native, &p)
+    translate_built(&c, hash, &native, &p)
 }
 
 /// A pixel variant paired only with a reduced mesh output signature.
@@ -783,32 +784,32 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
 /// lane going on past the kill if `LARP_KILLS_GO_ON` takes it ([`kills_go_on`]: an AMD
 /// card's default but on RDNA 2, unless turned off), else with the killed lanes leaving at the
 /// kill.
-fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
+fn translate_built(c: &Container, hash: u64, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
     FELL_BACK.with(|f| f.set(None));
     if native.stage != HwStage::Ps {
         // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
-        return structure::without_live_quads(|| translate_structured(c, native, p));
+        return structure::without_live_quads(|| translate_structured(c, hash, native, p));
     }
     if no_live_quads() {
-        if kills_go_on_takes(kills_go_on(), lower::host_is_amd(), kills_go_on_default(), by_hash::hash(c))
+        if kills_go_on_takes(kills_go_on(), lower::host_is_amd(), kills_go_on_default(), hash)
             && !structure::live_quad_sources(p).is_empty()
         {
             // Every lane goes on past the kills; a program that does not translate so leaves
             // at them, as one that does not translate in the first form does.
-            return match lower::with_kills_going_on(|| translate_structured(c, native, p)) {
+            return match lower::with_kills_going_on(|| translate_structured(c, hash, native, p)) {
                 Err(e) => {
                     FELL_BACK.with(|f| f.set(Some(e)));
-                    structure::without_live_quads(|| translate_structured(c, native, p))
+                    structure::without_live_quads(|| translate_structured(c, hash, native, p))
                 }
                 r => r,
             };
         }
-        return structure::without_live_quads(|| translate_structured(c, native, p));
+        return structure::without_live_quads(|| translate_structured(c, hash, native, p));
     }
-    match translate_structured(c, native, p) {
+    match translate_structured(c, hash, native, p) {
         Err(e) if !structure::live_quad_sources(p).is_empty() => {
             FELL_BACK.with(|f| f.set(Some(e)));
-            structure::without_live_quads(|| translate_structured(c, native, p))
+            structure::without_live_quads(|| translate_structured(c, hash, native, p))
         }
         r => r,
     }
@@ -818,11 +819,13 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
 /// where the other form lost the device seconds into the world (larp #353, #430; why AMD's
 /// driver faults on it is not known). `LARP_NO_LIVE_QUADS`: `1` on, `0` off.
 pub fn no_live_quads() -> bool {
-    match std::env::var("LARP_NO_LIVE_QUADS").ok().as_deref().map(str::trim) {
-        Some("1") => true,
-        Some("0") => false,
-        _ => lower::host_is_amd(),
-    }
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = ASKED.get_or_init(|| match std::env::var("LARP_NO_LIVE_QUADS").ok().as_deref().map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    });
+    asked.unwrap_or_else(lower::host_is_amd)
 }
 
 /// [from larp #3535] `LARP_KILLS_GO_ON`: of the pixel programs [`no_live_quads`] takes, those
@@ -1068,14 +1071,23 @@ pub fn lane_reads(container: &[u8]) -> [usize; 3] {
 }
 
 /// [`translate_built`] of one structurisation.
-fn translate_structured(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
+fn translate_structured(c: &Container, hash: u64, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
     let st = structure::structure(p);
     let res = resource::track(p, &native.layout, native.stage, st.as_ref().ok())?;
     let io = io::raise(p, native)?;
     let st = st?;
-    emit(c, native, p, &st, &io, &res)
+    emit_hashed(c, hash, native, p, &st, &io, &res)
+}
+
+#[derive(Clone, Copy)]
+struct ProgramMeta {
+    hash: u64,
+    rules: by_hash::Rules,
+    lowering: by_hash::Lowering,
+    rule: Option<by_hash::Rule>,
+    idle_lds: bool,
 }
 
 /// Emits a program whose earlier stages already ran.
@@ -1087,21 +1099,40 @@ pub fn emit(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
+    emit_hashed(c, by_hash::hash(c), native, p, st, io, res)
+}
+
+fn emit_hashed(
+    c: &Container,
+    hash: u64,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: emit");
     // `LARP_INTERP_HIGH_HALF` (report or 1): the program's f16 interpolations counted once.
     if interphigh::interp_high_half() != interphigh::InterpHigh::Off {
-        interphigh::scan(by_hash::hash(c), native.stage, p);
+        interphigh::scan(hash, native.stage, p);
     }
     // `LARP_F16_NATIVE` (report or 1): the narrowings of the form that stands, counted once.
     f16native::begin();
-    let gone = by_hash::stripped_gone(c);
-    let loops_open = by_hash::loops_open(c);
+    let meta = ProgramMeta {
+        hash,
+        rules: by_hash::rules(c),
+        lowering: by_hash::lowering_of(hash),
+        rule: by_hash::rule_of(hash),
+        idle_lds: by_hash::idle_lds_reads_of(hash),
+    };
+    let gone = by_hash::stripped_gone_of(hash);
+    let loops_open = by_hash::loops_open_of(hash);
     let r = ir::with_gone(gone, || {
-        ir::with_loops_open(loops_open, || match emit_forms(c, native, p, st, io, res) {
+        ir::with_loops_open(loops_open, || match emit_forms(c, native, p, st, io, res, meta) {
             // A descriptor only measured: once more with eight-dword loads taken for 2D
             // images ([`lower::with_measured_descriptors`]).
             Err(ShaderError::Unsupported { what, .. }) if what == lower::ONLY_DATA => {
-                lower::with_measured_descriptors(|| emit_forms(c, native, p, st, io, res))
+                lower::with_measured_descriptors(|| emit_forms(c, native, p, st, io, res, meta))
             }
             r => r,
         })
@@ -1109,7 +1140,7 @@ pub fn emit(
     if f16native::f16_native() != f16native::F16Native::Off
         && let Ok(shader) = &r
     {
-        f16native::settle(by_hash::hash(c), native.stage, &shader.dxil);
+        f16native::settle(hash, native.stage, &shader.dxil);
     }
     r
 }
@@ -1122,27 +1153,27 @@ fn emit_forms(
     st: &structure::Structured,
     io: &io::Io,
     res: &resource::Resources,
+    meta: ProgramMeta,
 ) -> Result<HostShader, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
     lower::take_live_quads();
     // the rules of this one program, for every form of it tried below
-    let _rules = by_hash::enter(by_hash::rules(c));
-    let hash = by_hash::hash(c);
-    let _hash = by_hash::enter_hash(hash);
+    let _rules = by_hash::enter(meta.rules);
+    let _hash = by_hash::enter_hash(meta.hash);
     // and its lowering details by its own hash ([`by_hash::Lowering`])
-    let _lowering = by_hash::enter_lowering(by_hash::lowering(c));
-    let chosen = choose_form(c, native, p, st, io, res)?;
+    let _lowering = by_hash::enter_lowering(meta.lowering);
+    let chosen = choose_form(c, native, p, st, io, res, meta)?;
     // Only the winning attempt matters. For instance, 2cc4c197ee29e291
     // discards an earlier attempt with a divergent barrier.
     let need_pairs = chosen.loop_barriers || chosen.split_lds_atomics;
-    let paired = need_pairs.then(|| lane_pairs(c, native, p));
+    let paired = need_pairs.then(|| lane_pairs_with(c, meta.idle_lds, native, p));
     let hazard = if chosen.loop_barriers {
         "a group barrier in a loop each lane leaves on its own"
     } else {
         "multiple returning LDS counter atomics"
     };
-    paired_or_refused_for(Ok(chosen.shader), paired, hash, lower::host_max_wave() == 32, hazard)
+    paired_or_refused_for(Ok(chosen.shader), paired, meta.hash, lower::host_max_wave() == 32, hazard)
 }
 
 /// Keep the pairing decisions attached to their form through widening and retries.
@@ -1252,22 +1283,23 @@ fn choose_form(
     st: &structure::Structured,
     io: &io::Io,
     res: &resource::Resources,
+    meta: ProgramMeta,
 ) -> Result<Form, ShaderError> {
     // A program named in [`by_hash`]: each host wave as a wave of its own, where its wave-wide
     // values are the allocation idiom's ([`lower::wave_local`]), before the form that has the
     // two host waves exchange them.
-    if by_hash::rule(c) == Some(by_hash::Rule::LocalWaves)
+    if meta.rule == Some(by_hash::Rule::LocalWaves)
         && native.stage == HwStage::Cs
         && native.wave64
         && host_uses_wave32()
         && lower::wave_local(p, st).is_ok()
     {
-        let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
+        let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res, meta.idle_lds));
         if matches!(&local, Ok((_, wave)) if *wave != Some(64)) {
             return local.map(|(shader, _)| shader);
         }
     }
-    let original = emit_program(c, native, p, st, io, res);
+    let original = emit_program(c, native, p, st, io, res, meta.idle_lds);
     let original_needs = lower::take_needs();
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
@@ -1287,8 +1319,8 @@ fn choose_form(
         let done = |r: &Result<(Form, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
         // A program named in [`by_hash`]: as the console runs it, two console lanes to a
         // host thread ([`lane_pairs`]).
-        if by_hash::rule(c) == Some(by_hash::Rule::LanePairs) {
-            let paired = lane_pairs(c, native, p);
+        if meta.rule == Some(by_hash::Rule::LanePairs) {
+            let paired = lane_pairs_with(c, meta.idle_lds, native, p);
             if matches!(&paired, Ok((_, wave)) if *wave != Some(64)) {
                 return paired.map(|(shader, _)| Form::resolved(shader));
             }
@@ -1318,8 +1350,8 @@ fn choose_form(
         // lane the console keeps out of a region stays out of it), the per-lane branches
         // around its cross-lane code are the whole wave's ([`widen`]), and the two host
         // waves exchange there.
-        if by_hash::rule(c) == Some(by_hash::Rule::WaveWide) {
-            let again = widen(c, native, p, false);
+        if meta.rule == Some(by_hash::Rule::WaveWide) {
+            let again = widen(c, native, p, false, meta.idle_lds);
             if done(&again) {
                 return again.map(|(shader, _)| shader);
             }
@@ -1329,32 +1361,39 @@ fn choose_form(
         // around its cross-lane code are the whole wave's ([`widen`]), the two host waves
         // exchange there, and first-lane reads of values made of scalars need no exchange
         // ([`lower::with_made`]).
-        if by_hash::rule(c) == Some(by_hash::Rule::WaveWideMade) {
-            let again = lower::with_made(|| widen(c, native, p, false));
+        if meta.rule == Some(by_hash::Rule::WaveWideMade) {
+            let again = lower::with_made(|| widen(c, native, p, false, meta.idle_lds));
             if done(&again) {
                 return again.map(|(shader, _)| shader);
             }
         }
-        let forms = [form(ir::without_early_outs(p)), form(ir::without_skips(p, false))];
-        for f in &forms {
-            if let Some((p, st, io, res)) = f {
-                let again = emit_program(c, native, p, st, io, res);
-                if done(&again) {
-                    return again.map(|(shader, _)| shader);
-                }
+        let form0 = form(ir::without_early_outs(p));
+        if let Some((p, st, io, res)) = &form0 {
+            let again = emit_program(c, native, p, st, io, res, meta.idle_lds);
+            if done(&again) {
+                return again.map(|(shader, _)| shader);
             }
         }
+        let form1 = form(ir::without_skips(p, false));
+        if let Some((p, st, io, res)) = &form1 {
+            let again = emit_program(c, native, p, st, io, res, meta.idle_lds);
+            if done(&again) {
+                return again.map(|(shader, _)| shader);
+            }
+        }
+        let forms = [form0, form1];
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
+        let mut deep = None;
         for exact in [true, false] {
             if !exact {
                 // Before anything approximate, the exact forms that cost group barriers.
                 // Every skip left out that the code after it cannot see
                 // ([`ir::without_skips`], `deep`): most of the body is then code every
                 // lane runs, where the two host waves can exchange.
-                let deep = form(ir::without_skips(p, true));
+                deep = form(ir::without_skips(p, true));
                 if let Some((p, st, io, res)) = &deep {
-                    let again = emit_program(c, native, p, st, io, res);
+                    let again = emit_program(c, native, p, st, io, res, meta.idle_lds);
                     if done(&again) {
                         return again.map(|(shader, _)| shader);
                     }
@@ -1364,8 +1403,8 @@ fn choose_form(
                 // program as it is: no skip is left out, so a wave with no lane left for a
                 // region stays out of it as on the console), and the two host waves exchange
                 // those values there.
-                if by_hash::rule(c) == Some(by_hash::Rule::ConsoleBranches) {
-                    let again = lower::with_console_branches(|| widen(c, native, p, true));
+                if meta.rule == Some(by_hash::Rule::ConsoleBranches) {
+                    let again = lower::with_console_branches(|| widen(c, native, p, true, meta.idle_lds));
                     if done(&again) {
                         return again.map(|(shader, _)| shader);
                     }
@@ -1382,7 +1421,7 @@ fn choose_form(
             // (CS_Prop_BatchCull and CS_Tree_BatchCull: counts and offsets
             // read from the heap, in loops nested three deep).
             if idiom(p, st) == exact {
-                let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
+                let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res, meta.idle_lds));
                 if done(&local) {
                     return local.map(|(shader, _)| shader);
                 }
@@ -1391,7 +1430,7 @@ fn choose_form(
                 if let Some((p, st, io, res)) = f
                     && idiom(p, st) == exact
                 {
-                    let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
+                    let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res, meta.idle_lds));
                     if done(&local) {
                         return local.map(|(shader, _)| shader);
                     }
@@ -1402,13 +1441,13 @@ fn choose_form(
             // Last: every mask and lane read per host wave.
             for f in &forms {
                 if let Some((p, st, io, res)) = f {
-                    let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
+                    let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res, meta.idle_lds));
                     if done(&local) {
                         return local.map(|(shader, _)| shader);
                     }
                 }
             }
-            let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
+            let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res, meta.idle_lds));
             if done(&local) {
                 return local.map(|(shader, _)| shader);
             }
@@ -1423,7 +1462,6 @@ fn choose_form(
         // waves (its pipeline fails, E_INVALIDARG on an RTX 5070), so it never runs either
         // way. On an RTX 5070 this brings `CS_Tiling_Generate_Opaque` and `CS_Visibility` to
         // 32 lanes.
-        let deep = form(ir::without_skips(p, true));
         let bases = [
             deep.as_ref().map(|f| &f.0),
             forms[1].as_ref().map(|f| &f.0),
@@ -1431,7 +1469,7 @@ fn choose_form(
             Some(p),
         ];
         if let Some(base) = bases.into_iter().flatten().next() {
-            let again = widen(c, native, base, false);
+            let again = widen(c, native, base, false, meta.idle_lds);
             if done(&again) {
                 return again.map(|(shader, _)| shader);
             }
@@ -1446,7 +1484,7 @@ fn choose_form(
                 let (again, wide) = ir::without_stall_guard(|| {
                     lower::take_needs();
                     lower::take_live_quads();
-                    choose_form(c, native, p, st, io, res)
+                    choose_form(c, native, p, st, io, res, meta)
                 });
                 if again.is_ok() && !wide {
                     return again;
@@ -1459,6 +1497,7 @@ fn choose_form(
     // once the wave takes that skip together ([`widen_seeded`]; the lowering has named the
     // skipped blocks).
     let mut deferred_split_joins = false;
+    let mut cached_edges = None;
     let original = match original {
         Err(ShaderError::Unsupported { offset, what })
             if native.stage == HwStage::Cs && what == lower::LANE_MASK =>
@@ -1472,18 +1511,22 @@ fn choose_form(
                 res,
                 Err(ShaderError::Unsupported { offset, what }),
                 &original_needs,
+                meta.idle_lds,
             );
             match again {
                 Ok(_) => again,
                 Err(ShaderError::Unsupported { what: w, .. })
-                    if w != lower::LANE_MASK && !threading::constant_edges(p, st).is_empty() =>
+                    if w != lower::LANE_MASK
+                        && !cached_edges
+                            .get_or_insert_with(|| threading::constant_edges(p, st))
+                            .is_empty() =>
                 {
                     deferred_split_joins = true;
                     again
                 }
                 // (a descriptor joined after a per-lane skip: each lane's own, non-uniform,
                 // rather than no translation)
-                Err(_) => lower::with_split_joins(|| emit_program(c, native, p, st, io, res)),
+                Err(_) => lower::with_split_joins(|| emit_program(c, native, p, st, io, res, meta.idle_lds)),
             }
         }
         other => other,
@@ -1494,7 +1537,7 @@ fn choose_form(
     if !matches!(original, Err(ShaderError::Unsupported { .. })) {
         return settled(original, paired_err);
     }
-    let edges = threading::constant_edges(p, st);
+    let edges = cached_edges.unwrap_or_else(|| threading::constant_edges(p, st));
     if edges.is_empty() {
         return settled(original, paired_err);
     }
@@ -1504,7 +1547,7 @@ fn choose_form(
         let tio = io::raise(&tp, native)?;
         let tres = resource::track(&tp, &native.layout, native.stage, Some(&tst))?;
         lower::take_needs();
-        let attempt = emit_program(c, native, &tp, &tst, &tio, &tres);
+        let attempt = emit_program(c, native, &tp, &tst, &tio, &tres, meta.idle_lds);
         let tneeds = lower::take_needs();
         let out = match attempt {
             // (a descriptor joined after a per-lane skip, as above: widened where possible in a
@@ -1520,12 +1563,13 @@ fn choose_form(
                         &tres,
                         Err(ShaderError::Unsupported { offset, what }),
                         &tneeds,
+                        meta.idle_lds,
                     )
                     .or_else(|_| {
-                        lower::with_split_joins(|| emit_program(c, native, &tp, &tst, &tio, &tres))
+                        lower::with_split_joins(|| emit_program(c, native, &tp, &tst, &tio, &tres, meta.idle_lds))
                     })
                 } else {
-                    lower::with_split_joins(|| emit_program(c, native, &tp, &tst, &tio, &tres))
+                    lower::with_split_joins(|| emit_program(c, native, &tp, &tst, &tio, &tres, meta.idle_lds))
                 }
             }
             r => r,
@@ -1533,7 +1577,7 @@ fn choose_form(
         out.map(|(shader, _)| shader)
     })();
     if threaded.is_err() && deferred_split_joins {
-        let split = lower::with_split_joins(|| emit_program(c, native, p, st, io, res));
+        let split = lower::with_split_joins(|| emit_program(c, native, p, st, io, res, meta.idle_lds));
         return settled(split.map(|(shader, _)| shader), paired_err);
     }
     settled(threaded, paired_err)
@@ -1625,6 +1669,7 @@ fn widen_seeded(
     res: &resource::Resources,
     initial: Result<(Form, Option<u32>), ShaderError>,
     initial_needs: &[usize],
+    idle_lds: bool,
 ) -> Result<(Form, Option<u32>), ShaderError> {
     widen_can_run(native)?;
     if initial_needs.is_empty() {
@@ -1648,7 +1693,7 @@ fn widen_seeded(
         }
         return initial;
     }
-    widen_loop(c, native, p, io, None, wide)
+    widen_loop(c, native, p, io, None, wide, idle_lds)
 }
 
 fn widen(
@@ -1656,6 +1701,7 @@ fn widen(
     native: &NativeProgram,
     p: &ir::Program,
     per_lane_resources: bool,
+    idle_lds: bool,
 ) -> Result<(Form, Option<u32>), ShaderError> {
     widen_can_run(native)?;
     let io = io::raise(p, native)?;
@@ -1672,6 +1718,7 @@ fn widen(
         &io,
         per_lane.as_ref(),
         std::collections::HashSet::new(),
+        idle_lds,
     )
 }
 
@@ -1682,6 +1729,7 @@ fn widen_loop(
     io: &io::Io,
     per_lane: Option<&resource::Resources>,
     mut wide: std::collections::HashSet<usize>,
+    idle_lds: bool,
 ) -> Result<(Form, Option<u32>), ShaderError> {
     // (a thread group of several console waves: see above)
     let several_waves = match native.io {
@@ -1710,7 +1758,7 @@ fn widen_loop(
             }
         };
         lower::take_needs();
-        let r = emit_program(c, native, p, &st, io, res);
+        let r = emit_program(c, native, p, &st, io, res, idle_lds);
         let needs = lower::take_needs();
         // (or translated for 64-lane waves still: shared memory read and written where not
         // every lane runs, whose blocks the lowering names too)
@@ -1786,7 +1834,17 @@ fn corner_index_mask() -> u32 {
 /// a group then share nothing; each is a host wave of the group's `threads / 2` host
 /// threads). A single console wave may also use group memory, since both lanes
 /// of each pair access it in console instruction order within one host wave.
+#[cfg(test)]
 fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<(HostShader, Option<u32>), ShaderError> {
+    lane_pairs_with(c, by_hash::idle_lds_reads_of(by_hash::hash(c)), native, p)
+}
+
+fn lane_pairs_with(
+    c: &Container,
+    idle_lds: bool,
+    native: &NativeProgram,
+    p: &ir::Program,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
     let per_lane = structure::structure(p)?;
     let wide: std::collections::HashSet<usize> =
         (0..p.blocks.len()).filter(|&b| per_lane.wave_any.get(b).copied().flatten().is_some()).collect();
@@ -1794,7 +1852,7 @@ fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<
     let io = io::raise(p, native)?;
     let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
     lower::take_needs();
-    let r = lower::with_lane_pairs(|| emit_program(c, native, p, &st, &io, &res));
+    let r = lower::with_lane_pairs(|| emit_program(c, native, p, &st, &io, &res, idle_lds));
     lower::take_needs();
     r.map(|(form, wave)| (form.shader, wave))
 }
@@ -1807,6 +1865,7 @@ fn emit_program(
     st: &structure::Structured,
     io: &io::Io,
     res: &resource::Resources,
+    idle_lds: bool,
 ) -> Result<(Form, Option<u32>), ShaderError> {
     let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
@@ -1820,29 +1879,31 @@ fn emit_program(
     // Interpolation as the console container's PSV0 declares it, falling back
     // to DXC's defaults when no PSV0 is present; pixel inputs that are read
     // also get the mode their barycentrics say.
-    let psv_modes = c
-        .part(FourCC::PSV0)
-        .and_then(|p| psv_interps(p.data, pixel));
     let interpolated = if pixel { &mut inputs } else { &mut outputs };
-    for e in interpolated {
-        let from_psv = psv_modes.as_ref().and_then(|m| {
-            let key = match e.row {
-                Some(r) => (true, r, e.col, 0),
-                None => (false, 0, 0, e.kind),
-            };
-            m.get(&key).copied().filter(|&mode| mode != 0)
-        });
-        e.interp = from_psv.unwrap_or(match (e.kind, e.comp) {
-            (3, _) => 4,
-            // Constant, as DXC declares it (the AMD compiler crashed on a
-            // front face without a mode).
-            (13, _) => 1,
-            // Until a read says which mode (`lower`).
-            (28, _) => 2,
-            (0 | 6 | 7, 9) => 2,
-            (0, _) => 1,
-            _ => 0,
-        });
+    if native.stage != HwStage::Cs && !interpolated.is_empty() {
+        let psv_modes = c
+            .part(FourCC::PSV0)
+            .and_then(|p| psv_interps(p.data, pixel));
+        for e in interpolated {
+            let from_psv = psv_modes.as_ref().and_then(|m| {
+                let key = match e.row {
+                    Some(r) => (true, r, e.col, 0),
+                    None => (false, 0, 0, e.kind),
+                };
+                m.get(&key).copied().filter(|&mode| mode != 0)
+            });
+            e.interp = from_psv.unwrap_or(match (e.kind, e.comp) {
+                (3, _) => 4,
+                // Constant, as DXC declares it (the AMD compiler crashed on a
+                // front face without a mode).
+                (13, _) => 1,
+                // Until a read says which mode (`lower`).
+                (28, _) => 2,
+                (0 | 6 | 7, 9) => 2,
+                (0, _) => 1,
+                _ => 0,
+            });
+        }
     }
     // With a conservative depth output (SV_DepthLessEqual, GreaterEqual) DXIL
     // wants the position centroid (or per sample), as DXC declares it then.
@@ -1889,7 +1950,7 @@ fn emit_program(
         prims,
         mesh_stride,
     };
-    let mut l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?;
+    let mut l = lower::with_idle_lds_reads(idle_lds, || lower::lower(&parts))?;
     f16native::attempt(&l.dxil, std::mem::take(&mut l.f16_sites));
     let wave_size = l.wave_size;
     let shader = HostShader {

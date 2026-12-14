@@ -2,8 +2,8 @@
 //! f32 the lowering computes them in, by a shorter sequence that gives the
 //! same bits as the emulation (`Lower::f16_emulated`) for every input.
 //!
-//! What the emulation costs: 43 operations per narrowing (round to nearest
-//! even; 27 toward zero), most of them the path of results below the
+//! What the emulation costs: 41 operations per narrowing (round to nearest
+//! even; 26 toward zero), most of them the path of results below the
 //! smallest normal half (a variable shift with a sticky bit and a tie test),
 //! and the infinity, overflow and NaN selects.
 //!
@@ -13,18 +13,21 @@
 //! It needs no device feature beyond SM 6.6. (When VODKA's `FAST_FP` path is
 //! active, `Lower::f16_bits` keeps its 1-op `legacyF32ToF16` fast path.)
 //!
-//! Modes (unset, `1`, `on`: short exact form by default; `0`, `off`: 43-op emulation):
+//! Modes (unset, `1`, `on`: short exact form by default; `0`, `off`: 41-op emulation):
 //! - `report`: emulation unchanged; every narrowing the lowering emits is
 //!   counted by its producing operation, per program and in total.
-//! - `1` (default): the short exact form (19–24 ops) at every non-`FAST_FP`
-//!   narrowing; the same counts.
+//! - `1` (default): the short exact form (18–22 ops) at every non-`FAST_FP`
+//!   narrowing; bookkeeping/counting is skipped (counts only in `report` mode).
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::sync::Mutex;
 
+use super::bitcode::FxHasher;
 use crate::native::HwStage;
+
+type FxHashSet<K> = HashSet<K, BuildHasherDefault<FxHasher>>;
 
 /// The mode of [`f16_native`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,9 +87,9 @@ pub fn f16_native_live() -> bool {
 
 /// Operations per narrowing (code count, before the clean-up passes): the
 /// emulation, and the short form (rounded; exact).
-pub const OPS_EMULATED: [u64; 2] = [43, 27];
-pub const OPS_SHORT: [u64; 2] = [24, 22];
-pub const OPS_SHORT_EXACT: u64 = 19;
+pub const OPS_EMULATED: [u64; 2] = [41, 26];
+pub const OPS_SHORT: [u64; 2] = [22, 20];
+pub const OPS_SHORT_EXACT: u64 = 18;
 
 /// One kind's narrowings in a lowering.
 #[derive(Default, Clone, Copy, Debug)]
@@ -124,6 +127,9 @@ pub(crate) struct Sites {
 
 impl Sites {
     pub fn add(&mut self, kind: &str, exact: bool, rtz: bool, short: bool, ops: u64) {
+        if f16_native() != F16Native::Report {
+            return;
+        }
         let k = match self.by_kind.get_mut(kind) {
             Some(k) => k,
             None => self.by_kind.entry(kind.to_owned()).or_default(),
@@ -153,21 +159,21 @@ thread_local! {
 }
 
 fn dxil_key(dxil: &[u8]) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut h = FxHasher::default();
     dxil.hash(&mut h);
     h.finish()
 }
 
 /// Before a program's forms are tried.
 pub(super) fn begin() {
-    if f16_native() != F16Native::Off {
+    if f16_native() == F16Native::Report {
         ATTEMPTS.with_borrow_mut(Vec::clear);
     }
 }
 
 /// A lowering that produced `dxil`, with its narrowings.
 pub(super) fn attempt(dxil: &[u8], sites: Sites) {
-    if f16_native() != F16Native::Off {
+    if f16_native() == F16Native::Report {
         let key = dxil_key(dxil);
         ATTEMPTS.with_borrow_mut(|a| a.push((key, sites)));
     }
@@ -181,7 +187,7 @@ struct Program {
 
 #[derive(Default)]
 struct Tally {
-    seen: HashSet<u64>,
+    seen: FxHashSet<u64>,
     programs: u64,
     total: Sites,
     with_sites: Vec<Program>,
@@ -194,7 +200,7 @@ static TALLY: Mutex<Option<Tally>> = Mutex::new(None);
 /// The program (hash `hash`, of `stage`) was emitted as `dxil`: its standing
 /// lowering's narrowings counted, once per program.
 pub(super) fn settle(hash: u64, stage: HwStage, dxil: &[u8]) {
-    if f16_native() == F16Native::Off {
+    if f16_native() != F16Native::Report {
         return;
     }
     let key = dxil_key(dxil);
@@ -215,7 +221,11 @@ pub(super) fn settle(hash: u64, stage: HwStage, dxil: &[u8]) {
     t.programs += 1;
     t.unmatched += u64::from(!matched);
     for (name, k) in &sites.by_kind {
-        t.total.by_kind.entry(name.clone()).or_default().merge(k);
+        let dst = match t.total.by_kind.get_mut(name.as_str()) {
+            Some(dst) => dst,
+            None => t.total.by_kind.entry(name.clone()).or_default(),
+        };
+        dst.merge(k);
     }
     if !sites.by_kind.is_empty() {
         t.with_sites.push(Program { hash, stage, sites });
@@ -240,9 +250,13 @@ pub fn summary() -> Option<String> {
     if mode == F16Native::Off {
         return None;
     }
-    let t = TALLY.lock().unwrap_or_else(|e| e.into_inner());
     let empty = Tally::default();
-    let t = t.as_ref().unwrap_or(&empty);
+    let guard = if mode == F16Native::Report {
+        Some(TALLY.lock().unwrap_or_else(|e| e.into_inner()))
+    } else {
+        None
+    };
+    let t = guard.as_deref().and_then(Option::as_ref).unwrap_or(&empty);
     let total = t.total.total();
     let [emulated, short] = total.code;
     let mut top: Vec<&Program> = t.with_sites.iter().collect();
@@ -259,7 +273,11 @@ pub fn summary() -> Option<String> {
          form {} by the per-site code count); by producing operation: {}; top 20 programs by narrowings (hash stage \
          count): {}",
         mode.name(),
-        if mode == F16Native::Live { "short exact form emitted" } else { "count only, output unchanged" },
+        if mode == F16Native::Live {
+            "short exact form emitted (counts only in report mode)"
+        } else {
+            "count only, output unchanged"
+        },
         t.programs,
         t.with_sites.len(),
         if t.unmatched > 0 { format!(", {} counted from their last form tried", t.unmatched) } else { String::new() },
@@ -279,7 +297,7 @@ pub fn summary() -> Option<String> {
 /// One line per program translated this run with a narrowing, most first
 /// (`larp translate` prints them with the switch set).
 pub fn program_lines() -> Vec<String> {
-    if f16_native() == F16Native::Off {
+    if f16_native() != F16Native::Report {
         return Vec::new();
     }
     let t = TALLY.lock().unwrap_or_else(|e| e.into_inner());
@@ -329,12 +347,12 @@ pub(crate) mod model {
         let t = x >> 16;
         let sign = t & 0x8000;
         let a = x & 0x7FFF_FFFF;
-        let rebased = a.wrapping_sub(0x3800_0000);
+        let a13 = a >> 13;
         let normal = if rtz {
-            rebased >> 13
+            a13.wrapping_sub(0x1C000)
         } else {
-            let lsb = (rebased >> 13) & 1;
-            let up = rebased.wrapping_add(0xFFF).wrapping_add(lsb);
+            let lsb = a13 & 1;
+            let up = a.wrapping_add(0xC800_0FFF).wrapping_add(lsb);
             up >> 13
         };
         let (inf, big) = (0x7C00, if rtz { 0x7BFF } else { 0x7C00 });
@@ -361,7 +379,7 @@ pub(crate) mod model {
         let small = a < 0x3880_0000;
         let r = if small { den } else { normal };
         let is_nan = a > 0x7F80_0000;
-        let nan = ((a >> 13) & 0x3FF) | 0x7E00;
+        let nan = (a13 & 0x3FF) | 0x7E00;
         let r = if is_nan { nan } else { r };
         r | sign
     }
@@ -370,12 +388,12 @@ pub(crate) mod model {
         let t = x >> 16;
         let sign = t & 0x8000;
         let a = x & 0x7FFF_FFFF;
-        let rebased = a.wrapping_sub(0x3800_0000);
+        let a13 = a >> 13;
         let normal = if exact || rtz {
-            rebased >> 13
+            a13.wrapping_sub(0x1C000)
         } else {
-            let lsb = (rebased >> 13) & 1;
-            let up = rebased.wrapping_add(0xFFF).wrapping_add(lsb);
+            let lsb = a13 & 1;
+            let up = a.wrapping_add(0xC800_0FFF).wrapping_add(lsb);
             up >> 13
         };
         let inf = 0x7C00;
@@ -389,18 +407,12 @@ pub(crate) mod model {
             normal
         };
         let f = f32::from_bits(a.wrapping_add(0x0C00_0000));
-        let f = if exact {
-            f
-        } else if rtz {
-            f.trunc()
-        } else {
-            f.round_ties_even()
-        };
+        let f = if exact || rtz { f } else { f.round_ties_even() };
         let den = f as u32;
         let small = a < 0x3880_0000;
         let r = if small { den } else { normal };
         let is_nan = a > 0x7F80_0000;
-        let nan = ((a >> 13) & 0x3FF) | 0x7E00;
+        let nan = (a13 & 0x3FF) | 0x7E00;
         let r = if is_nan { nan } else { r };
         r | sign
     }

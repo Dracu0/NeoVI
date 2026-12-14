@@ -127,7 +127,23 @@ impl Module {
         {
             return;
         }
-        let facts = self.wave_uniformity();
+        let strict = self.wave_uniform_mode().0;
+        let has_eligible_select = self.blocks.iter().any(|blk| {
+            blk.term.is_some()
+                && blk.body.iter().skip(1).any(|&id| {
+                    matches!(self.insts[id as usize].op, Op::Select(V::Inst(_), _, _))
+                        && matches!(
+                            self.types[self.insts[id as usize].ty.0 as usize],
+                            TypeDef::Int(32) | TypeDef::Int(1) | TypeDef::Float
+                        )
+                })
+        });
+        if !has_eligible_select {
+            return;
+        }
+        let facts = allow_uniform.then(|| self.wave_uniformity());
+        let in_loop = (!allow_loops && !(allow_uniform && strict))
+            .then(|| self.natural_loop_blocks());
         let effects = self.effects();
         let mut uses = vec![0usize; self.insts.len()];
         for block in &self.blocks {
@@ -143,13 +159,20 @@ impl Module {
             }
         }
 
+        let mut needed: FxHashMap<u32, usize> = FxHashMap::default();
         let mut remaining = MAX_GATES_PER_SHADER;
         let orig_blocks = self.blocks.len();
         for b in 0..orig_blocks {
             if remaining == 0 {
                 break;
             }
-            if (!allow_loops && !facts.loops_of[b].is_empty()) || self.blocks[b].term.is_none() {
+            let skipped_loop = !allow_loops
+                && if let Some(ref loops) = in_loop {
+                    loops[b]
+                } else {
+                    facts.as_ref().is_some_and(|f| !f.loops_of[b].is_empty())
+                };
+            if skipped_loop || self.blocks[b].term.is_none() {
                 continue;
             }
             let body = &self.blocks[b].body;
@@ -167,14 +190,16 @@ impl Module {
                 {
                     end += 1;
                 }
-                let types_ok = body[start..end].iter().all(|&id| {
-                    matches!(
-                        self.types[self.insts[id as usize].ty.0 as usize],
-                        TypeDef::Int(32) | TypeDef::Int(1) | TypeDef::Float
-                    )
-                });
+                let types_ok = start > 0
+                    && self.safe_speculative_op(body[start - 1], &effects).is_some()
+                    && body[start..end].iter().all(|&id| {
+                        matches!(
+                            self.types[self.insts[id as usize].ty.0 as usize],
+                            TypeDef::Int(32) | TypeDef::Int(1) | TypeDef::Float
+                        )
+                    });
                 if types_ok {
-                    let is_uniform = allow_uniform && facts.at(cond, b);
+                    let is_uniform = facts.as_ref().is_some_and(|f| f.at(cond, b));
                     if is_uniform || allow_wave_skip {
                         let dynamic_uniform = !is_uniform;
                         for take_true in [true, false] {
@@ -186,6 +211,7 @@ impl Module {
                                 dynamic_uniform,
                                 &uses,
                                 &effects,
+                                &mut needed,
                             ) {
                                 if best.as_ref().is_none_or(|(c, _)| stats.cost > *c) {
                                     best = Some((
@@ -211,6 +237,46 @@ impl Module {
                 remaining -= 1;
             }
         }
+    }
+
+    /// Lightweight natural-loop membership pass used when `!allow_loops` and
+    /// `wave_uniformity()` is either skipped or did not populate `loops_of`.
+    fn natural_loop_blocks(&self) -> Vec<bool> {
+        let nb = self.blocks.len();
+        let tree = self.dominator_tree();
+        let mut in_loop = vec![false; nb];
+        let mut seen = vec![0u32; nb];
+        let mut stamp = 0u32;
+        let mut work = Vec::new();
+        for &h in &tree.order {
+            let mut has_back = false;
+            stamp += 1;
+            seen[h] = stamp;
+            work.clear();
+            for &p in &tree.preds[h] {
+                if p < nb && Self::dominates(&tree.idom, h, p) {
+                    has_back = true;
+                    if seen[p] != stamp {
+                        seen[p] = stamp;
+                        work.push(p);
+                    }
+                }
+            }
+            if !has_back {
+                continue;
+            }
+            in_loop[h] = true;
+            while let Some(b) = work.pop() {
+                in_loop[b] = true;
+                for &q in &tree.preds[b] {
+                    if q < nb && seen[q] != stamp {
+                        seen[q] = stamp;
+                        work.push(q);
+                    }
+                }
+            }
+        }
+        in_loop
     }
 
     /// Returns `(cost, is_tex, is_mem)` if `id` is a side-effect-free,
@@ -304,8 +370,9 @@ impl Module {
         dynamic_uniform: bool,
         uses: &[usize],
         effects: &[Effect],
+        needed: &mut FxHashMap<u32, usize>,
     ) -> Option<(Vec<u32>, ConeStats)> {
-        let mut needed: FxHashMap<u32, usize> = FxHashMap::default();
+        needed.clear();
         for &id in &body[start..end] {
             let Op::Select(_, t, f) = self.insts[id as usize].op else {
                 return None;
@@ -410,6 +477,8 @@ impl Module {
             let i32_ty = self.int(32);
             let vote_pred = if gate.take_true {
                 gate.condition
+            } else if let Some(inner) = self.bool_not(gate.condition) {
+                inner
             } else {
                 let true_v = self.bool(true);
                 let not_id = self.insts.len() as u32;
