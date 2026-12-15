@@ -252,6 +252,14 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_WAITING_FAST",
     "LARP_TEXTURE_FAST",
     "LARP_MIPS_FAST",
+    // Ray-tracing CPU micro-optimizations and TLS record scratch.
+    "LARP_OPT_RT_PREBUILD_MEMO",
+    "LARP_OPT_RT_KEPT_PLACE",
+    "LARP_OPT_RT_LIVE_LEAN",
+    "LARP_OPT_RT_NO_POSITIONS",
+    "LARP_OPT_RT_ONE_READ",
+    "LARP_OPT_RT_SAID_LOCAL",
+    "LARP_RT_RECORD_SCRATCH",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
@@ -1039,6 +1047,9 @@ mod tests {
             "LARP_DLSS_PATH", "LARP_FSR_PATH", "LARP_XESS_PATH", "LARP_FRAME_WARP_MAX_DEG",
             "LARP_STRIPED_SWEEP", "LARP_UPLOAD_TAILS",
             "LARP_SAFECOPY_NT", "LARP_DLSS_NR_ALLOW_UNSIGNED",
+            "LARP_OPT_RT_PREBUILD_MEMO", "LARP_OPT_RT_KEPT_PLACE", "LARP_OPT_RT_LIVE_LEAN",
+            "LARP_OPT_RT_NO_POSITIONS", "LARP_OPT_RT_ONE_READ", "LARP_OPT_RT_SAID_LOCAL",
+            "LARP_RT_RECORD_SCRATCH",
         ] {
             let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));

@@ -110,6 +110,9 @@ use crate::askwhy::{Ask, Who};
 use crate::host::{HostList, host, transition};
 use crate::sparse::{Class, Span, Sparse};
 
+mod opt;
+mod scratch;
+
 /// The pool's size, `LARP_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
 /// default [`POOL_MB`]. The triangles alive are not known before a run counts them; the report
 /// says the pool's most used.
@@ -2768,15 +2771,16 @@ fn live(list: u64) -> Arc<Live> {
         };
         let mut table: Vec<u64> = Vec::with_capacity(table_cap * 2);
         let mut offsets: Vec<u32> = Vec::with_capacity(table_cap);
-        let mut seen_bufs: crate::host::FastSet<usize> = crate::host::FastSet::default();
-        let mut buffers: Vec<ID3D12Resource> = Vec::with_capacity(32);
+        let lean = opt::live_lean_enabled();
+        let mut lean_dedup = opt::LeanDeduper::default();
+        let mut buffers: Vec<ID3D12Resource> = Vec::with_capacity(if lean { 32 } else { table_cap });
         let mut ranges: Vec<Arc<Range>> = Vec::with_capacity(ranges_cap);
         let mut leases: Vec<Arc<Lease>> = Vec::with_capacity(leases_cap);
         let mut spans: Vec<Arc<Span>> = Vec::with_capacity(spans_cap);
         if let Some(m) = m.as_ref() {
-            // Single pass directly into output vectors, deduplicating slab
-            // ID3D12Resources by raw COM pointer BEFORE cloning (avoids thousands
-            // of redundant COM AddRef/Release + Arc refcount bounces per BLAS update).
+            // Single pass directly into output vectors; when `LARP_OPT_RT_LIVE_LEAN` is on,
+            // deduplicate slab/block ID3D12Resources by raw COM pointer BEFORE cloning
+            // (with a last-pointer fast path for adjacent entries in the same block/slab).
             // Global BLAS pinning is preserved because indirect TLAS instance buffers
             // may be GPU-written.
             for (&a, versions) in m {
@@ -2797,7 +2801,7 @@ fn live(list: u64) -> Arc<Live> {
                 table.push(a);
                 table.push(s.gpu);
                 offsets.push(s.range.as_ref().map_or(NONE, |r| r.at as u32));
-                if seen_bufs.insert(s.resource.as_raw() as usize) {
+                if !lean || lean_dedup.is_new(s.resource.as_raw() as usize) {
                     buffers.push(s.resource.clone());
                 }
                 if let Some(r) = &s.range {
@@ -2810,6 +2814,10 @@ fn live(list: u64) -> Arc<Live> {
                     spans.push(sp.clone());
                 }
             }
+        }
+        if !lean {
+            buffers.sort_unstable_by_key(|r| r.as_raw() as usize);
+            buffers.dedup_by_key(|r| r.as_raw() as usize);
         }
         let kind = if saw_own_pending {
             LiveKind::PerList
@@ -3803,6 +3811,9 @@ fn placed(dest: u64, need: u64, top: bool, what: &'static str) -> Option<Placeme
         discard(dest);
         None
     };
+    if let Some((resource, span, capacity)) = opt::kept_place(dest, need) {
+        return Some(Placement::Block { resource, span, capacity });
+    }
     match range_at(dest) {
         None | Some((_, 0, _)) => refuse(Some(C_UNPLACED)),
         // TLAS instance translation already maps every BLAS name to its host GPU address.
@@ -4239,6 +4250,7 @@ fn heap_counts() -> [u64; 7] {
 
 /// The pool's address ([`SLOT_POOL`]); `None` before [`Ready`] is made.
 pub(crate) fn pool() -> Option<u64> {
+    opt::pool_asked();
     Some(made()?.copies.gpu)
 }
 
@@ -4250,15 +4262,9 @@ pub(crate) fn counters() -> Option<u64> {
 /// A listed program bound with its walks (its translation without queries).
 pub(crate) fn walks_bound(hash: &str) {
     count(hash, P_WALKS_BOUND);
-    thread_local! {
-        static SEEN_LOCAL: std::cell::RefCell<crate::host::FastSet<String>> = Default::default();
-    }
-    if SEEN_LOCAL.with(|s| s.borrow().contains(hash)) {
+    if opt::said_here(opt::SAID_BOUND, hash) {
         return;
     }
-    SEEN_LOCAL.with(|s| {
-        s.borrow_mut().insert(hash.to_owned());
-    });
     static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if !said.iter().any(|h| h == hash) {
@@ -4283,23 +4289,15 @@ pub(crate) fn walks_unbuilt(hash: &str) -> bool {
     let run = !drop_unbuilt();
     if !run {
         dropped_unbuilt(hash, 0, "its walks of the console's structures, which nothing builds");
-    } else {
-        thread_local! {
-            static SEEN_LOCAL: std::cell::RefCell<crate::host::FastSet<String>> = Default::default();
-        }
-        if !SEEN_LOCAL.with(|s| s.borrow().contains(hash)) {
-            SEEN_LOCAL.with(|s| {
-                s.borrow_mut().insert(hash.to_owned());
-            });
-            static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
-            let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-            if !said.iter().any(|h| h == hash) {
-                said.push(hash.to_owned());
-                tracing::warn!(
-                    hash,
-                    "host ray tracing: a program runs with its walks of the console's structures, which nothing builds"
-                );
-            }
+    } else if !opt::said_here(opt::SAID_UNBUILT, hash) {
+        static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if !said.iter().any(|h| h == hash) {
+            said.push(hash.to_owned());
+            tracing::warn!(
+                hash,
+                "host ray tracing: a program runs with its walks of the console's structures, which nothing builds"
+            );
         }
     }
     #[cfg(feature = "diagnostics")]
@@ -4323,6 +4321,9 @@ static UNBUILT: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
 /// `ReadProcessMemory` kernel transitions in hot RT build jobs).
 #[inline]
 fn read<T: Copy + Default>(at: u64) -> Option<T> {
+    if let Some(v) = opt::windowed(at) {
+        return Some(v);
+    }
     if at == 0 {
         return None;
     }
@@ -5271,8 +5272,12 @@ fn size_job(ready: &Ready, job: &mut Job) {
     // transform. Only presence, never the stand-in address, enters the hash.
     job.geom_sig = geom_signature(job.top, job.count, &geometries);
     let inputs = host_inputs(job.top, job.flags & !PERFORM_UPDATE, job.count, &geometries, instances);
+    if opt::prebuild_known(&inputs, &geometries, &mut job.info) {
+        return;
+    }
     // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
     unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
+    opt::prebuild_asked(&job.info);
 }
 
 thread_local! {
@@ -5326,6 +5331,7 @@ struct Header {
 }
 
 fn header(at: u64) -> Result<Header, Refusal> {
+    let _window = opt::window(at, 24);
     let (Some(kind), Some(flags), Some(count), Some(layout), Some(descs)) =
         (read::<u32>(at), read::<u32>(at + 4), read::<u32>(at + 8), read::<u32>(at + 12), read::<u64>(at + 16))
     else {
@@ -5368,6 +5374,7 @@ struct Described {
 /// field is not 0, an index buffer where there is an index format, a vertex buffer where there
 /// are vertices) is `stand_in` here, the others 0.
 fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
+    let _window = opt::window(g, 56);
     let r = |at: u64| read::<u32>(at).ok_or(Refusal::Unreadable);
     let r64 = |at: u64| read::<u64>(at).ok_or(Refusal::Unreadable);
     if r(g)? != 0 {
@@ -6032,8 +6039,12 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
         let instances = if h.top && h.count > 0 { stand_in } else { 0 };
         let inputs = host_inputs(h.top, h.flags, h.count, &geometries, instances);
         let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+        if opt::prebuild_known(&inputs, &geometries, &mut info) {
+            return Ok((h.top, h.top.then_some(h.count), info));
+        }
         // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
         unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+        opt::prebuild_asked(&info);
         Ok((h.top, h.top.then_some(h.count), info))
     });
     match sized {
@@ -6492,7 +6503,13 @@ fn post_needs_copy(post_owned: &[bool]) -> bool {
     post_owned.iter().any(|&owned| !owned)
 }
 
-struct BuildDesc {
+pub(super) struct InstanceTable {
+    gpu: u64,
+    addresses: [u64; 2],
+    live: Arc<Live>,
+}
+
+pub(super) struct BuildDesc {
     desc: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC,
     job_index: usize,
     slot: Option<SizeAnswer>,
@@ -6504,7 +6521,7 @@ struct BuildDesc {
 /// [`MAP`] with the others of its batch ([`publish_builds`]).
 ///
 /// Adapted from `skuza-oss/vodka` `24c529afd3` (GPL-3.0-or-later).
-struct AcceptedBuild {
+pub(super) struct AcceptedBuild {
     k: usize,
     dest: u64,
     /// The build of the generation it was sized against (`None`: none stood).
@@ -6746,7 +6763,17 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         .sum();
     let out = (decoded > 0).then(|| buffer(decoded, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing decoded inputs")).flatten();
     let mut passes = false;
-    let mut written: Vec<ID3D12Resource> = Vec::new();
+    let mut kept = scratch::take();
+    let mut written: Vec<ID3D12Resource> = std::mem::take(&mut kept.written);
+    let mut kept_written: Vec<ID3D12Resource> = std::mem::take(&mut kept.kept_written);
+    let mut tables: Vec<scratch::Table> = std::mem::take(&mut kept.tables);
+    let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = std::mem::take(&mut kept.barriers);
+    let mut descs: Vec<BuildDesc> = std::mem::take(&mut kept.descs);
+    let mut build_resources: Vec<ID3D12Resource> = std::mem::take(&mut kept.build_resources);
+    let mut post_resources: Vec<ID3D12Resource> = std::mem::take(&mut kept.post_resources);
+    let mut build_memory: Vec<scratch::BuildMem> = std::mem::take(&mut kept.build_memory);
+    let mut writes: Vec<(usize, Arc<Range>)> = std::mem::take(&mut kept.writes);
+    let mut accepted: Vec<AcceptedBuild> = std::mem::take(&mut kept.accepted);
     if decoded > 0 && out.is_none() {
         // No buffer: the structures with packed indices or quantised positions to decode in it get none.
         let mut i = 0;
@@ -6762,7 +6789,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             }
         }
     }
-    let mut kept_written: Vec<ID3D12Resource> = Vec::new();
     let mut kept_seen: crate::host::FastSet<usize> = crate::host::FastSet::default();
     for lease in kept_slots.iter().filter_map(|s| s.lease.as_ref()) {
         if kept_seen.insert(lease.resource.as_raw() as usize) {
@@ -6772,17 +6798,18 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     if out.is_some() || !kept_written.is_empty() {
         // Prior title writes to vertex and index inputs are unknown; kept-index slabs rest in
         // NON_PIXEL_SHADER_RESOURCE and transition to UNORDERED_ACCESS for DECODE.
-        let mut pre = Vec::with_capacity(1 + kept_written.len());
-        pre.push(uav_barrier());
+        barriers.clear();
+        barriers.reserve(1 + kept_written.len());
+        barriers.push(uav_barrier());
         for res in &kept_written {
-            pre.push(transition(
+            barriers.push(transition(
                 res,
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             ));
         }
         // SAFETY: an open list; live slab resources resting in NON_PIXEL_SHADER_RESOURCE.
-        unsafe { l.list.ResourceBarrier(&pre) };
+        unsafe { l.list.ResourceBarrier(&barriers) };
     }
     let mut call = out.as_ref().map(|o| {
         // SAFETY: a live buffer.
@@ -6931,11 +6958,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     written.extend(out.into_iter().chain(kept_written.iter().cloned()));
     // Snapshot only earlier BLAS commands. Coalesce all TLAS instance outputs into one
     // validated 16 B-aligned batch buffer instead of one buffer per TLAS.
-    struct InstanceTable {
-        gpu: u64,
-        addresses: [u64; 2],
-        live: Arc<Live>,
-    }
     let instances_total: u64 = jobs
         .iter()
         .filter(|j| j.instances.is_some())
@@ -6944,7 +6966,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let instances_buf = (instances_total > 0)
         .then(|| buffer(instances_total, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing instances"))
         .flatten();
-    let mut tables = Vec::new();
     let mut table_upload = None;
     if let Some(buf) = &instances_buf {
         // SAFETY: a live buffer (64 KiB aligned base, 16 B aligned subranges).
@@ -6963,20 +6984,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             tables.push((k, InstanceTable { gpu, addresses, live }));
         }
     }
-    // The builds.
-    let mut descs = Vec::new();
-    // The distinct destination resources of `descs`, for scoped UAV barriers
-    // around the builds (several builds may share one block resource).
-    let mut build_resources: Vec<ID3D12Resource> = Vec::new();
-    // Distinct post-build slab resources referenced by `descs`, and those requiring COPY_SOURCE.
-    let mut post_resources: Vec<ID3D12Resource> = Vec::new();
+    // The builds (reusable scratch lists `descs`, `build_resources`, `post_resources`,
+    // `build_memory`, `writes`, and `accepted` were taken from TLS above).
     let mut post_copy_needed: crate::host::FastSet<usize> = crate::host::FastSet::default();
-    // Each build's scratch: `Ok(title_gpu)` or `Err(())` for a rehydrate ring slice.
-    let mut build_memory = Vec::new();
     let mut total_rehydrate_scratch = 0u64;
     let mut max_rehydrate_scratch = 0u64;
-    // The bottom levels' copies to write (job, range).
-    let mut writes: Vec<(usize, Arc<Range>)> = Vec::new();
     let drop_compaction = updates_drop_compaction();
     let compaction_on = compaction_enabled();
     let mut post_failed = false;
@@ -6987,7 +6999,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     {
         // Accepted builds wait here and are published under one `MAP` write
         // lock per batch ([`publish_builds`]), not one per job.
-        let mut accepted: Vec<AcceptedBuild> = Vec::with_capacity(jobs.len());
+        accepted.reserve(jobs.len());
         let mut dests = DestBatch::default();
         // Every job's standing generation, under one `MAP` read lock.
         let snapshot: Vec<Option<Arc<Generation>>> = {
@@ -7137,6 +7149,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 job.array.clone()
             } else {
                 let (len, triangles) = copy_len(&job.geometries);
+                let triangles = opt::copied_triangles(triangles);
                 let own = previous.as_ref()
                     .filter(|s| !s.top && s.gpu == gpu)
                     .and_then(|s| s.range.clone())
@@ -7243,23 +7256,23 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         }
     }
     // Failed batches can only have dispatched decoders into private buffers.
-    let finish_preparation = || {
+    let finish_preparation = |kept_written: &[ID3D12Resource],
+                              written: &[ID3D12Resource],
+                              barriers: &mut Vec<D3D12_RESOURCE_BARRIER>| {
         if !kept_written.is_empty() {
             l.note_rt_write();
-            let barriers: Vec<_> = kept_written
-                .iter()
-                .map(|w| {
-                    transition(
-                        w,
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                    )
-                })
-                .collect();
+            barriers.clear();
+            barriers.extend(kept_written.iter().map(|w| {
+                transition(
+                    w,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                )
+            }));
             // SAFETY: an open list; kept-index slabs were transitioned to UNORDERED_ACCESS above.
-            unsafe { l.list.ResourceBarrier(&barriers) };
+            unsafe { l.list.ResourceBarrier(barriers) };
         }
-        for w in &written {
+        for w in written {
             l.keep(w);
         }
         if passes {
@@ -7269,7 +7282,20 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         passes
     };
     if descs.is_empty() {
-        return finish_preparation();
+        let ran = finish_preparation(&kept_written, &written, &mut barriers);
+        kept.give(
+            written,
+            kept_written,
+            tables,
+            barriers,
+            descs,
+            build_resources,
+            post_resources,
+            build_memory,
+            writes,
+            accepted,
+        );
+        return ran;
     }
     // Cap per-batch rehydrate scratch to `max(max_job_scratch, 32 MiB)` (matching `heaps::MOST`)
     // and reuse it ring-style across builds with a UAV barrier on wrap.
@@ -7280,7 +7306,20 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     } else {
         let Some(scratch) = buffer(scratch_len, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch") else {
             // Dropping the unattached recording cancels exactly these builds.
-            return finish_preparation();
+            let ran = finish_preparation(&kept_written, &written, &mut barriers);
+            kept.give(
+                written,
+                kept_written,
+                tables,
+                barriers,
+                descs,
+                build_resources,
+                post_resources,
+                build_memory,
+                writes,
+                accepted,
+            );
+            return ran;
         };
         Some(scratch)
     };
@@ -7337,10 +7376,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         written.push(buf);
     }
     if !written.is_empty() {
-        let barriers: Vec<_> = written
-            .iter()
-            .map(|w| transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))
-            .collect();
+        barriers.clear();
+        barriers.extend(
+            written
+                .iter()
+                .map(|w| transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)),
+        );
         // SAFETY: an open list, live buffers in unordered access.
         unsafe { l.list.ResourceBarrier(&barriers) };
         for w in &written {
@@ -7351,17 +7392,18 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let base = scratch.as_ref().map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
     // If a preparation pass started this batch, it already ordered prior
     // title work. The output transitions above order the decoded build inputs.
-    let mut before = Vec::with_capacity(1 + post_resources.len());
+    barriers.clear();
+    barriers.reserve(1 + post_resources.len());
     if !passes {
         // Unknown title inputs, prior traversals, scratch and position-pool reads.
-        before.push(uav_barrier());
+        barriers.push(uav_barrier());
     }
     for res in &post_resources {
-        before.push(transition(res, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+        barriers.push(transition(res, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
     }
-    if !before.is_empty() {
+    if !barriers.is_empty() {
         // SAFETY: an open list; post-build slab resources rest in COMMON.
-        unsafe { l4.ResourceBarrier(&before) };
+        unsafe { l4.ResourceBarrier(&barriers) };
     }
     l.used_pipeline_static("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
@@ -7385,7 +7427,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let title_scratch = build_memory.iter().any(|(at, ..)| at.is_ok());
         let mut ring = (scratch_len > 0).then(|| ScratchRing::new(scratch_len));
         let mut batch = (descs.len() > 1).then(BuildBatch::default);
-        for (entry, (at, scratch_size, result_size)) in descs.iter_mut().zip(build_memory) {
+        for (entry, &(at, scratch_size, result_size)) in descs.iter_mut().zip(&build_memory) {
             let mut wrap_barrier = false;
             let desc = &mut entry.desc;
             desc.ScratchAccelerationStructureData = match at {
@@ -7421,17 +7463,18 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         }
         // Also order the shared position/instance pool, counters, title scratch
         // and later title writes to inputs read here, including on rehydrate.
-        let mut after = Vec::with_capacity(1 + post_resources.len());
-        after.push(uav_barrier());
+        barriers.clear();
+        barriers.reserve(1 + post_resources.len());
+        barriers.push(uav_barrier());
         for res in &post_resources {
             let to = if post_copy_needed.contains(&(res.as_raw() as usize)) {
                 D3D12_RESOURCE_STATE_COPY_SOURCE
             } else {
                 D3D12_RESOURCE_STATE_COMMON
             };
-            after.push(transition(res, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, to));
+            barriers.push(transition(res, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, to));
         }
-        l4.ResourceBarrier(&after);
+        l4.ResourceBarrier(&barriers);
     }
     recording.attach(l);
     give_sizes(l, &jobs, &descs);
@@ -7448,20 +7491,34 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         }
     }
     if !post_copy_needed.is_empty() {
-        let restore: Vec<_> = post_resources
-            .iter()
-            .filter(|res| post_copy_needed.contains(&(res.as_raw() as usize)))
-            .map(|res| transition(res, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON))
-            .collect();
-        if !restore.is_empty() {
+        barriers.clear();
+        barriers.extend(
+            post_resources
+                .iter()
+                .filter(|res| post_copy_needed.contains(&(res.as_raw() as usize)))
+                .map(|res| transition(res, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)),
+        );
+        if !barriers.is_empty() {
             // SAFETY: an open list; post-build slab resources return to COMMON after copies.
-            unsafe { l4.ResourceBarrier(&restore) };
+            unsafe { l4.ResourceBarrier(&barriers) };
         }
     }
     if let Some(scratch) = &scratch {
         l.keep(scratch);
     }
     drop(jobs);
+    kept.give(
+        written,
+        kept_written,
+        tables,
+        barriers,
+        descs,
+        build_resources,
+        post_resources,
+        build_memory,
+        writes,
+        accepted,
+    );
     passes
 }
 
