@@ -305,16 +305,22 @@ fn wants_write_watch(kind: u32, flags: u64, protect: u32) -> bool {
     gpu_visible || cpu_writable_or_mutable
 }
 
+/// Reclaims excess hash buckets after allocation spikes without thrashing on
+/// steady-state alloc/free traffic.
+fn maybe_shrink_map<V>(map: &mut HashMap<usize, V>) {
+    let cap = map.capacity();
+    let len = map.len();
+    if len == 0 && cap >= 4096 {
+        map.shrink_to_fit();
+    } else if cap >= 16_384 && len.saturating_mul(4) < cap {
+        map.shrink_to(len.saturating_mul(2).max(1024));
+    }
+}
+
 /// Reclaims excess hash buckets from `REGISTRY` after allocation spikes without
 /// thrashing on steady-state alloc/free traffic.
 fn maybe_shrink_registry(registry: &mut HashMap<usize, Layout>) {
-    let cap = registry.capacity();
-    let len = registry.len();
-    if len == 0 && cap >= 4096 {
-        registry.shrink_to_fit();
-    } else if cap >= 16_384 && len.saturating_mul(4) < cap {
-        registry.shrink_to(len.saturating_mul(2).max(1024));
-    }
+    maybe_shrink_map(registry);
 }
 
 /// The layout of every live `XMemAllocDefault` block, by the user pointer
@@ -1382,6 +1388,7 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
         }
     }
     if freed_count > 0 {
+        maybe_shrink_map(&mut physical.pages);
         PHYSICAL_PAGES_LIVE.fetch_sub(freed_count, Ordering::Relaxed);
     }
     1

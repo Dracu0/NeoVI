@@ -355,6 +355,9 @@ fn execute(shared: &Shared, stream: usize, command: Command, before: ApuResult) 
             tracing::trace!(stream, channels, "Opus stream: activated");
             result.error = if decoder.is_some() {
                 ALREADY_ACTIVE
+            } else if !(1..=2).contains(&channels) {
+                odd("Opus stream: activation refused", stream, format_args!("channels={channels}"));
+                E_INVALIDARG
             } else {
                 let reused = {
                     let mut spare = shared.spare.lock().unwrap_or_else(|e| e.into_inner());
@@ -369,11 +372,11 @@ fn execute(shared: &Shared, stream: usize, command: Command, before: ApuResult) 
                     S_OK
                 } else {
                     match Decoder::new(48_000, channels as usize) {
-                        Ok(d) if (1..=2).contains(&channels) => {
+                        Ok(d) => {
                             *decoder = Some(d);
                             S_OK
                         }
-                        _ => {
+                        Err(_) => {
                             odd("Opus stream: activation refused", stream, format_args!("channels={channels}"));
                             E_INVALIDARG
                         }

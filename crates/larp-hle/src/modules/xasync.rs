@@ -503,6 +503,9 @@ impl Pool {
                 state = lock(&self.state);
                 continue;
             }
+            if state.queue.capacity() > 256 {
+                state.queue.shrink_to_fit();
+            }
             if state.workers > core_min {
                 state.idle += 1;
                 let (mut guard, result) = self
@@ -653,6 +656,9 @@ impl Timer {
                 let mut state = lock(&self.state);
                 loop {
                     let Some(Reverse(head)) = state.heap.peek() else {
+                        if state.heap.capacity() > 64 {
+                            state.heap.shrink_to_fit();
+                        }
                         state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
                         continue;
                     };

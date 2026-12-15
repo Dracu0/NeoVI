@@ -23,7 +23,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Result, bail};
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, VirtualProtect};
+use windows_sys::Win32::System::Memory::{
+    MEM_RELEASE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, VirtualFree, VirtualProtect,
+};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 /// The general registers as the thunk saved them, lowest address first;
@@ -140,7 +142,18 @@ pub(crate) fn place_near(near_to: usize, code: &[u8]) -> Result<usize> {
             std::ptr::write_bytes((at + code.len()) as *mut u8, 0xCC, slot - code.len());
         }
         if VirtualProtect(page as *const _, SLAB_PAGE, PAGE_EXECUTE_READ, &mut old) == 0 {
-            bail!("VirtualProtect(hook thunk) failed: {}", std::io::Error::last_os_error());
+            let err = std::io::Error::last_os_error();
+            if fresh {
+                // No live stubs point into this page yet; drop and release it.
+                slabs.swap_remove(index);
+                VirtualFree(page as *mut _, 0, MEM_RELEASE);
+            } else {
+                // Live stubs already execute from `page[..used]`, so it cannot be freed.
+                // Scrub the unpublished slot and retire the slab rather than reusing it.
+                std::ptr::write_bytes(at as *mut u8, 0xCC, slot);
+                slabs[index].used = SLAB_PAGE;
+            }
+            bail!("VirtualProtect(hook thunk) failed: {err}");
         }
         FlushInstructionCache(GetCurrentProcess(), at as *const _, slot);
     }
@@ -166,8 +179,12 @@ unsafe fn write_code(at: usize, bytes: &[u8]) -> Result<()> {
     // SAFETY: writable now; see the caller's promise.
     unsafe {
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len());
-        VirtualProtect(at as _, bytes.len(), old, &mut old);
+        let restore_err = (VirtualProtect(at as _, bytes.len(), old, &mut old) == 0)
+            .then(std::io::Error::last_os_error);
         FlushInstructionCache(GetCurrentProcess(), at as _, bytes.len());
+        if let Some(err) = restore_err {
+            bail!("VirtualProtect(code restore) failed: {err}");
+        }
     }
     Ok(())
 }

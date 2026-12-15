@@ -1771,7 +1771,10 @@ extern "system" fn release(texture: u64) -> u64 {
             flags = get::<u16>(tex + 0x10);
             (address, (address != 0).then_some(address))
         } else {
-            let rh = (parts.get64(0) != 0).then(|| texture_address(tex));
+            let rh = (parts.get64(0) != 0
+                && (RAMP_IMAGES_COUNT.load(Ordering::Acquire) != 0
+                    || VIEW_IMAGES_COUNT.load(Ordering::Acquire) != 0))
+                .then(|| texture_address(tex));
             (0, rh)
         };
         let memory_was_loaded = layer::is_loaded(memory);
@@ -1823,8 +1826,13 @@ extern "system" fn release(texture: u64) -> u64 {
         if memory_was_loaded || resource_was_loaded {
             let rh = resource_handle.filter(|_| resource_was_loaded);
             if RAMP_IMAGES_COUNT.load(Ordering::Acquire) != 0 {
+                let has_ramp = {
+                    let images = RAMP_IMAGES.read().unwrap_or_else(|e| e.into_inner());
+                    (memory_was_loaded && images.contains_key(&memory))
+                        || rh.is_some_and(|h| images.contains_key(&h))
+                };
                 let mut removed = Vec::new();
-                {
+                if has_ramp {
                     let mut images = RAMP_IMAGES.write().unwrap_or_else(|e| e.into_inner());
                     if memory_was_loaded
                         && let Some(buf) = images.remove(&memory)

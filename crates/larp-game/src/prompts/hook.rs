@@ -170,6 +170,41 @@ struct Drawn {
     redrawn: &'static [u8],
 }
 
+/// At most the title's own look plus each [`Style`] variant.
+const MAX_LOOKS: usize = 3;
+
+/// Fixed-capacity `Copy` list of served copies for one stored icon movie, so
+/// lookups return without cloning a `Vec` while releasing [`KEPT`].
+#[derive(Clone, Copy)]
+struct Served {
+    entries: [(Option<Style>, &'static [u8]); MAX_LOOKS],
+    len: usize,
+}
+
+impl Served {
+    fn new() -> Self {
+        Self {
+            entries: [(None, &[]); MAX_LOOKS],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, entry: (Option<Style>, &'static [u8])) {
+        if self.len < self.entries.len() {
+            self.entries[self.len] = entry;
+            self.len += 1;
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn as_slice(&self) -> &[(Option<Style>, &'static [u8])] {
+        &self.entries[..self.len]
+    }
+}
+
 /// Where the store keeps a movie we serve copies of: one per look its own
 /// icon classes show (`None`: the title's Xbox pictures), each exporting
 /// every look under its alternate classes ([`with_alternates`]).
@@ -177,7 +212,7 @@ struct Stored {
     tag: String,
     address: usize,
     len: usize,
-    served: Vec<(Option<Style>, &'static [u8])>,
+    served: Served,
 }
 
 /// A served copy of an icon movie, made once for each distinct original and
@@ -550,10 +585,13 @@ unsafe fn keep(memory: &InMemory) {
     // SAFETY: forwarded from the caller.
     let original = unsafe { copy_of(memory) };
     let fonts = OnceCell::new();
-    let mut served: Vec<(Option<Style>, &'static [u8])> = Vec::new();
+    let mut served = Served::new();
     if let Some(original) = &original {
         let mut redrawn: Vec<(Style, &'static [u8])> = Vec::new();
         for &style in styles() {
+            if redrawn.iter().any(|&(seen, _)| seen == style) {
+                continue;
+            }
             match self::redrawn(original, style, &fonts) {
                 Ok(Some(copy)) => redrawn.push((style, copy)),
                 Ok(None) => {}
@@ -606,14 +644,14 @@ fn own_movie(original: &[u8]) -> Option<&'static [u8]> {
 
 /// The copies served of the movie the store keeps at `memory`, one per look
 /// of its own icon classes.
-fn served(memory: &InMemory) -> Option<Vec<(Option<Style>, &'static [u8])>> {
+fn served(memory: &InMemory) -> Option<Served> {
     kept()
         .stored
         .iter()
         .find(|stored| {
             stored.tag == memory.tag && stored.address == memory.address && stored.len == memory.len
         })
-        .map(|stored| stored.served.clone())
+        .map(|stored| stored.served)
 }
 
 /// Answers a movie that loads the icon movie by name with our copy whose
@@ -623,6 +661,7 @@ fn serve(title: &Title, out: *mut UiString, name: UiString, memory: &InMemory) {
     let Some(copies) = served(memory) else {
         return;
     };
+    let copies = copies.as_slice();
     let picked = pick();
     let Some(&(style, movie)) = copies
         .iter()
