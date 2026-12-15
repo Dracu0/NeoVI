@@ -12,30 +12,31 @@ on:
         default: true
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  windows-release:
+  check:
     runs-on: windows-2025
-    timeout-minutes: 60
+    timeout-minutes: 45
     defaults:
       run:
         shell: powershell
     env:
-      # Keep CI output under the directory restored by rust-cache.
       CARGO_TARGET_DIR: ${{ github.workspace }}\target
-      # Align actions/setup-node's root `pnpm store path` lookup with launcher/pnpm-workspace.yaml.
       pnpm_config_store_dir: ${{ github.workspace }}\launcher\.pnpm-store
+      SCCACHE_GHA_ENABLED: 'true'
+      RUSTC_WRAPPER: sccache
     steps:
       - uses: actions/checkout@v6
         with:
-          fetch-depth: 0
           persist-credentials: false
 
       - name: Check version matches tag when triggered on tag
         if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAG_NAME: ${{ github.ref_name }}
         run: |
-          $tagVersion = "${{ github.ref_name }}".TrimStart('v')
+          $tagVersion = $env:TAG_NAME.TrimStart('v')
           $fileVersion = (Get-Content -Raw -LiteralPath VERSION).Trim()
           if ($tagVersion -cne $fileVersion) {
             throw "Git tag v$tagVersion does not match VERSION ($fileVersion)."
@@ -54,16 +55,16 @@ jobs:
           cache: 'pnpm'
           cache-dependency-path: 'launcher/pnpm-lock.yaml'
 
+      - uses: mozilla-actions/sccache-action@v0.0.11
+
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: windows-check
           workspaces: |
             .
             launcher/src-tauri
 
       - uses: taiki-e/install-action@nextest
-
-      - name: Install NSIS
-        run: choco install nsis -y
 
       - name: Run packaging and repository checks
         run: |
@@ -71,42 +72,122 @@ jobs:
           node --test scripts/tests/issue-logs.test.mjs
           .\scripts\check.ps1
 
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: powershell
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}\target
+      pnpm_config_store_dir: ${{ github.workspace }}\launcher\.pnpm-store
+      SCCACHE_GHA_ENABLED: 'true'
+      RUSTC_WRAPPER: sccache
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check version matches tag when triggered on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          $tagVersion = $env:TAG_NAME.TrimStart('v')
+          $fileVersion = (Get-Content -Raw -LiteralPath VERSION).Trim()
+          if ($tagVersion -cne $fileVersion) {
+            throw "Git tag v$tagVersion does not match VERSION ($fileVersion)."
+          }
+
+      - name: Check version alignment
+        run: .\scripts\set-version.ps1 -Check
+
+      - uses: pnpm/action-setup@v5
+        with:
+          version: '12.29.0'
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: 'pnpm'
+          cache-dependency-path: 'launcher/pnpm-lock.yaml'
+
+      - uses: mozilla-actions/sccache-action@v0.0.11
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-build
+          workspaces: |
+            .
+            launcher/src-tauri
+
+      - name: Install NSIS
+        run: choco install nsis -y
+
       - name: Build release artifacts
         run: |
           .\scripts\build-release.ps1 -Dist release-dist
           .\scripts\workspace.ps1 verify -From release-dist
 
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-dist
+          if-no-files-found: error
+          retention-days: 1
+          path: |
+            release-dist/NeoVI-Setup.exe
+            release-dist/neovi-win64.zip
+            release-dist/SHA256SUMS.txt
+            release-dist/RELEASE-NOTES.md
+            release-dist/release-manifest.json
+
+  publish:
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: VERSION
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: release-dist
+          path: release-dist
+
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          INPUT_DRAFT: ${{ inputs.draft }}
         run: |
-          $version = (Get-Content -Raw -LiteralPath VERSION).Trim()
-          $tag = "v$version"
-          $repository = '${{ github.repository }}'
-          $assets = @(
-            'release-dist\NeoVI-Setup.exe',
-            'release-dist\neovi-win64.zip',
-            'release-dist\SHA256SUMS.txt',
-            'release-dist\RELEASE-NOTES.md',
-            'release-dist\release-manifest.json'
+          set -euo pipefail
+          version=$(tr -d '\r\n' < VERSION)
+          tag="v${version}"
+          assets=(
+            release-dist/NeoVI-Setup.exe
+            release-dist/neovi-win64.zip
+            release-dist/SHA256SUMS.txt
+            release-dist/RELEASE-NOTES.md
+            release-dist/release-manifest.json
           )
-          $draftFlag = if ('${{ inputs.draft }}' -eq 'true') { '--draft' } else { '' }
-          $ErrorActionPreference = 'Continue'
-          gh release view $tag -R $repository *> $null
-          $releaseExists = ($LASTEXITCODE -eq 0)
-          $ErrorActionPreference = 'Stop'
-          # A local publication also pushes its tag. Preserve its tested bytes.
-          if ($releaseExists -and $env:GITHUB_EVENT_NAME -eq 'push') {
-            Write-Host "Release $tag is already published. Keeping its assets."
-            exit 0
-          }
-          if ($releaseExists) {
-            gh release upload $tag @assets -R $repository --clobber
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } else {
-            $ghArgs = @('release', 'create', $tag, '-R', $repository, '--title', "NeoVI $tag", '--notes-file', 'release-dist\RELEASE-NOTES.md')
-            if ($draftFlag) { $ghArgs += $draftFlag }
-            $ghArgs += $assets
-            gh @ghArgs
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
+          if gh release view "$tag" -R "$REPOSITORY" >/dev/null 2>&1; then
+            # A local publication also pushes its tag. Preserve its tested bytes.
+            if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+              echo "Release $tag is already published. Keeping its assets."
+              exit 0
+            fi
+            gh release upload "$tag" "${assets[@]}" -R "$REPOSITORY" --clobber
+          else
+            gh_args=(release create "$tag" -R "$REPOSITORY" --title "NeoVI $tag" --notes-file release-dist/RELEASE-NOTES.md)
+            if [[ "$INPUT_DRAFT" == "true" ]]; then
+              gh_args+=(--draft)
+            fi
+            gh_args+=("${assets[@]}")
+            gh "${gh_args[@]}"
+          fi

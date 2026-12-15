@@ -25,6 +25,8 @@ jobs:
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}\target
       pnpm_config_store_dir: ${{ github.workspace }}\launcher\.pnpm-store
+      SCCACHE_GHA_ENABLED: 'true'
+      RUSTC_WRAPPER: sccache
     steps:
       - uses: actions/checkout@v6
         with:
@@ -41,8 +43,10 @@ jobs:
           node-version: '24'
           cache: 'pnpm'
           cache-dependency-path: 'launcher/pnpm-lock.yaml'
+      - uses: mozilla-actions/sccache-action@v0.0.11
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: windows-check
           workspaces: |
             .
             launcher/src-tauri
