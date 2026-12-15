@@ -20,15 +20,35 @@ const READ_BLOCK: usize = 4 << 20;
 // body can coalesce every other valid candidate into a single read.
 const MAX_DXBC_PARTS: usize = 256;
 
-fn reserve(buf: &mut Vec<u8>, size: usize) -> io::Result<()> {
-    buf.try_reserve_exact(size)
-        .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))
-}
-
 // Cover a marker at the last byte of a block, including the preceding
 // kind and size in an SGD5 record or the rest of a raw DXBC header.
 const BEFORE: usize = 6;
 const AFTER: usize = 31;
+const WINDOW: usize = READ_BLOCK + BEFORE + AFTER;
+
+fn reset_with<E>(
+    buf: &mut Vec<u8>,
+    size: usize,
+    window: usize,
+    mut reserve_exact: impl FnMut(&mut Vec<u8>, usize) -> Result<(), E>,
+) -> io::Result<()> {
+    buf.clear();
+    if size <= buf.capacity() {
+        return Ok(());
+    }
+    // Avoid copying old file data on growth. For successively larger
+    // inputs, try doubling within the window before asking for just enough.
+    let next = buf.capacity().saturating_mul(2).min(window);
+    *buf = Vec::new();
+    if size < next && reserve_exact(buf, next).is_ok() {
+        return Ok(());
+    }
+    reserve_exact(buf, size).map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))
+}
+
+fn reset_with_window(buf: &mut Vec<u8>, size: usize, window: usize) -> io::Result<()> {
+    reset_with(buf, size, window, Vec::try_reserve_exact)
+}
 
 // Nearby candidates share a read. Never split an overlapping pair:
 // a nested marker must be visited only once, in its original order.
@@ -42,19 +62,46 @@ fn cover(spans: &mut Vec<Range<usize>>, bytes: Range<usize>, block: usize) {
     }
 }
 
-/// Stop reading candidates as soon as the downstream queue declines a record.
-pub(super) fn visit(path: &Path, mut emit: impl FnMut(Cow<'_, [u8]>) -> bool) -> io::Result<()> {
-    let mut file = File::open(path)?;
-    let len = file.metadata()?.len();
-    if len > MAX_FILE {
-        return Ok(());
+/// Reuse one read window across files in a preparation pass.
+#[derive(Default)]
+pub(super) struct Scanner {
+    buf: Vec<u8>,
+}
+
+impl Scanner {
+    /// Stop reading candidates as soon as the downstream queue declines a record.
+    pub(super) fn visit(
+        &mut self,
+        path: &Path,
+        emit: impl FnMut(Cow<'_, [u8]>) -> bool,
+    ) -> io::Result<()> {
+        let mut file = File::open(path)?;
+        let len = file.metadata()?.len();
+        if len > MAX_FILE {
+            return Ok(());
+        }
+        let result = scan_with_block(&mut file, len as usize, READ_BLOCK, &mut self.buf, emit);
+        // Overlapping candidates can require a much larger read. Release it
+        // even when the scan failed or the queue stopped accepting records.
+        if self.buf.capacity() > WINDOW {
+            self.buf = Vec::new();
+        }
+        result
     }
-    let len = len as usize;
+}
+
+fn scan_with_block(
+    input: &mut (impl Read + Seek),
+    mut len: usize,
+    block: usize,
+    buf: &mut Vec<u8>,
+    mut emit: impl FnMut(Cow<'_, [u8]>) -> bool,
+) -> io::Result<()> {
+    let window = block + BEFORE + AFTER;
+    reset_with_window(buf, len.min(window), window)?;
     if len <= BLOCK {
-        let mut data = Vec::new();
-        reserve(&mut data, len)?;
-        file.take(len as u64).read_to_end(&mut data)?;
-        for source in sources(&data) {
+        input.by_ref().take(len as u64).read_to_end(buf)?;
+        for source in sources(buf) {
             if let Some(bytes) = source.bytes()
                 && !emit(bytes)
             {
@@ -63,15 +110,7 @@ pub(super) fn visit(path: &Path, mut emit: impl FnMut(Cow<'_, [u8]>) -> bool) ->
         }
         return Ok(());
     }
-    scan_with_block(&mut file, len, READ_BLOCK, emit)
-}
 
-fn scan_with_block(
-    input: &mut (impl Read + Seek),
-    mut len: usize,
-    block: usize,
-    mut emit: impl FnMut(Cow<'_, [u8]>) -> bool,
-) -> io::Result<()> {
     let dxbc = memmem::Finder::new(b"DXBC");
     let magic = sgd5::magic_finder();
     let marker = sgd5::marker_finder();
@@ -79,8 +118,6 @@ fn scan_with_block(
     let mut raw = Vec::new();
     let mut packed = Vec::new();
     let mut archive = false;
-    let mut buf = Vec::new();
-    reserve(&mut buf, len.min(block + BEFORE + AFTER))?;
     let mut previous = 0;
     let mut start = 0usize;
     while start < len {
@@ -91,7 +128,7 @@ fn scan_with_block(
         // A file can shrink between metadata and either read. Only inspect
         // the bytes we received, including any complete records before EOF.
         let need = right - left - buf.len();
-        if input.by_ref().take(need as u64).read_to_end(&mut buf)? < need {
+        if input.by_ref().take(need as u64).read_to_end(buf)? < need {
             len = left + buf.len();
         }
         let until = (start + block).min(len);
@@ -137,9 +174,8 @@ fn scan_with_block(
             }
             input.seek(SeekFrom::Start(range.start as u64))?;
             let size = range.end.min(len) - range.start;
-            buf.clear();
-            reserve(&mut buf, size)?;
-            if input.by_ref().take(size as u64).read_to_end(&mut buf)? < size {
+            reset_with_window(buf, size, window)?;
+            if input.by_ref().take(size as u64).read_to_end(buf)? < size {
                 len = range.start + buf.len();
             }
             let data = &buf[..];
@@ -175,7 +211,7 @@ mod tests {
         len: usize,
         mut emit: impl FnMut(Cow<'_, [u8]>),
     ) -> io::Result<()> {
-        super::scan_with_block(input, len, BLOCK, |bytes| {
+        super::scan_with_block(input, len, BLOCK, &mut Vec::new(), |bytes| {
             emit(bytes);
             true
         })
@@ -204,6 +240,115 @@ mod tests {
         .unwrap();
         assert_eq!(got, expected);
         got
+    }
+
+    #[test]
+    fn packed_records_precede_raw_and_can_stop_both_scan_paths() -> io::Result<()> {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("neovi-mixed-{}-{nonce}", std::process::id()));
+        let mut scanner = Scanner::default();
+        for padding in [0, BLOCK] {
+            let mut data = raw(1, 32);
+            data.extend_from_slice(PACKED);
+            data.resize(data.len() + padding, 0);
+            data.extend_from_slice(b"SGD5");
+            std::fs::write(&path, data)?;
+            let mut ids = Vec::new();
+            scanner.visit(&path, |bytes| {
+                ids.push(bytes[4]);
+                false
+            })?;
+            assert_eq!(ids, [0]);
+            ids.clear();
+            scanner.visit(&path, |bytes| {
+                ids.push(bytes[4]);
+                true
+            })?;
+            assert_eq!(ids, [0, 1]);
+        }
+        std::fs::remove_file(&path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn reuses_a_window_without_carrying_bytes_or_oversized_reads_between_files() -> io::Result<()> {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("neovi-window-{}-{nonce}", std::process::id()));
+        let mut scanner = Scanner::default();
+        let mut ids = Vec::new();
+        let mut storage = None;
+        for size in [READ_BLOCK + 1, BLOCK + 1, BLOCK, 32, READ_BLOCK + 1] {
+            let mut data = raw(1, 32);
+            data.resize(size, 0);
+            std::fs::write(&path, data)?;
+            scanner.visit(&path, |bytes| {
+                ids.push(bytes[4]);
+                true
+            })?;
+            assert!((READ_BLOCK + 1..=WINDOW).contains(&scanner.buf.capacity()));
+            if let Some(ptr) = storage {
+                assert_eq!(scanner.buf.as_ptr(), ptr);
+            } else {
+                storage = Some(scanner.buf.as_ptr());
+            }
+        }
+        assert_eq!(ids, [1, 1, 1, 1, 1]);
+        std::fs::write(&path, [])?;
+        scanner.visit(&path, |_| unreachable!())?;
+        std::fs::write(&path, raw(2, WINDOW + 1))?;
+        scanner.visit(&path, |bytes| {
+            ids.push(bytes[4]);
+            false
+        })?;
+        std::fs::remove_file(&path)?;
+        assert_eq!(ids, [1, 1, 1, 1, 1, 2]);
+        assert!(scanner.buf.capacity() <= WINDOW);
+        Ok(())
+    }
+
+    #[test]
+    fn reused_buffer_preserves_window_overlap_across_files() -> io::Result<()> {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("neovi-overlap-{}-{nonce}", std::process::id()));
+        let mut scanner = Scanner::default();
+
+        // Prime the scanner buffer with a previous file containing a different shader.
+        let mut first = vec![0xAA; READ_BLOCK + 64];
+        first[..32].copy_from_slice(&raw(9, 32));
+        std::fs::write(&path, &first)?;
+        let mut first_ids = Vec::new();
+        scanner.visit(&path, |bytes| {
+            first_ids.push(bytes[4]);
+            true
+        })?;
+        assert_eq!(first_ids, [9]);
+        let ptr = scanner.buf.as_ptr();
+        let cap = scanner.buf.capacity();
+
+        // Second file places raw DXBC and packed SGD5 records across READ_BLOCK boundaries.
+        let mut second = vec![0; 2 * READ_BLOCK + 128];
+        second[..32].copy_from_slice(&raw(1, 32));
+        let raw_at = READ_BLOCK - 3;
+        second[raw_at..raw_at + 32].copy_from_slice(&raw(2, 32));
+        let packed_at = 2 * READ_BLOCK - BEFORE;
+        second[packed_at..packed_at + PACKED.len()].copy_from_slice(PACKED);
+        let magic_at = second.len() - 4;
+        second[magic_at..].copy_from_slice(b"SGD5");
+        std::fs::write(&path, &second)?;
+
+        let mut got = Vec::new();
+        scanner.visit(&path, |bytes| {
+            got.push(bytes.into_owned());
+            true
+        })?;
+        std::fs::remove_file(&path)?;
+
+        assert_eq!(scanner.buf.as_ptr(), ptr);
+        assert_eq!(scanner.buf.capacity(), cap);
+        assert_eq!(got, [raw(0, 32), raw(1, 32), raw(2, 32)]);
+        Ok(())
     }
 
     #[test]
@@ -303,8 +448,53 @@ mod tests {
     }
 
     #[test]
+    fn smaller_reads_reuse_the_existing_allocation() -> io::Result<()> {
+        let mut buf = vec![1; 4096];
+        let storage = buf.as_ptr();
+        let capacity = buf.capacity();
+        reset_with_window(&mut buf, 32, WINDOW)?;
+        assert!(buf.is_empty());
+        assert_eq!(buf.capacity(), capacity);
+        assert_eq!(buf.as_ptr(), storage);
+        Ok(())
+    }
+
+    #[test]
+    fn growth_retries_exact_size_when_speculative_doubling_fails() -> io::Result<()> {
+        let mut buf = Vec::with_capacity(1024);
+        buf.extend_from_slice(&[0x55; 1024]);
+        let mut attempts = Vec::new();
+        reset_with(&mut buf, 1500, WINDOW, |vec, n| {
+            attempts.push(n);
+            if n > 1500 {
+                Err(())
+            } else {
+                vec.try_reserve_exact(n).map_err(|_| ())
+            }
+        })?;
+        assert_eq!(attempts, [2048, 1500]);
+        assert!(buf.is_empty());
+        assert!(buf.capacity() >= 1500);
+
+        let cap = buf.capacity();
+        let next = cap.saturating_mul(2).min(WINDOW);
+        let want = cap + 100;
+        assert!(want < next);
+        attempts.clear();
+        let err = reset_with(&mut buf, want, WINDOW, |_, n| {
+            attempts.push(n);
+            Err::<(), ()>(())
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::OutOfMemory);
+        assert_eq!(attempts, [next, want]);
+        assert_eq!(buf.capacity(), 0);
+        Ok(())
+    }
+
+    #[test]
     fn failed_buffer_growth_is_reported_as_out_of_memory() {
-        let err = reserve(&mut Vec::new(), usize::MAX).unwrap_err();
+        let err = reset_with_window(&mut Vec::new(), usize::MAX, WINDOW).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::OutOfMemory);
     }
 
@@ -355,10 +545,16 @@ mod tests {
             .filter_map(|source| source.bytes().map(Cow::into_owned))
             .collect();
         let mut got = Vec::new();
-        scan_with_block(&mut Cursor::new(&data), data.len(), READ_BLOCK, |s| {
-            got.push(s.into_owned());
-            true
-        })
+        scan_with_block(
+            &mut Cursor::new(&data),
+            data.len(),
+            READ_BLOCK,
+            &mut Vec::new(),
+            |s| {
+                got.push(s.into_owned());
+                true
+            },
+        )
         .unwrap();
         assert_eq!(got, expected);
         assert_eq!(got, [raw(0, 32), raw(1, 32), raw(2, 32)]);
