@@ -702,7 +702,7 @@ struct TimerState {
 }
 
 /// Single shared timer wheel/heap replacing per-delayed-callback detached OS
-/// threads. Ready entries are dispatched through `background_or_inline` so a
+/// threads. Entries requiring callbacks are handed to the host pool so a
 /// blocking callback cannot stall other timers.
 struct Timer {
     state: Mutex<TimerState>,
@@ -820,14 +820,20 @@ impl Timer {
             };
             let queue = entry.queue;
             let port = entry.port;
-            background_or_inline(Box::new(move || {
+            let mut delivery: Background = Box::new(move || {
                 super::placement::title_thread();
                 if queue.is_terminated() {
                     scheduled.run(true);
                 } else if let Err(scheduled) = queue.deliver(port, scheduled) {
                     scheduled.run(true);
                 }
-            }));
+            });
+            // A failed worker launch returns ownership. Never use the inline
+            // fallback here, even under resource pressure.
+            while let Err(rejected) = background(delivery) {
+                delivery = rejected;
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
     }
 }
@@ -2722,6 +2728,35 @@ mod tests {
         });
         handle.join().unwrap();
         assert_eq!(lock(&idle_pool.state).workers, 1);
+    }
+
+    #[test]
+    fn blocking_delayed_monitor_does_not_stall_the_timer() {
+        use std::sync::mpsc::{Receiver, Sender, channel};
+        type Signals = (Sender<()>, Receiver<()>);
+        extern "system" fn monitor(ctx: *mut c_void, _: *const Queue, _: u32) {
+            // SAFETY: this queue receives exactly one submission.
+            let signals = unsafe { Box::from_raw(ctx.cast::<Signals>()) };
+            let _ = signals.0.send(());
+            let _ = signals.1.recv_timeout(Duration::from_secs(5));
+        }
+        extern "system" fn noop(_: *mut c_void, _: bool) {}
+        let (entered, started) = channel::<()>();
+        let (release, wait) = channel::<()>();
+        let ctx = Box::into_raw(Box::new((entered, wait))).cast();
+        let (blocked, other) = (manual_queue(), manual_queue());
+        let mut token = 0;
+        assert_eq!(XTaskQueueRegisterMonitor(blocked, ctx, Some(monitor), &mut token), S_OK);
+        assert_eq!(XTaskQueueSubmitDelayedCallback(blocked, WORK, 5, std::ptr::null_mut(), Some(noop)), S_OK);
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(XTaskQueueSubmitDelayedCallback(other, WORK, 5, std::ptr::null_mut(), Some(noop)), S_OK);
+        let progressed = XTaskQueueDispatch(other, WORK, 2_000);
+        release.send(()).unwrap();
+        XTaskQueueUnregisterMonitor(blocked, token);
+        assert!(XTaskQueueDispatch(blocked, WORK, 2_000));
+        XTaskQueueCloseHandle(blocked);
+        XTaskQueueCloseHandle(other);
+        assert!(progressed);
     }
 
     #[test]

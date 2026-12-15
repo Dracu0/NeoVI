@@ -66,7 +66,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use larp_game::hooks::Function;
 use larp_hle::mips::{self as layer, Kind, Range};
@@ -1771,10 +1771,8 @@ extern "system" fn release(texture: u64) -> u64 {
             flags = get::<u16>(tex + 0x10);
             (address, (address != 0).then_some(address))
         } else {
-            let rh = (parts.get64(0) != 0
-                && (RAMP_IMAGES_COUNT.load(Ordering::Acquire) != 0
-                    || VIEW_IMAGES_COUNT.load(Ordering::Acquire) != 0))
-                .then(|| texture_address(tex));
+            // The first fill may be decoding before either cache has an entry.
+            let rh = (parts.get64(0) != 0).then(|| texture_address(tex));
             (0, rh)
         };
         let memory_was_loaded = layer::is_loaded(memory);
@@ -1870,9 +1868,7 @@ extern "system" fn release(texture: u64) -> u64 {
                         VIEW_IMAGES_COUNT.store(views.len(), Ordering::Release);
                     }
                 }
-                for buf in removed {
-                    retire_view(buf);
-                }
+                drop(removed); // Published slots keep their own references.
             }
         }
     }
@@ -2154,31 +2150,43 @@ pub unsafe fn plain_layout(block: usize) -> usize {
     *cache.entry(key).or_insert_with(|| Box::leak(Box::new(layout)) as *mut PlainLayout as usize)
 }
 
+// A fill pins the image through publication. Each slot then holds that pin
+// for its entire epoch, until the title clears it and a refill replaces it.
+// Only the last slot/cache owner can start the grace period for late readers.
+struct ViewImage(Box<[u8]>);
+
+impl Drop for ViewImage {
+    fn drop(&mut self) {
+        retire_view(std::mem::take(&mut self.0));
+    }
+}
+
 type ViewImageKey = (u64, u32, u32, u32);
 /// Plain images given to CPU sampler views, keyed by `(handle, level, row, rows)`
 /// with a secondary handle index so [`release`] is O(1) for non-view textures.
 #[derive(Default)]
 struct ViewImageMap {
-    by_key: HashMap<ViewImageKey, Box<[u8]>>,
+    by_key: HashMap<ViewImageKey, Arc<ViewImage>>,
+    published: HashMap<usize, Arc<ViewImage>>,
     by_handle: HashMap<u64, Vec<ViewImageKey>>,
 }
 
 impl ViewImageMap {
-    fn get(&self, key: &ViewImageKey) -> Option<&Box<[u8]>> {
+    fn get(&self, key: &ViewImageKey) -> Option<&Arc<ViewImage>> {
         self.by_key.get(key)
     }
 
     fn insert(&mut self, key: ViewImageKey, buf: Box<[u8]>) -> u64 {
         if let Some(existing) = self.by_key.get(&key) {
-            return existing.as_ptr() as u64;
+            return existing.0.as_ptr() as u64;
         }
         let ptr = buf.as_ptr() as u64;
-        self.by_key.insert(key, buf);
+        self.by_key.insert(key, Arc::new(ViewImage(buf)));
         self.by_handle.entry(key.0).or_default().push(key);
         ptr
     }
 
-    fn remove_handle(&mut self, handle: u64) -> Vec<Box<[u8]>> {
+    fn remove_handle(&mut self, handle: u64) -> Vec<Arc<ViewImage>> {
         let Some(keys) = self.by_handle.remove(&handle) else {
             return Vec::new();
         };
@@ -2280,7 +2288,7 @@ fn try_insert_view(
     is_loaded: impl FnOnce() -> bool,
 ) -> InsertOutcome {
     if let Some(existing) = views.get(&key) {
-        return InsertOutcome::Inserted(existing.as_ptr() as u64);
+        return InsertOutcome::Inserted(existing.0.as_ptr() as u64);
     }
     if !is_loaded() || is_releasing(key.0) {
         return InsertOutcome::Aborted;
@@ -2378,10 +2386,24 @@ fn fill(index: usize) {
         };
         let title_layout = get::<usize>(t.g(t.m.globals.view_layouts) + 8 * (entry + 10 * swizzled));
         let size = u64::from(high) << 32 | u64::from(width);
-        let (layout, texels) = match loaded_handle(texture) {
-            Some(handle) => loaded_view(texture, handle, title_layout, function),
-            None => (title_layout, t.call2(t.m.calls.cpu_address_of, get(texture + 0x18), get(texture + 0x20))),
+        let (layout, texels, pin) = match loaded_handle(texture) {
+            Some(handle) => {
+                let (layout, pin) = loaded_view(texture, handle, title_layout, function);
+                let texels = pin.as_ref().map_or(0, |image| image.0.as_ptr() as u64);
+                (layout, texels, pin)
+            }
+            None => (title_layout, t.call2(t.m.calls.cpu_address_of, get(texture + 0x18), get(texture + 0x20)), None),
         };
+        // Recheck after decoding in case another fill won the same slot.
+        let mut views = VIEW_IMAGES.lock().unwrap_or_else(|e| e.into_inner());
+        if get::<u64>(view + 8) != 0 {
+            return;
+        }
+        if let Some(image) = pin {
+            views.published.insert(view, image);
+        } else {
+            views.published.remove(&view);
+        }
         put::<usize>(view + 24, layout);
         put::<u64>(view + 16, size);
         put::<u64>(view + 8, texels);
@@ -2395,7 +2417,7 @@ fn fill(index: usize) {
 ///
 /// # Safety
 /// The title's texture and its layout object (or 0).
-unsafe fn loaded_view(texture: usize, handle: u64, title_layout: usize, function: u64) -> (usize, u64) {
+unsafe fn loaded_view(texture: usize, handle: u64, title_layout: usize, function: u64) -> (usize, Option<Arc<ViewImage>>) {
     // SAFETY: by the caller.
     unsafe {
         let level = if title_layout != 0 {
@@ -2429,33 +2451,26 @@ unsafe fn loaded_view(texture: usize, handle: u64, title_layout: usize, function
         if VIEW_IMAGES_COUNT.load(Ordering::Acquire) != 0
             && let Some(existing) = VIEW_IMAGES.lock().unwrap_or_else(|e| e.into_inner()).get(&key)
         {
-            return (layout, existing.as_ptr() as u64);
+            return (layout, Some(Arc::clone(existing)));
         }
-        let mut texels = 0u64;
         for _ in 0..3 {
             let start_epoch = unload_epoch(handle);
             if !layer::is_loaded(handle) || is_releasing(handle) {
-                return (layout, 0);
+                return (layout, None);
             }
             let Some(image) = layer::level_image(handle, level) else {
                 unreached(function, "a CPU sampler view's texture has no plain image (the layer's premise line says why)");
             };
             let mut plain = vec![0u8; l.size as usize].into_boxed_slice();
             lay_out(&image, l.measures(), plain.as_mut_ptr(), plain.len(), "a CPU sampler view");
-            let outcome = {
-                let mut views = VIEW_IMAGES.lock().unwrap_or_else(|e| e.into_inner());
-                try_insert_view(&mut views, key, plain, start_epoch, || layer::is_loaded(handle))
-            };
-            match outcome {
-                InsertOutcome::Inserted(ptr) => {
-                    texels = ptr;
-                    break;
-                }
-                InsertOutcome::Aborted => return (layout, 0),
+            let mut views = VIEW_IMAGES.lock().unwrap_or_else(|e| e.into_inner());
+            match try_insert_view(&mut views, key, plain, start_epoch, || layer::is_loaded(handle)) {
+                InsertOutcome::Inserted(_) => return (layout, views.get(&key).cloned()),
+                InsertOutcome::Aborted => return (layout, None),
                 InsertOutcome::Retry => continue,
             }
         }
-        (layout, texels)
+        (layout, None)
     }
 }
 
@@ -3138,6 +3153,22 @@ mod row_tests {
         views.retire_at(vec![4u8; 64].into_boxed_slice(), now + VIEW_RETIRE_GRACE + std::time::Duration::from_secs(1));
         assert_eq!(views.queue.len(), 1);
         assert_eq!(views.bytes, 64);
+    }
+
+    #[test]
+    fn released_view_stays_pinned_until_all_published_slots_quiesce() {
+        let mut views = ViewImageMap::default();
+        let key = (17, 0, 4, 4);
+        views.insert(key, vec![7; 16].into_boxed_slice());
+        let image = views.get(&key).unwrap().clone();
+        let weak = Arc::downgrade(&image);
+        views.published.insert(1, image.clone());
+        views.published.insert(2, image);
+        drop(views.remove_handle(17));
+        views.published.remove(&1);
+        assert_eq!(weak.upgrade().unwrap().0[0], 7);
+        views.published.remove(&2);
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]

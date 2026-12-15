@@ -163,21 +163,6 @@ impl VirtualRegions {
         added
     }
 
-    fn record_decommit(&mut self, from: usize, to: usize) -> usize {
-        let mut removed = 0usize;
-        if let Some((&base, region)) = self.map.range_mut(..=from).next_back()
-            && base.saturating_add(region.len) > from
-        {
-            let hi = to.min(base.saturating_add(region.len));
-            removed += region.committed.remove(from, hi);
-        }
-        for (&base, region) in self.map.range_mut(from.saturating_add(1)..to) {
-            let hi = to.min(base.saturating_add(region.len));
-            removed += region.committed.remove(base, hi);
-        }
-        removed
-    }
-
     fn record_decommit_if_generation(
         &mut self,
         base: usize,
@@ -246,21 +231,20 @@ pub(super) fn on_virtual_free_release(base: usize, len: usize, generation: u64) 
     larp_gpu::title_memory_remapped(base, len);
 }
 
-/// Subtracts decommitted bytes strictly within title-owned virtual reservations
-/// after host `VirtualFree(base, size, MEM_DECOMMIT)` succeeded. When
-/// `generation` is provided (for `size == 0` full-region decommits), ignores
-/// stale notifications if a concurrent release+realloc changed ownership.
-pub(super) fn on_virtual_free_decommit(base: usize, size: usize, generation: Option<u64>) {
-    let Some((from, to)) = page_range(base, size) else {
+/// A sized decommit may start inside its reservation. Snapshot the owner
+/// before calling the host so a late notification cannot touch a new owner.
+pub(super) fn decommit_owner(address: usize) -> Option<(usize, u64)> {
+    let regions = VIRTUAL_REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+    let (&base, region) = regions.map.range(..=address).next_back()?;
+    (address - base < region.len).then_some((base, region.generation))
+}
+
+pub(super) fn on_virtual_free_decommit(address: usize, size: usize, base: usize, generation: u64) {
+    let Some((from, to)) = page_range(address, size) else {
         return;
     };
-    let removed = {
-        let mut regions = VIRTUAL_REGIONS.lock().unwrap_or_else(|e| e.into_inner());
-        match generation {
-            Some(generation) => regions.record_decommit_if_generation(base, generation, from, to),
-            None => regions.record_decommit(from, to),
-        }
-    };
+    let removed = VIRTUAL_REGIONS.lock().unwrap_or_else(|e| e.into_inner())
+        .record_decommit_if_generation(base, generation, from, to);
     if removed > 0 {
         VIRTUAL_COMMITTED_BYTES.fetch_sub(removed, Ordering::Relaxed);
     }
@@ -3148,9 +3132,9 @@ mod physical_pages_tests {
         let mut vr = VirtualRegions::default();
         assert_eq!(vr.record_reservation(0x1000, 0x4000, Some((0x1000, 0x5000))), (0x4000, 0));
         let gen1 = vr.map[&0x1000].generation;
-        assert_eq!(vr.record_decommit(0x2000, 0x4000), 0x2000);
+        assert_eq!(vr.record_decommit_if_generation(0x1000, gen1, 0x2000, 0x4000), 0x2000);
         // Repeated decommit of already-decommitted span subtracts 0.
-        assert_eq!(vr.record_decommit(0x2000, 0x4000), 0);
+        assert_eq!(vr.record_decommit_if_generation(0x1000, gen1, 0x2000, 0x4000), 0);
         // Re-commit overlapping span counts only the newly added bytes.
         assert_eq!(vr.record_commit(0x1000, 0x3000), 0x1000);
         // Wrong generation cannot wipe a reused reservation on release or decommit(size == 0).
@@ -3207,11 +3191,15 @@ mod physical_pages_tests {
             (old_gen, new_gen)
         };
         assert_ne!(old_gen, new_gen);
-        let before = VIRTUAL_COMMITTED_BYTES.load(Ordering::Relaxed);
-        on_virtual_free_decommit(base, 0x2000, Some(old_gen));
-        assert_eq!(VIRTUAL_COMMITTED_BYTES.load(Ordering::Relaxed), before);
-        on_virtual_free_decommit(base, 0x2000, Some(new_gen));
-        assert_eq!(VIRTUAL_COMMITTED_BYTES.load(Ordering::Relaxed), before - 0x2000);
+        let committed = || VIRTUAL_REGIONS.lock().unwrap_or_else(|e| e.into_inner()).map[&base].committed.total();
+        assert_eq!(decommit_owner(base + 0x1000), Some((base, new_gen)));
+        on_virtual_free_decommit(base + 0x1000, 0x1000, base, old_gen);
+        on_virtual_free_decommit(base, 0x2000, base, old_gen);
+        assert_eq!(committed(), 0x2000);
+        on_virtual_free_decommit(base + 0x1000, 0x1000, base, new_gen);
+        assert_eq!(committed(), 0x1000);
+        on_virtual_free_decommit(base, 0x2000, base, new_gen);
+        assert_eq!(committed(), 0);
         let _ = VIRTUAL_REGIONS.lock().unwrap_or_else(|e| e.into_inner()).take_if_generation(base, new_gen);
     }
 }

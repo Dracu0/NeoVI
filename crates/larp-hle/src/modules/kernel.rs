@@ -575,6 +575,12 @@ pub extern "system" fn VirtualFree(address: *mut c_void, size: usize, free_type:
         None
     };
 
+    let decommit = if is_decommit && base != 0 && size != 0 {
+        super::xmem::decommit_owner(base).map(|(owner, generation)| (owner, size, generation))
+    } else {
+        tracked_release.map(|(len, generation)| (base, len, generation))
+    };
+
     let done = host::virtual_free(address, size, free_type);
     if done != 0 && base != 0 {
         if is_plain_release {
@@ -582,10 +588,8 @@ pub extern "system" fn VirtualFree(address: *mut c_void, size: usize, free_type:
                 super::xmem::on_virtual_free_release(base, len, generation);
             }
         } else if is_decommit {
-            if size != 0 {
-                super::xmem::on_virtual_free_decommit(base, size, None);
-            } else if let Some((len, generation)) = tracked_release {
-                super::xmem::on_virtual_free_decommit(base, len, Some(generation));
+            if let Some((owner, len, generation)) = decommit {
+                super::xmem::on_virtual_free_decommit(base, len, owner, generation);
             }
         } else if is_placeholder_op {
             super::xmem::on_virtual_free_placeholder_op(base, size);

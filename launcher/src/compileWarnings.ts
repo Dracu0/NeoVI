@@ -129,7 +129,7 @@ export function evaluateCompileWarnings(
         message: 'Low free memory ({0} GiB available, up to {1} compile workers). Full preparation may stall longer on startup unless you close background apps or use Balanced or Fast.',
         params: [est.headroomGib.toFixed(1), est.effectiveHoldWorkers],
       })
-    } else if (logical != null && logical <= 8) {
+    } else if (logical != null && logical <= 12) {
       warnings.push({
         field: 'prepareMode',
         severity: 'warn',
