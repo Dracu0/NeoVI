@@ -500,13 +500,9 @@ fn replacements() {
         let to = out.join(&rel_out);
         built.push(to.clone());
         if kind != "hlsl" {
-            let need_copy = if modified(&to) >= from && to.is_file() {
-                false
-            } else {
-                match (std::fs::read(path), std::fs::read(&to)) {
-                    (Ok(src), Ok(dst)) => src != dst,
-                    _ => true,
-                }
+            let need_copy = match (std::fs::read(path), std::fs::read(&to)) {
+                (Ok(src), Ok(dst)) => src != dst,
+                _ => true,
             };
             if need_copy && let Err(e) = std::fs::copy(path, &to) {
                 failed.push(format!("{}: {e}", to.display()));

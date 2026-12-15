@@ -43,8 +43,8 @@ mod tls_watch;
 mod windows;
 
 pub use crash::{
-    locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
-    report_unhandled_crashes,
+    locate, log_crash, log_crashes_to, note_crashing_thread, note_read_failed, note_title_output,
+    report_crashes, report_unhandled, report_unhandled_crashes,
 };
 pub use parachute_guard::enable_parachute_guard;
 pub use after::call_after;

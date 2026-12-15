@@ -133,7 +133,9 @@ pub fn run(
         return Ok(());
     }
     // Host device creation (including upscaler setup) can map driver caches
-    // before the title has a chance to reserve its 32-bit graphics heap.
+    // before the title has a chance to reserve its 32-bit graphics heap. A run
+    // with --execute already reserved this in `main.rs` before mods loaded;
+    // this idempotent call covers any other entry path into `run`.
     larp_hle::modules::xmem::reserve_low4g_cushion();
     // Issue #121 / #96: prevent Windows display sleep and screensavers while playing
     // (especially on gamepad / cutscenes where no mouse/keyboard events arrive).

@@ -47,11 +47,77 @@ function Invoke-Check([string]$Program, [string[]]$Arguments) {
     }
 }
 
+function Format-ProcessArgument([string]$Argument) {
+    if ($Argument.Length -eq 0) {
+        return '""'
+    }
+    if ($Argument -notmatch '[\s"]') {
+        return $Argument
+    }
+    # Escape backslashes before quotes and trailing backslashes before the closing quote.
+    $escaped = $Argument -replace '(\\*)"', '$1$1\"'
+    $escaped = $escaped -replace '(\\+)$', '$1$1'
+    return '"' + $escaped + '"'
+}
+
+function Join-ProcessArguments([string[]]$Arguments) {
+    return (@($Arguments | ForEach-Object { Format-ProcessArgument $_ }) -join ' ')
+}
+
+function Start-CheckProcess(
+    [string]$FilePath,
+    [string[]]$Arguments,
+    [string]$WorkingDirectory,
+    [string]$StdoutPath,
+    [string]$StderrPath
+) {
+    $argumentString = Join-ProcessArguments $Arguments
+    Write-Host "[$WorkingDirectory] $FilePath $argumentString"
+    $startParams = @{
+        FilePath               = $FilePath
+        WorkingDirectory       = $WorkingDirectory
+        RedirectStandardOutput = $StdoutPath
+        RedirectStandardError  = $StderrPath
+        NoNewWindow            = $true
+        PassThru               = $true
+    }
+    if ($argumentString.Length -gt 0) {
+        $startParams['ArgumentList'] = $argumentString
+    }
+    $proc = Start-Process @startParams
+    if (-not $proc) {
+        throw "Could not start $FilePath."
+    }
+    # Force handle acquisition immediately so Windows PowerShell 5.1 populates ExitCode after WaitForExit().
+    $null = $proc.Handle
+    return $proc
+}
+
+function Write-CheckLog([string]$Header, [string]$StdoutPath, [string]$StderrPath) {
+    Write-Host "=== $Header ==="
+    foreach ($logPath in @($StdoutPath, $StderrPath)) {
+        if (-not (Test-Path -LiteralPath $logPath -PathType Leaf)) { continue }
+        $content = [IO.File]::ReadAllText($logPath)
+        if ($content.Length -eq 0) { continue }
+        if ($content.EndsWith("`n")) {
+            Write-Host $content -NoNewline
+        } else {
+            Write-Host $content
+        }
+    }
+}
+
 $repo = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..')).FullName
 . (Join-Path $PSScriptRoot 'lib\workspace.ps1')
 $workspace = Get-NeoWorkspace $repo $TargetDir
 $prevTarget = $env:CARGO_TARGET_DIR
 $prevBuildTarget = $env:NEOVI_BUILD_TARGET
+$prevLauncherTarget = [Environment]::GetEnvironmentVariable('NEOVI_LAUNCHER_TARGET_DIR', 'Process')
+$launcherTargetDir = if (-not [string]::IsNullOrWhiteSpace($prevLauncherTarget)) {
+    $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($prevLauncherTarget)
+} else {
+    Join-Path $workspace.Target 'launcher'
+}
 $cargoCmd = Get-Command cargo -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
 if (-not $cargoCmd) { throw 'Cargo could not be found on PATH.' }
 $cargo = $cargoCmd.Source
@@ -69,11 +135,15 @@ if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { throw 'Version alignment check fai
 $prevRustcWrapper = [Environment]::GetEnvironmentVariable('RUSTC_WRAPPER', 'Process')
 $prevCargoBuildWrapper = [Environment]::GetEnvironmentVariable('CARGO_BUILD_RUSTC_WRAPPER', 'Process')
 $prevCargoIncremental = [Environment]::GetEnvironmentVariable('CARGO_INCREMENTAL', 'Process')
+$prevCargoBuildJobs = [Environment]::GetEnvironmentVariable('CARGO_BUILD_JOBS', 'Process')
 
 Push-Location -LiteralPath $repo
 try {
     $env:CARGO_TARGET_DIR = $workspace.Target
     $env:NEOVI_BUILD_TARGET = $workspace.Target
+    if (-not [string]::IsNullOrWhiteSpace($prevLauncherTarget)) {
+        $env:NEOVI_LAUNCHER_TARGET_DIR = $launcherTargetDir
+    }
     $cargoPrefix = @()
     $sccacheActive = $false
     if ($NoSccache) {
@@ -97,18 +167,82 @@ try {
         Set-ProcessEnvironmentVariable 'CARGO_INCREMENTAL' '0'
     }
 
-    if ($Scope -ne 'Launcher') {
-        # Run the full workspace in one unified Cargo invocation so shared proc-macro/syn
-        # feature graphs (e.g. clap_derive via `larp` + `thiserror` across `crates/*`)
-        # are resolved once instead of recompiling the workspace twice.
-        if ($useNextest) {
-            Invoke-Check $cargo ($cargoPrefix + @('nextest', 'run', '--locked', '--no-tests=pass', '--workspace', '--lib', '--bins', '--tests'))
-        } else {
-            Invoke-Check $cargo ($cargoPrefix + @('test', '--locked', '--workspace', '--lib', '--bins', '--tests'))
-        }
+    # Run the full workspace in one unified Cargo invocation so shared proc-macro/syn
+    # feature graphs (e.g. clap_derive via `larp` + `thiserror` across `crates/*`)
+    # are resolved once instead of recompiling the workspace twice.
+    $runtimeArgs = if ($useNextest) {
+        $cargoPrefix + @('nextest', 'run', '--locked', '--no-tests=pass', '--workspace', '--lib', '--bins', '--tests')
+    } else {
+        $cargoPrefix + @('test', '--locked', '--workspace', '--lib', '--bins', '--tests')
     }
 
-    if ($Scope -ne 'Runtime') {
+    if ($Scope -eq 'Full') {
+        $powershellExe = Join-Path $PSHOME 'powershell.exe'
+        if (-not (Test-Path -LiteralPath $powershellExe -PathType Leaf)) {
+            $powershellCmd = Get-Command powershell.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not $powershellCmd) { throw 'powershell.exe could not be found.' }
+            $powershellExe = $powershellCmd.Source
+        }
+
+        $launcherArgs = @(
+            '-NoProfile',
+            '-ExecutionPolicy', 'Bypass',
+            '-File', $PSCommandPath,
+            '-Scope', 'Launcher',
+            '-TargetDir', $workspace.Target
+        )
+        if ($ForcePnpmInstall) { $launcherArgs += '-ForcePnpmInstall' }
+        if ($NoNextest) { $launcherArgs += '-NoNextest' }
+        if ($NoSccache) { $launcherArgs += '-NoSccache' }
+
+        $logDir = Join-Path ([IO.Path]::GetTempPath()) ('neovi-check-' + [guid]::NewGuid().ToString('N'))
+        [void][IO.Directory]::CreateDirectory($logDir)
+        $runtimeStdout = Join-Path $logDir 'runtime.stdout.log'
+        $runtimeStderr = Join-Path $logDir 'runtime.stderr.log'
+        $launcherStdout = Join-Path $logDir 'launcher.stdout.log'
+        $launcherStderr = Join-Path $logDir 'launcher.stderr.log'
+        $runtimeProc = $null
+        $launcherProc = $null
+        try {
+            $capJobs = ([Environment]::ProcessorCount -le 4) -and [string]::IsNullOrWhiteSpace($prevCargoBuildJobs)
+            try {
+                if ($capJobs) { Set-ProcessEnvironmentVariable 'CARGO_BUILD_JOBS' '3' }
+                $runtimeProc = Start-CheckProcess -FilePath $cargo -Arguments $runtimeArgs -WorkingDirectory $repo -StdoutPath $runtimeStdout -StderrPath $runtimeStderr
+                if ($capJobs) { Set-ProcessEnvironmentVariable 'CARGO_BUILD_JOBS' '2' }
+                $launcherProc = Start-CheckProcess -FilePath $powershellExe -Arguments $launcherArgs -WorkingDirectory $repo -StdoutPath $launcherStdout -StderrPath $launcherStderr
+            } finally {
+                Set-ProcessEnvironmentVariable 'CARGO_BUILD_JOBS' $prevCargoBuildJobs
+            }
+            $runtimeProc.WaitForExit()
+            $launcherProc.WaitForExit()
+            $runtimeExit = $runtimeProc.ExitCode
+            $launcherExit = $launcherProc.ExitCode
+            $failures = @()
+            if ($null -eq $runtimeExit -or $runtimeExit -ne 0) {
+                $failures += "Runtime checks failed with exit code $runtimeExit."
+            }
+            if ($null -eq $launcherExit -or $launcherExit -ne 0) {
+                $failures += "Launcher checks failed with exit code $launcherExit."
+            }
+            if ($failures.Count -gt 0) {
+                throw ($failures -join ' ')
+            }
+        } finally {
+            foreach ($proc in @($runtimeProc, $launcherProc)) {
+                if ($null -ne $proc) {
+                    if (-not $proc.HasExited) { $proc.WaitForExit() }
+                    $proc.Dispose()
+                }
+            }
+            Write-CheckLog -Header 'Runtime checks' -StdoutPath $runtimeStdout -StderrPath $runtimeStderr
+            Write-CheckLog -Header 'Launcher checks' -StdoutPath $launcherStdout -StderrPath $launcherStderr
+            if (Test-Path -LiteralPath $logDir) {
+                Remove-Item -LiteralPath $logDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+    } elseif ($Scope -eq 'Runtime') {
+        Invoke-Check $cargo $runtimeArgs
+    } else {
         $launcherDir = Join-Path $repo 'launcher'
         Set-Location -LiteralPath $launcherDir
         $pnpm = @(Find-Pnpm)
@@ -134,7 +268,7 @@ try {
             Set-ProcessEnvironmentVariable 'COREPACK_ENABLE_AUTO_PIN' $autoPin
         }
 
-        $env:CARGO_TARGET_DIR = Join-Path $workspace.Target 'launcher'
+        $env:CARGO_TARGET_DIR = $launcherTargetDir
         Set-Location -LiteralPath (Join-Path $repo 'launcher\src-tauri')
         if ($useNextest) {
             Invoke-Check $cargo ($cargoPrefix + @('nextest', 'run', '--locked', '--no-tests=pass'))
@@ -146,8 +280,10 @@ try {
     Pop-Location
     Set-ProcessEnvironmentVariable 'CARGO_TARGET_DIR' $prevTarget
     Set-ProcessEnvironmentVariable 'NEOVI_BUILD_TARGET' $prevBuildTarget
+    Set-ProcessEnvironmentVariable 'NEOVI_LAUNCHER_TARGET_DIR' $prevLauncherTarget
     Set-ProcessEnvironmentVariable 'RUSTC_WRAPPER' $prevRustcWrapper
     Set-ProcessEnvironmentVariable 'CARGO_BUILD_RUSTC_WRAPPER' $prevCargoBuildWrapper
     Set-ProcessEnvironmentVariable 'CARGO_INCREMENTAL' $prevCargoIncremental
+    Set-ProcessEnvironmentVariable 'CARGO_BUILD_JOBS' $prevCargoBuildJobs
 }
 Write-Host "$Scope checks passed."

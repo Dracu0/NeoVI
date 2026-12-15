@@ -277,10 +277,37 @@ enum Console {
     SeriesS,
 }
 
+/// Declares the process Per-Monitor V2 DPI aware before any window is created.
+/// A process that declares nothing is given a work area and monitor scaled down
+/// by Windows display scaling (125%, 150%), so the title's window is fitted to
+/// that and DWM stretches it back up (a blurry picture). Returns whether it was
+/// set.
+///
+/// Ported from GimzzyLarp af0ce7fb3c (GPL-3.0-or-later).
+#[cfg(windows)]
+fn dpi_aware() -> bool {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetProcessDpiAwarenessContext(context: isize) -> i32;
+    }
+    /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
+    const PER_MONITOR_V2: isize = -4;
+    // SAFETY: takes a documented constant context handle and touches no Rust memory.
+    unsafe { SetProcessDpiAwarenessContext(PER_MONITOR_V2) != 0 }
+}
+
 fn main() -> Result<()> {
     #[cfg(windows)]
     tune_allocator();
+    // Before any window: keep the title's window, work area, and swap chain in physical pixels.
+    #[cfg(windows)]
+    let dpi_aware = dpi_aware();
     larp_core::logging::init();
+    #[cfg(windows)]
+    tracing::info!(
+        per_monitor_v2 = dpi_aware,
+        "start: DPI awareness (false: already set, e.g. by compatibility settings, or refused)"
+    );
     // The baseline launcher inspects this marker before starting a v3 binary
     // on older CPUs. Leave custom builds targeting a lower baseline alone.
     #[cfg(all(
@@ -368,8 +395,12 @@ fn main() -> Result<()> {
             card_budget,
             title_args,
         } => {
+            // Reserve the low-4GiB cushion before mods, their proxies, and
+            // driver libraries map into the process and fragment low address
+            // space (ported from clancy ae6837132e, GPL-3.0-or-later).
             // Mods load before the title is mapped and started, as LarpCity's do.
             if execute {
+                larp_hle::modules::xmem::reserve_low4g_cushion();
                 mods::start_ultrawide(exe.parent());
                 mods::load_mods();
             }

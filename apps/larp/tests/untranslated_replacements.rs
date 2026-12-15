@@ -51,11 +51,25 @@ fn decal_resolve_layout() -> NativeProgram {
     }
 }
 
+fn compiled_replacements_dir(repo: &std::path::Path) -> std::path::PathBuf {
+    std::env::var_os("NEOVI_BUILD_TARGET")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()))
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| repo.join("target"))
+        .join("shader-replace")
+}
+
 // The loader reads its folder once per process: run in a child that names the build's folder,
 // so an override in the environment cannot change what is read.
 #[test]
 fn a_program_that_does_not_translate_takes_its_replacement_only_with_an_interface() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/shader-replace");
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .unwrap();
+    let dir = compiled_replacements_dir(repo);
     if std::env::var_os("LARP_SHADER_REPLACE").as_deref() != Some(dir.as_os_str()) {
         let child = std::process::Command::new(std::env::current_exe().unwrap())
             .args([

@@ -403,6 +403,9 @@ fn select_placement(allowed: u64, better: u64) -> Option<(u64, u64)> {
     Some((wanted, spare_cores(allowed, wanted)))
 }
 
+/// Fewest processors the title's threads are bound to (`fast`); fewer better ones bind nothing.
+const MIN_BOUND: u32 = 12;
+
 fn chosen() -> Option<usize> {
     let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
     let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
@@ -422,6 +425,16 @@ fn chosen() -> Option<usize> {
         );
         return None;
     };
+    // The console gives the title 14 processors: squeezed onto fewer (a laptop's
+    // four fast cores, Core Ultra 5 class) its threads queue behind each other
+    // and the game stutters; the host's scheduler does better with all.
+    if wanted.count_ones() < MIN_BOUND {
+        tracing::info!(
+            better = listed(wanted),
+            "thread placement: the host's better cores are too few for the title's threads; nothing is bound"
+        );
+        return None;
+    }
     BACKGROUND_MASK.store(background, Relaxed);
     tracing::info!(
         bound = listed(wanted),

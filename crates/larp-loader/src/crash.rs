@@ -50,6 +50,38 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
     }
 }
 
+/// What the faulting thread was doing, asked of the layer at a report
+/// ([`note_crashing_thread`]).
+///
+/// Ported from Darner d085413cbf (GPL-3.0-or-later).
+static THREAD_NOTE: std::sync::OnceLock<fn() -> Option<String>> = std::sync::OnceLock::new();
+
+/// Registers a lock-free callback that says, on the faulting thread, what that
+/// thread was doing (for example, the pipeline it was making inside a driver
+/// compiler whose frames have no names). Its line follows the frames of every
+/// report.
+pub fn note_crashing_thread(note: fn() -> Option<String>) {
+    let _ = THREAD_NOTE.set(note);
+}
+
+/// Formats [`note_crashing_thread`]'s note as a crash-report line when non-empty.
+fn thread_note_line(note: Option<String>) -> Option<String> {
+    note.filter(|n| !n.is_empty())
+        .map(|n| format!("  this thread was making: {n}"))
+}
+
+/// The first read of the title's files that failed for good in this run
+/// ([`note_read_failed`]). Reads from the crash handler are wait-free.
+///
+/// Ported from clancy 052988af45 (GPL-3.0-or-later).
+static READ_FAILED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Records the first fatal title-file read failure (`what` names the file, the
+/// offset, and why) so the crash report prints it if the title ends itself.
+pub fn note_read_failed(what: String) {
+    let _ = READ_FAILED.set(what);
+}
+
 /// Prints a trapped import or other non-exception failure and appends it to
 /// the crash log even if the launcher closed its stderr pipe.
 pub fn log_crash(text: &str) {
@@ -379,6 +411,83 @@ fn sse4a(code: &[u8], xmm: &mut [M128A; 16]) -> Option<usize> {
     Some(len)
 }
 
+/// Whether `site` (`module+0xoffset` from [`module_of`]) matches `image` (with
+/// `.` or `-` suffix, such as `larp-image-<hash>.dll`) and exact `offset_hex`.
+fn is_image_site(site: &str, image: &str, offset_hex: &str) -> bool {
+    let Some((module, at)) = site.split_once('+') else {
+        return false;
+    };
+    at == offset_hex
+        && module
+            .strip_prefix(image)
+            .is_some_and(|rest| rest.starts_with('.') || rest.starts_with('-'))
+}
+
+/// Title `int3`s that are only debugger breaks: after stepping over `int3`, the
+/// title's own code continues normally (`int3; jmp short`).
+///
+/// `b99f876b74d4a77f+0x2279daa`: after three or more slow frames that none of
+/// its listed jobs explains, the frame-stall watchdog breaks for a debugger and
+/// then jumps to its normal return. Low-VRAM cards (6-8 GB) hit this while
+/// streaming stalls.
+///
+/// Ported from Darner ab62c47701 (GPL-3.0-or-later).
+const ALWAYS_STEPPED_OVER: [(&str, &str); 1] = [("larp-image-b99f876b74d4a77f", "0x2279daa")];
+
+/// Title exit site reached when a required read of its files fails for good
+/// (`b99f876b74d4a77f+0x4da6315`, clancy 052988af45, GPL-3.0-or-later).
+const READ_FAILED_EXIT: (&str, &str) = ("larp-image-b99f876b74d4a77f", "0x4da6315");
+
+/// Whether `site` (`module+0xoffset` from [`module_of`]) is one of
+/// [`ALWAYS_STEPPED_OVER`] with a `jmp short` (`0xeb`) immediately after `int3`.
+fn always_stepped_over(site: &str, next: u8) -> bool {
+    next == 0xeb
+        && ALWAYS_STEPPED_OVER
+            .iter()
+            .any(|(image, offset)| is_image_site(site, image, offset))
+}
+
+/// Steps over known debugger-only `int3` breaks in the title image (see
+/// [`ALWAYS_STEPPED_OVER`]), logging each site once.
+///
+/// # Safety
+/// `info` is the exception pointer record the system passed to the handler.
+unsafe fn step_over_frame_stall(info: *mut EXCEPTION_POINTERS) -> bool {
+    // SAFETY: the system passes valid exception pointers.
+    let (record, context) = unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
+    if record.ExceptionCode != EXCEPTION_BREAKPOINT {
+        return false;
+    }
+    let at = context.Rip as usize;
+    if record.ExceptionAddress as usize != at {
+        return false;
+    }
+    let Some(code) = diagnostic_bytes::<2>(at) else {
+        return false;
+    };
+    if code[0] != 0xCC || code[1] != 0xEB {
+        return false;
+    }
+    let Some(site) = module_of(at) else {
+        return false;
+    };
+    if !always_stepped_over(&site, code[1]) {
+        return false;
+    }
+    static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+    if let Ok(mut seen) = SEEN.try_lock()
+        && !seen.contains(&at)
+    {
+        seen.push(at);
+        tracing::warn!(
+            site,
+            "the title's frame-stall break (int3) was stepped over, as a debugger would"
+        );
+    }
+    context.Rip = at as u64 + 1;
+    true
+}
+
 pub(crate) unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     // SAFETY: the system passes valid exception pointers.
     let fault = unsafe { &*(*info).ExceptionRecord };
@@ -398,6 +507,10 @@ pub(crate) unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i
     }
     // SAFETY: the system passes valid exception pointers.
     if unsafe { emulate_amd_only(info) } {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
+    // SAFETY: the system passes valid exception pointers.
+    if fault.ExceptionCode == EXCEPTION_BREAKPOINT && unsafe { step_over_frame_stall(info) } {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
     if FATAL.contains(&fault.ExceptionCode) {
@@ -629,11 +742,20 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     let mut text = String::new();
     let mut stderr = std::io::stderr();
     let mut line = |l: String| report_line(&mut stderr, &mut text, &l);
+    let site = locate(at);
     line(format!(
-        "larp: {what} {:#010x} at {}{detail}",
+        "larp: {what} {:#010x} at {site}{detail}",
         code as u32,
-        locate(at)
     ));
+    if is_image_site(&site, READ_FAILED_EXIT.0, READ_FAILED_EXIT.1) {
+        line(
+            "  known cause: the title could not read its own data: the drive stopped answering, or a game file is damaged (the read that failed is named below, and in the log as `dstorage: request failed`)"
+                .to_owned(),
+        );
+    }
+    if to_file && let Some(read) = READ_FAILED.get() {
+        line(format!("  the read that failed: {read}"));
+    }
     line(format!(
         "  rax {:#x} rbx {:#x} rcx {:#x} rdx {:#x} rsi {:#x} rdi {:#x} rsp {:#x} rbp {:#x}",
         context.Rax,
@@ -658,6 +780,9 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     ));
     for (i, pc) in unwind(*context).into_iter().enumerate() {
         line(format!("  #{i:<2} {}", locate(pc as usize)));
+    }
+    if let Some(note) = THREAD_NOTE.get().and_then(|note| thread_note_line(note())) {
+        line(note);
     }
     if code == EXCEPTION_BREAKPOINT && let Some(index) = crate::tls::title_tls_index() {
         let array: usize;
@@ -994,6 +1119,51 @@ mod clwb_loop_tests {
 #[cfg(test)]
 mod report_tests {
     use super::*;
+
+    #[test]
+    fn the_crashing_threads_note_is_a_line_only_when_it_says_something() {
+        assert_eq!(
+            thread_note_line(Some("[compute a567b9ef845fb680]".into())).as_deref(),
+            Some("  this thread was making: [compute a567b9ef845fb680]")
+        );
+        assert_eq!(thread_note_line(Some(String::new())), None);
+        assert_eq!(thread_note_line(None), None);
+    }
+
+    #[test]
+    fn the_frame_stall_break_is_always_stepped_over() {
+        assert!(always_stepped_over("larp-image-b99f876b74d4a77f.dll+0x2279daa", 0xeb));
+        assert!(always_stepped_over("larp-image-b99f876b74d4a77f-p2f9ea84c.dll+0x2279daa", 0xeb));
+        assert!(!always_stepped_over("larp-image-b99f876b74d4a77f.dll+0x2279daa", 0xe8));
+        assert!(!always_stepped_over("larp-image-b99f876b74d4a77f.dll+0x3e42541", 0xeb));
+        assert!(!always_stepped_over("larp-image-0000000000000000.dll+0x2279daa", 0xeb));
+        assert!(!always_stepped_over("larp-image-b99f876b74d4a77fx.dll+0x2279daa", 0xeb));
+        assert!(!always_stepped_over("larp-image-b99f876b74d4a77f.dll+0x12279daa", 0xeb));
+    }
+
+    #[test]
+    fn read_failed_exit_matches_only_known_image_and_offset() {
+        assert!(is_image_site(
+            "larp-image-b99f876b74d4a77f.dll+0x4da6315",
+            READ_FAILED_EXIT.0,
+            READ_FAILED_EXIT.1
+        ));
+        assert!(is_image_site(
+            "larp-image-b99f876b74d4a77f-patched.dll+0x4da6315",
+            READ_FAILED_EXIT.0,
+            READ_FAILED_EXIT.1
+        ));
+        assert!(!is_image_site(
+            "larp-image-0000000000000000.dll+0x4da6315",
+            READ_FAILED_EXIT.0,
+            READ_FAILED_EXIT.1
+        ));
+        assert!(!is_image_site(
+            "larp-image-b99f876b74d4a77f.dll+0x2279daa",
+            READ_FAILED_EXIT.0,
+            READ_FAILED_EXIT.1
+        ));
+    }
 
     #[test]
     fn assertion_tls_checks_the_slot_and_formats_each_word() {

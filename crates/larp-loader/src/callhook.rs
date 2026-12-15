@@ -11,7 +11,8 @@
 //! ([`Regs`]), restores everything, runs the bytes it replaced (an entry
 //! hook's prologue; nothing for a call site) and jumps on to the original
 //! code: the title sees the same registers, flags and stack as without it.
-//! The routine runs on a 16-byte aligned stack with its shadow space.
+//! The routine runs on a 16-byte aligned stack with its shadow space, also
+//! when the hooked place is inside a function body (the thunk aligns it).
 //!
 //! A routine may replace [`Regs::ret`] (the return address of the call
 //! being made) with an [`after_stub`]: the function then returns there,
@@ -59,20 +60,30 @@ pub fn is_call_to(code: &[u8], site: usize, target: usize) -> bool {
 
 /// The thunk: saves, calls `before`, restores, runs `replaced`, jumps to
 /// `resume`. Position independent.
+///
+/// Stack alignment ported from GimzzyLarp 48e884ba13 (GPL-3.0-or-later).
 fn before_thunk(before: usize, replaced: &[u8], resume: usize) -> Vec<u8> {
+    // pushfq; push rax, rcx, rdx, r8, r9, r10, r11: `Regs` at rsp.
     let mut c = vec![0x9C, 0x50, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53];
-    c.extend([0x48, 0x81, 0xEC, 0x88, 0, 0, 0]); // sub rsp, 0x88
+    c.extend([0x48, 0x89, 0xE1]); // mov rcx, rsp: the saved registers
+    // Align the stack regardless of entry alignment (8 mod 16 at a function
+    // entry, or arbitrary inside a body). `rbx` is callee-saved and holds the
+    // unaligned `rsp`; flags clobbered by `and` were saved above by `pushfq`.
+    c.extend([0x53]); // push rbx
+    c.extend([0x48, 0x89, 0xE3]); // mov rbx, rsp
+    c.extend([0x48, 0x83, 0xE4, 0xF0]); // and rsp, -16
+    c.extend([0x48, 0x81, 0xEC, 0x80, 0, 0, 0]); // sub rsp, 0x80 (xmm0-5 and shadow space; rsp stays 0 mod 16 at call)
     for x in 0..6u8 {
         c.extend([0xF3, 0x0F, 0x7F, 0x44 | x << 3, 0x24, 0x20 + 0x10 * x]); // movdqu [rsp+..], xmmN
     }
-    c.extend([0x48, 0x8D, 0x8C, 0x24, 0x88, 0, 0, 0]); // lea rcx, [rsp+0x88]: the saved registers
     c.extend([0x48, 0xB8]);
     c.extend((before as u64).to_le_bytes()); // mov rax, before
     c.extend([0xFF, 0xD0]); // call rax
     for x in 0..6u8 {
         c.extend([0xF3, 0x0F, 0x6F, 0x44 | x << 3, 0x24, 0x20 + 0x10 * x]); // movdqu xmmN, [rsp+..]
     }
-    c.extend([0x48, 0x81, 0xC4, 0x88, 0, 0, 0]); // add rsp, 0x88
+    c.extend([0x48, 0x89, 0xDC]); // mov rsp, rbx
+    c.extend([0x5B]); // pop rbx
     c.extend([0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59, 0x58, 0x9D]);
     c.extend(replaced);
     c.extend([0xFF, 0x25, 0, 0, 0, 0]); // jmp [rip]
@@ -244,16 +255,46 @@ pub unsafe fn hook_entry(entry: usize, prologue: &[u8], before: Before) -> Resul
 
 /// Writes `new` over the code at `at` if the bytes there are `expected`
 /// (refuses, changing nothing, otherwise; the error names what is there).
+/// `[base, base + size)` is the title image: the bytes are read, compared
+/// and written only where they lie inside it, and `new` must be exactly as
+/// long as the bytes checked, so nothing is written that was not compared
+/// first. Our own thunk pages are not part of the image; they are written
+/// when they are made ([`place`], `crate::tls`), not here.
+///
+/// Bounds and length checks ported from Darner ec8010af5d (GPL-3.0-or-later).
 ///
 /// # Safety
 /// `at` is mapped title code that no thread runs yet.
-pub unsafe fn patch_bytes(at: usize, expected: &[u8], new: &[u8]) -> Result<()> {
-    // SAFETY: the caller's mapped code.
+pub unsafe fn patch_bytes(
+    base: usize,
+    size: usize,
+    at: usize,
+    expected: &[u8],
+    new: &[u8],
+) -> Result<()> {
+    if new.len() != expected.len() {
+        bail!(
+            "a patch of {} bytes over the {} checked at {at:#x} would write what it did not check",
+            new.len(),
+            expected.len()
+        );
+    }
+    if at
+        .checked_sub(base)
+        .and_then(|offset| offset.checked_add(new.len()))
+        .is_none_or(|end| end > size)
+    {
+        bail!(
+            "a patch of {} bytes at {at:#x} is not inside the image at {base:#x} ({size} bytes)",
+            new.len()
+        );
+    }
+    // SAFETY: the caller's mapped code, inside the image (checked above).
     let found = unsafe { std::slice::from_raw_parts(at as *const u8, expected.len()) };
     if found != expected {
         bail!("bytes at {at:#x} are {found:02x?}, expected {expected:02x?}");
     }
-    // SAFETY: the caller's promise.
+    // SAFETY: the caller's promise; the same bytes as those just compared.
     unsafe { write_code(at, new) }
 }
 
@@ -275,4 +316,111 @@ pub fn after_stub(after: After) -> Result<usize> {
     NEAR.store(stub, Ordering::Relaxed);
     made.push((after as usize, stub));
     Ok(stub)
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    /// `rsp mod 16` at the routine's entry, as the routine's first instruction saw it.
+    static SEEN: AtomicU64 = AtomicU64::new(99);
+    static RCX_SEEN: AtomicU64 = AtomicU64::new(0);
+
+    unsafe extern "C" fn routine(regs: *mut Regs) {
+        RCX_SEEN.store(regs as u64, Ordering::Relaxed);
+    }
+
+    /// Runs the thunk from a caller whose `rsp` at the hooked place is `extra`
+    /// bytes below a function entry's (`8` for entry alignment, `0` for
+    /// mid-body alignment), recording `rsp mod 16` at the routine's entry.
+    fn run(extra: u8) -> u64 {
+        // Probe: `rsp mod 16` into SEEN, then tail jump to `routine`.
+        let mut probe = vec![0x48, 0x89, 0xE0, 0x83, 0xE0, 0x0F]; // mov rax, rsp; and eax, 15
+        probe.extend([0x48, 0xBA]); // mov rdx, &SEEN
+        probe.extend((&SEEN as *const AtomicU64 as u64).to_le_bytes());
+        probe.extend([0x48, 0x89, 0x02]); // mov [rdx], rax
+        probe.extend([0x48, 0xB8]); // mov rax, routine
+        probe.extend((routine as usize as u64).to_le_bytes());
+        probe.extend([0xFF, 0xE0]); // jmp rax (tail call: preserves entry rsp)
+        let probe_at = place(&SEEN as *const AtomicU64 as usize, &probe).expect("probe");
+        let ret_at = place(&SEEN as *const AtomicU64 as usize, &[0xC3]).expect("ret");
+        let thunk_at =
+            place(&SEEN as *const AtomicU64 as usize, &before_thunk(probe_at, &[], ret_at))
+                .expect("thunk");
+        let mut caller = vec![0x48, 0x83, 0xEC, extra]; // sub rsp, extra
+        caller.extend([0x48, 0xB8]);
+        caller.extend((thunk_at as u64).to_le_bytes()); // mov rax, thunk
+        caller.extend([0xFF, 0xD0]); // call rax
+        caller.extend([0x48, 0x83, 0xC4, extra, 0xC3]); // add rsp, extra; ret
+        let caller_at = place(&SEEN as *const AtomicU64 as usize, &caller).expect("caller");
+        // SAFETY: generated code following the Windows x64 ABI.
+        let f: extern "C" fn() = unsafe { std::mem::transmute::<usize, extern "C" fn()>(caller_at) };
+        SEEN.store(99, Ordering::Relaxed);
+        f();
+        SEEN.load(Ordering::Relaxed)
+    }
+
+    #[test]
+    fn routine_entry_is_abi_aligned_at_an_entry_and_inside_a_body() {
+        // Caller starts at 8 mod 16: with `sub rsp, 8`, `call` hands the thunk
+        // 8 mod 16 (function entry); with `sub rsp, 0`, 0 mod 16 (mid-body).
+        assert_eq!(run(8), 8, "function entry");
+        assert_eq!(run(0), 8, "inside a function body");
+        assert_ne!(RCX_SEEN.load(Ordering::Relaxed), 0);
+    }
+
+    /// The image window bounds the patch: a range that starts before it or
+    /// leaves it is refused, and nothing is written.
+    #[test]
+    fn a_patch_that_leaves_the_image_is_refused() {
+        let mut mem = [0xccu8; 64];
+        let image = mem.as_mut_ptr().wrapping_add(16);
+        let size = 32;
+        let expected = [0x48, 0x8b, 0x05, 0x11, 0x22, 0x33];
+        let new = [0x90; 6];
+        // SAFETY: buffer owned by this test; no thread executes it.
+        unsafe {
+            let before = image.wrapping_sub(expected.len());
+            std::ptr::copy_nonoverlapping(expected.as_ptr(), before, expected.len());
+            assert!(patch_bytes(image as usize, size, before as usize, &expected, &new).is_err());
+            assert_eq!(
+                std::slice::from_raw_parts(before, expected.len()),
+                &expected[..]
+            );
+            let edge = image.wrapping_add(size - 2);
+            std::ptr::copy_nonoverlapping(expected.as_ptr(), edge, expected.len());
+            assert!(patch_bytes(image as usize, size, edge as usize, &expected, &new).is_err());
+            assert_eq!(
+                std::slice::from_raw_parts(edge, expected.len()),
+                &expected[..]
+            );
+            std::ptr::copy_nonoverlapping(expected.as_ptr(), image, expected.len());
+            assert!(patch_bytes(image as usize, size, image as usize, &expected, &new).is_ok());
+            assert_eq!(std::slice::from_raw_parts(image, new.len()), &new[..]);
+        }
+    }
+
+    /// A patch is written only over the bytes it compared: mismatched lengths
+    /// are refused without modifying memory.
+    #[test]
+    fn a_patch_of_another_length_is_refused() {
+        let mut mem = [0xccu8; 16];
+        let image = mem.as_mut_ptr();
+        let expected = [0x48, 0x8b, 0x05, 0x11, 0x22];
+        // SAFETY: buffer owned by this test; no thread executes it.
+        unsafe {
+            std::ptr::copy_nonoverlapping(expected.as_ptr(), image, expected.len());
+            assert!(patch_bytes(image as usize, 16, image as usize, &expected, &[0x90; 7]).is_err());
+            assert_eq!(
+                std::slice::from_raw_parts(image, expected.len()),
+                &expected[..]
+            );
+            assert!(patch_bytes(image as usize, 16, image as usize, &expected, &[0x90; 3]).is_err());
+            assert_eq!(
+                std::slice::from_raw_parts(image, expected.len()),
+                &expected[..]
+            );
+        }
+    }
 }

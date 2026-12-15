@@ -11,7 +11,7 @@ on:
         type: boolean
         default: true
       skip_checks:
-        description: Skip check job (use only after check.yml already passed on this commit)
+        description: Skip check jobs (use only after check.yml already passed on this commit)
         type: boolean
         default: false
 
@@ -19,7 +19,7 @@ permissions:
   contents: read
 
 jobs:
-  check:
+  check-runtime:
     if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.skip_checks) }}
     runs-on: windows-2025
     timeout-minutes: 45
@@ -28,6 +28,64 @@ jobs:
         shell: powershell
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}\target
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      SCCACHE_GHA_ENABLED: 'true'
+      RUSTC_WRAPPER: sccache
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Check version matches tag when triggered on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          $tagVersion = $env:TAG_NAME.TrimStart('v')
+          $fileVersion = (Get-Content -Raw -LiteralPath VERSION).Trim()
+          if ($tagVersion -cne $fileVersion) {
+            throw "Git tag v$tagVersion does not match VERSION ($fileVersion)."
+          }
+
+      - name: Check version alignment
+        run: .\scripts\set-version.ps1 -Check
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+
+      - uses: mozilla-actions/sccache-action@v0.0.11
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-check-runtime
+          workspaces: .
+
+      - uses: actions/cache@v6
+        with:
+          path: target/shader-replace
+          key: shader-replace-windows-2025-${{ hashFiles('shaders/**', 'apps/larp/build.rs', 'apps/larp/build_support/**') }}
+          restore-keys: |
+            shader-replace-windows-2025-
+
+      - uses: taiki-e/install-action@nextest
+
+      - name: Run packaging and runtime checks
+        run: |
+          .\scripts\tests\build-release.ps1
+          node --test scripts/tests/issue-logs.test.mjs
+          .\scripts\check.ps1 -Scope Runtime
+
+  check-launcher:
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.skip_checks) }}
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: powershell
+    env:
+      NEOVI_LAUNCHER_TARGET_DIR: ${{ github.workspace }}\launcher\src-tauri\target
+      CARGO_PROFILE_DEV_DEBUG: '0'
       pnpm_config_store_dir: ${{ github.workspace }}\launcher\.pnpm-store
       SCCACHE_GHA_ENABLED: 'true'
       RUSTC_WRAPPER: sccache
@@ -64,23 +122,13 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: windows-check
-          workspaces: |
-            .
-            launcher/src-tauri
-
-      - uses: actions/cache@v6
-        with:
-          path: target/shader-replace
-          key: shader-replace-${{ hashFiles('shaders/**', 'apps/larp/build.rs', 'apps/larp/build_support/**') }}
+          shared-key: windows-check-launcher
+          workspaces: launcher/src-tauri
 
       - uses: taiki-e/install-action@nextest
 
-      - name: Run packaging and repository checks
-        run: |
-          .\scripts\tests\build-release.ps1
-          node --test scripts/tests/issue-logs.test.mjs
-          .\scripts\check.ps1
+      - name: Run launcher checks
+        run: .\scripts\check.ps1 -Scope Launcher
 
   build:
     runs-on: windows-2025
@@ -90,6 +138,7 @@ jobs:
         shell: powershell
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}\target
+      NEOVI_LAUNCHER_TARGET_DIR: ${{ github.workspace }}\launcher\src-tauri\target
       pnpm_config_store_dir: ${{ github.workspace }}\launcher\.pnpm-store
       SCCACHE_GHA_ENABLED: 'true'
       RUSTC_WRAPPER: sccache
@@ -135,7 +184,9 @@ jobs:
       - uses: actions/cache@v6
         with:
           path: target/shader-replace
-          key: shader-replace-${{ hashFiles('shaders/**', 'apps/larp/build.rs', 'apps/larp/build_support/**') }}
+          key: shader-replace-windows-2025-${{ hashFiles('shaders/**', 'apps/larp/build.rs', 'apps/larp/build_support/**') }}
+          restore-keys: |
+            shader-replace-windows-2025-
 
       - uses: actions/cache@v6
         id: nsis-cache
@@ -167,8 +218,8 @@ jobs:
             release-dist/release-manifest.json
 
   publish:
-    needs: [check, build]
-    if: ${{ !cancelled() && needs.build.result == 'success' && (needs.check.result == 'success' || needs.check.result == 'skipped') }}
+    needs: [check-runtime, check-launcher, build]
+    if: ${{ !cancelled() && needs.build.result == 'success' && (needs.check-runtime.result == 'success' || needs.check-runtime.result == 'skipped') && (needs.check-launcher.result == 'success' || needs.check-launcher.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

@@ -71,9 +71,28 @@ implicit_saturating_sub = "allow"
 min_max = "allow"
 undocumented_unsafe_blocks = "allow"
 
-[profile.dev.package."*"]
-# Dependencies (hashing, parsing) are hot paths when chewing through
-# gigabytes of game data; keep them fast even in debug builds.
+[profile.dev]
+debug = "line-tables-only"
+
+# Keep hot data-processing dependencies at opt-level = 2 even in debug builds
+# while letting heavy dev/test crates (windows, clap, object, iced-x86, syn,
+# tracing-subscriber) skip LLVM -O2 for faster dev and test compiles.
+[profile.dev.package.blake3]
+opt-level = 2
+
+[profile.dev.package.zlib-rs]
+opt-level = 2
+
+[profile.dev.package.fast-bcpack]
+opt-level = 2
+
+[profile.dev.package.opus-pure]
+opt-level = 2
+
+[profile.dev.package.miniz_oxide]
+opt-level = 2
+
+[profile.dev.package.memchr]
 opt-level = 2
 
 [profile.release]

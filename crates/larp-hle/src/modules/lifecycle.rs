@@ -268,7 +268,9 @@ const RELAUNCHED_FROM: &str = "LARP_RELAUNCHED_FROM";
 /// Starts `larp` again with `args` (after the title has suspended); the
 /// new process waits until this one has ended.
 pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
-    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE,
+    };
     let mut me: HANDLE = std::ptr::null_mut();
     // SAFETY: an inheritable duplicate of our own process handle.
     let duplicated = unsafe {
@@ -293,6 +295,12 @@ pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
     match spawned {
         Ok(child) => tracing::info!(pid = child.id(), ?args, "relaunch: started"),
         Err(e) => tracing::warn!(%e, "relaunch: failed, the title just ends"),
+    }
+    if duplicated && !me.is_null() {
+        // Our duplicate: the child has its own inherited copy by now (or
+        // never started), so this process's handle goes back.
+        // SAFETY: a handle `DuplicateHandle` made for us above.
+        unsafe { CloseHandle(me) };
     }
 }
 

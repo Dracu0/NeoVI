@@ -105,13 +105,29 @@ impl Title {
                 .find(|(p, _)| p == path)
                 .map(|(_, text)| text.as_str())
         };
-        let id = get("Game/TitleId").and_then(|v| u32::from_str_radix(v, 16).ok());
+        // The manifest may spell the id with a `0x` prefix or with spaces
+        // inside it (`0x0000 1234`); both used to fail the parse and the
+        // title silently became id 0.
+        let id = get("Game/TitleId").and_then(|v| {
+            let digits: String = v.chars().filter(|c| !c.is_whitespace()).collect();
+            let digits = digits
+                .strip_prefix("0x")
+                .or_else(|| digits.strip_prefix("0X"))
+                .unwrap_or(&digits);
+            u32::from_str_radix(digits, 16).ok()
+        });
         let storage_mb = get("Game/PersistentLocalStorage/SizeMB").and_then(|v| v.parse().ok());
         Title {
             id: id.unwrap_or(0),
             store_id: get("Game/StoreId").unwrap_or_default().to_owned(),
             storage: PathBuf::new(),
-            storage_bytes: storage_mb.unwrap_or(0) << 20,
+            // Saturating: `SizeMB * 1 MiB` wraps in u64 once SizeMB >= 2^44
+            // (for example 2^44 wraps to 0). Clamp overflowing manifests to
+            // the largest MiB-aligned value below u64::MAX.
+            storage_bytes: storage_mb
+                .unwrap_or(0_u64)
+                .checked_mul(1_u64 << 20)
+                .unwrap_or(u64::MAX & !((1_u64 << 20) - 1)),
         }
     }
 
@@ -202,35 +218,128 @@ pub fn title() -> Title {
 /// whole run.
 pub fn use_console_timers() {
     use windows_sys::Win32::Media::timeBeginPeriod;
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
-        ProcessPowerThrottling, SetProcessInformation,
-    };
-    // Call separately so Windows 10 (which does not know IGNORE_TIMER_RESOLUTION)
-    // still applies the EXECUTION_SPEED opt-out cleanly.
-    for flag in [
-        PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
-    ] {
-        let keep = PROCESS_POWER_THROTTLING_STATE {
-            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-            ControlMask: flag,
-            StateMask: 0,
-        };
-        // SAFETY: plain process settings; `keep` outlives the call.
-        unsafe {
-            SetProcessInformation(
-                GetCurrentProcess(),
-                ProcessPowerThrottling,
-                (&raw const keep).cast(),
-                size_of_val(&keep) as u32,
-            );
-        }
-    }
+
+    disable_ecoqos();
     // SAFETY: process-wide timer resolution request.
     unsafe {
         timeBeginPeriod(1);
+    }
+}
+
+/// `LARP_DISABLE_ECOQOS=0` leaves execution speed to Windows while retaining
+/// the timer request. Supply the entire control mask in one process update,
+/// falling back to separate `SPEED` and `TIMER` calls if the combined update
+/// is rejected.
+fn disable_ecoqos() {
+    let setting = std::env::var("LARP_DISABLE_ECOQOS").ok();
+    configure_throttling(setting.as_deref(), set_power_throttling);
+}
+
+fn configure_throttling(setting: Option<&str>, mut apply: impl FnMut(u32) -> bool) {
+    use windows_sys::Win32::System::Threading::{
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED as SPEED,
+        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION as TIMER,
+    };
+    if setting.map(str::trim) == Some("0") {
+        apply(TIMER);
+    } else if !apply(SPEED | TIMER) {
+        // Older Windows versions may reject the combined update; apply each
+        // opt-out independently so the 1 ms mixer timer opt-out is preserved.
+        apply(SPEED);
+        apply(TIMER);
+    }
+}
+
+fn set_power_throttling(mask: u32) -> bool {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetProcessInformation,
+    };
+    let keep = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: mask,
+        StateMask: 0,
+    };
+    // SAFETY: the current process pseudo-handle and state are valid for this call.
+    let ok = unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            (&raw const keep).cast(),
+            size_of_val(&keep) as u32,
+        )
+    };
+    if ok == 0 {
+        let error = std::io::Error::last_os_error();
+        tracing::debug!(mask, %error, "could not set process power throttling");
+    }
+    ok != 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_prefixed_or_spaced_title_id_is_the_id_it_names() {
+        let prefixed = Title::from_manifest("<Game><TitleId>0x00001234</TitleId></Game>");
+        assert_eq!(prefixed.id, 0x1234);
+        assert_eq!(format!("{:08X}", prefixed.id), "00001234");
+
+        let spaced = Title::from_manifest("<Game><TitleId>0x0000 1234</TitleId></Game>");
+        assert_eq!(spaced.id, 0x1234);
+
+        let upper = Title::from_manifest("<Game><TitleId>0X00001234</TitleId></Game>");
+        assert_eq!(upper.id, 0x1234);
+
+        let plain = Title::from_manifest("<Game><TitleId>00001234</TitleId></Game>");
+        assert_eq!(plain.id, 0x1234);
+
+        let junk = Title::from_manifest("<Game><TitleId>not hex</TitleId></Game>");
+        assert_eq!(junk.id, 0);
+    }
+
+    #[test]
+    fn from_manifest_storage_mb_sane_values_unchanged() {
+        let manifest =
+            "<Game><PersistentLocalStorage><SizeMB>2048</SizeMB></PersistentLocalStorage></Game>";
+        assert_eq!(Title::from_manifest(manifest).storage_bytes, 2048 * (1_u64 << 20));
+        assert_eq!(Title::from_manifest("<Game></Game>").storage_bytes, 0);
+    }
+
+    #[test]
+    fn from_manifest_storage_mb_overflow_saturates() {
+        const MAX_ALIGNED: u64 = 18_446_744_073_708_503_040; // 0xfffffffffff00000
+        for mb in [
+            "17592186044415",
+            "17592186044416",
+            "17592186044417",
+            "18446744073709551615",
+        ] {
+            let xml = format!(
+                "<Game><PersistentLocalStorage><SizeMB>{mb}</SizeMB></PersistentLocalStorage></Game>"
+            );
+            assert_eq!(Title::from_manifest(&xml).storage_bytes, MAX_ALIGNED, "{mb}");
+        }
+    }
+
+    #[test]
+    fn ecoqos_opt_out_preserves_timers_and_handles_older_windows() {
+        use windows_sys::Win32::System::Threading::{
+            PROCESS_POWER_THROTTLING_EXECUTION_SPEED as SPEED,
+            PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION as TIMER,
+        };
+        let masks = |setting, success| {
+            let mut calls = Vec::new();
+            configure_throttling(setting, |mask| {
+                calls.push(mask);
+                success
+            });
+            calls
+        };
+        assert_eq!(masks(None, true), [SPEED | TIMER]);
+        assert_eq!(masks(Some("1"), false), [SPEED | TIMER, SPEED, TIMER]);
+        assert_eq!(masks(Some(" 0 "), true), [TIMER]);
+        assert_eq!(masks(Some("0"), false), [TIMER]);
     }
 }

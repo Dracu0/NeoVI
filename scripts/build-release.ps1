@@ -11,7 +11,7 @@ scripts/set-version.ps1 that VERSION, Cargo manifests/lockfiles, launcher manife
 CHANGELOG.md agree.
 .PARAMETER TargetDir
 Cargo output directory. Defaults to CARGO_TARGET_DIR, then the checkout-specific workspace cache.
-The launcher is built into <TargetDir>\launcher.
+The launcher is built into <TargetDir>\launcher unless NEOVI_LAUNCHER_TARGET_DIR is set.
 .PARAMETER Dist
 Explicit reusable output directory for automation. By default saves a new workspace build.
 .PARAMETER OutputDirectory
@@ -98,6 +98,91 @@ function Assert-BuildId([string]$Name, [byte[]]$Bytes, [string]$Expected) {
     }
 }
 
+function Read-LogText([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return '' }
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    try {
+        $reader = New-Object IO.StreamReader($stream)
+        try { return $reader.ReadToEnd() } finally { $reader.Dispose() }
+    } finally {
+        $stream.Dispose()
+    }
+}
+
+function Start-BuildChild(
+    [string]$Header,
+    [string]$Label,
+    [string]$FilePath,
+    [string]$WorkDir,
+    [hashtable]$EnvMap,
+    [string[]]$ArgsList,
+    [string]$LogDir
+) {
+    $stdout = Join-Path $LogDir "$Label.out.log"
+    $stderr = Join-Path $LogDir "$Label.err.log"
+    $prev = @{}
+    try {
+        foreach ($key in $EnvMap.Keys) {
+            $prev[$key] = [Environment]::GetEnvironmentVariable($key, 'Process')
+            Set-ProcessEnvironmentVariable $key $EnvMap[$key]
+        }
+        $quoted = @($ArgsList | ForEach-Object {
+            if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ }
+        })
+        $proc = Start-Process -FilePath $FilePath -ArgumentList ($quoted -join ' ') `
+            -WorkingDirectory $WorkDir -NoNewWindow -PassThru `
+            -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+        # Force handle creation so Windows PowerShell 5.1 populates ExitCode after WaitForExit().
+        $null = $proc.Handle
+        return [pscustomobject]@{
+            Header = $Header
+            Label = $Label
+            Proc = $proc
+            StdOut = $stdout
+            StdErr = $stderr
+            Flushed = $false
+        }
+    } finally {
+        foreach ($key in $prev.Keys) {
+            Set-ProcessEnvironmentVariable $key $prev[$key]
+        }
+    }
+}
+
+function Stop-BuildChild([pscustomobject]$Job) {
+    if ($null -eq $Job -or $null -eq $Job.Proc) { return }
+    try {
+        if (-not $Job.Proc.HasExited) {
+            $prevPref = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                & taskkill.exe /T /F /PID $Job.Proc.Id 2>&1 | Out-Null
+            } finally {
+                $ErrorActionPreference = $prevPref
+            }
+        }
+    } catch {
+        # Process may have exited between HasExited and taskkill.
+    }
+    try {
+        $Job.Proc.WaitForExit()
+    } catch {
+        # Ignore wait errors during teardown.
+    }
+}
+
+function Write-BuildChildLogs([pscustomobject]$Job) {
+    if ($null -eq $Job -or $Job.Flushed) { return }
+    $Job.Flushed = $true
+    $outText = Read-LogText $Job.StdOut
+    $errText = Read-LogText $Job.StdErr
+    if ($outText -or $errText) {
+        Write-Host "=== $($Job.Header) ==="
+        if ($outText) { Write-Host $outText.TrimEnd() }
+        if ($errText) { Write-Host $errText.TrimEnd() }
+    }
+}
+
 $repo = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..')).FullName
 . (Join-Path $PSScriptRoot 'lib\workspace.ps1')
 $workspace = Get-NeoWorkspace $repo $TargetDir
@@ -110,7 +195,11 @@ if ($Dist) {
         }
     }
 }
-$launcherTargetDir = Join-Path $TargetDir 'launcher'
+$launcherTargetDir = if (-not [string]::IsNullOrWhiteSpace($env:NEOVI_LAUNCHER_TARGET_DIR)) {
+    $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($env:NEOVI_LAUNCHER_TARGET_DIR)
+} else {
+    Join-Path $TargetDir 'launcher'
+}
 $targetTriple = 'x86_64-pc-windows-msvc'
 $launcherDir = Join-Path $repo 'launcher'
 
@@ -193,10 +282,6 @@ if ($SkipBuild) {
     }
     if ($LASTEXITCODE -ne 0) { throw "pnpm failed to start ('$($pnpm -join ' ') --version')." }
 
-    # Fail on dependency or UI errors before spending minutes linking the runtime.
-    Invoke-PnpmInstallIfNeeded $launcherDir $pnpm[0] $pnpmArgs -Force:$ForcePnpmInstall
-    Invoke-Build $launcherDir @{ COREPACK_ENABLE_AUTO_PIN = '0' } { & $pnpm[0] @pnpmArgs run build }
-
     $effectiveCgu = if ($CodegenUnits -gt 0) {
         $CodegenUnits
     } elseif ($Lto -eq 'thin') {
@@ -262,7 +347,7 @@ if ($SkipBuild) {
         NEOVI_BUILD_ID = $buildId
     }
     foreach ($key in $cargoCommonEnv.Keys) { $neoviEnv[$key] = $cargoCommonEnv[$key] }
-    # Embed the web UI built above.
+    # Embed the web UI built in parallel with neovi.exe below.
     $launcherEnv = @{
         RUSTFLAGS = $null
         CARGO_ENCODED_RUSTFLAGS = $null
@@ -270,61 +355,55 @@ if ($SkipBuild) {
         NEOVI_BUILD_ID = $buildId
     }
     foreach ($key in $cargoCommonEnv.Keys) { $launcherEnv[$key] = $cargoCommonEnv[$key] }
-    # Build neovi.exe and neovi-launcher.exe concurrently (separate workspaces and target dirs).
+    if ([Environment]::ProcessorCount -le 4 -and -not [Environment]::GetEnvironmentVariable('CARGO_BUILD_JOBS', 'Process')) {
+        $neoviEnv['CARGO_BUILD_JOBS'] = '3'
+        $launcherEnv['CARGO_BUILD_JOBS'] = '2'
+        Write-Host "Capping concurrent Cargo jobs for $([Environment]::ProcessorCount)-CPU host: neovi=3, launcher=2"
+    }
+
+    # Build neovi.exe concurrently with the launcher web UI, then overlap neovi-launcher.exe
+    # (which embeds launcher/dist) with the remainder of neovi.exe.
     $cargoExe = (Get-Command cargo -CommandType Application | Select-Object -First 1).Source
     $neoviArgs = @($cargoExtraArgs) + @('build', '--release', '--locked', '-p', 'larp', '--target', $targetTriple, '--features', 'release-log-cap')
     $launcherArgs = @($cargoExtraArgs) + @('build', '--release', '--locked')
     $launcherManifestDir = Join-Path $launcherDir 'src-tauri'
     $runDir = Join-Path ([IO.Path]::GetTempPath()) ('neovi-build-logs-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $runDir | Out-Null
-    function Start-BuildChild([string]$Label, [string]$WorkDir, [hashtable]$EnvMap, [string[]]$ArgsList) {
-        $stdout = Join-Path $runDir "$Label.out.log"
-        $stderr = Join-Path $runDir "$Label.err.log"
-        $prev = @{}
-        try {
-            foreach ($key in $EnvMap.Keys) {
-                $prev[$key] = [Environment]::GetEnvironmentVariable($key, 'Process')
-                Set-ProcessEnvironmentVariable $key $EnvMap[$key]
-            }
-            $quoted = $ArgsList | ForEach-Object {
-                if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ }
-            }
-            $proc = Start-Process -FilePath $cargoExe -ArgumentList ($quoted -join ' ') `
-                -WorkingDirectory $WorkDir -NoNewWindow -PassThru `
-                -RedirectStandardOutput $stdout -RedirectStandardError $stderr
-            # Force handle creation so Windows PowerShell 5.1 populates ExitCode after WaitForExit().
-            $null = $proc.Handle
-            return [pscustomobject]@{ Label = $Label; Proc = $proc; StdOut = $stdout; StdErr = $stderr }
-        } finally {
-            foreach ($key in $prev.Keys) {
-                Set-ProcessEnvironmentVariable $key $prev[$key]
-            }
-        }
-    }
     $neoviJob = $null
     $launcherJob = $null
     try {
-        Write-Host "Building neovi.exe and neovi-launcher.exe in parallel..."
-        $neoviJob = Start-BuildChild 'neovi' $repo $neoviEnv $neoviArgs
-        $launcherJob = Start-BuildChild 'launcher' $launcherManifestDir $launcherEnv $launcherArgs
+        Write-Host 'Starting neovi.exe build in parallel with launcher UI build...'
+        $neoviJob = Start-BuildChild 'neovi.exe' 'neovi' $cargoExe $repo $neoviEnv $neoviArgs $runDir
+        try {
+            Invoke-PnpmInstallIfNeeded $launcherDir $pnpm[0] $pnpmArgs -Force:$ForcePnpmInstall
+            Invoke-Build $launcherDir @{ COREPACK_ENABLE_AUTO_PIN = '0' } { & $pnpm[0] @pnpmArgs run build }
+        } catch {
+            Stop-BuildChild $neoviJob
+            try { Write-BuildChildLogs $neoviJob } catch { Write-Warning "Could not read logs for $($neoviJob.Header): $_" }
+            throw
+        }
+        Write-Host 'Launcher UI build complete; starting neovi-launcher.exe build in parallel...'
+        $launcherJob = Start-BuildChild 'neovi-launcher.exe' 'launcher' $cargoExe $launcherManifestDir $launcherEnv $launcherArgs $runDir
         $neoviJob.Proc.WaitForExit()
         $launcherJob.Proc.WaitForExit()
-        foreach ($job in @($neoviJob, $launcherJob)) {
-            if (Test-Path -LiteralPath $job.StdOut) {
-                $text = [IO.File]::ReadAllText($job.StdOut)
-                if ($text) { Write-Host $text.TrimEnd() }
-            }
-            if (Test-Path -LiteralPath $job.StdErr) {
-                $text = [IO.File]::ReadAllText($job.StdErr)
-                if ($text) { Write-Host $text.TrimEnd() }
-            }
-        }
+        Write-BuildChildLogs $neoviJob
+        Write-BuildChildLogs $launcherJob
         if ($neoviJob.Proc.ExitCode -ne 0) { throw "neovi.exe build failed with exit code $($neoviJob.Proc.ExitCode)." }
         if ($launcherJob.Proc.ExitCode -ne 0) { throw "neovi-launcher.exe build failed with exit code $($launcherJob.Proc.ExitCode)." }
     } finally {
         foreach ($job in @($neoviJob, $launcherJob)) {
-            if ($null -ne $job -and -not $job.Proc.HasExited) {
-                $job.Proc.WaitForExit()
+            if ($null -eq $job) { continue }
+            try {
+                if (-not $job.Proc.HasExited) {
+                    Stop-BuildChild $job
+                }
+            } catch {
+                # Best-effort teardown so logs can still be flushed before deleting $runDir.
+            }
+            try {
+                Write-BuildChildLogs $job
+            } catch {
+                Write-Warning "Could not read logs for $($job.Header): $_"
             }
         }
         Remove-Item -LiteralPath $runDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -519,69 +598,110 @@ try {
         Copy-Item -LiteralPath $shaderFiles[$name].FullName -Destination (Join-Path $payload "shader-replace/$name")
     }
 
-    Add-Type -AssemblyName System.IO.Compression
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $zip = Join-Path $stage $zipName
     $entryNames = @('neovi.exe', 'neovi-launcher.exe') + @($copies.Keys) +
         @($shaderFiles.Keys | ForEach-Object { "shader-replace/$_" })
-    $archive = [IO.Compression.ZipFile]::Open($zip, [IO.Compression.ZipArchiveMode]::Create)
-    try {
-        foreach ($entryName in $entryNames) {
-            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
-                $archive, (Join-Path $payload $entryName), $entryName, [IO.Compression.CompressionLevel]::Optimal)
-        }
-    } finally {
-        $archive.Dispose()
-    }
-
-    # Check what was zipped, not only what was built: every file present, both programs this build.
-    $archive = [IO.Compression.ZipFile]::OpenRead($zip)
-    try {
-        $entries = @{}
-        foreach ($entry in $archive.Entries) { $entries[$entry.FullName] = $entry }
-        $missing = @($entryNames | Where-Object { -not $entries.ContainsKey($_) })
-        if ($missing) { throw "The zip is missing: $($missing -join ', ')." }
-        foreach ($name in @('neovi.exe', 'neovi-launcher.exe')) {
-            $memory = New-Object IO.MemoryStream
-            $stream = $entries[$name].Open()
-            try { $stream.CopyTo($memory) } finally { $stream.Dispose() }
-            Assert-BuildId "zipped $name" $memory.ToArray() $buildId
-        }
-    } finally {
-        $archive.Dispose()
-    }
-
-    $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
-    $sumLines = New-Object System.Collections.Generic.List[string]
-    $sumLines.Add("$hash  $zipName")
-
     $setup = $null
     $setupHash = $null
-    if ($makensis) {
-        $nsi = Join-Path $repo 'packaging\windows\neovi-setup.nsi'
-        $icon = Join-Path $launcherDir 'src-tauri\icons\icon.ico'
-        $setup = Join-Path $stage $setupName
-        # Derive the uninstaller from the ZIP allowlist. User scripts and
-        # custom replacements can share the same directories.
-        $uninstallFiles = Join-Path $stage 'uninstall-files.nsh'
-        $deletes = foreach ($entryName in $entryNames) {
-            if ($entryName -notmatch '^[a-zA-Z0-9_./-]+$' -or $entryName.Contains('..')) {
-                throw "Unexpected package name: $entryName"
+    $uninstallFiles = $null
+    $makensisJob = $null
+    $makensisLogDir = $null
+    try {
+        if ($makensis) {
+            $nsi = Join-Path $repo 'packaging\windows\neovi-setup.nsi'
+            $icon = Join-Path $launcherDir 'src-tauri\icons\icon.ico'
+            $setup = Join-Path $stage $setupName
+            # Derive the uninstaller from the ZIP allowlist. User scripts and
+            # custom replacements can share the same directories.
+            $uninstallFiles = Join-Path $stage 'uninstall-files.nsh'
+            $deletes = foreach ($entryName in $entryNames) {
+                if ($entryName -notmatch '^[a-zA-Z0-9_./-]+$' -or $entryName.Contains('..')) {
+                    throw "Unexpected package name: $entryName"
+                }
+                'Delete "$INSTDIR\' + $entryName.Replace('/', '\') + '"'
             }
-            'Delete "$INSTDIR\' + $entryName.Replace('/', '\') + '"'
+            if ($shaderFiles.Contains("nvidia-od/$shadowName")) {
+                $deletes += 'RMDir "$INSTDIR\shader-replace\nvidia-od"'
+            }
+            Set-Content -LiteralPath $uninstallFiles -Value $deletes -Encoding ascii
+            $makensisLogDir = Join-Path ([IO.Path]::GetTempPath()) ('neovi-makensis-logs-' + [guid]::NewGuid().ToString('N'))
+            New-Item -ItemType Directory -Path $makensisLogDir | Out-Null
+            $makensisArgs = @(
+                '/V2'
+                "/DVERSION=$version"
+                "/DPAYLOAD=$payload"
+                "/DICON=$icon"
+                "/DOUTFILE=$setup"
+                "/DUNINSTALL_FILES=$uninstallFiles"
+                $nsi
+            )
+            Write-Host 'Starting NSIS installer build in parallel with ZIP packaging...'
+            $makensisJob = Start-BuildChild 'makensis' 'makensis' $makensis $repo @{} $makensisArgs $makensisLogDir
         }
-        if ($shaderFiles.Contains("nvidia-od/$shadowName")) {
-            $deletes += 'RMDir "$INSTDIR\shader-replace\nvidia-od"'
+
+        Add-Type -AssemblyName System.IO.Compression
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $zip = Join-Path $stage $zipName
+        $archive = [IO.Compression.ZipFile]::Open($zip, [IO.Compression.ZipArchiveMode]::Create)
+        try {
+            foreach ($entryName in $entryNames) {
+                [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                    $archive, (Join-Path $payload $entryName), $entryName, [IO.Compression.CompressionLevel]::Optimal)
+            }
+        } finally {
+            $archive.Dispose()
         }
-        Set-Content -LiteralPath $uninstallFiles -Value $deletes -Encoding ascii
-        Invoke-Build $repo @{} {
-            & $makensis /V2 "/DVERSION=$version" "/DPAYLOAD=$payload" "/DICON=$icon" "/DOUTFILE=$setup" "/DUNINSTALL_FILES=$uninstallFiles" $nsi
+
+        # Check what was zipped, not only what was built: every file present, both programs this build.
+        $archive = [IO.Compression.ZipFile]::OpenRead($zip)
+        try {
+            $entries = @{}
+            foreach ($entry in $archive.Entries) { $entries[$entry.FullName] = $entry }
+            $missing = @($entryNames | Where-Object { -not $entries.ContainsKey($_) })
+            if ($missing) { throw "The zip is missing: $($missing -join ', ')." }
+            foreach ($name in @('neovi.exe', 'neovi-launcher.exe')) {
+                $memory = New-Object IO.MemoryStream
+                $stream = $entries[$name].Open()
+                try { $stream.CopyTo($memory) } finally { $stream.Dispose() }
+                Assert-BuildId "zipped $name" $memory.ToArray() $buildId
+            }
+        } finally {
+            $archive.Dispose()
         }
-        if (-not (Test-Path -LiteralPath $setup -PathType Leaf) -or (Get-Item -LiteralPath $setup).Length -lt 1MB) {
-            throw "NSIS installer '$setup' is missing or unexpectedly small."
+
+        $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
+        $sumLines = New-Object System.Collections.Generic.List[string]
+        $sumLines.Add("$hash  $zipName")
+
+        if ($makensisJob) {
+            $makensisJob.Proc.WaitForExit()
+            Write-BuildChildLogs $makensisJob
+            if ($makensisJob.Proc.ExitCode -ne 0) {
+                throw "NSIS installer build failed with exit code $($makensisJob.Proc.ExitCode)."
+            }
+            if (-not (Test-Path -LiteralPath $setup -PathType Leaf) -or (Get-Item -LiteralPath $setup).Length -lt 1MB) {
+                throw "NSIS installer '$setup' is missing or unexpectedly small."
+            }
+            $setupHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $setup).Hash.ToLowerInvariant()
+            $sumLines.Add("$setupHash  $setupName")
         }
-        $setupHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $setup).Hash.ToLowerInvariant()
-        $sumLines.Add("$setupHash  $setupName")
+    } finally {
+        if ($null -ne $makensisJob) {
+            try {
+                if (-not $makensisJob.Proc.HasExited) {
+                    Stop-BuildChild $makensisJob
+                }
+            } catch {
+                # Best-effort teardown so logs can still be flushed and stage can be deleted.
+            }
+            try {
+                Write-BuildChildLogs $makensisJob
+            } catch {
+                Write-Warning "Could not read logs for $($makensisJob.Header): $_"
+            }
+        }
+        if ($null -ne $makensisLogDir) {
+            Remove-Item -LiteralPath $makensisLogDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
 
     $sums = Join-Path $stage 'SHA256SUMS.txt'
