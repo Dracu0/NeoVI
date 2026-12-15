@@ -124,6 +124,68 @@ impl GraphicsState {
             && self.depth_format != DXGI_FORMAT_UNKNOWN
             && self.targets.NumRenderTargets > 0
     }
+
+    /// Whether this pipeline state is a pure alpha-blended color overlay
+    /// with no depth/stencil writes, no integer-target blend bypass, and
+    /// identity behavior when `src.a == 0` (such as `PS_CompositeIndirectDrawBlend`
+    /// `456f02b52910aabc` when `depth_of_field = off`).
+    pub(crate) fn is_alpha_noop_overlay(&self) -> bool {
+        if self.targets.NumRenderTargets > 1 || self.blend.AlphaToCoverageEnable.as_bool() {
+            return false;
+        }
+        let no_depth_write = self.depth_format == DXGI_FORMAT_UNKNOWN
+            || !self.depth.DepthEnable.as_bool()
+            || self.depth.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ZERO;
+        let no_stencil_write = self.depth_format == DXGI_FORMAT_UNKNOWN
+            || !self.depth.StencilEnable.as_bool()
+            || self.depth.StencilWriteMask == 0;
+        if !no_depth_write || !no_stencil_write {
+            return false;
+        }
+        if self.targets.NumRenderTargets == 0 {
+            return true;
+        }
+        let fmt = self.targets.RTFormats[0];
+        if fmt != DXGI_FORMAT_UNKNOWN && integer_format(fmt) {
+            return false;
+        }
+        let rt0 = &self.blend.RenderTarget[0];
+        if rt0.RenderTargetWriteMask == 0 {
+            return true;
+        }
+        if rt0.LogicOpEnable.as_bool() || !rt0.BlendEnable.as_bool() {
+            return false;
+        }
+        let rgb_noop = (rt0.RenderTargetWriteMask & 0x7) == 0
+            || (rt0.BlendOp == D3D12_BLEND_OP_ADD
+                && rt0.SrcBlend == D3D12_BLEND_SRC_ALPHA
+                && matches!(rt0.DestBlend, D3D12_BLEND_INV_SRC_ALPHA | D3D12_BLEND_ONE));
+        let alpha_noop = (rt0.RenderTargetWriteMask & 0x8) == 0
+            || (rt0.BlendOpAlpha == D3D12_BLEND_OP_ADD
+                && matches!(rt0.SrcBlendAlpha, D3D12_BLEND_ZERO | D3D12_BLEND_SRC_ALPHA)
+                && matches!(rt0.DestBlendAlpha, D3D12_BLEND_ONE | D3D12_BLEND_INV_SRC_ALPHA));
+        rgb_noop && alpha_noop
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_alpha_overlay(blend_enable: bool) -> Self {
+        let mut g = Self::default();
+        g.targets.NumRenderTargets = 1;
+        g.targets.RTFormats[0] = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT;
+        g.depth.DepthEnable = false.into();
+        g.blend.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
+            BlendEnable: blend_enable.into(),
+            SrcBlend: D3D12_BLEND_SRC_ALPHA,
+            DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
+            BlendOp: D3D12_BLEND_OP_ADD,
+            SrcBlendAlpha: D3D12_BLEND_ONE,
+            DestBlendAlpha: D3D12_BLEND_ZERO,
+            BlendOpAlpha: D3D12_BLEND_OP_ADD,
+            RenderTargetWriteMask: 0x7,
+            ..Default::default()
+        };
+        g
+    }
 }
 
 /// Integer render target formats: D3D12 cannot blend into them.
@@ -2789,6 +2851,74 @@ mod tests {
         // Fullscreen lighting / post-process / UI with DepthEnable=false -> sync.
         g.depth.DepthEnable = false.into();
         assert!(!g.is_depth_tested_geometry());
+    }
+
+    #[test]
+    fn alpha_noop_overlay_matches_dof_composite_blend_and_rejects_unsafe_states() {
+        let base_state = || {
+            let mut g = GraphicsState::default();
+            g.targets.NumRenderTargets = 1;
+            g.targets.RTFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            g.depth.DepthEnable = false.into();
+            g.blend.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
+                BlendEnable: true.into(),
+                SrcBlend: D3D12_BLEND_SRC_ALPHA,
+                DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
+                BlendOp: D3D12_BLEND_OP_ADD,
+                SrcBlendAlpha: D3D12_BLEND_ONE,
+                DestBlendAlpha: D3D12_BLEND_ZERO,
+                BlendOpAlpha: D3D12_BLEND_OP_ADD,
+                RenderTargetWriteMask: 0x7,
+                ..Default::default()
+            };
+            g
+        };
+        assert!(base_state().is_alpha_noop_overlay());
+
+        // Omitted depth format in stream keeps Default DepthEnable=true, but no DSV is bound.
+        let mut omitted_depth = base_state();
+        omitted_depth.depth = GraphicsState::default().depth;
+        omitted_depth.depth_format = DXGI_FORMAT_UNKNOWN;
+        assert!(omitted_depth.is_alpha_noop_overlay());
+
+        // Non-blended overwrite (e.g. copy pass) must not be treated as an alpha no-op.
+        let mut no_blend = base_state();
+        no_blend.blend.RenderTarget[0].BlendEnable = false.into();
+        assert!(!no_blend.is_alpha_noop_overlay());
+
+        // Full RGBA write mask with alpha overwrite (ONE / ZERO) would zero destination alpha.
+        let mut overwrite_alpha = base_state();
+        overwrite_alpha.blend.RenderTarget[0].RenderTargetWriteMask = 0xf;
+        assert!(!overwrite_alpha.is_alpha_noop_overlay());
+
+        // Full RGBA write mask with alpha-preserving blend is safe.
+        overwrite_alpha.blend.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_SRC_ALPHA;
+        overwrite_alpha.blend.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
+        assert!(overwrite_alpha.is_alpha_noop_overlay());
+
+        // Depth write or stencil write must disqualify.
+        let mut depth_write = base_state();
+        depth_write.depth_format = DXGI_FORMAT_D32_FLOAT;
+        depth_write.depth.DepthEnable = true.into();
+        depth_write.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        assert!(!depth_write.is_alpha_noop_overlay());
+        depth_write.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        assert!(depth_write.is_alpha_noop_overlay());
+
+        let mut stencil_write = base_state();
+        stencil_write.depth_format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+        stencil_write.depth.StencilEnable = true.into();
+        stencil_write.depth.StencilWriteMask = 0xff;
+        assert!(!stencil_write.is_alpha_noop_overlay());
+
+        // Integer targets disable blending in D3D12, and MRT > 1 is disqualified.
+        let mut int_rt = base_state();
+        int_rt.targets.RTFormats[0] = DXGI_FORMAT_R16G16B16A16_UINT;
+        assert!(!int_rt.is_alpha_noop_overlay());
+
+        let mut mrt = base_state();
+        mrt.targets.NumRenderTargets = 2;
+        assert!(!mrt.is_alpha_noop_overlay());
     }
 
     fn push_input(g: &mut GraphicsState, name: &str, index: u32, format: DXGI_FORMAT, slot: u32, offset: u32) {

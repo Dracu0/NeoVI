@@ -7500,7 +7500,7 @@ impl State {
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
-        if self.masked_out() {
+        if self.masked_out() || crate::pipeline::is_dof_noop(self.pipeline as This) {
             return;
         }
         // More than 65,535 groups in a dimension is undefined on the host
@@ -10445,7 +10445,7 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
-        if self.masked_out() {
+        if self.masked_out() || crate::pipeline::is_dof_noop(self.pipeline as This) {
             return;
         }
         #[cfg(feature = "diagnostics")]
@@ -10666,7 +10666,7 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
-        if self.masked_out() {
+        if self.masked_out() || crate::pipeline::is_dof_noop(self.pipeline as This) {
             return;
         }
         #[cfg(feature = "diagnostics")]
@@ -10774,7 +10774,9 @@ impl State {
         const DISPATCH: u32 = 2;
         const MESH: u32 = 10;
         // (done: nothing of it exists)
-        if kind != DISPATCH && self.masked_out() {
+        if kind != DISPATCH
+            && (self.masked_out() || crate::pipeline::is_dof_noop(self.pipeline as This))
+        {
             return true;
         }
         #[cfg(feature = "diagnostics")]

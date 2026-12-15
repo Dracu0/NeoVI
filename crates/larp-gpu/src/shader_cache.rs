@@ -627,6 +627,11 @@ pub(crate) fn postfx_strips(container: &[u8]) -> Strips {
     larp_shader::emit::postfx_strips_for(container, asked)
 }
 
+/// Whether depth of field is disabled by settings (`depth_of_field = off` / `LARP_DEPTH_OF_FIELD=0`).
+pub(crate) fn depth_of_field_stripped() -> bool {
+    postfx_asked().dof
+}
+
 /// The key part of a program's rules by hash (`larp_shader::emit::rules_for`), with the screen
 /// effects left out of it: `rules` unchanged when none is, so every other program keeps its
 /// entry, whatever the options; else a digest of its own for each set of them, so a

@@ -104,6 +104,7 @@ impl Pending {
         self.shaders.is_empty()
             || super::super::skipped_shader(&self.shaders).is_some()
             || self.shaders.iter().any(|s| super::left_out_on_amd(&s.hash))
+            || super::super::is_dof_noop_shaders(&self.shaders, self.graphics.as_deref())
     }
 }
 
