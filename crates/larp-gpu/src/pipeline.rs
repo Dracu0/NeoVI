@@ -1436,6 +1436,9 @@ struct Pipeline {
     quad: OnceLock<Arc<make::Pending>>,
     /// One of the ray-tracing structure builder's ([`of_builder`]): never made nor run.
     builder: bool,
+    /// Pure DoF composite overlay (`456f02b52910aabc` `PS_CompositeIndirectDrawBlend`)
+    /// when `depth_of_field = off`: skipped completely without compiling or drawing.
+    dof_noop: bool,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -1552,8 +1555,84 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
         .map(|shader| shader.hash.as_str())
 }
 
+/// Pixel shader hash for `PS_CompositeIndirectDrawBlend` (DoF bicubic B-spline composite).
+const DOF_COMPOSITE_PS: &str = "456f02b52910aabc";
+/// Vertex shader hash for `VS_TileGridDefaultPass` (8x8 pixel tile grid, DoF composite).
+const DOF_TILE_GRID_VS: &str = "e732a8b4bea4c0dd";
+
+fn shader_has_stores(shader: &Shader) -> bool {
+    if matches!(shader.hash.as_str(), DOF_TILE_GRID_VS | DOF_COMPOSITE_PS) {
+        return false;
+    }
+    if let Some(Some(t)) = shader.translated.get() {
+        return t.stores || t.stores_by_address || t.stores_images;
+    }
+    let Some(bytes) = shader.container_bytes() else {
+        return true;
+    };
+    let Ok(c) = larp_shader::Container::parse(&bytes) else {
+        return true;
+    };
+    let Some(dxil) = c.part(larp_shader::FourCC::DXIL) else {
+        return true;
+    };
+    let Ok(programs) = larp_shader::native_programs(dxil.data) else {
+        return true;
+    };
+    programs.iter().any(|p| {
+        let (s, a, i) = store_flags(p);
+        s || a || i
+    })
+}
+
+pub(crate) fn is_dof_noop_shaders_with(
+    shaders: &[Arc<Shader>],
+    graphics: Option<&host::GraphicsState>,
+    dof_stripped: bool,
+) -> bool {
+    if !dof_stripped {
+        return false;
+    }
+    let [a, b] = shaders else {
+        return false;
+    };
+    let (vs, ps) = match (a.stage, b.stage) {
+        ("vertex", "pixel") => (a, b),
+        ("pixel", "vertex") => (b, a),
+        _ => return false,
+    };
+    if ps.hash != DOF_COMPOSITE_PS {
+        return false;
+    }
+    graphics.is_some_and(host::GraphicsState::is_alpha_noop_overlay) && !shader_has_stores(vs)
+}
+
+/// Whether `shaders` + `graphics` form a pure DoF composite overlay that is a
+/// strict no-op when `depth_of_field = off`.
+pub(crate) fn is_dof_noop_shaders(
+    shaders: &[Arc<Shader>],
+    graphics: Option<&host::GraphicsState>,
+) -> bool {
+    is_dof_noop_shaders_with(shaders, graphics, crate::shader_cache::depth_of_field_stripped())
+}
+
 pub(crate) fn is_skipped(this: This) -> bool {
     !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
+}
+
+/// Whether `this` is a DoF composite overlay made a strict no-op by `depth_of_field = off`.
+pub(crate) fn is_dof_noop(this: This) -> bool {
+    let skip = !this.is_null() && pipeline(this).dof_noop;
+    if skip {
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| {
+            tracing::info!(
+                ps = DOF_COMPOSITE_PS,
+                "depth_of_field = off: skipping PS_CompositeIndirectDrawBlend DoF composite pass"
+            );
+        });
+    }
+    skip
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
@@ -1637,11 +1716,13 @@ fn hand_out(
     out: *mut This,
 ) -> HRESULT {
     tracing::trace!(?shaders, "pipeline: created");
-    let host = make::Pending::new(shaders.clone(), graphics);
     let builder = of_builder(&shaders);
-    // The structure builder's are never made; every other is queued for
-    // the workers now, and listed for the next start.
-    let host = if builder || shaders.is_empty() {
+    let dof_noop = is_dof_noop_shaders(&shaders, graphics.as_deref());
+    let host = make::Pending::new(shaders.clone(), graphics);
+    // The structure builder's and DoF-disabled no-op composite pipelines are
+    // never made; every other is queued for the workers now, and listed for
+    // the next start.
+    let host = if builder || dof_noop || shaders.is_empty() {
         Arc::new(host)
     } else {
         for s in &shaders {
@@ -1657,6 +1738,7 @@ fn hand_out(
         host,
         quad,
         builder,
+        dof_noop,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
@@ -2319,5 +2401,58 @@ mod shed_tests {
         assert!(s.held_container().is_none(), "container reload must not re-pin");
 
         rebalance(s.translated().unwrap());
+    }
+
+    #[test]
+    fn dof_composite_noop_skips_only_when_dof_off_and_blend_overlay_safe() {
+        let make_shader = |stage: &'static str, hash: &str, stores: Option<bool>| {
+            let translated_slot = OnceLock::new();
+            if let Some(s) = stores {
+                let mut t = translated(vec![1], false);
+                t.stores = s;
+                let _ = translated_slot.set(Some(t));
+            }
+            Arc::new(Shader {
+                stage,
+                hash: hash.to_owned(),
+                cull: false,
+                container_len: 0,
+                container: Mutex::new(None),
+                builder_spilled: OnceLock::new(),
+                translated: translated_slot,
+                compile_started: Default::default(),
+                unreplaced: OnceLock::new(),
+                unreplaced_quad: OnceLock::new(),
+                quad: OnceLock::new(),
+            })
+        };
+
+        let vs_tile = make_shader("vertex", DOF_TILE_GRID_VS, None);
+        let ps_dof = make_shader("pixel", DOF_COMPOSITE_PS, None);
+        let ps_other = make_shader("pixel", "7c649c422f6208e4", None);
+        let g_blend = host::GraphicsState::test_alpha_overlay(true);
+        let g_opaque = host::GraphicsState::test_alpha_overlay(false);
+
+        let pair = [Arc::clone(&vs_tile), Arc::clone(&ps_dof)];
+        // depth_of_field = on -> must never skip.
+        assert!(!is_dof_noop_shaders_with(&pair, Some(&g_blend), false));
+        // depth_of_field = off + VS_TileGridDefaultPass + PS_CompositeIndirectDrawBlend + blend overlay -> skip.
+        assert!(is_dof_noop_shaders_with(&pair, Some(&g_blend), true));
+        // Order-independent (pixel before vertex).
+        let reversed = [Arc::clone(&ps_dof), Arc::clone(&vs_tile)];
+        assert!(is_dof_noop_shaders_with(&reversed, Some(&g_blend), true));
+
+        // Disqualified when graphics state is absent or non-blended, or pixel shader differs.
+        assert!(!is_dof_noop_shaders_with(&pair, None, true));
+        assert!(!is_dof_noop_shaders_with(&pair, Some(&g_opaque), true));
+        assert!(!is_dof_noop_shaders_with(&[Arc::clone(&vs_tile), ps_other], Some(&g_blend), true));
+
+        // Non-tile-grid VS must fail closed if untranslated/unknown, pass if known store-free, and reject if storing.
+        let vs_unknown = make_shader("vertex", "0123456789abcdef", None);
+        let vs_clean = make_shader("vertex", "0123456789abcdef", Some(false));
+        let vs_stores = make_shader("vertex", "0123456789abcdef", Some(true));
+        assert!(!is_dof_noop_shaders_with(&[vs_unknown, Arc::clone(&ps_dof)], Some(&g_blend), true));
+        assert!(is_dof_noop_shaders_with(&[vs_clean, Arc::clone(&ps_dof)], Some(&g_blend), true));
+        assert!(!is_dof_noop_shaders_with(&[vs_stores, ps_dof], Some(&g_blend), true));
     }
 }

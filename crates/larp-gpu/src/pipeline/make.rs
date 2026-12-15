@@ -2059,13 +2059,16 @@ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
 }
 
 /// Hands `p` to the workers unless it is queued or made, or one of its
-/// shaders is skipped (`LARP_SKIP_PIPELINES`).
+/// shaders is skipped (`LARP_SKIP_PIPELINES` or `depth_of_field = off` DoF composite).
 fn queue(p: &Arc<Pending>) {
     // One made and released already has its blob: its first draw makes it.
     if p.warmed.load(Ordering::Relaxed) {
         return;
     }
-    if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
+    if super::skipped_shader(&p.shaders).is_none()
+        && !p.shaders.is_empty()
+        && !super::is_dof_noop_shaders(&p.shaders, p.graphics.as_deref())
+    {
         start(p, QUEUED);
     }
 }
