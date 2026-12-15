@@ -1004,6 +1004,68 @@ fn check_memory(facts: &Facts, cache_dir: &Path) -> Check {
     Check::new("memory", title, status, notes.join(" "))
 }
 
+/// Deduplicated folders that benefit from manual Windows Security exclusions:
+/// the NeoVI runtime folder, the game folder, and the shader cache folder
+/// (skipping any folder already inside an earlier one).
+#[cfg(any(windows, test))]
+fn defender_exclusion_paths(config: &Config, root: &Path) -> Vec<PathBuf> {
+    let mut raw: Vec<PathBuf> = Vec::new();
+    if !root.as_os_str().is_empty() {
+        raw.push(root.to_path_buf());
+    }
+    if !config.paths.game_dir.as_os_str().is_empty() {
+        raw.push(config.paths.game_dir.clone());
+    }
+    if !config.paths.cache_dir.as_os_str().is_empty() {
+        raw.push(config.paths.cache_dir.clone());
+    }
+
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut normalized: Vec<String> = Vec::new();
+    for path in raw {
+        let norm = path
+            .to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .to_ascii_lowercase();
+        if norm.is_empty() {
+            continue;
+        }
+        let covered = normalized.iter().any(|existing| {
+            norm == *existing
+                || norm
+                    .strip_prefix(existing.as_str())
+                    .is_some_and(|rest| rest.starts_with('\\') || rest.starts_with('/'))
+        });
+        if !covered {
+            normalized.push(norm);
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// Passive guidance for adding Windows Security folder exclusions manually.
+/// Never invokes PowerShell or modifies Defender settings directly (doing so
+/// from an unsigned binary triggers AV / SmartScreen false positives).
+#[cfg(any(windows, test))]
+fn check_defender(config: &Config, root: &Path) -> Check {
+    let paths = defender_exclusion_paths(config, root);
+    let detail = if paths.is_empty() {
+        "Adding folder exclusions in Windows Security for NeoVI, the game, and the shader cache stops real-time scanning from slowing shader preparation and streaming. Open Windows Security, go to Virus & threat protection -> Manage settings -> Exclusions, and add those folders.".to_owned()
+    } else {
+        let list = paths
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(" | ");
+        format!(
+            "Adding folder exclusions in Windows Security stops real-time scanning from slowing shader preparation and streaming. Under Virus & threat protection -> Manage settings -> Exclusions, add: {list}"
+        )
+    };
+    Check::new("defender", "Windows Security exclusions", Status::Info, detail)
+        .fix("Open Windows Security", false, false)
+}
+
 /// Every check, for the launcher's config and the settings it read.
 pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) -> Vec<Check> {
     let facts = facts();
@@ -1026,6 +1088,8 @@ pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) ->
     checks.push(check_controllers(&procs));
     checks.extend(check_overlays(&procs));
     checks.push(check_memory(&facts, &config.paths.cache_dir));
+    #[cfg(windows)]
+    checks.push(check_defender(config, root));
     checks
 }
 
@@ -1668,5 +1732,38 @@ mod tests {
         assert!(outer.contains("\u{201C}d\u{201D}"), "{outer}");
         assert!(!outer.contains("\u{201C}\u{201C}"), "{outer}");
         assert!(outer.contains("$(calc) `id`; & whoami' } catch"), "{outer}");
+    }
+
+    #[test]
+    fn defender_check_deduplicates_nested_paths_and_requires_no_admin() {
+        let mut config = Config::default();
+        config.paths.game_dir = PathBuf::from(r"D:\Games\Title");
+        config.paths.cache_dir = PathBuf::from(r"C:\NeoVI\cache");
+        let root = Path::new(r"C:\NeoVI");
+
+        let paths = defender_exclusion_paths(&config, root);
+        assert_eq!(paths, vec![PathBuf::from(r"C:\NeoVI"), PathBuf::from(r"D:\Games\Title")]);
+
+        // External cache dir is listed separately when outside NeoVI and game folders.
+        config.paths.cache_dir = PathBuf::from(r"E:\ShaderCache");
+        let paths = defender_exclusion_paths(&config, root);
+        assert_eq!(
+            paths,
+            vec![
+                PathBuf::from(r"C:\NeoVI"),
+                PathBuf::from(r"D:\Games\Title"),
+                PathBuf::from(r"E:\ShaderCache"),
+            ]
+        );
+
+        let check = check_defender(&config, root);
+        assert_eq!(check.id, "defender");
+        assert_eq!(check.status, Status::Info);
+        assert_eq!(check.fix, Some("Open Windows Security"));
+        assert!(!check.admin);
+        assert!(!check.reboot);
+        assert!(check.detail.contains(r"C:\NeoVI"));
+        assert!(check.detail.contains(r"D:\Games\Title"));
+        assert!(check.detail.contains(r"E:\ShaderCache"));
     }
 }

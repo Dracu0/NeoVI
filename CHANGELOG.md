@@ -1,4 +1,15 @@
-# Changelog
+﻿# Changelog
+
+## 0.5.6 — Visual corruption fixes, shader compiler & SM 6.6 overhaul, RT/CPU/HLE contention wins, and VRAM pooling
+
+- **Visual & stability fixes (51d6c1f, dd74fa1):** Removed unsafe cbv_gpu_cache caching of GPU-written 	ouches_cards_own buffers and card_constants snapshots in draw.rs, restored the single-address contract for pieces in release-only 	ry_find_with_span (shadow.rs), and added typeless RTV clear_format validation, SYNC_SPLIT discard barrier syncing, and compute-queue write barrier layout fixes in arriers.rs.
+- **Shader compiler & AMD RDNA WaveSize(32) (932270d):** Ported 20 shader compiler optimization modules (inite_legacy_mul, lm3, lm_bounds, odka_passes, ounded_loops, load_vec, structural W5-T253-BYPASS, euse/uniform_analysis/uniformity, mesh_fold/mesh_fold_v2, cbv_remat, lds_preload, pressure, 	ile_alloc, 	ile_balance) plus AMD RDNA2/3/4 WaveSize(32) override and Wave64 early-out retranslation.
+- **16 SM 6.6 replacement shaders & bloom box fix (4bc47a1):** Added deferred main lighting (1cd9bc634417a981, 78a7a69c077ecfdc), DDGI filter (27eda70a9b51b1b7), ray bin offsets (2809db6c31de483d), depth dilation (488b12f581b37bfc), FP16 MatMul (8425d3c03df62a0), auto-exposure histogram (d46520032208bed), bloom box artifact fix (6318f669e4f17d65), RT shadow tile classification, and hot G-buffer/alpha-cutout pixel shaders (keeping broken foliage mesh shaders excluded).
+- **RT, CPU, HLE & VRAM pooling (8f938b0, dd74fa1, 151ac3c):** Added 6 default-on RT CPU micro-optimizations + TLS record scratch (t/opt.rs, t/scratch.rs), work-priced inline shadow flushes (shadow/wide_small.rs), 16,384-stripe descriptor locks (descriptor/host/stripes.rs), card_pool.rs (4 MiB device-local pool for ≤ 256 KiB buffers), copyslab.rs, drivercache.rs pipeline::make::busy() gating, joinwake.rs, O(log N) dstorage/destinations.rs, and SetThreadSelectedCpuSets hybrid audio/RVA 	hread_policy.rs.
+- **Verification:** scripts/check.ps1 green (2,751 runtime tests, 56 launcher JS tests, 159 launcher Rust tests) + 1,406/1,406 larp-gpu tests green after 51d6c1f.
+## 0.5.6 — Release 0.5.6
+
+- Pending release notes.
 
 ## 0.5.5 — Lightweight system-tray mode with WebView2 teardown while playing
 

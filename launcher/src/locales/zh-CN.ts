@@ -1352,4 +1352,8 @@ export default {
   "Falling rain": "降雨",
   "Intel XeSS Frame Generation supports up to 4×.": "Intel XeSS 帧生成最高支持 4×。",
   "Closes the launcher UI to a lightweight system tray icon while playing to save RAM and GPU, and restores it when you quit the game.": "游玩时将启动器界面关闭为轻量的系统托盘图标以节省内存和显卡资源，退出游戏后自动恢复。",
+  "Windows Security exclusions": "Windows 安全中心排除项",
+  "Open Windows Security": "打开 Windows 安全中心",
+  "Windows Security opened. Scroll to Exclusions and add the listed folders.": "已打开 Windows 安全中心。请滚动到“排除项”并添加列出的文件夹。",
+  "Windows Security opened. Scroll to Exclusions and add the listed folders (paths copied to clipboard).": "已打开 Windows 安全中心。请滚动到“排除项”并添加列出的文件夹（路径已复制到剪贴板）。",
 } satisfies Record<string, string>

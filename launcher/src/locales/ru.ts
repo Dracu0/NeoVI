@@ -1411,4 +1411,8 @@ export default {
   "Falling rain": "Дождь",
   "Intel XeSS Frame Generation supports up to 4×.": "Intel XeSS Frame Generation поддерживает до 4×.",
   "Closes the launcher UI to a lightweight system tray icon while playing to save RAM and GPU, and restores it when you quit the game.": "Сворачивает интерфейс лаунчера в лёгкий значок в системном трее во время игры для экономии ОЗУ и GPU и восстанавливает его после выхода из игры.",
+  "Windows Security exclusions": "Исключения Безопасности Windows",
+  "Open Windows Security": "Открыть Безопасность Windows",
+  "Windows Security opened. Scroll to Exclusions and add the listed folders.": "Безопасность Windows открыта. Прокрутите до «Исключения» и добавьте указанные папки.",
+  "Windows Security opened. Scroll to Exclusions and add the listed folders (paths copied to clipboard).": "Безопасность Windows открыта. Прокрутите до «Исключения» и добавьте указанные папки (пути скопированы в буфер обмена).",
 } satisfies Record<string, string>

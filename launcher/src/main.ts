@@ -4280,6 +4280,12 @@ async function applySetupFix(id: string): Promise<boolean> {
       await invoke<void>('open_link', { name: 'larpcity-releases' })
     } else if (id === 'driver') {
       await invoke<void>('open_link', { name: 'nvidia-driver' })
+    } else if (id === 'defender') {
+      await invoke<void>('open_link', { name: 'windows-security' })
+      const copied = await copyDefenderExclusionPaths()
+      setupResults[id] = copied
+        ? t('Windows Security opened. Scroll to Exclusions and add the listed folders (paths copied to clipboard).')
+        : t('Windows Security opened. Scroll to Exclusions and add the listed folders.')
     } else {
       setupResults[id] = await invoke<string>('pc_fix', { config, id })
     }
@@ -4292,9 +4298,36 @@ async function applySetupFix(id: string): Promise<boolean> {
   }
 }
 
+async function copyDefenderExclusionPaths(): Promise<boolean> {
+  const raw: string[] = []
+  if (config.paths.larpExe) {
+    const dir = config.paths.larpExe.replace(/[\\/][^\\/]+$/, '')
+    if (dir && dir !== config.paths.larpExe) raw.push(dir)
+  }
+  if (config.paths.gameDir) raw.push(config.paths.gameDir)
+  if (config.paths.cacheDir) raw.push(config.paths.cacheDir)
+  const unique: string[] = []
+  for (const p of raw) {
+    const norm = p.replace(/[\\/]+$/, '').toLowerCase()
+    if (!norm) continue
+    if (unique.some(existing => {
+      const e = existing.replace(/[\\/]+$/, '').toLowerCase()
+      return norm === e || norm.startsWith(e + '\\') || norm.startsWith(e + '/')
+    })) continue
+    unique.push(p)
+  }
+  if (!unique.length || !navigator.clipboard?.writeText) return false
+  try {
+    await navigator.clipboard.writeText(unique.join('\n'))
+    return true
+  } catch {
+    return false
+  }
+}
+
 // Opening links and removing files require an explicit click on their own row.
 function isBulkSetupFix(check: SetupCheck): boolean {
-  return Boolean(check.fix) && !['gpu', 'driver', 'shaders'].includes(check.id)
+  return Boolean(check.fix) && !['gpu', 'driver', 'shaders', 'defender'].includes(check.id)
 }
 
 async function applyAllSetupFixes(): Promise<void> {

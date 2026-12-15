@@ -392,6 +392,7 @@ const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ("issues", "https://github.com/Dracu0/NeoVI/issues"),
     ("larpcity-releases", "https://github.com/larpcity/larp/releases"),
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
+    ("windows-security", "windowsdefender://threatsettings"),
 ];
 
 /// The folder `neovi.exe` runs from (its runtimes, the MFG ini), or the

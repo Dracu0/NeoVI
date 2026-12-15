@@ -1151,4 +1151,8 @@ export default {
   "Falling rain": "المطر المتساقط",
   "Intel XeSS Frame Generation supports up to 4×.": "تدعم Intel XeSS لتوليد الإطارات حتى 4×.",
   "Closes the launcher UI to a lightweight system tray icon while playing to save RAM and GPU, and restores it when you quit the game.": "يغلق واجهة المشغّل إلى أيقونة خفيفة في شريط المهام أثناء اللعب لتوفير الذاكرة ومعالج الرسوميات، ويعيد فتحها عند الخروج من اللعبة.",
+  "Windows Security exclusions": "استثناءات أمن Windows",
+  "Open Windows Security": "فتح أمن Windows",
+  "Windows Security opened. Scroll to Exclusions and add the listed folders.": "تم فتح أمن Windows. مرّر إلى الاستثناءات وأضف المجلدات المذكورة.",
+  "Windows Security opened. Scroll to Exclusions and add the listed folders (paths copied to clipboard).": "تم فتح أمن Windows. مرّر إلى الاستثناءات وأضف المجلدات المذكورة (تم نسخ المسارات إلى الحافظة).",
 } satisfies Record<string, string>

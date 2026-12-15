@@ -1151,4 +1151,8 @@ export default {
   "Falling rain": "Yağan yağmur",
   "Intel XeSS Frame Generation supports up to 4×.": "Intel XeSS Kare Üretimi en fazla 4× destekler.",
   "Closes the launcher UI to a lightweight system tray icon while playing to save RAM and GPU, and restores it when you quit the game.": "Oynarken RAM ve GPU tasarrufu için başlatıcı arayüzünü hafif bir sistem tepsisi simgesine kapatır ve oyundan çıktığınızda geri yükler.",
+  "Windows Security exclusions": "Windows Güvenliği dışlamaları",
+  "Open Windows Security": "Windows Güvenliğini Aç",
+  "Windows Security opened. Scroll to Exclusions and add the listed folders.": "Windows Güvenliği açıldı. Dışlamalar bölümüne inip listelenen klasörleri ekleyin.",
+  "Windows Security opened. Scroll to Exclusions and add the listed folders (paths copied to clipboard).": "Windows Güvenliği açıldı. Dışlamalar bölümüne inip listelenen klasörleri ekleyin (yollar panoya kopyalandı).",
 } satisfies Record<string, string>
