@@ -1936,6 +1936,12 @@ pub(crate) fn making_now() -> u64 {
     BUSY.load(Ordering::Relaxed) + HERE_NOW.load(Ordering::Relaxed)
 }
 
+/// Whether any pipeline compiler worker or title thread is currently compiling
+/// (safety gate for `drivercache` `VirtualUnlock`).
+pub(crate) fn busy() -> bool {
+    making_now() > 0
+}
+
 /// What all of a frame's waits past its budget may take ([`wait_lasting`]).
 const LASTING_FRAME: Duration = Duration::from_secs(4);
 
