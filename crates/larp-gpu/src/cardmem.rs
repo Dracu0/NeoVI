@@ -268,7 +268,7 @@ fn refresh_look(l: &mut Look) -> (Option<Figures>, bool) {
         let next = next_tight_budget(prev, f.budget);
         TIGHT_BUDGET.store(if next { TIGHT_YES } else { TIGHT_NORMAL }, Relaxed);
     }
-    let over = l.figures.is_some_and(|f| f.budget != 0 && f.used > f.target());
+    let over = l.figures.is_some_and(|f| f.budget != 0 && (f.used > f.target() || over_placement_cap(f)));
     let entered_over = crate::texheap::set_over_budget(over);
     l.heaps = next_heaps;
     l.placed_look = next_look;
@@ -1023,6 +1023,17 @@ fn upscaler_on() -> bool {
 #[inline]
 const fn upscaler_active(rr_ready: bool, dlss_or_fsr_fg: bool, xefg_presents: bool) -> bool {
     rr_ready || dlss_or_fsr_fg || xefg_presents
+}
+
+/// Current copy placement cap (`placement_cap`) for `f` given active upscaler/FG state.
+pub(crate) fn placement_cap_now(f: Figures) -> u64 {
+    placement_cap(f.budget, upscaler_on())
+}
+
+/// Whether card usage is past [`placement_cap_now`] (where shadow windows and
+/// staging buffers begin spilling into shared system RAM).
+pub(crate) fn over_placement_cap(f: Figures) -> bool {
+    f.budget != 0 && f.used > placement_cap_now(f)
 }
 
 /// Start checking for stranded texture memory once sampled use passes the

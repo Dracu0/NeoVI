@@ -2702,9 +2702,11 @@ pub(crate) fn let_go_idle() {
         },
         |avail| {
             let low_ram = crate::heaps::low_ram();
-            let under_pressure = crate::cardmem::under_pressure();
+            let figures = crate::cardmem::figures();
+            let under_pressure = crate::cardmem::under_pressure()
+                || figures.is_some_and(crate::cardmem::over_placement_cap);
             let mapped_cap =
-                effective_window_mapped_cap(low_ram, under_pressure, crate::cardmem::figures(), avail);
+                effective_window_mapped_cap(low_ram, under_pressure, figures, avail);
             effective_window_idle_ms(
                 avail,
                 low_ram,
