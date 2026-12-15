@@ -70,6 +70,12 @@ float3 srgb_to_linear(float3 v) {
     float3 hi = pow(max((v + 0.055) / 1.055, 1e-12), 2.4);
     return lerp(lo, hi, step(0.04045, v));
 }
+float3 linear_to_srgb(float3 v) {
+    v = saturate(v);
+    float3 lo = v * 12.92;
+    float3 hi = 1.055 * pow(max(v, 1e-12), 1.0 / 2.4) - 0.055;
+    return lerp(lo, hi, step(0.0031308, v));
+}
 float3 bt709_to_bt2020(float3 lin709) {
     return float3(
         0.6274039 * lin709.r + 0.3292830 * lin709.g + 0.0433131 * lin709.b,
@@ -78,6 +84,9 @@ float3 bt709_to_bt2020(float3 lin709) {
     );
 }
 float4 decode_ui_linear(float4 raw, bool is_linear) {
+    if (raw.a <= 0.0 && all(raw.rgb <= 0.0)) {
+        return float4(0.0, 0.0, 0.0, 0.0);
+    }
     float alpha = saturate(raw.a);
     float3 rgb = max(raw.rgb, 0.0);
     if (is_linear) {
@@ -124,8 +133,10 @@ float4 texel(Corner c) : SV_Target {
     plane.GetDimensions(sw, sh);
     float2 src_size = float2(sw, sh);
     float2 dst_size = float2(dst_width, dst_height);
+    // flags & 1: decode premultiplied sRGB UNORM source into linear for linear/sRGB RTV.
     // flags & 2: composite SDR UI plane over HDR10 PQ backdrop in linear light (ST 2084 EOTF -> blend -> OETF).
     // flags & 4: UI plane SRV is UNORM_SRGB (already linear).
+    // flags & 8: encode linear UNORM_SRGB sample to sRGB for non-sRGB SDR RTV.
     if ((flags & 2u) != 0u) {
         bool is_linear = (flags & 4u) != 0u;
         float4 ui = sample_ui_linear(c.uv, src_size, dst_size, is_linear);
@@ -139,7 +150,14 @@ float4 texel(Corner c) : SV_Target {
         float out_a = saturate(ui.a + dst.a * (1.0 - ui.a));
         return float4(linear_to_pq(out_nits), out_a);
     }
-    return sample_plane(c.uv, src_size, dst_size);
+    if ((flags & 1u) != 0u) {
+        return sample_ui_linear(c.uv, src_size, dst_size, false);
+    }
+    float4 sampled = sample_plane(c.uv, src_size, dst_size);
+    if ((flags & 8u) != 0u) {
+        sampled.rgb = linear_to_srgb(sampled.rgb);
+    }
+    return sampled;
 }
 "#;
 
@@ -538,10 +556,21 @@ pub(crate) fn record_with_backdrop(
         viewed,
         DXGI_FORMAT_R8G8B8A8_UNORM_SRGB | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
     );
+    let dst_is_linear = matches!(
+        format,
+        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+            | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+            | DXGI_FORMAT_R16G16B16A16_FLOAT
+    );
+    let src_is_srgb_bytes = matches!(
+        viewed,
+        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM
+    );
     let flags: u32 = if hdr_blend {
         2 | if is_srgb_view { 4 } else { 0 }
     } else {
-        0
+        (if dst_is_linear && src_is_srgb_bytes { 1 } else { 0 })
+            | (if is_srgb_view && !dst_is_linear { 8 } else { 0 })
     };
     let constants = [crate::hdr::paper_white().to_bits(), flags, size[0], size[1]];
     // SAFETY: an open list; a slot of our heap; live resources and objects

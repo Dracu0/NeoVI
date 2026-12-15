@@ -17746,15 +17746,15 @@ impl Host {
                 }
             };
             let unified_ui_rendered = if let Some(ref ui) = sl_ui {
-                let _ = draw_single_hdr_or_copy(&ui.color_alpha, DXGI_FORMAT_R8G8B8A8_UNORM);
+                let _ = draw_single_hdr_or_copy(&ui.color_alpha, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
                 copy.hold(Box::new(ui.clone()));
                 true
             } else if let Some(ui) = xefg_ui {
-                let drew = draw_single_hdr_or_copy(&ui.surface.color_alpha, DXGI_FORMAT_R8G8B8A8_UNORM);
+                let drew = draw_single_hdr_or_copy(&ui.surface.color_alpha, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
                 copy.hold(Box::new(ui.hold));
                 drew && xefg_ui_includes_overlay
             } else if let Some(ui) = direct_ui {
-                let drew = draw_single_hdr_or_copy(&ui.surface.color_alpha, DXGI_FORMAT_R8G8B8A8_UNORM);
+                let drew = draw_single_hdr_or_copy(&ui.surface.color_alpha, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
                 copy.hold(Box::new(ui.hold));
                 drew && direct_ui_includes_overlay
             } else {

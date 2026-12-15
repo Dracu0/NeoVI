@@ -2220,6 +2220,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         let [to_uav, to_srv] = crate::barriers::srv_to_uav_around(&out);
         list.note_gpu_work();
         crate::cardzones::own(list, "layer: composite reactive and transparency masks");
+        list.flush_pending_barriers();
         crate::barriers::record_textures(&list.list, &[to_uav]);
         // SAFETY: open host list, live input/output textures, exclusive descriptor slot lease.
         unsafe {

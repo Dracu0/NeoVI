@@ -87,7 +87,9 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, ID3D12CommandAllocator, ID3D12Fence,
     ID3D12GraphicsCommandList, ID3D12Resource,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
 use windows::core::Interface;
 
@@ -812,7 +814,10 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         return;
     };
     use crate::barriers::{ACCESS_COPY_SOURCE, ACCESS_SHADER_RESOURCE, around, holds, record_textures};
-    let (mut read, mut restore) = (Vec::new(), Vec::new());
+    let (mut read, mut restore) = (
+        smallvec::SmallVec::<[crate::barriers::Texture; 4]>::new(),
+        smallvec::SmallVec::<[crate::barriers::Texture; 4]>::new(),
+    );
     let distinct_vectors = (depth.texture != vectors.texture).then_some(&vectors);
     for source in std::iter::once(&depth).chain(distinct_vectors) {
         // HostList::uses manages legacy states for layer-owned resources.
@@ -1530,7 +1535,7 @@ impl Presenting {
         let whole = [pictures.made_for.0, pictures.made_for.1] == size;
         let over_ui = self.over_ui.clone();
         let single_ui: Option<(&ID3D12Resource, DXGI_FORMAT)> = if let Some(ref ui) = over_ui {
-            Some((&ui.color_alpha, DXGI_FORMAT_R8G8B8A8_UNORM))
+            Some((&ui.color_alpha, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB))
         } else if pictures.over.len() == 1 {
             Some((&pictures.over[0].0, pictures.over[0].1))
         } else {
@@ -1594,7 +1599,7 @@ impl Presenting {
                             size,
                             format,
                             &ui.color_alpha,
-                            DXGI_FORMAT_R8G8B8A8_UNORM,
+                            DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
                             true,
                         ) {
                             plane_leases.push(lease);

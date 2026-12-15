@@ -681,6 +681,7 @@ pub(super) fn record(
 
     let (to_uav, to_srv) = barriers_for(&present);
     list.note_gpu_work();
+    list.flush_pending_barriers();
     record_textures(&list.list, &to_uav);
     // SAFETY: open command list, the ring's shader-visible heap & compiled root signature/PSO.
     unsafe {

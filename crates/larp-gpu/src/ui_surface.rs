@@ -1,4 +1,4 @@
-//! Unified window-sized UI surface (`R8G8B8A8_UNORM` premultiplied color +
+//! Unified window-sized UI surface (`R8G8B8A8_UNORM_SRGB` premultiplied color +
 //! alpha, plus an optional `R8_UNORM` alpha-only mask for HDR10 Streamline
 //! `kBufferTypeUIAlpha`).
 //!
@@ -141,7 +141,7 @@ impl AlphaPass {
         let cpu1 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu0.ptr + self.step };
         let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: self.gpu + (idx * ALPHA_VIEWS as usize * self.step) as u64 };
         let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
-            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
             ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
             Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
             Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
@@ -199,7 +199,7 @@ unsafe impl Sync for Surface {}
 
 impl Surface {
     pub(crate) fn color_desc(&self) -> D3D12_RESOURCE_DESC {
-        tex_desc(self.size, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+        tex_desc(self.size, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
     }
 
     pub(crate) fn alpha_desc(&self) -> D3D12_RESOURCE_DESC {
@@ -330,7 +330,7 @@ fn acquire_shared(device: &ID3D12Device, size: [u32; 2], want_alpha: bool) -> Op
     let color_alpha = create_tex(
         device,
         size,
-        DXGI_FORMAT_R8G8B8A8_UNORM,
+        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
         D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
         REST,
     )?;
@@ -368,7 +368,7 @@ pub(crate) struct Composed {
 
 /// Composes all title UI planes (`over`, each already bracketed for
 /// `ACCESS_SHADER_RESOURCE`) and, if `include_overlay` is true and any panel is
-/// visible, NeoVI's overlay panels into a window-sized `R8G8B8A8_UNORM` surface
+/// visible, NeoVI's overlay panels into a window-sized `R8G8B8A8_UNORM_SRGB` surface
 /// resting in [`REST`]. When `want_alpha_only` is true (HDR10 Streamline), also
 /// extracts an `R8_UNORM` alpha mask resting in [`ALPHA_REST`].
 ///
@@ -410,7 +410,7 @@ pub(crate) fn compose(
                 list,
                 &surface.color_alpha,
                 size,
-                DXGI_FORMAT_R8G8B8A8_UNORM,
+                DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
                 &plane.texture,
                 viewed,
                 true,
@@ -428,7 +428,7 @@ pub(crate) fn compose(
                 host,
                 list,
                 &surface.color_alpha,
-                DXGI_FORMAT_R8G8B8A8_UNORM,
+                DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
                 size[0],
                 size[1],
             );
