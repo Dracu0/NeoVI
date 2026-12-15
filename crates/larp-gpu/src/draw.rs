@@ -728,6 +728,9 @@ pub(crate) struct State {
     /// resolved 256-byte-aligned GPU VAs for promoted static table CBVs.
     cbv_cache_key: (u64, u64, u64, u64),
     cbv_gpu_cache: crate::host::FastMap<(u64, u32), u64>,
+    /// Per-list cache of dynamic `HostHeap` slots for promoted `DecodedRecord::Constant`
+    /// raw SRVs keyed by `(heap_key, address, size)`, invalidated alongside `cbv_gpu_cache`.
+    constant_table_srv_cache: crate::host::FastMap<(usize, u64, u32), u32>,
     /// `(HostList::id, refresh_epoch, stage::seq, objects_emptied)` for which
     /// `srv_gpu_cache` holds resolved 16-byte-aligned `(gpu_va, bias)` pairs for
     /// promoted static constant-offset table buffer SRVs keyed by `(i, generation, max_bytes)`.
@@ -1693,23 +1696,24 @@ impl State {
         }
         crate::host::Reuse::reuse(&mut self.persistent);
         self.singles = SingleSlots::default();
-        self.list_views.clear();
-        self.byte_views.clear();
+        crate::host::Reuse::reuse(&mut self.list_views);
+        crate::host::Reuse::reuse(&mut self.byte_views);
         self.own_cache_list = 0;
-        self.own_table_cache.clear();
+        crate::host::Reuse::reuse(&mut self.own_table_cache);
         self.cbv_cache_key = Default::default();
-        self.cbv_gpu_cache.clear();
+        crate::host::Reuse::reuse(&mut self.cbv_gpu_cache);
+        crate::host::Reuse::reuse(&mut self.constant_table_srv_cache);
         self.srv_cache_key = (0, 0, 0, 0);
-        self.srv_gpu_cache.clear();
-        self.fed_srv_pad_cache.clear();
+        crate::host::Reuse::reuse(&mut self.srv_gpu_cache);
+        crate::host::Reuse::reuse(&mut self.fed_srv_pad_cache);
         self.srv_pad_gpu_key = (0, 0, 0, 0, 0);
-        self.srv_pad_gpu_cache.clear();
-        self.fed_pad_gpu_cache.clear();
-        self.fed_table_srv_cache.clear();
+        crate::host::Reuse::reuse(&mut self.srv_pad_gpu_cache);
+        crate::host::Reuse::reuse(&mut self.fed_pad_gpu_cache);
+        crate::host::Reuse::reuse(&mut self.fed_table_srv_cache);
         self.table_srv_cache_key = Default::default();
-        self.table_srv_slot_cache.clear();
-        self.null_shape_slots.clear();
-        self.bundle_cache.clear();
+        crate::host::Reuse::reuse(&mut self.table_srv_slot_cache);
+        crate::host::Reuse::reuse(&mut self.null_shape_slots);
+        crate::host::Reuse::reuse(&mut self.bundle_cache);
         self.bundle_slots = SingleSlots::default();
         self.last_list_view = (0, 0, 0);
         self.place_slab.clear();
@@ -3850,6 +3854,7 @@ impl State {
             kept_unk,
             cbv_cache_key,
             cbv_gpu_cache,
+            constant_table_srv_cache,
             srv_cache_key,
             srv_gpu_cache,
             fed_srv_pad_cache,
@@ -3950,6 +3955,7 @@ impl State {
         kept_unk.reuse();
         *cbv_cache_key = Default::default();
         cbv_gpu_cache.reuse();
+        constant_table_srv_cache.reuse();
         *srv_cache_key = (0, 0, 0, 0);
         srv_gpu_cache.reuse();
         fed_srv_pad_cache.reuse();
@@ -4781,7 +4787,7 @@ impl State {
     }
 
     /// Brings the host list up to date for a non-indexed draw or mesh dispatch.
-    fn prepare_for(&mut self, list: &HostList, mesh: bool) -> bool {
+    fn prepare_for(&mut self, list: &HostList, mesh: bool, with_inputs: bool) -> bool {
         let Some(p) = Self::direct_pipeline(self.pipeline as This, mesh) else {
             return false;
         };
@@ -4789,6 +4795,7 @@ impl State {
             list,
             p,
             false,
+            with_inputs,
             #[cfg(feature = "diagnostics")]
             PrepPath::Direct,
         )
@@ -4801,6 +4808,7 @@ impl State {
         list: &HostList,
         p: &HostPipeline,
         indexed: bool,
+        with_inputs: bool,
         #[cfg(feature = "diagnostics")] path: PrepPath,
     ) -> bool {
         if p.rects != crate::pipeline::host::RectMode::None && self.topology != RECTANGLES {
@@ -4813,7 +4821,7 @@ impl State {
             my_counter_shard().failed(path, PrepFailure::Bind);
             return false;
         }
-        if !self.input_buffers(list, p.slots, indexed) {
+        if with_inputs && !self.input_buffers(list, p.slots, indexed) {
             #[cfg(feature = "diagnostics")]
             my_counter_shard().failed(path, PrepFailure::Geometry);
             return false;
@@ -6277,13 +6285,14 @@ impl State {
                 unsafe {
                     let mut base = 0;
                     while base < x {
-                        list.list.SetComputeRoot32BitConstant(param, base, dword);
+                        if base != 0 {
+                            list.list.SetComputeRoot32BitConstant(param, base, dword);
+                        }
                         list.list.Dispatch((x - base).min(crate::indirect::PART), y, z);
                         base += crate::indirect::PART;
                     }
                     list.list.SetComputeRoot32BitConstant(param, 0, dword);
                 }
-                self.sent.forget(true, param);
             }
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list.Dispatch(x, y, z) },
@@ -7096,7 +7105,7 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
-        let ran = self.prepare_for(list, true);
+        let ran = self.prepare_for(list, true, true);
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("mesh {x}"), false));
@@ -7389,6 +7398,7 @@ impl State {
         if self.cbv_cache_key != key {
             self.cbv_cache_key = key;
             self.cbv_gpu_cache.clear();
+            self.constant_table_srv_cache.clear();
         }
     }
 
@@ -7658,7 +7668,6 @@ impl State {
             && let Some((address, len)) = crate::descriptor::host::buffer_range(&view)
             && len > 0
             && address.is_multiple_of(4)
-            && self.in_upload_block(address)
             && let Some((offset, gpu, block_left)) = self.upload_view_left(list, address)
         {
             let view_len = u64::from(len);
@@ -8048,10 +8057,21 @@ impl State {
                     let slot = self.null_view_of_shape(heap_key, host, encoded_shape, kind)?;
                     return Some((slot, 0));
                 }
+                self.prepare_cbv_cache(
+                    list.refresh_key(),
+                    list.indirect_epoch(),
+                    crate::descriptor::stage::seq(),
+                );
+                let cache_key = (heap_key, address, size);
+                if let Some(&slot) = self.constant_table_srv_cache.get(&cache_key) {
+                    inc_promoted_table_srv(9);
+                    return Some((slot, 0));
+                }
                 if let Some(shadow) = self.promoted_constant_shadow(list, address, u64::from(size)).ok()? {
                     let (buf, off) = list.card_constants_at(shadow, address, u64::from(size))?;
                     let slot = self.single(heap_key, host)?;
                     host.raw_at(slot, &buf, off, u64::from(size));
+                    self.constant_table_srv_cache.insert(cache_key, slot);
                     inc_promoted_table_srv(3);
                     return Some((slot, 0));
                 }
@@ -8060,6 +8080,7 @@ impl State {
                     list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);
                     let slot = self.single(heap_key, host)?;
                     host.raw_at(slot, &buf, off, u64::from(size));
+                    self.constant_table_srv_cache.insert(cache_key, slot);
                     inc_promoted_table_srv(3);
                     return Some((slot, 0));
                 }
@@ -8212,7 +8233,6 @@ impl State {
                 && let Some((address, len)) = crate::descriptor::host::buffer_range(&view)
                 && len > 0
                 && address.is_multiple_of(4)
-                && self.in_upload_block(address)
                 && let Some((buf, offset, block_left)) = self.upload_view_resource(list, address)
             {
                 let bias = (offset & 15) as u32;
@@ -8287,6 +8307,10 @@ impl State {
         inc_promoted_table_srv(8);
         note_shape_mismatch(uav, base_shape, actual);
         let null_slot = self.null_view_of_shape(heap_key, host, encoded_shape, kind)?;
+        self.table_srv_slot_cache.insert(
+            slot_key,
+            PromotedTableSlot { slot: null_slot, bias: 0, steady: Some(Steady::Any), texture_writes: 0 },
+        );
         Some((null_slot, 0))
     }
 
@@ -9930,13 +9954,13 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
-        let ready = self.prepare_for(list, false);
         // Zero-GS rectangle pipelines expand counts `3 -> 6` directly into a
         // triangle list without VB expansion; GS rectangle pipelines draw the
         // title's 3 vertices as they are; others fall back to CPU VB expansion.
         let rect_mode = self.rect_mode();
         let cpu_rects = self.topology == RECTANGLES && rect_mode == crate::pipeline::host::RectMode::None;
         let expand_rects = self.topology == RECTANGLES && rect_mode == crate::pipeline::host::RectMode::ExpandTriangles;
+        let ready = self.prepare_for(list, false, !cpu_rects);
         let ran = ready && (!cpu_rects || self.rectangles(list, vertices, first));
         #[cfg(feature = "diagnostics")]
         if ready && !ran {
@@ -10451,6 +10475,7 @@ impl State {
                 list,
                 p,
                 exec_kind == INDEXED,
+                true,
                 #[cfg(feature = "diagnostics")]
                 PrepPath::Indirect,
             ),
@@ -10508,13 +10533,14 @@ impl State {
         if let Some((param, dword)) = parts {
             unsafe {
                 for part in 0..crate::indirect::SPLIT {
-                    list.list.SetComputeRoot32BitConstant(param, part * crate::indirect::PART, dword);
+                    if part != 0 {
+                        list.list.SetComputeRoot32BitConstant(param, part * crate::indirect::PART, dword);
+                    }
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
                     list.list.ExecuteIndirect(signature, 1, bounded, at, None, 0);
                 }
                 list.list.SetComputeRoot32BitConstant(param, 0, dword);
             }
-            self.sent.forget(true, param);
         } else {
             unsafe {
                 list.list.ExecuteIndirect(

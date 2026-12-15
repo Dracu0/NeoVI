@@ -516,6 +516,10 @@ impl Drop for FrameSet {
     fn drop(&mut self) {
         let inner = std::mem::take(self.inner.get_mut().unwrap_or_else(|e| e.into_inner()));
         SETS[0].fetch_sub(1, Relaxed);
+        if inner.slots.is_empty() && inner.resources.is_empty() && inner.framed.is_empty() {
+            SETS[2].fetch_add(1, Relaxed);
+            return;
+        }
         if let Some(heap) = heap() {
             for &slot in &inner.slots {
                 heap.owner[slot as usize].store(0, Release);
@@ -1239,6 +1243,14 @@ impl<K: Copy + Ord + std::hash::Hash + Default, T> Ranged<K, T> {
                 }
             }
         }
+        const MIN_CHECK: usize = 4_096;
+        const MIN_KEEP: usize = 1_024;
+        if self.by_id.capacity() > MIN_CHECK && self.by_id.len().saturating_mul(4) < self.by_id.capacity() {
+            self.by_id.shrink_to(self.by_id.len().saturating_mul(2).max(MIN_KEEP));
+        }
+        if self.near.capacity() > MIN_CHECK && self.near.len().saturating_mul(4) < self.near.capacity() {
+            self.near.shrink_to(self.near.len().saturating_mul(2).max(MIN_KEEP));
+        }
         Some(with)
     }
 
@@ -1366,8 +1378,8 @@ pub(crate) fn left(start: u64, end: u64) {
     let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
     let Some(named) = named.as_mut() else { return };
     let places: Vec<u64> = named.by_place.range(start..end).map(|(place, _)| *place).collect();
-    for place in places {
-        for (i, key) in named.by_place.remove(&place).unwrap_or_default() {
+    for place in &places {
+        for (i, key) in named.by_place.remove(place).unwrap_or_default() {
             named.by_record.remove(&key);
             if let Some(e) = PLACED_TABLE.made(i) {
                 // The generation first: a making that stores its view after
@@ -1381,6 +1393,18 @@ pub(crate) fn left(start: u64, end: u64) {
             }
             named.free.push(i);
             count(N::NamedEnded);
+        }
+    }
+    if !places.is_empty() {
+        const MIN_CHECK: usize = 4_096;
+        const MIN_KEEP: usize = 1_024;
+        if named.by_record.capacity() > MIN_CHECK
+            && named.by_record.len().saturating_mul(4) < named.by_record.capacity()
+        {
+            named.by_record.shrink_to(named.by_record.len().saturating_mul(2).max(MIN_KEEP));
+        }
+        if named.free.capacity() > MIN_CHECK && named.free.len().saturating_mul(4) < named.free.capacity() {
+            named.free.shrink_to(named.free.len().saturating_mul(2).max(MIN_KEEP));
         }
     }
 }
@@ -1879,7 +1903,8 @@ fn take_kept(i: u32, generation: u32) -> Got {
         flags |= TEXTURE;
     }
     let new = u64::from(generation | flags) << 32 | u64::from(kept.staged.index);
-    let old = {
+    let has_range = kept.range.is_some() || held.as_ref().is_some_and(|old| old.range.is_some());
+    let old = if has_range {
         let mut ranged = RANGED.lock().unwrap_or_else(|e| e.into_inner());
         let ranged = ranged.get_or_insert_with(Ranged::default);
         // A change told while it was made (after the stamp) that meets it:
@@ -1897,6 +1922,8 @@ fn take_kept(i: u32, generation: u32) -> Got {
             Some((start, end)) => ranged.insert(i, generation, start, end),
             None => ranged.remove(i),
         };
+        put_kept(page, e, &mut held, &kept, new)
+    } else {
         put_kept(page, e, &mut held, &kept, new)
     };
     drop(held);
@@ -1959,7 +1986,8 @@ fn take_entry(r: &Record, make: bool) -> Got {
         flags |= TEXTURE;
     }
     let new = u64::from(generation | flags) << 32 | u64::from(kept.staged.index);
-    let old = {
+    let has_range = kept.range.is_some() || held.as_ref().is_some_and(|old| old.range.is_some());
+    let old = if has_range {
         let mut ranged = RANGED_ENTRIES.lock().unwrap_or_else(|e| e.into_inner());
         let ranged = ranged.get_or_insert_with(Ranged::default);
         // A change told while it was made (after the stamp) that meets it:
@@ -1977,6 +2005,8 @@ fn take_entry(r: &Record, make: bool) -> Got {
             Some((start, end)) => ranged.insert(i, generation, start, end),
             None => ranged.remove(i),
         };
+        put_kept(page, e, &mut held, &kept, new)
+    } else {
         put_kept(page, e, &mut held, &kept, new)
     };
     drop(held);
@@ -2666,10 +2696,11 @@ pub(crate) fn sweep() {
         // (Retired and let go after the locks.)
         let mut gone: Vec<Arc<Kept>> = Vec::new();
         let mut unindexed: Vec<Arc<Kept>> = Vec::new();
-        if let Some(shared) = shared.write().unwrap_or_else(|e| e.into_inner()).as_mut()
-            && !shared.is_empty()
+        let mut slot = shared.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(map) = slot.as_mut()
+            && !map.is_empty()
         {
-            gone = take_idle(shared, now, |view| view.used.load(Relaxed));
+            gone = take_idle(map, now, |view| view.used.load(Relaxed));
             if !gone.is_empty() {
                 if gone.iter().any(|view| view.range.is_some())
                     && let Some(ranged) = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
@@ -2677,8 +2708,14 @@ pub(crate) fn sweep() {
                     unindexed.extend(gone.iter().filter(|view| view.range.is_some()).filter_map(|view| ranged.remove(view.key)));
                 }
                 count_n(N::LetGoPlaced, gone.len() as u64);
+                if map.is_empty() && map.capacity() > 256 {
+                    *slot = None;
+                } else if map.capacity() > 1_024 && map.len().saturating_mul(4) < map.capacity() {
+                    map.shrink_to(map.len().saturating_mul(2).max(256));
+                }
             }
         }
+        drop(slot);
         // Out of their map and its index, they end (batched into one `ORDER` lock below).
         ended.extend(gone.into_iter().map(Ended::Kept));
         drop(unindexed);

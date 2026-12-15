@@ -2210,26 +2210,26 @@ impl HostHeap {
     }
 
     /// Copies the view of slot `from` to slot `to` (a dynamic one a list
-    /// holds), with what the heap's tables say of it.
+    /// holds) directly in the shader-visible heap, with what the heap's tables
+    /// say of it.
     pub(crate) fn copy_slot(&self, to: u32, from: u32) {
         let Some(host) = host() else { return };
         let Some(shadow) = &self.shadow else { return };
-        let Some(dst) = shadow.write_at(to) else { return };
         let src = shadow.source_at(from);
-        // SAFETY: the dynamic destination is distinct from the source. Both
-        // live in non-shader-visible CPU shadow heaps (or the null CPU heap).
+        // SAFETY: the dynamic destination is distinct from the source. `self.cpu(to)`
+        // lives in the shader-visible heap and `src` lives in a non-shader-visible
+        // CPU shadow heap (or the null CPU heap), which is D3D12-legal.
         unsafe {
             host.device.CopyDescriptorsSimple(
-                1, dst, src, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                1, self.cpu(to), src, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
             );
         }
-        self.publish_slot(to);
         self.set_shift(to, u32::from(self.slot_shift(from)));
         self.set_slot_shape(to, self.slot_shape(from));
     }
 
     /// Copies `from_slots` into consecutive dynamic slots starting at `first`
-    /// in the CPU shadow, publishing each completed batch to the visible heap.
+    /// directly in the shader-visible heap.
     pub(crate) fn copy_bundle(&self, first: u32, from_slots: &[u32]) {
         match from_slots {
             [] => return,
@@ -2243,9 +2243,9 @@ impl HostHeap {
         let mut offset = 0usize;
         while offset < from_slots.len() {
             let dst_base = first + offset as u32;
-            let n = bundle_chunk_len(dst_base, from_slots.len() - offset);
+            let n = bundle_chunk_len(from_slots.len() - offset);
             let chunk = &from_slots[offset..offset + n];
-            let Some(dst_start) = shadow.write_at(dst_base) else { return };
+            let dst_start = self.cpu(dst_base);
             let mut ranges = 0usize;
             let mut prev_src: Option<(u32, Option<u32>)> = None;
             for (k, &from) in chunk.iter().enumerate() {
@@ -2265,10 +2265,10 @@ impl HostHeap {
             }
             let dst_count = n as u32;
             // SAFETY:
-            // - `dst_start..dst_start + dst_count` lies wholly within one allocated CPU-only shadow page.
+            // - `dst_start..dst_start + dst_count` lies wholly within the shader-visible heap.
             // - Each source range lies wholly within either one allocated CPU-only shadow page or `null_heap`.
             // - The new dynamic run is disjoint from the source slots.
-            // - Both copies read only non-shader-visible CPU descriptors.
+            // - Copying from non-shader-visible CPU descriptors to shader-visible CPU descriptors is D3D12-legal.
             unsafe {
                 host.device.CopyDescriptors(
                     1,
@@ -2278,9 +2278,6 @@ impl HostHeap {
                     src_handles.as_ptr(),
                     Some(src_sizes.as_ptr()),
                     D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                );
-                host.device.CopyDescriptorsSimple(
-                    dst_count, self.cpu(dst_base), dst_start, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                 );
             }
             offset += n;
@@ -3340,9 +3337,8 @@ const SHADOW_PAGE: u32 = 1 << 14;
 const SHADOW_NULL_RUN: u32 = 64;
 
 #[inline]
-fn bundle_chunk_len(dst_base: u32, remaining: usize) -> usize {
-    let dst_page_rem = (SHADOW_PAGE - (dst_base % SHADOW_PAGE)) as usize;
-    remaining.min(SHADOW_NULL_RUN as usize).min(dst_page_rem)
+fn bundle_chunk_len(remaining: usize) -> usize {
+    remaining.min(SHADOW_NULL_RUN as usize)
 }
 
 #[inline]
@@ -5460,9 +5456,9 @@ mod tests {
 
     #[test]
     fn shadow_bundle_splits_destination_and_source_page_boundaries() {
-        assert_eq!(bundle_chunk_len(SHADOW_PAGE - 5, 64), 5);
-        assert_eq!(bundle_chunk_len(0, 100), SHADOW_NULL_RUN as usize);
-        assert_eq!(bundle_chunk_len(SHADOW_PAGE, 12), 12);
+        assert_eq!(bundle_chunk_len(5), 5);
+        assert_eq!(bundle_chunk_len(100), SHADOW_NULL_RUN as usize);
+        assert_eq!(bundle_chunk_len(12), 12);
 
         // Consecutive slots inside the same allocated page merge.
         assert!(can_merge_src_run(Some((10, Some(0))), 11, Some(0), 1, SHADOW_NULL_RUN));

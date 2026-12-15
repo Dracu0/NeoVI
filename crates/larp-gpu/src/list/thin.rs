@@ -402,6 +402,23 @@ impl Pool {
             self.streams.push(std::mem::take(s));
         }
     }
+
+    /// Evicts oldest pooled streams until `self.bytes <= max_bytes`, returning
+    /// them to be dropped outside the `WORDS` lock.
+    fn trim_to(&mut self, max_bytes: usize) -> Vec<Vec<u64>> {
+        let mut cut = 0;
+        let mut bytes = self.bytes;
+        while bytes > max_bytes && cut < self.streams.len() {
+            bytes -= self.streams[cut].capacity() * 8;
+            cut += 1;
+        }
+        self.bytes = bytes;
+        let dropped = if cut > 0 { self.streams.drain(..cut).collect() } else { Vec::new() };
+        if self.streams.is_empty() && self.streams.capacity() > 64 {
+            self.streams.shrink_to(0);
+        }
+        dropped
+    }
 }
 
 /// Thread-local word-buffer cache so recording & translator threads recycle
@@ -868,9 +885,12 @@ const BACKS_TRIM_NORMAL: usize = 32;
 const BACKS_TRIM_PRESSURE: usize = 8;
 
 /// Trims cached back-lists outside the [`BACKS`] locks, keeping the hottest
-/// LIFO tail entries up to an aggregate cap (32 normal, 8 under pressure).
+/// LIFO tail entries up to an aggregate cap (32 normal, 8 under pressure), and
+/// trims pooled word buffers in [`WORDS`] under pressure or low RAM.
 pub(crate) fn trim_idle() {
-    let total_cap = if crate::cardmem::under_pressure() || crate::heaps::low_ram() {
+    let low_ram = crate::heaps::low_ram();
+    let pressure = crate::cardmem::under_pressure() || low_ram;
+    let total_cap = if pressure {
         BACKS_TRIM_PRESSURE
     } else {
         BACKS_TRIM_NORMAL
@@ -884,7 +904,19 @@ pub(crate) fn trim_idle() {
             let excess = backs.len() - cap;
             dropped.extend(backs.drain(..excess));
         }
+        if backs.is_empty() && backs.capacity() > 64 {
+            backs.shrink_to(0);
+        }
     }
+    let word_limit = if low_ram {
+        0
+    } else if pressure {
+        2 << 20
+    } else {
+        POOL_BYTES
+    };
+    let dropped_words = held(&WORDS).trim_to(word_limit);
+    drop(dropped_words);
     for back in dropped {
         // SAFETY: `back_list` made it with `Box::into_raw`; nobody uses it.
         unsafe { drop(Box::from_raw(back as *mut List)) };
@@ -2093,10 +2125,12 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     // SAFETY: as above.
     let gs = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
     let f = front(this);
-    let mut heads: Vec<u64> = Vec::with_capacity(gs.len());
-    let mut blobs: Vec<&[u8]> = Vec::with_capacity(gs.len());
+    let mut blobs: smallvec::SmallVec<[&[u8]; 16]> = smallvec::SmallVec::with_capacity(gs.len());
+    let mut args: smallvec::SmallVec<[u64; 18]> = smallvec::SmallVec::with_capacity(2 + gs.len());
+    args.push(u64::from(count));
+    args.push(1);
     for g in gs {
-        heads.push(u64::from(g.kind) | u64::from(g.count) << 32);
+        args.push(u64::from(g.kind) | u64::from(g.count) << 32);
         let size = group_record_size(g.kind).unwrap_or(0);
         let bytes = bytes_of(g.records, size * g.count as usize);
         // Retain every `ID3D12Resource*` referenced by texture (offset 24, stride 64)
@@ -2116,8 +2150,6 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         }
         blobs.push(bytes);
     }
-    let mut args = vec![u64::from(count), 1];
-    args.extend_from_slice(&heads);
     f.put_with(BARRIER_GROUPS, &args, &blobs);
 }
 
@@ -2361,7 +2393,7 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                     super::barrier_groups(list, n as u32, std::ptr::null());
                     continue;
                 }
-                let mut groups: Vec<Group> = Vec::with_capacity(n);
+                let mut groups: smallvec::SmallVec<[Group; 16]> = smallvec::SmallVec::with_capacity(n);
                 let mut from = 2 + n;
                 for k in 0..n {
                     let head = w[2 + k];

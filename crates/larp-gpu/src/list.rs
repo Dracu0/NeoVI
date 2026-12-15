@@ -3277,6 +3277,8 @@ fn read_back(
         to.resource = buffer.as_raw().cast_const().cast();
         to.footprint = placed;
         let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
+        list.note_gpu_work();
+        list.bump_indirect_epoch();
         crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
         // SAFETY: an open list; both locations in the host's layout, naming
         // a live texture and the live host copy, which the list keeps; the
