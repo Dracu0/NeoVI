@@ -5911,9 +5911,15 @@ pub(crate) fn owned_sends_waiting() -> bool {
 /// arenas they were cut from are used again once that submission has
 /// finished.
 pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
+    owned_sends_swap(number, Vec::new())
+}
+
+/// Leave an empty allocation for producers while the submitter records this drain.
+pub(crate) fn owned_sends_swap(number: u64, empty: Vec<OwnedSend>) -> Vec<OwnedSend> {
+    debug_assert!(empty.is_empty());
     let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
     OWNED_WAITING.store(false, Ordering::Release);
-    let sends = std::mem::take(&mut s.sends);
+    let sends = std::mem::replace(&mut s.sends, empty);
     for send in &sends {
         s.staging.taken(send.arena, number);
         objdirect::taken(&send.copy, number);

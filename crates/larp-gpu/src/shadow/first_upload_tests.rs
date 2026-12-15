@@ -91,7 +91,7 @@ impl Drop for Registration {
     fn drop(&mut self) {
         REFUSE.set(None);
         REFUSE_CLOSE_ARENA.set(false);
-        // Nothing was submitted. Release the test's sends and copy even on panic.
+        // No submission is in flight. Release any unsent uploads even on panic.
         drop(owned_sends(0));
         unregister_from(buffers_mut, self.0, self.0 as u64, stage::changed, drop);
         regions::untake(self.0);
@@ -120,6 +120,53 @@ fn check_bytes(send: &OwnedSend, expected: &[u8]) {
         equal
     };
     assert!(matches, "queued upload did not contain the expected snapshot");
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires an isolated D3D12 device and empty upload queue"]
+fn submitted_owned_uploads_read_back_the_last_snapshot() {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RANGE;
+
+    let host = crate::host::host().expect("D3D12 host");
+    assert_idle();
+    let mut bytes = vec![0u8; 4096];
+    let start = bytes.as_mut_ptr() as usize;
+    let (a, n) = (start as u64, bytes.len() as u64);
+    assert!(regions::take(start, bytes.len()));
+    let _registration = Registration(start);
+    insert(start, a, n, Registered::Taken(false));
+    let copy = find(a, n).unwrap();
+    let back = host.read_back_buffer(crate::hostmem::Pool::ReadBack, n).unwrap();
+    let list = host.new_list().unwrap();
+    for round in 1..=4 {
+        if round > 1 {
+            list.reset();
+        }
+        // Force the first drain through the dedicated upload fallback too.
+        for value in [0x55, round] {
+            REFUSE_CLOSE_ARENA.set(round == 1);
+            bytes.fill(value);
+            assert_eq!(taken_written(a), Some(true));
+            assert!(!REFUSE_CLOSE_ARENA.take());
+        }
+        bytes.fill(0xcc);
+        // SAFETY: both buffers hold n bytes and live past synchronous execute.
+        unsafe { list.list.CopyBufferRegion(&back, 0, &copy.buffer, 0, n) };
+        list.note_gpu_work();
+        list.close_title();
+        host.execute(&[&list]);
+        assert!(!owned_sends_waiting());
+        let mut data = std::ptr::null_mut();
+        // SAFETY: execute waited for the graphics copy behind the upload fence.
+        let matches = unsafe {
+            back.Map(0, None, Some(&mut data)).unwrap();
+            let equal = std::slice::from_raw_parts(data.cast::<u8>(), bytes.len()).iter().all(|&b| b == round);
+            back.Unmap(0, Some(&D3D12_RANGE::default()));
+            equal
+        };
+        assert!(matches, "incorrect GPU bytes after submission {round}");
+    }
 }
 
 #[cfg(windows)]
