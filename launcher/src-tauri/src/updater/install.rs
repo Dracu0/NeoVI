@@ -119,9 +119,15 @@ pub(super) fn unpack_in(
             "Archive member {} exceeded size limit",
             rel.display()
         );
-        file.flush()
-            .and_then(|()| file.as_file().sync_all())
-            .with_context(|| format!("Syncing {}", rel.display()))?;
+        let is_critical_exe = rel == Path::new("neovi.exe")
+            || rel == Path::new("larp.exe")
+            || rel == Path::new("neovi-launcher.exe");
+        let sync_res = if is_critical_exe {
+            file.flush().and_then(|()| file.as_file().sync_all())
+        } else {
+            file.flush()
+        };
+        sync_res.with_context(|| format!("Syncing {}", rel.display()))?;
         let sha256: [u8; 32] = hasher.finalize().into();
         let staged = StagedFile {
             file,

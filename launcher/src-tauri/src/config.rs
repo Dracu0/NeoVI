@@ -303,26 +303,27 @@ impl Config {
     }
 
     pub fn load(base: &Path) -> Result<Self> {
-        Self::load_with_notice(base).map(|(config, _)| config)
+        Self::load_with_notice(base).map(|(config, _, _, _)| config)
     }
 
-    pub fn load_with_notice(base: &Path) -> Result<(Self, Option<PathBuf>)> {
+    pub fn load_with_notice(
+        base: &Path,
+    ) -> Result<(Self, Option<PathBuf>, Option<String>, Option<PathBuf>)> {
         let path = base.join("launcher-config.json");
+        let build_id = env!("NEOVI_BUILD_ID");
+        let beside = env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_owned));
         match fs::read(&path) {
             Ok(bytes) => {
                 // serde_json rejects a UTF-8 byte order mark, which Windows editors add.
                 let json = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
                 let mut config: Self = serde_json::from_slice(json)
                     .with_context(|| format!("Reading {}", path.display()))?;
-                let beside = env::current_exe()
-                    .ok()
-                    .and_then(|exe| exe.parent().map(Path::to_owned));
                 let mut dirty = migrate_core_exe(&mut config.paths, beside.as_deref());
-                let auto_updated_from = sync_paired_core_exe(
-                    &mut config.paths,
-                    beside.as_deref(),
-                    Some(env!("NEOVI_BUILD_ID")),
-                );
+                let paired = paired_core_exe(beside.as_deref(), Some(build_id));
+                let (auto_updated_from, core_build_id) =
+                    sync_paired_core_exe_with(&mut config.paths, paired.as_deref(), Some(build_id));
                 if auto_updated_from.is_some() {
                     dirty = true;
                 }
@@ -346,9 +347,22 @@ impl Config {
                 if dirty {
                     let _ = config.save(base);
                 }
-                Ok((config, auto_updated_from))
+                Ok((config, paired, core_build_id, auto_updated_from))
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok((Self::initial(base), None)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let config = Self::initial(base);
+                let paired = paired_core_exe(beside.as_deref(), Some(build_id));
+                let core_build_id = if config.paths.larp_exe.as_os_str().is_empty() {
+                    None
+                } else if paired.as_ref().is_some_and(|p| {
+                    p.canonicalize().ok() == config.paths.larp_exe.canonicalize().ok()
+                }) {
+                    Some(build_id.to_owned())
+                } else {
+                    crate::updater::history::file_build_id(&config.paths.larp_exe)
+                };
+                Ok((config, paired, core_build_id, None))
+            }
             Err(error) => Err(error).with_context(|| format!("Opening {}", path.display())),
         }
     }
@@ -592,6 +606,38 @@ pub fn paired_core_exe(beside: Option<&Path>, launcher_build_id: Option<&str>) -
     (crate::updater::history::file_build_id(&paired).as_deref() == Some(id)).then_some(paired)
 }
 
+fn sync_paired_core_exe_with(
+    paths: &mut Paths,
+    paired: Option<&Path>,
+    launcher_build_id: Option<&str>,
+) -> (Option<PathBuf>, Option<String>) {
+    if paths.larp_exe.as_os_str().is_empty() {
+        return (None, None);
+    }
+    let id = launcher_build_id.filter(|s| crate::updater::history::is_release_build_id(s));
+    let Some((id, paired)) = id.zip(paired) else {
+        return (None, crate::updater::history::file_build_id(&paths.larp_exe));
+    };
+    if paths.larp_exe.canonicalize().ok() == paired.canonicalize().ok() {
+        return (None, Some(id.to_owned()));
+    }
+    let existing_id = crate::updater::history::file_build_id(&paths.larp_exe);
+    let is_standard_name = paths
+        .larp_exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| {
+            n.eq_ignore_ascii_case("neovi.exe")
+                || n.eq_ignore_ascii_case("vodka.exe")
+                || n.eq_ignore_ascii_case("larp.exe")
+        });
+    if !is_standard_name || existing_id.as_deref() == Some(id) {
+        return (None, existing_id);
+    }
+    let previous = std::mem::replace(&mut paths.larp_exe, paired.to_owned());
+    (Some(previous), Some(id.to_owned()))
+}
+
 /// When a release launcher sits beside its matching `neovi.exe`, repoint a
 /// stale standard core executable (`neovi.exe`, `vodka.exe`, or `larp.exe`)
 /// from another build folder so opening `v0.4.12` never silently runs `v0.4.11`.
@@ -602,29 +648,7 @@ pub fn sync_paired_core_exe(
 ) -> Option<PathBuf> {
     let id = launcher_build_id.filter(|s| crate::updater::history::is_release_build_id(s))?;
     let paired = paired_core_exe(beside, Some(id))?;
-    if paths.larp_exe.as_os_str().is_empty() {
-        return None;
-    }
-    let is_standard_name = paths
-        .larp_exe
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| {
-            n.eq_ignore_ascii_case("neovi.exe")
-                || n.eq_ignore_ascii_case("vodka.exe")
-                || n.eq_ignore_ascii_case("larp.exe")
-        });
-    if !is_standard_name {
-        return None;
-    }
-    if paths.larp_exe.canonicalize().ok() == paired.canonicalize().ok() {
-        return None;
-    }
-    if crate::updater::history::file_build_id(&paths.larp_exe).as_deref() == Some(id) {
-        return None;
-    }
-    let previous = std::mem::replace(&mut paths.larp_exe, paired);
-    Some(previous)
+    sync_paired_core_exe_with(paths, Some(&paired), Some(id)).0
 }
 
 pub fn migrate_core_exe(paths: &mut Paths, beside: Option<&Path>) -> bool {

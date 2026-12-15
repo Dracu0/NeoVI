@@ -369,6 +369,10 @@ impl Port {
 const POOL_CORE_MIN: usize = 2;
 const POOL_MAX_HARD_CAP: usize = 32;
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const POOL_OVERFLOW_WAIT: Duration = Duration::from_millis(50);
+const POOL_OVERFLOW_EXTRA: usize = 16;
+const HOST_POOL_CORE_MIN: usize = 2;
+const HOST_POOL_MAX_WORKERS: usize = 8;
 
 fn pool_max_workers() -> usize {
     static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -379,7 +383,7 @@ fn pool_max_workers() -> usize {
 }
 
 struct PoolState {
-    queue: VecDeque<ScheduledTask>,
+    queue: VecDeque<(Instant, ScheduledTask)>,
     /// Workers currently blocked in `ready.wait` / `wait_timeout`.
     idle: usize,
     /// Pending `notify_one()` signals (`<= idle`) not yet consumed by a worker.
@@ -388,6 +392,8 @@ struct PoolState {
     spawning: usize,
     /// Total live workers (including `spawning`).
     workers: usize,
+    /// Whether a saturation-escape watchdog is already running for this pool.
+    watchdog_active: bool,
 }
 
 impl PoolState {
@@ -398,14 +404,18 @@ impl PoolState {
             notified: 0,
             spawning: 0,
             workers: 0,
+            watchdog_active: false,
         }
     }
 }
 
-/// The thread pool behind thread-pool ports: idle workers are reused,
-/// a new one starts only when queued work exceeds idle+spawning workers up
-/// to `pool_max_workers()`, and excess workers above `POOL_CORE_MIN` exit
-/// after `POOL_IDLE_TIMEOUT` of inactivity.
+/// The thread pool behind thread-pool ports (and a separate [`HOST_POOL`] for
+/// timer/host delivery so blocked title callbacks cannot starve host work):
+/// idle workers are reused, a new one starts when queued work exceeds
+/// idle+spawning up to `max_workers`, excess workers above `core_min` exit
+/// after `idle_timeout`, and a saturation-escape overflow ceiling spawns
+/// temporary workers if queued work waits past `POOL_OVERFLOW_WAIT` with no
+/// idle or spawning workers.
 struct Pool {
     state: Mutex<PoolState>,
     ready: Condvar,
@@ -416,50 +426,171 @@ static POOL: Pool = Pool {
     ready: Condvar::new(),
 };
 
+static HOST_POOL: Pool = Pool {
+    state: Mutex::new(PoolState::new()),
+    ready: Condvar::new(),
+};
+
 impl Pool {
     fn submit(&'static self, task: ScheduledTask) -> Result<(), ScheduledTask> {
-        self.submit_with_cap(task, pool_max_workers(), || {
-            std::thread::Builder::new()
-                .spawn(move || {
-                    larp_tracy::thread_name("xasync: worker");
-                    super::placement::title_thread();
-                    self.work(POOL_CORE_MIN, POOL_IDLE_TIMEOUT);
-                })
-                .map(drop)
-        })
+        self.submit_named(task, pool_max_workers(), POOL_CORE_MIN, POOL_IDLE_TIMEOUT, "xasync: worker", true)
     }
 
+    fn submit_host(&'static self, task: ScheduledTask) -> Result<(), ScheduledTask> {
+        self.submit_named(task, HOST_POOL_MAX_WORKERS, HOST_POOL_CORE_MIN, POOL_IDLE_TIMEOUT, "xasync: host", false)
+    }
+
+    fn submit_named(
+        &'static self,
+        task: ScheduledTask,
+        max_workers: usize,
+        core_min: usize,
+        idle_timeout: Duration,
+        name: &'static str,
+        title_thread: bool,
+    ) -> Result<(), ScheduledTask> {
+        let spawn_worker = move || {
+            std::thread::Builder::new()
+                .spawn(move || {
+                    larp_tracy::thread_name(name);
+                    if title_thread {
+                        super::placement::title_thread();
+                    }
+                    self.work(core_min, idle_timeout);
+                })
+                .map(drop)
+        };
+        let (result, need_watchdog) = self.submit_with_cap_inner(
+            task,
+            max_workers,
+            POOL_OVERFLOW_EXTRA,
+            POOL_OVERFLOW_WAIT,
+            true,
+            spawn_worker,
+        );
+        if need_watchdog {
+            let spawned = std::thread::Builder::new()
+                .name("xasync: pool-watchdog".into())
+                .spawn(move || {
+                    self.run_watchdog(
+                        max_workers.saturating_add(POOL_OVERFLOW_EXTRA),
+                        POOL_OVERFLOW_WAIT,
+                        spawn_worker,
+                    );
+                });
+            if spawned.is_err() {
+                lock(&self.state).watchdog_active = false;
+            }
+        }
+        result
+    }
+
+    fn run_watchdog(
+        &self,
+        overflow_cap: usize,
+        overflow_wait: Duration,
+        spawn: impl Fn() -> std::io::Result<()>,
+    ) {
+        loop {
+            std::thread::sleep(overflow_wait);
+            let mut state = lock(&self.state);
+            if state.queue.is_empty() || state.idle > 0 || state.workers >= overflow_cap {
+                state.watchdog_active = false;
+                return;
+            }
+            if state.spawning > 0 {
+                continue;
+            }
+            let Some((enqueued_at, _)) = state.queue.front() else {
+                state.watchdog_active = false;
+                return;
+            };
+            if enqueued_at.elapsed() >= overflow_wait {
+                if spawn().is_ok() {
+                    state.workers += 1;
+                    state.spawning += 1;
+                } else {
+                    state.watchdog_active = false;
+                    return;
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
     fn submit_with_cap(
         &self,
         task: ScheduledTask,
         max_workers: usize,
         spawn: impl FnOnce() -> std::io::Result<()>,
     ) -> Result<(), ScheduledTask> {
+        self.submit_with_cap_inner(task, max_workers, 0, POOL_OVERFLOW_WAIT, false, spawn)
+            .0
+    }
+
+    fn submit_with_cap_inner(
+        &self,
+        task: ScheduledTask,
+        max_workers: usize,
+        overflow_extra: usize,
+        overflow_wait: Duration,
+        allow_watchdog: bool,
+        spawn: impl FnOnce() -> std::io::Result<()>,
+    ) -> (Result<(), ScheduledTask>, bool) {
         let mut state = lock(&self.state);
         if task.is_canceled() {
-            return Err(task);
+            return (Err(task), false);
         }
         let next_pending = state.queue.len() + 1;
         let available = state.idle + state.spawning;
-        if next_pending > available && state.workers < max_workers {
+        let overflow_cap = max_workers.saturating_add(overflow_extra);
+        let starved_now = state.idle == 0
+            && state.spawning == 0
+            && state.workers < overflow_cap
+            && state
+                .queue
+                .front()
+                .is_some_and(|(at, _)| at.elapsed() >= overflow_wait);
+        let mut need_watchdog = false;
+        if next_pending > available && (state.workers < max_workers || starved_now) {
             // Refuse before enqueueing on launch failure. A completion can
             // still use complete_call's inline fallback.
             if spawn().is_err() {
-                return Err(task);
+                return (Err(task), false);
             }
             state.workers += 1;
             state.spawning += 1;
         } else if next_pending > state.spawning + state.notified && state.idle > state.notified {
             state.notified += 1;
             self.ready.notify_one();
+        } else if allow_watchdog
+            && next_pending > available
+            && state.idle == 0
+            && state.spawning == 0
+            && state.workers < overflow_cap
+            && !state.watchdog_active
+        {
+            state.watchdog_active = true;
+            need_watchdog = true;
         }
-        state.queue.push_back(task);
-        Ok(())
+        state.queue.push_back((Instant::now(), task));
+        (Ok(()), need_watchdog)
     }
 
     fn drain_for(&self, accounting: &Arc<QueueAccounting>) -> Vec<ScheduledTask> {
         let mut state = lock(&self.state);
-        drain_queue_tasks(&mut state.queue, accounting)
+        let mut removed = Vec::new();
+        let len = state.queue.len();
+        for _ in 0..len {
+            if let Some((at, task)) = state.queue.pop_front() {
+                if task.belongs_to(accounting) {
+                    removed.push(task);
+                } else {
+                    state.queue.push_back((at, task));
+                }
+            }
+        }
+        removed
     }
 
     fn work(&self, core_min: usize, idle_timeout: Duration) {
@@ -490,7 +621,7 @@ impl Pool {
         state.spawning = state.spawning.saturating_sub(1);
         exit.spawning = false;
         loop {
-            if let Some(task) = state.queue.pop_front() {
+            if let Some((_, task)) = state.queue.pop_front() {
                 if state.queue.len() > state.spawning + state.notified
                     && state.idle > state.notified
                 {
@@ -571,7 +702,7 @@ struct TimerState {
 }
 
 /// Single shared timer wheel/heap replacing per-delayed-callback detached OS
-/// threads. Ready entries are dispatched through `background_or_inline` so a
+/// threads. Entries requiring callbacks are handed to the host pool so a
 /// blocking callback cannot stall other timers.
 struct Timer {
     state: Mutex<TimerState>,
@@ -630,19 +761,25 @@ impl Timer {
 
     fn drain_for(&self, accounting: &Arc<QueueAccounting>) -> Vec<ScheduledTask> {
         let mut state = lock(&self.state);
-        if state.heap.is_empty() {
+        if state.heap.is_empty()
+            || !state
+                .heap
+                .iter()
+                .any(|entry| entry.0.scheduled.belongs_to(accounting))
+        {
             return Vec::new();
         }
+        let mut items = std::mem::take(&mut state.heap).into_vec();
         let mut removed = Vec::new();
-        let mut kept = BinaryHeap::with_capacity(state.heap.len());
-        while let Some(entry) = state.heap.pop() {
-            if entry.0.scheduled.belongs_to(accounting) {
-                removed.push(entry.0.scheduled);
+        let mut i = 0;
+        while i < items.len() {
+            if items[i].0.scheduled.belongs_to(accounting) {
+                removed.push(items.swap_remove(i).0.scheduled);
             } else {
-                kept.push(entry);
+                i += 1;
             }
         }
-        state.heap = kept;
+        state.heap = BinaryHeap::from(items);
         if state.heap.is_empty() && state.heap.capacity() > 64 {
             state.heap.shrink_to_fit();
         }
@@ -675,14 +812,28 @@ impl Timer {
                 }
             };
             let Some(entry) = due else { continue };
-            background_or_inline(Box::new(move || {
+            // Enqueue directly when there are no monitor callbacks and the port
+            // is not Immediate; otherwise route through `HOST_POOL` so title
+            // callbacks never stall the single timer thread or contend with `POOL`.
+            let Err(scheduled) = entry.queue.try_deliver_nonblocking(entry.port, entry.scheduled) else {
+                continue;
+            };
+            let queue = entry.queue;
+            let port = entry.port;
+            let mut delivery: Background = Box::new(move || {
                 super::placement::title_thread();
-                if entry.queue.is_terminated() {
-                    entry.scheduled.run(true);
-                } else if let Err(scheduled) = entry.queue.deliver(entry.port, entry.scheduled) {
+                if queue.is_terminated() {
+                    scheduled.run(true);
+                } else if let Err(scheduled) = queue.deliver(port, scheduled) {
                     scheduled.run(true);
                 }
-            }));
+            });
+            // A failed worker launch returns ownership. Never use the inline
+            // fallback here, even under resource pressure.
+            while let Err(rejected) = background(delivery) {
+                delivery = rejected;
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
     }
 }
@@ -767,6 +918,28 @@ impl Queue {
         S_OK
     }
 
+    /// Delivers `task` directly when no title code can execute on this thread
+    /// (non-`Immediate` port, live queue, and no registered monitors). Returns
+    /// `Err(task)` when delivery or cancellation must run on `HOST_POOL`.
+    fn try_deliver_nonblocking(
+        self: &Arc<Self>,
+        port: u32,
+        task: ScheduledTask,
+    ) -> Result<(), ScheduledTask> {
+        if self.is_terminated() || self.ports[port as usize].mode == Mode::Immediate {
+            return Err(task);
+        }
+        let Some(_monitor_work) = self.accounting.try_acquire_work() else {
+            return Err(task);
+        };
+        let monitors = lock(&self.monitors);
+        if !monitors.is_empty() {
+            drop(monitors);
+            return Err(task);
+        }
+        self.ports[port as usize].submit(task)
+    }
+
     /// Delivers `task` unless the queue was terminated; returns `Err(task)` if terminated.
     fn deliver(self: &Arc<Self>, port: u32, task: ScheduledTask) -> Result<(), ScheduledTask> {
         // Adapted from pLexiiCoGrapher's VODKA #1391. Immediate dispatch or
@@ -823,7 +996,8 @@ pub(super) fn background(work: Background) -> Result<(), Background> {
         callback: TaskCallback::Background(work),
     };
     let work = HOST.try_acquire_work().expect("host pool never terminates");
-    POOL.submit(ScheduledTask { task, work })
+    HOST_POOL
+        .submit_host(ScheduledTask { task, work })
         .map_err(|rejected| match rejected.task.callback {
             TaskCallback::Background(work) => work,
             _ => unreachable!("submitted host work"),
@@ -2630,6 +2804,35 @@ mod tests {
     }
 
     #[test]
+    fn blocking_delayed_monitor_does_not_stall_the_timer() {
+        use std::sync::mpsc::{Receiver, Sender, channel};
+        type Signals = (Sender<()>, Receiver<()>);
+        extern "system" fn monitor(ctx: *mut c_void, _: *const Queue, _: u32) {
+            // SAFETY: this queue receives exactly one submission.
+            let signals = unsafe { Box::from_raw(ctx.cast::<Signals>()) };
+            let _ = signals.0.send(());
+            let _ = signals.1.recv_timeout(Duration::from_secs(5));
+        }
+        extern "system" fn noop(_: *mut c_void, _: bool) {}
+        let (entered, started) = channel::<()>();
+        let (release, wait) = channel::<()>();
+        let ctx = Box::into_raw(Box::new((entered, wait))).cast();
+        let (blocked, other) = (manual_queue(), manual_queue());
+        let mut token = 0;
+        assert_eq!(XTaskQueueRegisterMonitor(blocked, ctx, Some(monitor), &mut token), S_OK);
+        assert_eq!(XTaskQueueSubmitDelayedCallback(blocked, WORK, 5, std::ptr::null_mut(), Some(noop)), S_OK);
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(XTaskQueueSubmitDelayedCallback(other, WORK, 5, std::ptr::null_mut(), Some(noop)), S_OK);
+        let progressed = XTaskQueueDispatch(other, WORK, 2_000);
+        release.send(()).unwrap();
+        XTaskQueueUnregisterMonitor(blocked, token);
+        assert!(XTaskQueueDispatch(blocked, WORK, 2_000));
+        XTaskQueueCloseHandle(blocked);
+        XTaskQueueCloseHandle(other);
+        assert!(progressed);
+    }
+
+    #[test]
     fn shared_timer_fires_multiple_delayed_callbacks_in_deadline_order() {
         struct Record {
             order: Mutex<Vec<usize>>,
@@ -3124,5 +3327,112 @@ mod tests {
         assert_eq!((used, out), (1, 42));
         assert!(call(&mut *block).is_none());
         XTaskQueueCloseHandle(q);
+    }
+
+    #[test]
+    fn bounded_pool_saturation_does_not_deadlock_timers_background_or_queued_work() {
+        let pool = Arc::new(Pool {
+            state: Mutex::new(PoolState::new()),
+            ready: Condvar::new(),
+        });
+        let accounting = QueueAccounting::new();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let bg_done = Arc::new(AtomicBool::new(false));
+        let third_done = Arc::new(AtomicBool::new(false));
+
+        let submit_local = |pool: &Arc<Pool>, f: Background| {
+            let work = accounting.try_acquire_work().unwrap();
+            let task = ScheduledTask {
+                task: Task {
+                    context: 0,
+                    callback: TaskCallback::Background(f),
+                },
+                work,
+            };
+            let spawn_pool = Arc::clone(pool);
+            let spawn_fn = move || {
+                let p = Arc::clone(&spawn_pool);
+                std::thread::Builder::new()
+                    .spawn(move || p.work(1, Duration::from_millis(50)))
+                    .map(drop)
+            };
+            let (res, need_watchdog) = pool.submit_with_cap_inner(
+                task,
+                2,
+                4,
+                Duration::from_millis(30),
+                true,
+                spawn_fn.clone(),
+            );
+            assert!(res.is_ok());
+            if need_watchdog {
+                let wp = Arc::clone(pool);
+                std::thread::spawn(move || {
+                    wp.run_watchdog(6, Duration::from_millis(30), spawn_fn);
+                });
+            }
+        };
+
+        // Fill all 2 base ThreadPool workers with callbacks waiting on external signals.
+        for _ in 0..2 {
+            let stx = started_tx.clone();
+            let rrx = Arc::clone(&release_rx);
+            let bg = Arc::clone(&bg_done);
+            let third = Arc::clone(&third_done);
+            submit_local(&pool, Box::new(move || {
+                let _ = stx.send(());
+                let _ = lock(&rrx).recv_timeout(Duration::from_secs(3));
+                assert!(bg.load(Ordering::Acquire));
+                assert!(third.load(Ordering::Acquire));
+            }));
+        }
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // A delayed Manual-port callback and host `background()` must still run promptly.
+        let q = manual_queue();
+        let timer_fired = Arc::new(AtomicBool::new(false));
+        extern "system" fn mark_fired(ctx: *mut c_void, canceled: bool) {
+            assert!(!canceled);
+            // SAFETY: `ctx` is an owned `Arc<AtomicBool>` leaked for this callback.
+            let flag = unsafe { Arc::from_raw(ctx.cast::<AtomicBool>()) };
+            flag.store(true, Ordering::Release);
+        }
+        assert_eq!(
+            XTaskQueueSubmitDelayedCallback(
+                q,
+                WORK,
+                15,
+                Arc::into_raw(Arc::clone(&timer_fired)).cast_mut().cast(),
+                Some(mark_fired),
+            ),
+            S_OK
+        );
+        let bg_flag = Arc::clone(&bg_done);
+        let (bg_tx, bg_rx) = std::sync::mpsc::channel();
+        assert!(
+            background(Box::new(move || {
+                bg_flag.store(true, Ordering::Release);
+                let _ = bg_tx.send(());
+            }))
+            .is_ok()
+        );
+        bg_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(XTaskQueueDispatch(q, WORK, 2_000));
+        assert!(timer_fired.load(Ordering::Acquire));
+        XTaskQueueCloseHandle(q);
+
+        // A 3rd callback on the saturated 2-worker pool must escape via overflow worker.
+        let third_flag = Arc::clone(&third_done);
+        let (third_tx, third_rx) = std::sync::mpsc::channel();
+        submit_local(&pool, Box::new(move || {
+            third_flag.store(true, Ordering::Release);
+            let _ = third_tx.send(());
+        }));
+        third_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        release_tx.send(()).unwrap();
+        release_tx.send(()).unwrap();
     }
 }

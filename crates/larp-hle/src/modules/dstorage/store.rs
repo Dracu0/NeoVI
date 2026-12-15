@@ -593,11 +593,22 @@ fn append_batch(
     let mut duplicates = 0u64;
     let mut over_cap = 0u64;
     let mut oversized = 0u64;
-    let mut pending: Vec<&Entry> = Vec::with_capacity(batch.len());
-    for entry in batch {
-        if store.lookup(&entry.key).is_some()
-            || pending.iter().any(|earlier| earlier.key == entry.key)
-        {
+    let mut unique: Vec<&Entry> = Vec::with_capacity(batch.len());
+    if batch.len() > 1 {
+        let mut seen = std::collections::HashSet::with_capacity(batch.len());
+        for entry in batch {
+            if seen.insert(entry.key) {
+                unique.push(entry);
+            } else {
+                duplicates += 1;
+            }
+        }
+    } else {
+        unique.extend(batch);
+    }
+    let mut pending: Vec<&Entry> = Vec::with_capacity(unique.len());
+    for entry in unique {
+        if store.lookup(&entry.key).is_some() {
             duplicates += 1;
         } else {
             pending.push(entry);

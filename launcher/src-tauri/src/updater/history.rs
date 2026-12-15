@@ -194,6 +194,33 @@ fn valid_build_id(id: &[u8]) -> bool {
         && id[27] == b';'
 }
 
+fn find_byte(haystack: &[u8], needle: u8, start: usize) -> Option<usize> {
+    let mut i = start;
+    let len = haystack.len();
+    let splat = u64::from(needle) * 0x0101_0101_0101_0101u64;
+    while i + 8 <= len {
+        let word = u64::from_ne_bytes(haystack[i..i + 8].try_into().unwrap());
+        let x = word ^ splat;
+        let hit = x.wrapping_sub(0x0101_0101_0101_0101u64) & !x & 0x8080_8080_8080_8080u64;
+        if hit != 0 {
+            let offset = if cfg!(target_endian = "little") {
+                (hit.trailing_zeros() / 8) as usize
+            } else {
+                (hit.leading_zeros() / 8) as usize
+            };
+            return Some(i + offset);
+        }
+        i += 8;
+    }
+    while i < len {
+        if haystack[i] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 // The checksum authenticates the ZIP against the release metadata. Stream the
 // actual payload in 64 KiB chunks with overlap carry to catch mislabelled or
 // mixed release artifacts without buffering entire executables in RAM.
@@ -222,22 +249,25 @@ fn scan_exe(mut reader: impl Read, extra: Option<&[u8]>) -> Result<([u8; 28], bo
                 continue;
             }
         }
-        let mut i = 0usize;
-        while i + STAMP_LEN <= end {
-            if buf[i] == b'N' && buf[i..].starts_with(PREFIX) {
-                let id = &buf[i + PREFIX.len()..i + STAMP_LEN];
-                if valid_build_id(id) {
-                    let id: [u8; 28] = id.try_into().unwrap();
-                    ensure!(
-                        found.is_none_or(|prev| prev == id),
-                        "Conflicting NeoVI build IDs"
-                    );
-                    found = Some(id);
-                    i += STAMP_LEN;
-                    continue;
+        if end >= STAMP_LEN {
+            let limit = end - STAMP_LEN + 1;
+            let mut i = 0usize;
+            while let Some(hit) = find_byte(&buf[..limit], b'N', i) {
+                if buf[hit..].starts_with(PREFIX) {
+                    let id = &buf[hit + PREFIX.len()..hit + STAMP_LEN];
+                    if valid_build_id(id) {
+                        let id: [u8; 28] = id.try_into().unwrap();
+                        ensure!(
+                            found.is_none_or(|prev| prev == id),
+                            "Conflicting NeoVI build IDs"
+                        );
+                        found = Some(id);
+                        i = hit + STAMP_LEN;
+                        continue;
+                    }
                 }
+                i = hit + 1;
             }
-            i += 1;
         }
         if !found_extra
             && let Some(needle) = extra
@@ -245,11 +275,14 @@ fn scan_exe(mut reader: impl Read, extra: Option<&[u8]>) -> Result<([u8; 28], bo
             && end >= needle.len()
         {
             let first = needle[0];
-            for pos in 0..=end - needle.len() {
-                if buf[pos] == first && buf[pos..].starts_with(needle) {
+            let limit = end - needle.len() + 1;
+            let mut pos = 0usize;
+            while let Some(hit) = find_byte(&buf[..limit], first, pos) {
+                if buf[hit..].starts_with(needle) {
                     found_extra = true;
                     break;
                 }
+                pos = hit + 1;
             }
         }
         carry = end.min(carry_max);
@@ -260,12 +293,45 @@ fn scan_exe(mut reader: impl Read, extra: Option<&[u8]>) -> Result<([u8; 28], bo
     Ok((stamp, found_extra))
 }
 
+type BuildIdCacheKey = (PathBuf, u64, Option<std::time::SystemTime>);
+type BuildIdCache = std::collections::HashMap<BuildIdCacheKey, Option<String>>;
+
 /// Streams a PE executable to read its single `NEOVI-BUILD-ID:<id>;` stamp
-/// without buffering the entire binary in memory.
+/// without buffering the entire binary in memory, caching by `(canonical_path, len, mtime)`.
 pub(crate) fn file_build_id(path: &std::path::Path) -> Option<String> {
+    use std::sync::{Mutex, OnceLock};
+    const MAX_CACHE_ENTRIES: usize = 64;
+    static CACHE: OnceLock<Mutex<BuildIdCache>> = OnceLock::new();
+
     let file = std::fs::File::open(path).ok()?;
-    let (stamp, _) = scan_exe(file, None).ok()?;
-    std::str::from_utf8(&stamp[..27]).ok().map(str::to_owned)
+    let cache_key = file.metadata().ok().and_then(|meta| {
+        let canonical = path.canonicalize().ok()?;
+        Some((canonical, meta.len(), meta.modified().ok()))
+    });
+    if let Some(ref key) = cache_key
+        && let Some(cached) = CACHE
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .cloned()
+    {
+        return cached;
+    }
+    let result = scan_exe(file, None)
+        .ok()
+        .and_then(|(stamp, _)| std::str::from_utf8(&stamp[..27]).ok().map(str::to_owned));
+    if let Some(key) = cache_key {
+        let mut cache = CACHE
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= MAX_CACHE_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(key, result.clone());
+    }
+    result
 }
 
 pub(crate) fn is_release_build_id(id: &str) -> bool {

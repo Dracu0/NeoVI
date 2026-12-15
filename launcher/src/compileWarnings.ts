@@ -122,21 +122,21 @@ export function evaluateCompileWarnings(
         message: 'Slow on this PC ({0} GiB RAM, up to {1} compile workers). Full preparation queues all pipelines upfront. Consider Balanced, Fast, or Lazy Pipeline Compilation.',
         params: [est.ramGib, est.effectiveHoldWorkers],
       })
-    } else if (est.availRamGib != null && est.availRamGib < 6) {
+    } else if (est.headroomGib != null && est.headroomGib < 6) {
       warnings.push({
         field: 'prepareMode',
         severity: 'warn',
         message: 'Low free memory ({0} GiB available, up to {1} compile workers). Full preparation may stall longer on startup unless you close background apps or use Balanced or Fast.',
-        params: [est.availRamGib.toFixed(1), est.effectiveHoldWorkers],
+        params: [est.headroomGib.toFixed(1), est.effectiveHoldWorkers],
       })
-    } else if (logical != null && logical <= 8) {
+    } else if (logical != null && logical <= 12) {
       warnings.push({
         field: 'prepareMode',
         severity: 'warn',
         message: 'Slow on this PC ({0} CPU threads, up to {1} compile workers). Full preparation queues all pipelines upfront. Consider Balanced, Fast, or Lazy Pipeline Compilation.',
         params: [logical, est.effectiveHoldWorkers],
       })
-    } else if (est.ramGib != null && est.ramGib <= 24 && logical != null && logical >= 12) {
+    } else if (est.ramGib != null && est.ramGib <= 24) {
       warnings.push({
         field: 'prepareMode',
         severity: 'warn',
@@ -162,8 +162,8 @@ export function evaluateCompileWarnings(
         params: [est.headroomGib.toFixed(1), est.throttledLimit],
       })
     } else if (
-      (est.ramGib != null && est.ramGib <= 16) ||
-      (est.availRamGib != null && est.availRamGib < 6) ||
+      (est.ramGib != null && est.ramGib <= 24) ||
+      (est.headroomGib != null && est.headroomGib < 6) ||
       (logical != null && logical <= 8)
     ) {
       warnings.push({
