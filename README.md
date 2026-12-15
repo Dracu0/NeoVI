@@ -1,8 +1,13 @@
 # NeoVI
 
-**[GitHub Repository](https://github.com/Dracu0/NeoVI)** · **[Releases](https://github.com/Dracu0/NeoVI/releases)**
+[![Release](https://github.com/Dracu0/NeoVI/actions/workflows/release.yml/badge.svg)](https://github.com/Dracu0/NeoVI/actions/workflows/release.yml)
+[![Windows checks](https://github.com/Dracu0/NeoVI/actions/workflows/check.yml/badge.svg)](https://github.com/Dracu0/NeoVI/actions/workflows/check.yml)
+[![Linux checks](https://github.com/Dracu0/NeoVI/actions/workflows/linux.yml/badge.svg)](https://github.com/Dracu0/NeoVI/actions/workflows/linux.yml)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 
-NeoVI is a standalone Windows x64 Xbox Series compatibility layer focused on NVIDIA visual correctness, long-session VRAM stability, frame pacing, and unified build/release tooling. It runs the title from a copy you supply.
+**[GitHub Repository](https://github.com/Dracu0/NeoVI)** · **[Releases](https://github.com/Dracu0/NeoVI/releases)** · **[Changelog](CHANGELOG.md)** · **[Architecture](docs/ARCHITECTURE.md)**
+
+NeoVI is a standalone Windows x64 Xbox Series compatibility layer and desktop launcher focused on NVIDIA visual correctness, long-session VRAM stability, frame pacing, hardware-aware shader compilation, and unified build/release tooling. It runs the title from a copy you supply.
 
 **This repository and its release ZIP contain no original game files, game code, game assets, saves, caches, or proprietary SDK binaries.** Supply your own copy of the Xbox Series title. The project is independent of the game's developer and publisher. The layer uses replacement HLSL written by hand or adapted from the layer's own shader translation output. See `shaders/replace/README.md` in the source tree.
 
@@ -17,7 +22,7 @@ NeoVI is a standalone Windows x64 Xbox Series compatibility layer focused on NVI
 - **NVIDIA GeForce RTX** is the tested Windows configuration. **AMD Radeon RDNA 2 and newer** support is experimental. Start with FSR and leave NVIDIA features off. GPUs without mesh shaders may show missing objects. Intel graphics remain unverified.
 - Selected Radeon RX 7000 cards enable the car glass shader by default. RX 6000, RX 9000 and unrecognized Radeon devices skip it because some drivers hang or crash during compilation. Car windows may appear dark or flicker when it is skipped. Set `LARP_AMD_GLASS_PREPASS=0` before starting the launcher to disable the shader on other Radeon cards.
 - Windows 10 or 11 x64 and an x86-64-v3 CPU with AVX2. For experimental Linux support, see the [Linux guide](linux/README.md).
-- A Direct3D 12 GPU and driver with enhanced barriers, Shader Model 6.6, Resource Binding Tier 3 for direct descriptor indexing, and support for 32-lane waves. Hardware ray tracing requires DXR. The benchmark below used an RTX 3070 and the Series S preset. Other GPUs, drivers, and the Series X preset may behave differently. [Direct3D 12 descriptor indexing requirements](https://microsoft.github.io/DirectX-Specs/d3d/HLSL_SM_6_6_DynamicResources.html#device-capability).
+- A Direct3D 12 GPU and driver with enhanced barriers, Shader Model 6.6, Resource Binding Tier 3 for direct descriptor indexing, and support for 32-lane waves. Hardware ray tracing requires DXR. [Direct3D 12 descriptor indexing requirements](https://microsoft.github.io/DirectX-Specs/d3d/HLSL_SM_6_6_DynamicResources.html#device-capability).
 - On Windows, Microsoft Direct3D 12 Agility SDK 1.620.2 beside the executable. The downloader also offers DLSS, FidelityFX, Streamline, and SDL3 for the features you use.
 
 ## Quick start
@@ -26,7 +31,7 @@ For a per-user Windows installation, download `NeoVI-Setup.exe` and `SHA256SUMS.
 
 For a portable installation, download `neovi-win64.zip` and `SHA256SUMS.txt` from the same release. Compare the listed hash with the output of `Get-FileHash -Algorithm SHA256 .\neovi-win64.zip`, then extract the ZIP to a writable folder outside your game directory.
 
-To keep launcher settings beside the executable, create an empty file named `neovi-portable.txt` next to `neovi-launcher.exe` before first launch. Existing saves and settings stay where they are. (Existing VODKA installations under `%APPDATA%\app.skuza.vodka` migrate their paths, settings, and saves/cache locations automatically on first launch of NeoVI.)
+To keep launcher settings beside the executable, create an empty file named `neovi-portable.txt` next to `neovi-launcher.exe` before first launch. Existing saves and settings stay where they are. (Legacy `%APPDATA%\app.skuza.vodka` installations migrate their paths, settings, and saves/cache locations automatically on first launch.)
 
 New installations follow the Windows display language. Choose **Settings → Game & Paths → Launcher Language** to switch languages or return to **System Default**. This setting only changes the launcher. The game has its own text and subtitle setting.
 
@@ -50,7 +55,7 @@ First-person FOV requires the supported 1.0.2.1 game executable. Open **Settings
 
 ### Linux launcher
 
-For releases with `vodka-linux-x86_64.tar.gz`, extract the archive on a Linux filesystem and run `./vodka-launcher` from the extracted `vodka` directory. The desktop launcher uses Python 3.10+ and Tk. It can check your setup, prepare shaders and launch the Windows runtime through Proton with umu or an initialized Wine prefix. The Windows portable ZIP also includes the command-line helpers. See the [Linux guide](linux/README.md) for dependencies and known limitations. Linux support is experimental.
+For releases with `neovi-linux-x86_64.tar.gz`, extract the archive on a Linux filesystem and run `./neovi-launcher` from the extracted `neovi` directory. The desktop launcher uses Python 3.10+ and Tk. It can check your setup, prepare shaders and launch the Windows runtime through Proton with umu or an initialized Wine prefix. The Windows portable ZIP also includes the command-line helpers. See the [Linux guide](linux/README.md) for dependencies and known limitations. Linux support is experimental.
 
 ### Command line
 
@@ -93,7 +98,7 @@ Choose **Performance overlay size** in **Graphics** or **F10 → Picture** to re
 
 **XeSS frame generation** — Install **Intel XeSS** under **Runtimes**, set **Frame generation** to **2x**, then select **XeSS** as the **Frame generator** on NVIDIA or AMD. Restart the game. You can keep DLSS as your upscaler. This selects Intel’s swap chain and skips MFG Unlocker. It does not load a separate XeSS engine from an external SM86 pack.
 
-FSR is also available for both upscaler and frame generator (`frame_generator = fsr`, `frame_generation = 2x`). The benchmark figures below count native rendered frames with frame generation disabled.
+FSR is also available for both upscaler and frame generator (`frame_generator = fsr`, `frame_generation = 2x`).
 
 ### PC Setup
 
@@ -147,63 +152,21 @@ In **Settings → Graphics → Post-Processing & Screen Effects** (also in `sett
 
 All five shader/hook toggles default to **On** (leaving the title's look and full shader cache untouched until toggled off).
 
+## Highlights
+
+- **Hardware-aware launcher & live compilation warnings:** Detects system RAM and commit headroom (`GlobalMemoryStatusEx`), shows live inline warnings when `prepareMode`, `lazyPipelines`, `subrenderWorkers`, or `asyncCompute` may stall compilation on constrained PCs, applies recommended defaults on fresh installs, and offers one-click **Apply recommended** callouts across **Play**, **PC Setup**, and **Settings → Advanced** (all 12 locales).
+- **Paired launcher/runtime build sync:** Reads embedded `NEOVI-BUILD-ID` stamps so opening a release launcher automatically repoints stale standard runners from older build folders and flags mismatched executables with a one-click fix.
+- **Memory & VRAM pressure overhaul:** Integrates `D3D12MA::TrimEmptyBlocks`, tight-budget hysteresis, idle pool/cache trimming across GPU subsystems, and zero-sized `!diagnostics` pipeline state tracking.
+- **Unified Windows & Linux CI:** Automated `Release`, `Windows checks`, and `Linux checks` workflows on Node 24 actions produce verified `NeoVI-Setup.exe` (NSIS) and `neovi-win64.zip` releases with `SHA256SUMS.txt` and `release-manifest.json`.
+
 ## Performance
 
 ### NeoVI (RTX 3080 12 GB, Ryzen 9 5950X, 64 GB, full GTA 6 corpus of 25,753 shaders)
 
 - **`prepare-shaders` (v0.2.0):** cold Fast `133.5 s → 69.7 s` (1.91×), warm Fast `10.16 s → 3.18 s` (3.20×), bit-exact against v0.1.0 for all 25,753 shaders.
 - **Release builds (v0.2.0):** ThinLTO + `rust-lld` relink `165.7 s → 43.9 s` (3.77×).
-- **Prepare Shaders makes the game's own pipelines (upcoming v0.3.0):** on a real cache all 102,648 listed pipelines matched the game's blob names; a warm Full check takes about 1 s (v0.2.0's Full spent 731 s on pipelines the game never reused).
-- In-game frame-rate, frame-time and VRAM figures for NeoVI are not published yet: NeoVI makes no performance claim it has not measured on an RTX 3080. See the [changelog](CHANGELOG.md) for each release's measurements.
-
-<details>
-<summary>Upstream VODKA benchmarks (historical, measured by VODKA on an RTX 3070 — not NeoVI releases)</summary>
-
-These are the upstream project's own numbers for VODKA v0.2.2–v0.4.0, kept for provenance. VODKA version numbers are unrelated to NeoVI's.
-
-
-Measured on an **RTX 3070 8 GB** + **Ryzen 5 7600 (6C/12T)**, Xbox Series S preset, **1920×1080**, **DLSS Quality (Preset K)**, **Hardware Ray Tracing ON**, **Native / Frame Generation OFF**, 8 subrender workers, warm caches:
-
-#### VODKA v0.4.0 vs LarpCity `v1.2.6-rc.2` (Back-to-Back Warm Runs, `-NoCardTimes`)
-
-| Benchmark | **VODKA v0.4.0** | LarpCity `v1.2.6-rc.2` (`06c7b857`) | Gain |
-| --- | ---: | ---: | ---: |
-| **City — Median (120 s open world)** | **`30.4 fps`** (`33.0 ms`) | `25.4 fps` (`39.4 ms`) | **+19.7%** (`+5.0 fps` / `-6.4 ms`) |
-| **City — Matched Draws (`8.4k–9.1k`)** | **`29.8 fps`** | `26.0 fps` | **+14.6%** (`+3.8 fps`) |
-| **City — 1% Low (p99 frametime)** | **`23.4 fps`** (`42.8 ms`) | `20.4 fps` (`49.1 ms`) | **+14.7%** (`+3.0 fps`) |
-| **City — CPU Frame Prep** | **`3.9 ms`** | `6.3 ms` | **-38.1%** (`-2.4 ms`) |
-| **Prologue — Median (best of 2 `rc.2`)** | **`47.0 fps`** | `43.2 fps` | **+8.8%** (`+3.8 fps`) |
-| **Prologue — 1% Low (p99 frametime)** | **`36.2 fps`** | `33.0 fps` | **+9.7%** (`+3.2 fps`) |
-| **Prologue — Peak VRAM** | **`6,122 MB`** | `6,414 MB` | **-292 MB** |
-
-#### VODKA Deterministic Prologue Cutscene (Historical Progression, `-NoCardTimes`)
-
-| Metric / Draw Band | Original `cnf` v2 (`ce75e9b`) | **VODKA v0.2.2** | **VODKA v0.3.0 (Fat LTO + PGO)** | Gain vs `cnf` v2 |
-| --- | --- | --- | --- | --- |
-| **Overall Median FPS** | `40.20 fps` (`25.60 ms`) | `49.70 fps` (`20.10 ms`) | **`49.70 fps`** (`20.10 ms`) | **+23.6%** (`-5.50 ms`) |
-| **Overall Mean FPS** | `36.34 fps` | `45.59 fps` | **`47.11 fps`** | **+29.6%** |
-| **500–2000 draws** (interior / close-ups) | `43.80 fps` (`23.90 ms`) | `52.50 fps` (`19.10 ms`) | **`55.20 fps`** (`18.10 ms`) | **+26.0%** (`-5.80 ms`) |
-| **3000–4500 draws** (heavy outdoor / water) | `27.60 fps` (`36.20 ms`) | `35.90 fps` (`27.80 ms`) | **`38.60 fps`** | **+39.9%** |
-| **4500–7000 draws** (peak complexity) | `31.50 fps` (`31.70 ms`) | `35.90 fps` (`27.80 ms`) | **`36.90 fps`** | **+17.1%** |
-| **Time to World Entry** | `60.5 s` | `52.4 s` | **`42.4 s`** | **-29.9%** (`-18.1 s`) |
-| **Peak VRAM** | `7511 MB` | `7428 MB` | **`6415 MB`** | **-1096 MB** |
-
-#### VODKA Apples-to-Apples Same-Path `v0.2.2` → `v0.3.0` Progression (`LARP_CARD_TIMES=1`, `-Fast`)
-
-| Build (same binary path & warm cache) | Overall Median | Mean | 1% Low | CPU Prep Median | `500–2000` draws | `3000–4500` draws |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **VODKA v0.2.2** baseline | `38.70 fps` (`26.00 ms`) | `39.67 fps` | `25.40 fps` | `6.20 ms` | `49.50 fps` (`22.00 ms`) | `30.20 fps` |
-| **VODKA v0.3.0 (Fat LTO + PGO)** | **`50.00 fps`** (`20.00 ms`) | **`47.14 fps`** | **`33.40 fps`** | **`3.00 ms`** | **`55.70 fps`** (`18.40 ms`) | **`37.60 fps`** |
-| **Net `v0.3.0` Gain vs `v0.2.2`** | **+11.30 FPS (+29.2%)** | **+7.47 FPS** | **+8.00 FPS (+31.5%)** | **-3.20 ms (>2×)** | **+6.20 FPS (-3.60 ms)** | **+7.40 FPS (+24.5%)** |
-
-#### VODKA Open-World City Stress Test (`v0.3.0`, 15 s warmup + 120 s measurement, `-NoCardTimes`, 7000+ draws)
-
-- **Overall:** **`33.00 fps` median** (`30.30 ms`), **`32.96 fps` mean**, **`48.4 s` world entry**, **`5867 MB` peak VRAM** (with NVIDIA DXCache trimmer reclaiming up to **~3.0 GB** of system RAM working set and `sendprep` gaining up to **1.29 ms/frame** of CPU/GPU overlap).
-- **By draw band:** `3000–4500`: **`37.70 fps`** · `4500–7000`: **`33.10 fps`** · `7000+`: **`32.00 fps`** (`31.30 ms`).
-
-In addition to Sprints 1–8 (which cut D3D12 command-list submissions from **152.5 to 78 lists/frame** and stripped >28,000 static DXIL instructions while keeping bit-exact unfused `SV_Position` invariance), `v0.3.0` adds Fat LTO + Prologue/City PGO (`x86-64-v3`), `RaytraceVBuffer` release-counter removal & `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` across 81 compute RT shaders, VRAM `LiveSlab` + `PREFER_FAST_TRACE` DXR acceleration, lock-free descriptor & region hot paths, 8 GB VRAM size-segregated heaps + `ownedslab` + `placeline`, split `sendprep` submissions, the complete **Gimzzy v3.0.0** audio-crackling and RAM/VRAM leak fix pack, and `larp-shader` exact mesh output counts & native f16/interp fixes. See the [changelog](CHANGELOG.md) for full details.
-
-</details>
+- **Prepare Shaders pipeline matching (v0.3.0+):** on a real cache all 102,648 listed pipelines matched the game's blob names; a warm Full check takes about 1 s (v0.2.0's Full spent 731 s on pipelines the game never reused).
+- In-game frame-rate, frame-time and VRAM figures for NeoVI are not published yet: NeoVI makes no performance claim it has not measured directly. See the [changelog](CHANGELOG.md) for each release's measurements and changes.
 
 ### Offline shader prewarming
 
@@ -256,7 +219,7 @@ caches. Compare base frame times, without frame generation.
 
 ## Build from source
 
-Install Rust via rustup, Visual Studio Build Tools with the C++ x64 workload and Windows SDK, and an x64 DirectX Shader Compiler. This checkout specifies its Rust toolchain in `rust-toolchain.toml`. Set `DXC` to select a specific compiler. The launcher also needs Node.js 24, pnpm 11 and WebView2. Install NSIS for the Windows installer.
+Install Rust via rustup, Visual Studio Build Tools with the C++ x64 workload and Windows SDK, and an x64 DirectX Shader Compiler. This checkout specifies its Rust toolchain in `rust-toolchain.toml`. Set `DXC` to select a specific compiler. The launcher also needs Node.js 24, pnpm 12 (`12.29.0`) and WebView2. Install NSIS for the Windows installer.
 
 Run checks from the repository root in PowerShell. The launcher check verifies single-source version alignment (`VERSION`), installs the locked dependencies, and builds the web UI before compiling the Tauri tests. These checks do not require game files.
 
@@ -290,7 +253,7 @@ See the [workspace guide](docs/WORKSPACE.md) for snapshot storage, runtime prese
 
 NeoVI is licensed under **GPL-3.0-or-later**. Third-party source retains its upstream notices. Publish each binary release alongside equivalent access to the complete corresponding source for that exact build at no additional charge, including its build scripts, shader sources, and launcher sources when applicable. See [LICENSE](LICENSE) and [GPLv3 section 6](https://www.gnu.org/licenses/gpl-3.0.html#section6).
 
-- **VODKA**, by **skuza** and contributors ([skuza-oss/vodka](https://github.com/skuza-oss/vodka)), provided the original fork foundation through v0.7.3 (historical v0.2.2–v0.4.0 benchmarks are shown above).
+- **VODKA**, by **skuza** and contributors ([skuza-oss/vodka](https://github.com/skuza-oss/vodka)), provided the original fork foundation through v0.7.3.
 
 - **VIctory**, by Marvisak and contributors, provides the original Xbox Series compatibility layer. [VIctory](https://github.com/Marvisak/VIctory).
 - **XCL**, by ivall and contributors, served as a reference for title behavior. The resulting fixes were written in VIctory's code. [XCL](https://github.com/ivall/xcl).
@@ -303,7 +266,7 @@ NeoVI is licensed under **GPL-3.0-or-later**. Third-party source retains its ups
 - **[VGLALALA](https://github.com/VGLALALA/vodka-rdna/pull/63)** identified five pixel shaders for the optional Radeon discard workaround.
 - **[geektechniquestudios](https://github.com/larpcity/larp/pull/2998)** developed the fog tile bounds fix, ported to VODKA by **[rinsrevenge](https://github.com/skuza-oss/vodka/pull/404)**.
 - **Darner**, by TrustNo1 and contributors, provided mouse and keyboard bindings, 1:1 mouse look, map and menu hooks, and post-processing shader/hook strips (`depth_of_field`, `vignette`, `aim_vignette`, `dark_edges`, originally by way of VIda and ZiZc3's VI-Patch) ported from `v2026.12.04.01`. Darner also provided the benchmark baseline. [Darner](https://git.gtahub.st/TrustNo1/Darner).
-- **larp (CNF build)** and its contributors provided the direct source base for this fork. [CNF-larp-GTA-6](https://github.com/roystonfernz21/CNF-larp-GTA-6).
+- **larp (CNF build)** and its contributors provided an earlier CNF source base. [CNF-larp-GTA-6](https://github.com/roystonfernz21/CNF-larp-GTA-6).
 - **Community Enhanced larp** (`gamingwithhomie/larp`) and its contributors provided several ported correctness, stability, performance, and screen-effect toggles (save recovery, indirect-record validation, BC7 dictionary decoding, GPU buffer sync/readback, `Wait32BitValueX` mask, Chapter 1 hang fix, upload deduplication, VRAM/RT/query optimizations, and PR #591 screen-effect wiring). [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
 - **VI-Ultrawide**, by outcome, provides ultrawide and any-resolution support with a scaled HUD (v0.1.9, built in as `crates/larp-ultrawide`). [outcome/VI-Ultrawide](https://github.com/outcome/VI-Ultrawide).
 - **Universal MFG-Unlocker** (`dashdogy/MFG-Unlocker`), downloaded on demand with pinned SHA-256 verification by the launcher and `scripts/get-runtimes.ps1`, unlocks native Streamline DLSS Frame Generation on RTX 20/30/40 GPUs. [dashdogy/MFG-Unlocker](https://github.com/dashdogy/MFG-Unlocker).

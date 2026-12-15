@@ -1,8 +1,8 @@
 # Frame Warp experiments
 
-VODKA uses NVIDIA NGX directly for Frame Warp. It looks for the optional `nvngx_latewarp.dll` at startup. The Streamline Latewarp bridge is unnecessary. These changes include no runtime binaries or downloader.
+NeoVI uses NVIDIA NGX directly for Frame Warp. It looks for the optional `nvngx_latewarp.dll` at startup. The Streamline Latewarp bridge is unnecessary. These changes include no runtime binaries or downloader.
 
-The camera controls, mirrored margins and field experiment adapt [tomk134's fw4 patch](https://github.com/tomk134/vodka-fw/tree/02792df2492a711c77b4903384f251dcb30741f6) for VODKA's presentation path. Frame Warp stays off by default. In an isolated test profile, select `frame_warp = on` in `settings.ini`. Set environment overrides before starting the process. Remove them and restart to restore defaults.
+The camera controls, mirrored margins and field experiment adapt [tomk134's fw4 patch](https://github.com/tomk134/vodka-fw/tree/02792df2492a711c77b4903384f251dcb30741f6) for NeoVI's presentation path. Frame Warp stays off by default. In an isolated test profile, select `frame_warp = on` in `settings.ini`. Set environment overrides before starting the process. Remove them and restart to restore defaults.
 
 | Variable | Default | Effect |
 | --- | --- | --- |

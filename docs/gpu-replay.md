@@ -2,7 +2,7 @@
 
 Keep exact replay output checks. Before changing a default, follow the [visual regression procedure](visual-regression.md) on matched gameplay runs as well. Isolate capture overhead from scored frame times.
 
-Use `replay` to test a shader change on a private snapshot with the title closed. The first supported workload is VODKA's direct linear HDR RCAS pass after DLSS. The normal build omits the recorder, CLI, GPU timing and telemetry. A single pass can tell us whether that pass changed on one input. Only a separate matched gameplay run can establish a frame-rate gain.
+Use `replay` to test a shader change on a private snapshot with the title closed. The first supported workload is NeoVI's direct linear HDR RCAS pass after DLSS. The normal build omits the recorder, CLI, GPU timing and telemetry. A single pass can tell us whether that pass changed on one input. Only a separate matched gameplay run can establish a frame-rate gain.
 
 ## Build and capture
 
@@ -14,10 +14,10 @@ cargo test --locked -p larp-gpu --features replay --lib sharpen::replay
 python -B -m unittest discover -s scripts/tests -p test_replay_stats.py
 ```
 
-Use a private scratch directory with free space for two uncompressed images, about 32 MiB together at 1080p. Keep captures, generated shaders and local paths out of source control and issue attachments. Use an isolated test data directory and cache for live captures. Confirm them with `vodka.exe config` before launching. Run the feature build from its own staging directory with the same adapter and settings as the workload of interest.
+Use a private scratch directory with free space for two uncompressed images, about 32 MiB together at 1080p. Keep captures, generated shaders and local paths out of source control and issue attachments. Use an isolated test data directory and cache for live captures. Confirm them with `neovi.exe config` before launching. Run the feature build from its own staging directory with the same adapter and settings as the workload of interest.
 
 ```powershell
-$work = Join-Path $env:TEMP 'vodka-replay'
+$work = Join-Path $env:TEMP 'neovi-replay'
 New-Item -ItemType Directory -Path $work -Force | Out-Null
 $env:LARP_REPLAY_CAPTURE = Join-Path $work 'scene.vkr'
 $env:LARP_REPLAY_AFTER = '900'
@@ -80,7 +80,7 @@ After offline equivalence, start a separate isolated run with `LARP_REPLAY_CAPTU
 
 The existing `passrec` diagnostic records selected views and bounded constants. It can miss dynamic descriptor accesses. Its dumps cannot supply this contract. Translated game shaders, indirect dispatches, graphics, RT, aliasing, additional queues and whole frames remain unsupported. Supporting another pass requires accounting for every bound resource and mutable intermediate, then establishing live output parity before scoring.
 
-This is an independent VODKA implementation. These GPL-3.0-or-later projects informed the design.
+This is an independent NeoVI implementation. These GPL-3.0-or-later projects informed the design.
 
 - [ReVIctory replay by zeex64 / ReTerryDavis](https://github.com/ReTerryDavis/ReVIctory/tree/dd307da3d8d33d38b29e1eb2dabd3cb9c9ac0967/crates/victory-replay) separates recording and playback but depends on its own GPU layer.
 - [Butucas replay limitations](https://github.com/lennix1337/butucas-build/blob/29349428c0fa7f8e8f7c11423dffe19785514125/docs/replay.md) and [reversed-order experiments](https://github.com/lennix1337/butucas-build/blob/29349428c0fa7f8e8f7c11423dffe19785514125/docs/tried.md) by lennix1337 and contributors informed the completeness and ordering checks.

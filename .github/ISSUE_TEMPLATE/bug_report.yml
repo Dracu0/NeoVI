@@ -14,7 +14,7 @@ body:
     attributes:
       label: NeoVI version
       description: Include the release tag or build ID. On Windows, check the bottom of the launcher sidebar.
-      placeholder: v0.1.0
+      placeholder: v0.4.14
     validations:
       required: true
 

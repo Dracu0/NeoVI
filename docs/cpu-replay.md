@@ -9,7 +9,7 @@ This developer tool measures the CPU work of decoding a descriptor layout. It re
 Use the same feature build and isolated test profile as [GPU replay](gpu-replay.md). Use a private directory on a filesystem supporting hard links. Clear the GPU capture and live comparison variables. In the shell that launches the test build, set a new absolute path and the number of valid calls to skip before recording.
 
 ```powershell
-$work = Join-Path $env:TEMP 'vodka-replay'
+$work = Join-Path $env:TEMP 'neovi-replay'
 New-Item -ItemType Directory -Path $work -Force | Out-Null
 $env:LARP_TABLE_REPLAY_CAPTURE = Join-Path $work 'tables.vkt'
 $env:LARP_TABLE_REPLAY_AFTER = '8500000'

@@ -1,6 +1,6 @@
 # NeoVI Architecture & Repository Layout
 
-NeoVI is an NVIDIA-focused downstream fork of [VODKA](https://github.com/skuza-oss/vodka) maintained at [`Dracu0/NeoVI`](https://github.com/Dracu0/NeoVI).
+NeoVI is a standalone Windows x64 Xbox Series compatibility layer and desktop launcher maintained at [`Dracu0/NeoVI`](https://github.com/Dracu0/NeoVI).
 
 ## Directory Map
 
@@ -27,13 +27,14 @@ neovi/
 ├── launcher/                   # Tauri v2 desktop launcher (produces neovi-launcher.exe)
 │   ├── src/
 │   │   ├── main.ts             # Launcher UI shell, state management, settings/mods/runtimes/console views
+│   │   ├── compileWarnings.ts  # Live compilation-time warnings & hardware-based launch recommendations
 │   │   ├── controls.ts         # Settings definitions, SVG icons, render scale math
 │   │   ├── palette.ts          # Theme presets & Palette Studio token engine
-│   │   ├── styles/             # Stylesheets (theme.css, style.css, shell.css, mods.css)
+│   │   ├── styles/             # Stylesheets (theme.css, style.css, shell.css, settings.css, mods.css)
 │   │   ├── fonts/              # Bundled Archivo webfont
 │   │   └── locales/            # 12 localized UI catalogs (ar, de, es, fr, it, ko, pl, pt-BR, ru, tr, zh-CN, zh-TW)
-│   ├── src-tauri/              # Rust desktop backend (config, process runner, runtimes, pcsetup, Dracu0/NeoVI updater)
-│   └── tests/                  # Node unit & localization tests (52 tests)
+│   ├── src-tauri/              # Rust desktop backend (config, hardware, process runner, runtimes, pcsetup, updater, icons)
+│   └── tests/                  # Node unit & localization tests (56 tests)
 ├── shaders/
 │   ├── replace/                # Active HLSL replacement shaders compiled by apps/larp/build.rs via DXC
 │   └── disabled/               # Retired or experimental shader sources (not packaged)
@@ -50,12 +51,12 @@ neovi/
 ├── linux/                      # Proton / Wine setup, run, and build helpers + tests
 ├── third-party/                # Vendored C libraries (libdeflate-1.27, opus-1.5.2)
 ├── docs/                       # Repository architecture & developer guides
-└── .github/                    # CI workflows (check.yml, release.yml, linux.yml, issue-logs-check.yml) & templates
+└── .github/                    # CI workflows (check.yml, release.yml, linux.yml, issue-logs-check.yml, anti-malware-comments.yml) & templates
 ```
 
-## Why `apps/larp/` and `crates/larp-*` Keep Their Upstream Directory Names
+## Why `apps/larp/` and `crates/larp-*` Keep Their Internal Directory Names
 
-NeoVI selectively integrates verified fixes from upstream [LarpCity](https://github.com/larpcity/larp), [Clancy-Larp](https://github.com/ka1qux/clancy-larp), and [VODKA](https://github.com/skuza-oss/vodka). Preserving the internal crate layout (`apps/larp/`, `crates/larp-*`) allows cross-repo diffs and patches to apply cleanly without rewriting hundreds of import paths, while all shipped binaries (`neovi.exe`, `neovi-launcher.exe`), build stamps (`NEOVI-BUILD-ID`), launcher identity (`app.neovi.launcher`), GitHub updates (`Dracu0/NeoVI`), and release packages (`neovi-win64.zip`, `NeoVI-Setup.exe`) are branded consistently as **NeoVI**.
+Preserving the internal workspace crate layout (`apps/larp/`, `crates/larp-*`) avoids unnecessary import churn and keeps historical diffs and selective reference reviews straightforward, while all shipped binaries (`neovi.exe`, `neovi-launcher.exe`), build stamps (`NEOVI-BUILD-ID`, `NEOVI-SOURCE`), launcher identity (`app.neovi.launcher`), GitHub updates (`Dracu0/NeoVI`), and release packages (`neovi-win64.zip`, `NeoVI-Setup.exe`) are branded consistently as **NeoVI**.
 
 ## Build outputs
 
