@@ -1337,6 +1337,9 @@ struct Presenting {
     /// the generation time (capped by [`anchor_wait_cap`]) so frames stay evenly
     /// spaced instead of alternating short/long gaps (ba5dd55c + 01a17c45).
     anchor: Option<(u64, Instant)>,
+    /// Next measured step snaps `interval` directly instead of smoothing from an
+    /// earlier display's refresh cadence.
+    reseed_interval: bool,
 }
 
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
@@ -1436,6 +1439,7 @@ impl Presenting {
             step: Duration::from_micros(33_333),
             failures: 0,
             anchor: None,
+            reseed_interval: false,
         })
     }
 
@@ -2017,20 +2021,38 @@ pub(crate) fn present(
     trim_idle_copies(tick, COPY_IDLE_FRAMES);
     p.window = (window, format);
     TITLE_FRAMES.fetch_add(1, Relaxed);
+    let inputs = take_submitted();
+    static FSR_DISPLAY_EPOCH: AtomicU64 = AtomicU64::new(0);
+    let sync_epoch = DISPLAY_SYNC_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    if FSR_DISPLAY_EPOCH.swap(sync_epoch, Relaxed) != sync_epoch {
+        p.anew = true;
+        p.earlier = None;
+        p.last = None;
+        p.anchor = None;
+        p.reseed_interval = true;
+        if let Some(display_interval) = display_frame_interval(DISPLAY_REFRESH_HZ.load(Relaxed)) {
+            p.interval = clamp_step(display_interval);
+        }
+    }
+    if crate::host::display_transitioning() {
+        let _ = p.take_catch_up();
+        p.last = None;
+        p.reseed_interval = true;
+        p.anew = true;
+        p.earlier = None;
+        STEPPED_ASIDE.fetch_add(1, Relaxed);
+        return false;
+    }
     let now = Instant::now();
     if let Some(last) = p.last.replace(now) {
         p.step = now.duration_since(last);
-        if p.step > Duration::from_millis(160) {
-            p.interval = Duration::from_millis(160);
+        let (next_interval, reset_anew) =
+            update_frame_interval(p.interval, p.step, &mut p.reseed_interval);
+        p.interval = next_interval;
+        if reset_anew {
             p.anew = true;
-        } else {
-            // Half the last step and half the one before: one long frame does
-            // not double the next frame's steps.
-            let step = clamp_step(p.step);
-            p.interval = (p.interval + step) / 2;
         }
     }
-    let inputs = take_submitted();
     // Why this frame is presented as it is, if it is.
     let aside = |p: &mut Presenting, counter: &AtomicU64| {
         counter.fetch_add(1, Relaxed);
@@ -2316,6 +2338,69 @@ pub(crate) fn present(
 static SL_EACH: AtomicU32 = AtomicU32::new(0);
 static SL_EARLIER: Mutex<Option<View>> = Mutex::new(None);
 static SL_SIDE: Mutex<Option<Presenting>> = Mutex::new(None);
+static DISPLAY_SYNC_EPOCH: AtomicU64 = AtomicU64::new(0);
+static DISPLAY_REFRESH_HZ: AtomicU32 = AtomicU32::new(0);
+
+/// Records a settled monitor, bounds, or refresh-rate change so both
+/// Streamline DLSS-G and the layer's FSR frame pacer re-sync on the next
+/// present.
+pub(crate) fn notify_display_changed(refresh_hz: u32) {
+    DISPLAY_REFRESH_HZ.store(refresh_hz, Relaxed);
+    DISPLAY_SYNC_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+/// Publishes the current display refresh rate when steady.
+pub(crate) fn set_display_refresh_hz(refresh_hz: u32) {
+    DISPLAY_REFRESH_HZ.store(refresh_hz, Relaxed);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamlineDisplayAction {
+    /// Window placement is transitioning or invalid: release active DLSS-G
+    /// resources once and skip Streamline per-frame calls until settled.
+    PauseTransition,
+    /// Display settled on a new monitor, bounds, or refresh rate: release
+    /// retained DLSS-G resources before re-enabling on the new display.
+    ResyncOnSettle,
+    /// Display is stable and synchronized.
+    Proceed,
+}
+
+fn streamline_display_action(
+    transitioning: bool,
+    sync_epoch: u64,
+    last_sync_epoch: &mut u64,
+) -> StreamlineDisplayAction {
+    if transitioning {
+        return StreamlineDisplayAction::PauseTransition;
+    }
+    if *last_sync_epoch != sync_epoch {
+        *last_sync_epoch = sync_epoch;
+        return StreamlineDisplayAction::ResyncOnSettle;
+    }
+    StreamlineDisplayAction::Proceed
+}
+
+fn display_frame_interval(refresh_hz: u32) -> Option<Duration> {
+    (refresh_hz > 0).then(|| Duration::from_secs_f64(1.0 / f64::from(refresh_hz)))
+}
+
+fn update_frame_interval(
+    current: Duration,
+    step: Duration,
+    reseed: &mut bool,
+) -> (Duration, bool) {
+    if step > Duration::from_millis(160) {
+        (Duration::from_millis(160), true)
+    } else if *reseed {
+        *reseed = false;
+        (clamp_step(step), false)
+    } else {
+        // Half the last step and half the one before: one long frame does
+        // not double the next frame's steps.
+        ((current + clamp_step(step)) / 2, false)
+    }
+}
 
 // The presentation thread keeps the last eight valid Streamline counts, one
 // per byte. F10 can read a single snapshot without another SDK call or lock.
@@ -2495,7 +2580,12 @@ fn streamline_frame(
             count + 1
         );
     }
+    static SL_DISPLAY_EPOCH: AtomicU64 = AtomicU64::new(0);
+    let sync_epoch = DISPLAY_SYNC_EPOCH.load(std::sync::atomic::Ordering::Acquire);
     if count == 0 {
+        if SL_DISPLAY_EPOCH.swap(sync_epoch, Relaxed) != sync_epoch {
+            let _ = crate::streamline::dlssg_release_for_display_change();
+        }
         let dropped = drop_finished(&mut held(&SL_SIDE));
         if dropped {
             crate::ui_surface::clear_idle();
@@ -2531,6 +2621,55 @@ fn streamline_frame(
         p.reap();
     }
     static SL_WAS_ON: AtomicBool = AtomicBool::new(false);
+    static REARM_GRACE: AtomicU32 = AtomicU32::new(0);
+    const POST_REARM_GRACE: u32 = 5;
+    static SKIP_PREVIOUS: AtomicBool = AtomicBool::new(false);
+    static STUCK: AtomicU32 = AtomicU32::new(0);
+    static TRIES: AtomicU32 = AtomicU32::new(0);
+    static LAST_RETRY: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut last_sync_epoch = SL_DISPLAY_EPOCH.load(Relaxed);
+    let display_action = streamline_display_action(
+        crate::host::display_transitioning(),
+        sync_epoch,
+        &mut last_sync_epoch,
+    );
+    SL_DISPLAY_EPOCH.store(last_sync_epoch, Relaxed);
+    match display_action {
+        StreamlineDisplayAction::PauseTransition => {
+            STEPPED_ASIDE.fetch_add(1, Relaxed);
+            SL_PRESENTS.store(0, Relaxed);
+            *earlier = None;
+            REARM_GRACE.store(0, Relaxed);
+            SKIP_PREVIOUS.store(true, Relaxed);
+            STUCK.store(0, Relaxed);
+            TRIES.store(0, Relaxed);
+            *held(&LAST_RETRY) = None;
+            SL_PAUSE_FRAMES.fetch_update(Relaxed, Relaxed, |n| Some(n.saturating_add(1))).ok();
+            if SL_WAS_ON.swap(false, Relaxed) {
+                tracing::info!("DLSS frame generation: paused during display/window transition");
+            }
+            let _ = crate::streamline::dlssg_release_for_display_change();
+            return false;
+        }
+        StreamlineDisplayAction::ResyncOnSettle => {
+            SL_PRESENTS.store(0, Relaxed);
+            *earlier = None;
+            REARM_GRACE.store(0, Relaxed);
+            SKIP_PREVIOUS.store(true, Relaxed);
+            STUCK.store(0, Relaxed);
+            TRIES.store(0, Relaxed);
+            *held(&LAST_RETRY) = None;
+            if crate::streamline::dlssg_release_for_display_change() {
+                SL_WAS_ON.store(false, Relaxed);
+                tracing::info!(
+                    refresh_hz = DISPLAY_REFRESH_HZ.load(Relaxed),
+                    "DLSS frame generation: display changed; DLSS-G re-sync scheduled"
+                );
+                return false;
+            }
+        }
+        StreamlineDisplayAction::Proceed => {}
+    }
     let off = |earlier: &mut Option<View>, side: Option<&mut Presenting>, counter: &AtomicU64, reason: &'static str| {
         counter.fetch_add(1, Relaxed);
         SL_PRESENTS.store(0, Relaxed);
@@ -2884,9 +3023,6 @@ fn streamline_frame(
     }
     *held(&SL_WARPED) = warped_for_present;
     *held(&SL_UI) = ui_surface_for_present;
-    static REARM_GRACE: AtomicU32 = AtomicU32::new(0);
-    const POST_REARM_GRACE: u32 = 5;
-    static SKIP_PREVIOUS: AtomicBool = AtomicBool::new(false);
     let continuous = continuous_interval(&SKIP_PREVIOUS, reset);
     let rearm = |requested, grace| {
         SL_PRESENTS.store(0, Relaxed);
@@ -2988,9 +3124,6 @@ fn streamline_frame(
         // rather than silently bypassing it.
         (u32::MAX, 1)
     };
-    static STUCK: AtomicU32 = AtomicU32::new(0);
-    static TRIES: AtomicU32 = AtomicU32::new(0);
-    static LAST_RETRY: Mutex<Option<Instant>> = Mutex::new(None);
     const SL_STUCK_AFTER: u32 = 90;
     const SL_STUCK_TRIES: u32 = 3;
     const SL_RETRY_COOLDOWN: Duration = Duration::from_secs(15);
@@ -3599,5 +3732,54 @@ mod tests {
         let mut busy = vec![10u64, 11, 12, 13, 14, 15, 16, 17];
         super::trim_idle_lists(&mut busy, 5, |&s| s, super::MAX_IDLE_LISTS);
         assert_eq!(busy.len(), 8);
+    }
+
+    #[test]
+    fn streamline_display_action_pauses_transitions_and_resyncs_on_settle() {
+        use super::{StreamlineDisplayAction, streamline_display_action};
+        let mut last = 0;
+        assert_eq!(streamline_display_action(false, 0, &mut last), StreamlineDisplayAction::Proceed);
+
+        // Borderless move across displays: transition pauses first, then resyncs once settled.
+        assert_eq!(streamline_display_action(true, 0, &mut last), StreamlineDisplayAction::PauseTransition);
+        assert_eq!(last, 0);
+        assert_eq!(streamline_display_action(false, 1, &mut last), StreamlineDisplayAction::ResyncOnSettle);
+        assert_eq!(last, 1);
+        assert_eq!(streamline_display_action(false, 1, &mut last), StreamlineDisplayAction::Proceed);
+
+        // Windowed or fast move without a PauseTransition frame still triggers a resync.
+        assert_eq!(streamline_display_action(false, 2, &mut last), StreamlineDisplayAction::ResyncOnSettle);
+        assert_eq!(last, 2);
+        assert_eq!(streamline_display_action(false, 2, &mut last), StreamlineDisplayAction::Proceed);
+
+        // Transition that never changed display still pauses during the transition, then proceeds.
+        assert_eq!(streamline_display_action(true, 2, &mut last), StreamlineDisplayAction::PauseTransition);
+        assert_eq!(streamline_display_action(false, 2, &mut last), StreamlineDisplayAction::Proceed);
+    }
+
+    #[test]
+    fn frame_interval_reseeds_after_display_change_instead_of_lagging_ema() {
+        use std::time::Duration;
+        use super::{display_frame_interval, update_frame_interval};
+        assert_eq!(display_frame_interval(0), None);
+        let hz120 = display_frame_interval(120).unwrap();
+        let hz60 = display_frame_interval(60).unwrap();
+        assert!((hz120.as_secs_f64() - 1.0 / 120.0).abs() < 1e-6);
+        assert!((hz60.as_secs_f64() - 1.0 / 60.0).abs() < 1e-6);
+
+        let mut reseed = false;
+        let (smoothed, anew) = update_frame_interval(hz120, hz60, &mut reseed);
+        assert!(!anew);
+        assert!((smoothed.as_secs_f64() - 0.0125).abs() < 5e-4);
+
+        let mut reseed = true;
+        let (snapped, anew) = update_frame_interval(hz120, hz60, &mut reseed);
+        assert!(!anew);
+        assert!(!reseed);
+        assert_eq!(snapped, hz60);
+
+        let (capped, anew) = update_frame_interval(hz60, Duration::from_millis(250), &mut reseed);
+        assert!(anew);
+        assert_eq!(capped, Duration::from_millis(160));
     }
 }
