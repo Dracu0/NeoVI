@@ -1428,6 +1428,7 @@ fn declared_in(
     }
 }
 
+#[cfg(test)]
 fn declared(host: &HostShader, b: &Binding, register: u32) -> bool {
     declared_in(
         host.user_data_dwords(),

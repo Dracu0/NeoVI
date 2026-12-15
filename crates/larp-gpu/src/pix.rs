@@ -21,9 +21,11 @@ use windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList;
 /// D3D12 / WinPIX `BeginEvent` metadata value for a NUL-terminated UTF-16LE string
 /// (`PIX_EVENT_UNICODE_VERSION = 0` in Microsoft `pix3.h`). Natively decoded by
 /// NVIDIA Nsight Graphics, Microsoft PIX, RenderDoc, and D3D12 Debug.
+#[allow(dead_code)]
 pub(crate) const PIX_EVENT_UNICODE_VERSION: u32 = 0;
 
 /// Maximum UTF-16 code units (excluding NUL) written to one command-list event label.
+#[allow(dead_code)]
 const MAX_MARKER_UNITS: usize = 255;
 
 /// Whether the GPU capture library is in this process. The host then takes
@@ -37,6 +39,7 @@ pub(crate) fn capturing() -> bool {
 }
 
 /// Evaluates `LARP_PIX_MARKERS` from a raw environment value (default off).
+#[allow(dead_code)]
 pub(crate) fn markers_of(value: Option<&str>) -> bool {
     match value.map(str::trim) {
         Some(v) if !v.is_empty() => {
@@ -50,6 +53,7 @@ pub(crate) fn markers_of(value: Option<&str>) -> bool {
 /// UTF-16 labels on draws, compute dispatches, and layer work for NVIDIA Nsight
 /// Graphics and PIX captures without requiring `LARP_CARD_TIMES=1`.
 #[inline(always)]
+#[allow(dead_code)]
 pub(crate) fn markers() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     if let Some(&on) = ON.get() {
@@ -60,6 +64,7 @@ pub(crate) fn markers() -> bool {
 
 #[cold]
 #[inline(never)]
+#[allow(dead_code)]
 fn markers_init(on: &OnceLock<bool>) -> bool {
     *on.get_or_init(|| {
         let enabled = markers_of(std::env::var("LARP_PIX_MARKERS").ok().as_deref());
@@ -72,6 +77,7 @@ fn markers_init(on: &OnceLock<bool>) -> bool {
 
 /// Encodes `label` as a NUL-terminated UTF-16LE buffer (truncated safely on a
 /// UTF-16 code-unit boundary at [`MAX_MARKER_UNITS`]).
+#[allow(dead_code)]
 pub(crate) fn encode_unicode_marker(label: &str, out: &mut Vec<u16>) {
     out.clear();
     for unit in label.encode_utf16().take(MAX_MARKER_UNITS) {
@@ -85,6 +91,7 @@ thread_local! {
 }
 
 /// Emits a D3D12 `BeginEvent` marker on `list` using [`PIX_EVENT_UNICODE_VERSION`].
+#[allow(dead_code)]
 pub(crate) fn begin_event(list: &ID3D12GraphicsCommandList, label: &str) {
     MARKER_BUF.with(|cell| {
         let mut buf = cell.borrow_mut();
@@ -98,6 +105,7 @@ pub(crate) fn begin_event(list: &ID3D12GraphicsCommandList, label: &str) {
 }
 
 /// Emits a matching D3D12 `EndEvent` marker on `list`.
+#[allow(dead_code)]
 pub(crate) fn end_event(list: &ID3D12GraphicsCommandList) {
     // SAFETY: caller pairs each `begin_event` on an open host command list with `end_event`.
     unsafe {

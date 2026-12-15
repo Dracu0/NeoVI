@@ -507,6 +507,7 @@ impl Pending {
         matches!(self.made_state.load(Ordering::Acquire), MADE_FAILED | MADE_READY)
     }
 
+    #[cfg(any(feature = "diagnostics", feature = "replay"))]
     fn is_ready(&self) -> bool {
         self.made_state.load(Ordering::Acquire) == MADE_READY
     }

@@ -414,13 +414,13 @@ fn translation_key(container: &[u8], variant: Variant, strips: Strips) -> CacheK
 
 /// Probe persistence before shedding DXIL. A miss must never translate,
 /// repair an entry or contribute to gameplay hit/miss counts.
-#[cfg_attr(not(test), allow(dead_code))]
+#[allow(dead_code)]
 pub(crate) fn cached_dxil(container: &[u8], quad: bool) -> Option<Vec<u8>> {
     cached_dxil_variant(container, quad, false)
 }
 
 /// Variant-aware persistence probe (promoted vs unpromoted fallback).
-#[cfg_attr(not(test), allow(dead_code))]
+#[allow(dead_code)]
 pub(crate) fn cached_dxil_variant(container: &[u8], quad: bool, unpromoted: bool) -> Option<Vec<u8>> {
     let variant = match (quad, unpromoted) {
         (false, false) => Variant::Base,

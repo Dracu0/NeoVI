@@ -349,6 +349,7 @@ fn header(blob: &[u8]) -> [u8; HEADER] {
     header
 }
 
+#[cfg(test)]
 fn validated_payload(bytes: &[u8]) -> Option<&[u8]> {
     if bytes.len() <= HEADER || &bytes[..8] != TAG {
         return None;
@@ -555,6 +556,7 @@ static PREPARING: AtomicBool = AtomicBool::new(false);
 
 /// This process prepares pipelines offline, for their blobs alone
 /// ([`PREPARING`]).
+#[allow(dead_code)]
 pub(crate) fn preparing() {
     PREPARING.store(true, Release);
 }

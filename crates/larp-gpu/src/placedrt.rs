@@ -555,7 +555,7 @@ fn init(device: &ID3D12Device, texture: &ID3D12Resource, layout: u32) -> Result<
 
 /// Once a second: when active, logs placed render targets and heap bytes when
 /// the counts change, at most once a minute.
-#[cfg_attr(not(test), allow(dead_code))]
+#[allow(dead_code)]
 pub(crate) fn second() {
     static SAID: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
     if !enabled() {

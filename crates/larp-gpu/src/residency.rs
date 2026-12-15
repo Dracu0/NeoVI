@@ -548,6 +548,7 @@ pub(crate) fn set_heap_tiered(device: &ID3D12Device, heap: &ID3D12Heap, priority
 /// Whether the shared alias pool's heaps (`crate::poolheap`) are tagged
 /// [`Priority::Critical`] (`LARP_RESIDENCY_ALIAS_POOL`, default on when
 /// tiered residency is active; `0` turns it off).
+#[allow(dead_code)]
 pub(crate) fn alias_pool_for(device: &ID3D12Device) -> bool {
     static ALIAS_SWITCH: OnceLock<bool> = OnceLock::new();
     let switch_on = *ALIAS_SWITCH.get_or_init(|| {

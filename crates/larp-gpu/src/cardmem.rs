@@ -710,6 +710,7 @@ pub fn texture_drop_status() -> String {
 /// what those heaps grew by and what `reserve_place`/`reserve_grow` reserved
 /// since the frame's look, stays at or under the target. With no figures, they
 /// may.
+#[allow(dead_code)]
 pub(crate) fn may_grow(bytes: u64) -> bool {
     let (Some(f), grown, expected_look) = snapshot_with_texheap() else { return true };
     let placed = placed_bytes_for_look(&PLACED_SINCE, expected_look);

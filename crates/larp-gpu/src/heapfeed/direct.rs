@@ -174,6 +174,7 @@ impl Marks {
     /// Whether any stripe overlapping `[from, to)` received a write in place
     /// after `cut` (not yet submitted), so a coalesced copy must not bridge a
     /// gap across it.
+    #[cfg(test)]
     fn has_pending_direct(&self, from: usize, to: usize, cut: u64) -> bool {
         if from >= to {
             return false;
@@ -299,13 +300,6 @@ pub(super) fn wrote(from: usize, to: usize) {
     if let Some(m) = MARKS.get() {
         m.wrote(from, to, CUT.load(Relaxed));
     }
-}
-
-/// Whether any stripe in heap-relative `[from, to)` has an unsubmitted direct
-/// write since the last cut. Under the feed's lock.
-pub(super) fn has_pending_direct(from: usize, to: usize) -> bool {
-    let Some(m) = MARKS.get() else { return false };
-    m.has_pending_direct(from, to, CUT.load(Relaxed))
 }
 
 /// Heap offsets `[from, to)` were queued for a copy. Under the feed's lock.

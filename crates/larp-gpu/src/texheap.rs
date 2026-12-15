@@ -128,6 +128,7 @@ fn allocator_flags_for(info_cache: bool, narrow: bool, ramp: bool, residency_tie
         | u32::from(residency_tiers) * RESIDENCY_TIERS
 }
 
+#[cfg(test)]
 fn allocator_flags() -> u32 {
     allocator_flags_for(info_cache(), narrow_search(), block_ramp(), false)
 }
@@ -408,13 +409,6 @@ pub(crate) fn compaction_wanted(heaps: u64, taken: u64, block: u64, card_over: b
 
 /// [`compaction_wanted`]'s free space, in heaps. (LarpCity PR #5691.)
 const COMPACT_SLACK_BLOCKS: u64 = 3;
-
-/// The pools' heaps, their count and bytes, and the bytes of all the
-/// allocator's heaps (the rest are heaps of one texture); `None` before
-/// the first texture. A pass over the heaps: for a line, not a frame.
-pub(crate) fn blocks() -> Option<[u64; 3]> {
-    block_usage().map(|[count, pooled, all, _]| [count, pooled, all])
-}
 
 /// Same pass, including allocated bytes for compaction.
 pub(crate) fn block_usage() -> Option<[u64; 4]> {

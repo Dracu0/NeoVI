@@ -443,6 +443,7 @@ fn read_records_at(
     Ok(whole)
 }
 
+#[cfg(test)]
 fn load_disk(dir: &Path) -> io::Result<Disk> {
     let (keys, whole) = index_file(&dir.join(FILE), TAG, indexed_key)?;
     let (shaders, shaders_whole) = index_shader_file(&dir.join(SHADERS_FILE))?;
@@ -471,17 +472,6 @@ fn load_disk_shared(dir: &Path) -> io::Result<Disk> {
         prior_quads: Some(quads()),
         prior_drawn: Some(drawn()),
     })
-}
-
-/// Whether `created-shaders.bin` has persisted the shader container for `hash`
-/// (16 lowercase hex chars). Used to gate `Shader::container` shedding (`S6-02`).
-pub(super) fn shader_persisted(hash: &str) -> bool {
-    let Some(h) = hex8(hash) else { return false };
-    SHADER_INDEX
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|m| m.contains_key(&h))
 }
 
 /// Holds one read lock on [`SHADER_INDEX`] for a full shedding sweep so
@@ -754,6 +744,7 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
 const BATCH_BYTES: usize = 16 * IO_BUFFER;
 const BATCH_RECORDS: usize = 4096;
 
+#[cfg(test)]
 fn parse_shaders(
     input: impl Read,
     needed: Option<&HashSet<&str>>,
@@ -1307,6 +1298,7 @@ fn validate_stream(bytes: &[u8]) -> Option<()> {
     Some(())
 }
 
+#[cfg(test)]
 fn listed<'a>(body: &'a [u8], streams: &mut HashMap<&'a [u8], Rc<Stream>>) -> Option<Listed> {
     let (shaders, bytes) = header(body)?;
     let state = if let Some(bytes) = bytes {
@@ -1324,6 +1316,7 @@ fn listed<'a>(body: &'a [u8], streams: &mut HashMap<&'a [u8], Rc<Stream>>) -> Op
 
 /// The records of a file's bytes, and the length up to the last whole one
 /// (0 for a file of another tag, or none).
+#[cfg(test)]
 fn parse(bytes: &[u8]) -> (Vec<Listed>, u64) {
     // Borrow the keys from the input. Only complete stream bytes survive parsing.
     let mut streams = HashMap::new();

@@ -414,12 +414,6 @@ impl Shader {
         reload(&self.hash).map(Arc::new)
     }
 
-    /// Sheds the held console container once primary translation has completed
-    /// and `created-shaders.bin` has persisted it; returns bytes freed.
-    pub(crate) fn shed_container_if_safe(&self) -> Option<u64> {
-        self.shed_container_if_safe_with(shed_dxil_enabled(), &created::shader_persisted)
-    }
-
     fn shed_container_if_safe_with(
         &self,
         enabled: bool,
@@ -501,6 +495,7 @@ impl Shader {
         reload(&container, quad)
     }
     /// Sheds held DXIL when safely reloadable; returns bytes freed.
+    #[cfg(test)]
     pub(crate) fn shed_dxil_if_safe(&self, quad: bool) -> Option<u64> {
         let mut container = self.held_container();
         let mut fetched = container.is_some();

@@ -1224,6 +1224,7 @@ impl Drop for State {
 
 /// Called by the host memory sweep. Never wait behind a streaming hand-out,
 /// and decommit outside `STATE`.
+#[cfg(test)]
 pub(crate) fn reclaim_kept() {
     let batch = {
         let Ok(mut guard) = STATE.try_lock() else {
@@ -1301,6 +1302,7 @@ impl State {
         })
     }
 
+    #[cfg(test)]
     fn reclaim_warm_batch(&mut self, max_blocks: usize) {
         for _ in 0..max_blocks {
             if !self.warm.evict_oldest(&mut self.pending_decommits) {

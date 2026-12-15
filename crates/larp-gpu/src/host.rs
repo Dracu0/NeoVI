@@ -6268,17 +6268,6 @@ fn inflight_tickets_landed(plans: &[&CardPlan]) {
     }
 }
 
-/// Of the line's things in order (a flight: its host queue and the value
-/// signalled on that queue's fence behind it; a write or a signal behind a
-/// flight: `None`): how many, from the front, can be landed when the card
-/// has reached `completed` on each queue's fence: everything ahead of the
-/// first flight it has not run. A later flight never lands before an
-/// earlier one, whichever queue each ran on, and what follows a flight (its
-/// bottom-of-pipe writes, signals) never before the flight.
-fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> usize {
-    line.iter().position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(line.len())
-}
-
 /// For one plan of copies in the card's memory, with [`late`]: `flags`
 /// holds, for every piece of every range of the plan, the copy, the
 /// piece's number in the copy and whether the compare flagged it there (or
@@ -15414,14 +15403,6 @@ impl HostList {
                 D3D12_RESOURCE_STATE_COMMON,
             )]);
         }
-    }
-
-    /// A device-local unordered-access buffer of at least `size` bytes for
-    /// clamped indirect arguments, taken from [`INDIRECT_ARGS_SPARE`] and
-    /// returned on [`HostList::clear`] / `Drop`. Smaller buffers replaced
-    /// mid-list stay alive until [`HostList::clear`].
-    pub(crate) fn indirect_scratch(&self, size: u64) -> Option<ID3D12Resource> {
-        self.indirect_scratch_for(size, size).map(|(buffer, _)| buffer)
     }
 
     /// Ensures `self.indirect_args` holds at least `total_needed` bytes, or

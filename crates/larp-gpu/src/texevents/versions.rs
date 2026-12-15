@@ -175,7 +175,3 @@ impl Prepared {
         Some((cut, prefix))
     }
 }
-
-pub(crate) fn counters() -> [u64; 4] {
-    [HELD.load(Relaxed), HITS.load(Relaxed), SAVED.load(Relaxed), REPAIRED.load(Relaxed)]
-}

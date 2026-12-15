@@ -103,6 +103,7 @@ pub(crate) fn async_compute() -> bool {
 
 /// What a switch that is on unless turned off reads as: off for `0`,
 /// `off`, `false` and `no` (any case, spaces around ignored).
+#[allow(dead_code)]
 fn switch_on(value: Option<&str>) -> bool {
     !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
@@ -125,6 +126,7 @@ fn switch_on(value: Option<&str>) -> bool {
 /// compute queue waits for that signal: one more `ExecuteCommandLists` and
 /// `Signal` for such a submission, and only once the title has used its
 /// compute queues (a title that never does is sent as before).
+#[allow(dead_code)]
 pub(crate) fn dep_sched() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -143,6 +145,7 @@ pub(crate) fn dep_sched() -> bool {
 /// the title has used its compute queues and [`dep_sched`] is on) or none
 /// is needed (no sends, or nothing behind them: the submission's own
 /// signal is the one behind them).
+#[cfg(test)]
 pub(crate) fn sends_boundary(wanted: bool, prelude: usize, lists: usize) -> Option<usize> {
     (wanted && prelude > 0 && prelude < lists).then_some(prelude)
 }

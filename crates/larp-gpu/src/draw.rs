@@ -3538,12 +3538,6 @@ impl Sent {
         self.had[usize::from(compute)].iter_mut().for_each(|h| h.kind = 0);
     }
 
-    fn forget(&mut self, compute: bool, param: u32) {
-        if let Some(h) = self.had[usize::from(compute)].get_mut(param as usize) {
-            h.kind = 0;
-        }
-    }
-
     #[inline]
     fn at(&mut self, compute: bool, param: u32) -> &mut Had {
         let had = &mut self.had[usize::from(compute)];
