@@ -278,9 +278,6 @@ fn make_ready() -> Option<Ready> {
         );
         return None;
     };
-    if !off() {
-        tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
-    }
     let dwords = COUNTS_DWORDS;
     #[cfg(feature = "diagnostics")]
     let (counts, counts_data) = {
@@ -338,6 +335,16 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
         }
     };
     crate::host::name(&pool, || "host ray tracing: the positions' pool".into());
+    if !off() {
+        if sparse.is_some() {
+            tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a sparse pool");
+        } else {
+            tracing::info!(
+                mb = size >> 20,
+                "host ray tracing: on, the triangles' positions are copied into a whole non-sparse pool (size: LARP_RT_POSITIONS_MB)"
+            );
+        }
+    }
     // SAFETY: a live buffer.
     let gpu = unsafe { pool.GetGPUVirtualAddress() };
     *ranges() = Some(Pool::new(size, sparse));
@@ -712,7 +719,8 @@ const C_CALL_REHYDRATES: usize = 16;
 const C_CALL_COPIES: usize = 17;
 /// Copies in the compacting mode made as host compactions, and their bytes before
 /// and after; such copies made as clones because the source was built without
-/// ALLOW_COMPACTION, or because its compacted size was not read back yet; copies of a mode
+/// ALLOW_COMPACTION, or because no current compacted size was available (pending query,
+/// unstable source, or unqueried non-AMD refit whose query was stripped); copies of a mode
 /// other than clone and compact (made as clones).
 const C_COMPACTED: usize = 18;
 const C_COMPACTED_FROM: usize = 19;
@@ -1918,7 +1926,10 @@ impl Recordings {
         with(&ENDED, |e| e.remove(&at));
     }
 
-    fn attach(self, list: &HostList) {
+    fn attach(mut self, list: &HostList) {
+        // `prior_seen` is only consulted during `put()`; release its hash table before
+        // retaining this recording on `list` for submission/replay.
+        self.prior_seen = Default::default();
         list.defer_host(move || self.submit());
     }
 
@@ -2034,7 +2045,6 @@ struct LiveSlab {
     resource: Option<ID3D12Resource>,
     data: *mut u8,
     gpu: u64,
-    cap: u64,
 }
 // SAFETY: D3D12 resources are free-threaded; each caller writes only its own disjoint slice.
 unsafe impl Send for LiveSlab {}
@@ -2197,7 +2207,7 @@ fn upload_live_tables(table: &[u64], offsets: &[u32]) -> Option<LiveGpu> {
             crate::host::name(&resource, || "host ray tracing: live bottom-level table slab".into());
             // SAFETY: a live buffer.
             let gpu = unsafe { resource.GetGPUVirtualAddress() };
-            let slab = Arc::new(LiveSlab { resource: Some(resource), data, gpu, cap });
+            let slab = Arc::new(LiveSlab { resource: Some(resource), data, gpu });
             let evicted = pool.install(slab.clone(), cap, total, started, finished, is_free);
             (slab, 0, evicted)
         }
@@ -2228,8 +2238,6 @@ fn upload_live_tables(table: &[u64], offsets: &[u32]) -> Option<LiveGpu> {
 /// beside each entry the pool offset of its copy, a cached GPU buffer holding both arrays,
 /// what a top level built from the table holds ([`Holds`]), and the copies' ranges.
 struct Live {
-    /// Shared across recordings only if pending writers cannot change any entry.
-    list: Option<u64>,
     table: Vec<u64>,
     offsets: Vec<u32>,
     entries: u32,
@@ -2506,7 +2514,6 @@ fn live(list: u64) -> Arc<Live> {
     #[cfg(not(feature = "diagnostics"))]
     let (table, offsets) = if gpu.is_some() { (Vec::new(), Vec::new()) } else { (table, offsets) };
     let live = Arc::new(Live {
-        list: (kind == LiveKind::PerList).then_some(list),
         table,
         offsets,
         entries,
@@ -2665,6 +2672,46 @@ fn ended(at: u64, gone: Option<Displaced>) {
     }
 }
 
+/// Batch counterpart to [`ended`] for block and page teardowns: clears diagnostics and
+/// invalidates [`LIVE`] at most once, prunes tombstones for any ended top levels, and returns
+/// displaced records so the caller can pass them to `crate::host::retire` once outside `MAP`.
+fn drain_ended(items: Vec<(u64, Displaced)>) -> Vec<Displaced> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        with(&MADE, |m| {
+            for &(at, _) in &items {
+                m.remove(&at);
+            }
+        });
+        with(&TOPS, |m| {
+            for &(at, _) in &items {
+                m.remove(&at);
+            }
+        });
+    }
+    let mut had_bottom = false;
+    let mut top_titles: smallvec::SmallVec<[u64; 4]> = smallvec::SmallVec::new();
+    let mut retired = Vec::with_capacity(items.len());
+    for (at, old) in items {
+        had_bottom |= old.versions.readers().any(|g| !g.top);
+        if old.versions.readers().any(|g| g.top) {
+            top_titles.push(at);
+        }
+        retired.push(old);
+    }
+    // Must run outside `MAP` lock (never nest `LIVE` inside `MAP`).
+    if had_bottom {
+        invalidate_live();
+    }
+    for at in top_titles {
+        prune_none_handles(at);
+    }
+    retired
+}
+
 /// The streaming allocator takes back `[at, at + len)` of its arena (`crate::pager`, a block or
 /// a small page's slots, beside `crate::pieces::released`): the structures named in it end, as
 /// [`freed`] ends one. On the console a prebuilt structure is bytes of its resource's memory
@@ -2687,28 +2734,32 @@ pub(crate) fn released(at: usize, len: usize) {
         let names: Vec<u64> = m.range(from..to).map(|(&a, _)| a).collect();
         names.into_iter().filter_map(|a| gone(m, a).map(|s| (a, s))).collect()
     };
-    for (name, s) in ended_here {
-        C[C_ENDED_WITH_MEMORY].fetch_add(1, Ordering::Relaxed);
-        if s.versions.lease.is_none() {
-            C[C_ENDED_UNLEASED].fetch_add(1, Ordering::Relaxed);
+    if !ended_here.is_empty() {
+        C[C_ENDED_WITH_MEMORY].fetch_add(ended_here.len() as u64, Ordering::Relaxed);
+        let unleased = ended_here.iter().filter(|(_, s)| s.versions.lease.is_none()).count() as u64;
+        if unleased > 0 {
+            C[C_ENDED_UNLEASED].fetch_add(unleased, Ordering::Relaxed);
         }
         #[cfg(feature = "diagnostics")]
         with(&ENDED, |e| {
-            if !e.contains_key(&name) && e.len() >= ENDED_MOST {
-                let mut removed = 0;
-                let drop_n = ENDED_MOST / 2;
-                e.retain(|_, _| {
-                    if removed < drop_n {
-                        removed += 1;
-                        false
-                    } else {
-                        true
-                    }
-                });
+            for &(name, _) in &ended_here {
+                if !e.contains_key(&name) && e.len() >= ENDED_MOST {
+                    let mut removed = 0;
+                    let drop_n = ENDED_MOST / 2;
+                    e.retain(|_, _| {
+                        if removed < drop_n {
+                            removed += 1;
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
+                e.insert(name, ());
             }
-            e.insert(name, ());
         });
-        ended(name, Some(s));
+        let retired = drain_ended(ended_here);
+        crate::host::retire(retired);
     }
 }
 
@@ -3261,9 +3312,7 @@ pub(crate) fn freed(at: u64) -> bool {
         };
         let block_len = block.len;
         let is_arena = block.arena;
-        for (name, s) in ended_here {
-            ended(name, Some(s));
-        }
+        let retired = drain_ended(ended_here);
         arrays_end(at, block_len);
         // Clean unused `TOP_ASKS` size entries once the table grows past normal capacity
         // (avoid evicting cached sizes that the title may reuse without a new prebuild).
@@ -3276,7 +3325,11 @@ pub(crate) fn freed(at: u64) -> bool {
         }
         C[C_BLOCKS_RELEASED].fetch_add(1, Ordering::Relaxed);
         // (a reserved block's memory goes once no span of it is left either)
-        crate::host::retire((block.resource, block.sparse));
+        if retired.is_empty() {
+            crate::host::retire((block.resource, block.sparse));
+        } else {
+            crate::host::retire((retired, block.resource, block.sparse));
+        }
         return false;
     }
     if !title {
@@ -3883,7 +3936,8 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             let standing = if job.flags & PERFORM_UPDATE != 0 {
                 let m = map_read();
                 m.as_ref().and_then(|m| m.get(&dest)).and_then(|s| {
-                    let flags = resolved_build_flags(job.flags, Some(s.update_source()), job.top, job.geom_sig, amd);
+                    let req_flags = if compaction_enabled() { job.flags } else { job.flags & !ALLOW_COMPACTION };
+                    let flags = resolved_build_flags(req_flags, Some(s.update_source()), job.top, job.geom_sig, amd);
                     (flags & PERFORM_UPDATE != 0).then_some(s.size)
                 })
             } else {
@@ -4116,7 +4170,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     let sized = map_read().as_ref().and_then(|m| m.get(&source)).map(|versions| {
         let from = versions.latest().unwrap().clone();
         let access = COPY_ACCESS.lock().unwrap_or_else(|e| e.into_inner());
-        let keep_whole = ready.rt_host.keep_whole(from.updatable);
+        let keep_whole = ready.rt_host.keep_whole(from.updatable) || !compaction_enabled();
         let plan = copy_plan(
             versions,
             access.get(&source),
@@ -4131,6 +4185,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             } else if keep_whole {
                 C_COMPACT_WHOLE
             } else {
+                // Includes pending queries, unstable sources, and unqueried non-AMD refits
+                // (whose ALLOW_COMPACTION query was stripped by `resolved_build_flags`).
                 C_COMPACT_UNREAD
             };
             C[why].fetch_add(1, Ordering::Relaxed);
@@ -4391,6 +4447,7 @@ fn job(dest: u64, inputs: u64, allow_kept: bool) -> Option<(Job, Vec<(Arc<crate:
         return Some((job, vec![(copy, at, len)]));
     }
     let amd = larp_shader::emit::host_is_amd();
+    let req_flags = if compaction_enabled() { flags } else { flags & !ALLOW_COMPACTION };
     let existing = if allow_kept && flags & PERFORM_UPDATE != 0 {
         let mask = !(PERFORM_UPDATE | ALLOW_COMPACTION);
         current(dest)
@@ -4398,7 +4455,7 @@ fn job(dest: u64, inputs: u64, allow_kept: bool) -> Option<(Job, Vec<(Arc<crate:
                 !s.top
                     && s.updatable
                     && (s.build_flags & mask) == (flags & mask)
-                    && (!amd || (s.build_flags ^ flags) & ALLOW_COMPACTION == 0)
+                    && (!amd || (s.build_flags ^ req_flags) & ALLOW_COMPACTION == 0)
             })
             .and_then(|s| s.indices.clone().map(|k| (s, k)))
     } else {
@@ -4449,7 +4506,7 @@ fn job(dest: u64, inputs: u64, allow_kept: bool) -> Option<(Job, Vec<(Arc<crate:
             job.geometries[g].Anonymous.Triangles.Transform3x4 = 0;
         }
         let still_update =
-            resolved_build_flags(flags, Some(prev_gen.update_source()), false, sig, amd) & PERFORM_UPDATE != 0;
+            resolved_build_flags(req_flags, Some(prev_gen.update_source()), false, sig, amd) & PERFORM_UPDATE != 0;
         if still_update && kept.takes(&job.decodes) {
             job.kept = Some(kept);
         } else {
@@ -4549,7 +4606,8 @@ fn header(at: u64) -> Result<Header, Refusal> {
     if count > 0 && layout != 0 {
         return Err(Refusal::Layout);
     }
-    Ok(Header { top: kind == 0, flags: flags & 0x3F, count, descs })
+    let flags = flags & 0x3F;
+    Ok(Header { top: kind == 0, flags, count, descs })
 }
 
 /// A geometry description as the host builds it, from its 56 bytes alone ([`describe`]), and
@@ -4631,36 +4689,109 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
     Ok(Described { desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap })
 }
 
+/// Opt-in override for `ALLOW_COMPACTION`: `LARP_RT_COMPACTION=0|off|false` strips
+/// `ALLOW_COMPACTION` in [`fast_trace_flags`] (prebuilds, sizing, and native builds) and in
+/// [`resolved_build_flags`] / `keep_whole` / [`plan_post_build`] / [`copied`] while keeping
+/// `job.flags` intact so requested post-build sizes still answer with `SizeAnswer::Value(size)`.
+/// Default leaves the title's flag intact.
+fn compaction_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let var = std::env::var("LARP_RT_COMPACTION").ok();
+        let enabled = compaction_enabled_for(var.as_deref());
+        if !enabled {
+            tracing::info!("host ray tracing: LARP_RT_COMPACTION=0, ALLOW_COMPACTION disabled");
+        }
+        enabled
+    })
+}
+
+fn compaction_enabled_for(asked: Option<&str>) -> bool {
+    match asked.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false") => false,
+        Some("1" | "on" | "true") | None | Some("") => true,
+        Some(other) => {
+            tracing::warn!(value = other, "host ray tracing: invalid LARP_RT_COMPACTION, keeping default (enabled)");
+            true
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FastTraceMode {
+    Off,
+    TlasOnly,
+    All,
+    FastBuild,
+}
+
+fn fast_trace_mode_for(asked: Option<&str>) -> FastTraceMode {
+    match asked.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false") => FastTraceMode::Off,
+        Some("tlas") | None | Some("") => FastTraceMode::TlasOnly,
+        Some("all" | "blas") => FastTraceMode::All,
+        Some("fast_build" | "build") => FastTraceMode::FastBuild,
+        Some(other) => {
+            tracing::warn!(value = other, "host ray tracing: invalid LARP_RT_FAST_TRACE, using tlas");
+            FastTraceMode::TlasOnly
+        }
+    }
+}
+
+/// Opt-in `MINIMIZE_MEMORY` build flag hint (`LARP_RT_MINIMIZE_MEMORY=1|on|true`), applied
+/// consistently across prebuilds, sizing, and builds for VRAM/perf A/B testing; default off.
+fn minimize_memory() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let var = std::env::var("LARP_RT_MINIMIZE_MEMORY").ok();
+        let on = minimize_memory_for(var.as_deref());
+        if on {
+            tracing::info!("host ray tracing: LARP_RT_MINIMIZE_MEMORY=1, MINIMIZE_MEMORY enabled");
+        }
+        on
+    })
+}
+
+fn minimize_memory_for(asked: Option<&str>) -> bool {
+    match asked.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true") => true,
+        Some("0" | "off" | "false") | None | Some("") => false,
+        Some(other) => {
+            tracing::warn!(value = other, "host ray tracing: invalid LARP_RT_MINIMIZE_MEMORY, keeping default (off)");
+            false
+        }
+    }
+}
+
+fn apply_build_flag_overrides(top: bool, flags: u32, mode: FastTraceMode, min_mem: bool) -> u32 {
+    let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+    let fast_trace = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+    let minimize = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_MINIMIZE_MEMORY.0 as u32;
+    let mut out = match mode {
+        FastTraceMode::Off => flags,
+        FastTraceMode::TlasOnly if top => (flags & !fast_build) | fast_trace,
+        FastTraceMode::TlasOnly => flags,
+        FastTraceMode::All if top || flags & ALLOW_UPDATE == 0 => (flags & !fast_build) | fast_trace,
+        FastTraceMode::All => flags,
+        FastTraceMode::FastBuild => (flags & !fast_trace) | fast_build,
+    };
+    if min_mem {
+        out |= minimize;
+    }
+    out
+}
+
 /// Keep the traversal preference consistent between sizing, builds and updates.
 /// Default promotes TLAS (`top`) only: forcing `PREFER_FAST_TRACE` on static BLASes
 /// inflates their size by ~1.47x on NVIDIA, causing BLAS copies into the title's fixed
 /// pool slots to be refused and leaving holes in RT shadows (issue #66). Set
-/// `LARP_RT_FAST_TRACE=all` to opt back into BLAS promotion or `0`/`off` to disable.
+/// `LARP_RT_FAST_TRACE=all` to opt back into BLAS promotion, `fast_build` to prefer
+/// fast builds, or `0`/`off` to leave the title's flags intact.
 fn fast_trace_flags(top: bool, flags: u32) -> u32 {
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Mode {
-        Off,
-        TlasOnly,
-        All,
-    }
-    static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
-    let mode = *MODE.get_or_init(|| match std::env::var("LARP_RT_FAST_TRACE").ok().as_deref().map(str::trim) {
-        Some("0" | "off") => Mode::Off,
-        Some("all" | "blas") => Mode::All,
-        _ => Mode::TlasOnly,
-    });
-    let promote = match mode {
-        Mode::Off => false,
-        Mode::TlasOnly => top,
-        Mode::All => top || flags & ALLOW_UPDATE == 0,
-    };
-    if promote {
-        let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
-        let fast_trace = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
-        (flags & !fast_build) | fast_trace
-    } else {
-        flags
-    }
+    static MODE: OnceLock<FastTraceMode> = OnceLock::new();
+    let mode = *MODE.get_or_init(|| fast_trace_mode_for(std::env::var("LARP_RT_FAST_TRACE").ok().as_deref()));
+    let flags = if compaction_enabled() { flags } else { flags & !ALLOW_COMPACTION };
+    apply_build_flag_overrides(top, flags, mode, minimize_memory())
 }
 
 /// Adapted from iceboerg00/larp-amd 5414ec2 via VGLALALA/vodka-rdna 6b35050
@@ -4883,6 +5014,141 @@ mod compaction_tests {
         assert!(compactable_after_build(ALLOW_COMPACTION, true, true));
         // A fresh full build without the flag is not compactable, whatever stood there before.
         assert!(!compactable_after_build(0, false, true));
+    }
+
+    #[test]
+    fn post_build_plan_skips_gpu_queries_on_stripped_non_amd_updates() {
+        use super::{PostBuildPlan, plan_post_build};
+        let requested = 0x05 | ALLOW_COMPACTION | PERFORM_UPDATE;
+        let stripped = requested & !ALLOW_COMPACTION;
+        // Native NVIDIA / Intel update: ALLOW_COMPACTION stripped -> must NOT allocate/emit GPU query.
+        assert_eq!(
+            plan_post_build(false, requested, stripped, true, true, true),
+            PostBuildPlan::Skip { unflagged: true }
+        );
+        assert_eq!(
+            plan_post_build(false, requested, stripped, true, true, false),
+            PostBuildPlan::Skip { unflagged: true }
+        );
+        // Wine+NVIDIA (keep_whole) update: still returns scalar Value when title asked for posts.
+        assert_eq!(
+            plan_post_build(true, requested, stripped, true, true, true),
+            PostBuildPlan::Value
+        );
+        assert_eq!(
+            plan_post_build(true, requested, stripped, true, true, false),
+            PostBuildPlan::Skip { unflagged: false }
+        );
+        // Wine+NVIDIA update of an already-compacted copy must not report a size.
+        assert_eq!(
+            plan_post_build(true, requested, stripped, true, false, true),
+            PostBuildPlan::Skip { unflagged: true }
+        );
+        // AMD update keeping ALLOW_COMPACTION queries normally if compactable, else skips.
+        assert_eq!(
+            plan_post_build(false, requested, requested, true, true, false),
+            PostBuildPlan::Query
+        );
+        assert_eq!(
+            plan_post_build(false, requested, requested, true, false, true),
+            PostBuildPlan::Skip { unflagged: true }
+        );
+        // Full build with ALLOW_COMPACTION always queries when not keep_whole.
+        let full = 0x05 | ALLOW_COMPACTION;
+        assert_eq!(plan_post_build(false, full, full, false, false, false), PostBuildPlan::Query);
+        assert_eq!(plan_post_build(false, 0x05, 0x05, false, false, true), PostBuildPlan::Skip { unflagged: true });
+    }
+
+    #[test]
+    fn compaction_disabled_emits_scalar_sizes_and_clones_whole_as() {
+        use super::{PostBuildPlan, Versions, copy_plan, plan_post_build};
+        let full_req = 0x05 | ALLOW_COMPACTION;
+        let full_stripped = full_req & !ALLOW_COMPACTION;
+        let update_req = full_req | PERFORM_UPDATE;
+        let update_stripped = full_stripped | PERFORM_UPDATE;
+
+        // Initial build with LARP_RT_COMPACTION=0: `keep_whole = true`, `flags` stripped,
+        // `job.flags` still carries ALLOW_COMPACTION -> scalar `Value` when posts are requested.
+        assert_eq!(plan_post_build(true, full_req, full_stripped, false, false, true), PostBuildPlan::Value);
+        assert_eq!(
+            plan_post_build(true, full_req, full_stripped, false, false, false),
+            PostBuildPlan::Skip { unflagged: false }
+        );
+        assert!(!compactable_after_build(full_stripped, false, false));
+
+        // Update of a structure built while LARP_RT_COMPACTION=0 (`was_compactable = false`):
+        // without the caller's `|| !compaction_enabled()` it would skip as unflagged,
+        // with it (`true`) it answers with a scalar `Value` and stays non-compactable.
+        assert_eq!(
+            plan_post_build(true, update_req, update_stripped, true, false, true),
+            PostBuildPlan::Skip { unflagged: true }
+        );
+        assert_eq!(plan_post_build(true, update_req, update_stripped, true, true, true), PostBuildPlan::Value);
+        assert_eq!(
+            plan_post_build(true, update_req, update_stripped, true, true, false),
+            PostBuildPlan::Skip { unflagged: false }
+        );
+        assert!(!compactable_after_build(update_stripped, true, false));
+
+        // Unflagged build/update still skips as unflagged even with `keep_whole = true`.
+        assert_eq!(
+            plan_post_build(true, 0x05, 0x05, false, false, true),
+            PostBuildPlan::Skip { unflagged: true }
+        );
+        assert_eq!(
+            plan_post_build(true, 0x05 | PERFORM_UPDATE, 0x05 | PERFORM_UPDATE, true, true, true),
+            PostBuildPlan::Skip { unflagged: true }
+        );
+
+        // `copy()` in COMPACT mode with `keep_whole = true` clones the whole AS without querying
+        // whether `from.compactable` is false (normal LARP_RT_COMPACTION=0 path) or true.
+        let mut versions = Versions::<u64>::new();
+        let source = versions.record(256);
+        versions.submit(&source, false).unwrap();
+        for compact_requested in [false, true] {
+            let plan = copy_plan(&versions, None, 4096, compact_requested, true, |_| {
+                panic!("LARP_RT_COMPACTION=0 copy must never sample a compacted-size query");
+            });
+            assert_eq!(plan.compact, None);
+            assert_eq!(plan.size, 4096);
+            assert!(plan.keep_query);
+        }
+    }
+
+    #[test]
+    fn build_flag_override_helpers_stay_consistent() {
+        use super::{
+            ALLOW_COMPACTION, ALLOW_UPDATE, FastTraceMode, apply_build_flag_overrides,
+            compaction_enabled_for, fast_trace_mode_for, minimize_memory_for,
+        };
+        let fast_build = super::D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+        let fast_trace = super::D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+        let minimize = super::D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_MINIMIZE_MEMORY.0 as u32;
+        assert_eq!(fast_trace_mode_for(None), FastTraceMode::TlasOnly);
+        assert_eq!(fast_trace_mode_for(Some(" OFF ")), FastTraceMode::Off);
+        assert_eq!(fast_trace_mode_for(Some("TLAS")), FastTraceMode::TlasOnly);
+        assert_eq!(fast_trace_mode_for(Some("ALL")), FastTraceMode::All);
+        assert_eq!(fast_trace_mode_for(Some("Fast_Build")), FastTraceMode::FastBuild);
+        assert!(compaction_enabled_for(None));
+        assert!(!compaction_enabled_for(Some("0")));
+        assert!(!compaction_enabled_for(Some("OFF")));
+        assert!(compaction_enabled_for(Some("1")));
+        assert!(!minimize_memory_for(None));
+        assert!(minimize_memory_for(Some("1")));
+        assert!(minimize_memory_for(Some("true")));
+        assert!(!minimize_memory_for(Some("off")));
+
+        assert_eq!(apply_build_flag_overrides(true, fast_build, FastTraceMode::TlasOnly, false), fast_trace);
+        assert_eq!(apply_build_flag_overrides(false, fast_build, FastTraceMode::TlasOnly, false), fast_build);
+        assert_eq!(apply_build_flag_overrides(false, fast_build, FastTraceMode::All, false), fast_trace);
+        assert_eq!(
+            apply_build_flag_overrides(false, fast_build | ALLOW_UPDATE, FastTraceMode::All, false),
+            fast_build | ALLOW_UPDATE
+        );
+        assert_eq!(
+            apply_build_flag_overrides(true, fast_trace | ALLOW_COMPACTION, FastTraceMode::FastBuild, true),
+            fast_build | ALLOW_COMPACTION | minimize
+        );
     }
 }
 
@@ -5330,6 +5596,71 @@ impl<const N: usize> LastDecode<N> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PostBuildPlan {
+    Value,
+    Query,
+    Skip { unflagged: bool },
+}
+
+/// Decides whether a build should emit a scalar `keep_whole` answer, allocate a GPU
+/// [`PostBuild`] query slot, or skip post-build reporting. Crucially, GPU queries check
+/// the resolved `flags` (after [`resolved_build_flags`] strips `ALLOW_COMPACTION` on
+/// non-AMD in-place updates) so we never emit an illegal `COMPACTED_SIZE` query on an
+/// unflagged update, while `keep_whole` still checks `job_flags` to return a CPU scalar.
+fn plan_post_build(
+    keep_whole: bool,
+    job_flags: u32,
+    flags: u32,
+    updating: bool,
+    was_compactable: bool,
+    has_posts: bool,
+) -> PostBuildPlan {
+    let update_ok = !updating || was_compactable;
+    if keep_whole {
+        if job_flags & ALLOW_COMPACTION != 0 && update_ok && has_posts {
+            PostBuildPlan::Value
+        } else {
+            PostBuildPlan::Skip { unflagged: job_flags & ALLOW_COMPACTION == 0 || !update_ok }
+        }
+    } else if flags & ALLOW_COMPACTION != 0 && update_ok {
+        PostBuildPlan::Query
+    } else {
+        PostBuildPlan::Skip { unflagged: flags & ALLOW_COMPACTION == 0 || !update_ok }
+    }
+}
+
+#[derive(Default)]
+struct KeptSlot {
+    lease: Option<Arc<KeptLease>>,
+    all_cached: bool,
+}
+
+impl KeptSlot {
+    fn uses_kept(&self) -> bool {
+        self.lease.is_some() || self.all_cached
+    }
+}
+
+/// Computes the exact kept-index byte requirement for one `ALLOW_UPDATE` job after
+/// skipping keys already guaranteed to be populated by earlier jobs in this batch
+/// (and deduplicating repeated keys within the job itself). Returns `None` iff every
+/// key in `items` is already guaranteed cached (so no `KeptLease` is needed at all).
+fn plan_kept_lease<K: Copy + Eq + std::hash::Hash>(
+    batch_guaranteed: &crate::host::FastSet<K>,
+    job_seen: &mut crate::host::FastSet<K>,
+    items: impl IntoIterator<Item = (K, u64)>,
+) -> Option<u64> {
+    job_seen.clear();
+    let mut needed = 0u64;
+    for (key, step) in items {
+        if !batch_guaranteed.contains(&key) && job_seen.insert(key) {
+            needed += step;
+        }
+    }
+    if job_seen.is_empty() { None } else { Some(needed) }
+}
+
 /// [`record`] on the host list `l`; whether a pass of ours ran.
 fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
@@ -5386,19 +5717,45 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // A full build of a bottom level that takes updates suballocates its decoded indices from
     // [`KEPT_SLABS`] so freeing one BLAS returns only its own range; the rest of the call's
     // decoded indices ([`decoded_indices`]) and positions (12 bytes a vertex) share one buffer
-    // for the call, held only by the list.
+    // for the call, held only by the list. Pre-plan unique `(source, constants)` keys so
+    // repeated `ALLOW_UPDATE` BLASes in one batch do not over-allocate duplicate leases/slabs.
     let index_len = |j: &Job| j.decodes.iter().map(|d| decoded_indices(d.2)).sum::<u64>();
     let keeps = |j: &Job| j.kept.is_none() && !j.top && j.flags & ALLOW_UPDATE != 0 && !j.decodes.is_empty();
-    let mut kept_leases: Vec<Option<Arc<KeptLease>>> = jobs
-        .iter()
-        .map(|j| keeps(j).then(|| KeptLease::take(index_len(j)).map(Arc::new)).flatten())
-        .collect();
-    // Without a `KeptLease`, fall back to the call's buffer without retaining `Kept`.
+    let mut batch_guaranteed: crate::host::FastSet<(u64, [u32; 5])> = crate::host::FastSet::default();
+    let mut job_seen: crate::host::FastSet<(u64, [u32; 5])> = crate::host::FastSet::default();
+    let mut kept_slots: Vec<KeptSlot> = Vec::with_capacity(jobs.len());
+    for j in &jobs {
+        if !keeps(j) {
+            kept_slots.push(KeptSlot::default());
+            continue;
+        }
+        let items = j.decodes.iter().map(|&(g, (source, bias), triangles, swap, ib_bytes)| {
+            // SAFETY: geometry() produces only triangle descriptions.
+            let vertex_count = unsafe { j.geometries[g].Anonymous.Triangles.VertexCount };
+            let key = (source, [triangles, u32::from(swap), bias as u32, vertex_count, ib_bytes]);
+            (key, decoded_indices(triangles))
+        });
+        match plan_kept_lease(&batch_guaranteed, &mut job_seen, items) {
+            None => kept_slots.push(KeptSlot { lease: None, all_cached: true }),
+            Some(needed) => match KeptLease::take(needed).map(Arc::new) {
+                Some(kl) => {
+                    // Only mark donors guaranteed when `positions` is empty so an `out.is_none()`
+                    // prune can never drop a donor relied upon by a later job.
+                    if j.positions.is_empty() {
+                        batch_guaranteed.extend(job_seen.drain());
+                    }
+                    kept_slots.push(KeptSlot { lease: Some(kl), all_cached: false });
+                }
+                None => kept_slots.push(KeptSlot::default()),
+            },
+        }
+    }
+    // Without a `KeptLease` (or guaranteed cache hit), fall back to the call's buffer without retaining `Kept`.
     let decoded: u64 = jobs
         .iter()
         .enumerate()
         .map(|(i, j)| {
-            let indices = if j.kept.is_none() && kept_leases[i].is_none() { index_len(j) } else { 0 };
+            let indices = if j.kept.is_none() && !kept_slots[i].uses_kept() { index_len(j) } else { 0 };
             indices + j.positions.iter().map(|p| decoded_positions(p.2)).sum::<u64>()
         })
         .sum();
@@ -5409,20 +5766,20 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // No buffer: the structures with packed indices or quantised positions to decode in it get none.
         let mut i = 0;
         while i < jobs.len() {
-            let keep_job = (kept_leases[i].is_some() || jobs[i].kept.is_some() || jobs[i].decodes.is_empty())
+            let keep_job = (kept_slots[i].uses_kept() || jobs[i].kept.is_some() || jobs[i].decodes.is_empty())
                 && jobs[i].positions.is_empty();
             if keep_job {
                 i += 1;
             } else {
                 discard(jobs[i].dest);
                 jobs.remove(i);
-                kept_leases.remove(i);
+                kept_slots.remove(i);
             }
         }
     }
     let mut kept_written: Vec<ID3D12Resource> = Vec::new();
     let mut kept_seen: crate::host::FastSet<usize> = crate::host::FastSet::default();
-    for lease in kept_leases.iter().flatten() {
+    for lease in kept_slots.iter().filter_map(|s| s.lease.as_ref()) {
         if kept_seen.insert(lease.resource.as_raw() as usize) {
             kept_written.push(lease.resource.clone());
         }
@@ -5454,12 +5811,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // Deduplicate decoded kept-index buffers across all jobs in this batch; each reusing
     // job holds the donor's `Arc<KeptLease>` so freeing the donor cannot dangle it.
     let mut kept_cache: HashMap<(u64, [u32; 5]), (u64, Arc<KeptLease>)> = HashMap::new();
-    let mut kept_leases_iter = kept_leases.into_iter();
+    let mut kept_slots_iter = kept_slots.into_iter();
     for job in &mut jobs {
-        let lease = kept_leases_iter.next().flatten();
+        let KeptSlot { lease, all_cached } = kept_slots_iter.next().unwrap_or_default();
         if job.kept.is_some() {
             continue;
         }
+        let use_kept = lease.is_some() || all_cached;
         let mut at_kept = Vec::new();
         let mut job_leases: smallvec::SmallVec<[Arc<KeptLease>; 1]> = smallvec::SmallVec::new();
         let mut wrote_own = false;
@@ -5469,7 +5827,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let vertex_count = unsafe { job.geometries[g].Anonymous.Triangles.VertexCount };
             let constants = [triangles, u32::from(swap), bias as u32, vertex_count, ib_bytes];
             let step = decoded_indices(triangles);
-            if let Some((base, at)) = own.as_mut() {
+            if use_kept {
                 let key = (source, constants);
                 let gpu = if let Some((cached_gpu, donor)) = kept_cache.get(&key) {
                     #[cfg(feature = "diagnostics")]
@@ -5478,7 +5836,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                         job_leases.push(donor.clone());
                     }
                     *cached_gpu
-                } else {
+                } else if let Some((base, at)) = own.as_mut() {
                     let next = *base + *at;
                     // SAFETY: an open list, live buffers (the copy is held by the list).
                     unsafe {
@@ -5494,6 +5852,25 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                         kept_cache.insert(key, (next, kl.clone()));
                     }
                     next
+                } else {
+                    debug_assert!(false, "guaranteed kept decode key missing from kept_cache");
+                    let Some((base, at)) = call.as_mut() else { break };
+                    let next = *base + *at;
+                    let gpu = indices.output(source, constants, next, || {
+                        // SAFETY: an open list, live buffers (the copy is held by the list).
+                        unsafe {
+                            l.list.SetComputeRoot32BitConstants(0, 5, constants.as_ptr().cast(), 0);
+                            l.list.SetComputeRootShaderResourceView(1, source);
+                            l.list.SetComputeRootUnorderedAccessView(2, next);
+                            l.list.Dispatch(triangles.div_ceil(2).div_ceil(64).max(1), 1, 1);
+                        }
+                        C[C_DECODED].fetch_add(1, Ordering::Relaxed);
+                    });
+                    job.geometries[g].Anonymous.Triangles.IndexBuffer = gpu;
+                    if gpu == next {
+                        *at += step;
+                    }
+                    continue;
                 };
                 job.geometries[g].Anonymous.Triangles.IndexBuffer = gpu;
                 at_kept.push((g, gpu, triangles, swap));
@@ -5618,7 +5995,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let (source, was_compactable, old_lease) = previous.as_ref()
                 .map_or((None, false, None), |s| (Some(s.update_source()), s.compactable, s.lease.clone()));
             let geom_sig = job.geom_sig;
-            let flags = resolved_build_flags(job.flags, source, job.top, geom_sig, amd);
+            let req_flags = if compaction_enabled() { job.flags } else { job.flags & !ALLOW_COMPACTION };
+            let flags = resolved_build_flags(req_flags, source, job.top, geom_sig, amd);
             let updating = flags & PERFORM_UPDATE != 0;
             if job.flags & PERFORM_UPDATE != 0 && !updating {
                 C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
@@ -5652,7 +6030,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
             let info = job.info;
             let updatable = flags & ALLOW_UPDATE != 0;
-            let keep_whole = ready.rt_host.keep_whole(updatable);
+            let keep_whole = ready.rt_host.keep_whole(updatable) || !compaction_enabled();
             // Reuse a slab lease for a matching level if the build fits.
             // Refits stay in place and use the standing structure's size.
             let placed = match &job.placement {
@@ -5686,22 +6064,24 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 discard_previous(job.dest, previous.as_ref());
                 continue;
             };
-            // Suballocate 8-byte PostBuild slots from the shared 64 KiB `Kind::Shared` slab
-            // outside the map lock. `keep_whole` uses a scalar `Written::Value(size)` with no
-            // GPU buffer allocation at all.
-            let eligible_post = job.flags & ALLOW_COMPACTION != 0 && (!updating || was_compactable);
-            let slot_answer = if keep_whole {
-                (eligible_post && !job.posts.is_empty()).then_some(SizeAnswer::Value(size))
-            } else if eligible_post && !post_failed {
-                match post_build_slot() {
-                    Some(p) => Some(SizeAnswer::Query(p)),
+            let (slot_answer, unflagged_post) = match plan_post_build(
+                keep_whole,
+                job.flags,
+                flags,
+                updating,
+                was_compactable || !compaction_enabled(),
+                !job.posts.is_empty(),
+            ) {
+                PostBuildPlan::Value => (Some(SizeAnswer::Value(size)), false),
+                PostBuildPlan::Query if !post_failed => match post_build_slot() {
+                    Some(p) => (Some(SizeAnswer::Query(p)), false),
                     None => {
                         post_failed = true;
-                        None
+                        (None, false)
                     }
-                }
-            } else {
-                None
+                },
+                PostBuildPlan::Query => (None, false),
+                PostBuildPlan::Skip { unflagged } => (None, unflagged),
             };
             // A bottom level's copy: in its own range again only when its structure is built in
             // place, the range is exclusively owned (`!shared`: COW invariant), and it fits;
@@ -5802,7 +6182,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 },
                 k,
                 slot_answer,
-                updating && !was_compactable,
+                unflagged_post,
             ));
             let counter = match (rehydrate, job.top, updating) {
                 (true, ..) => C_REHYDRATES,
@@ -5860,6 +6240,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // Failed batches can only have dispatched decoders into private buffers.
     let finish_preparation = || {
         if !kept_written.is_empty() {
+            l.note_rt_write();
             let barriers: Vec<_> = kept_written
                 .iter()
                 .map(|w| {
@@ -6490,6 +6871,19 @@ fn give_sizes(
         }
         let Some(slot) = slot else {
             let why = if job.flags & ALLOW_COMPACTION == 0 || *unflagged_update {
+                if *unflagged_update {
+                    let dropped: Vec<SlotAnswer> = {
+                        let mut slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+                        if slots.is_empty() {
+                            Vec::new()
+                        } else {
+                            job.posts.iter().filter_map(|dest| slots.remove(dest)).collect()
+                        }
+                    };
+                    if !dropped.is_empty() {
+                        crate::host::retire(dropped);
+                    }
+                }
                 C_POST_UNFLAGGED
             } else {
                 C_POST_NO_BUFFER
@@ -8150,7 +8544,7 @@ pub(crate) fn report(frames: f64) {
             "  host ray tracing, the title's calls per frame: builds {:.2}, rehydrates {:.2}, copies {:.2}; \
              compaction copies {:.2} \
              ({:.2} MB compacted to {:.2} MB over these frames), compaction copies made as clones: source without \
-             ALLOW_COMPACTION {:.2}, kept whole {:.2}, its compacted size not read back yet {:.2}; updates of a structure whose update \
+             ALLOW_COMPACTION {:.2}, kept whole {:.2}, no current compacted size (pending/unqueried refit/unstable) {:.2}; updates of a structure whose update \
              before left another compacted size than its build's {:.2} (taken to be 0); copies of another mode {:.2}; the \
              title's asks for a compacted size {:.2}, given (copied into its readback) {:.2}, not given: structure \
              without ALLOW_COMPACTION {:.2}, no post-build buffer {:.2}, destination with no copy the title reads \
@@ -8860,9 +9254,8 @@ mod triangles_shader_tests {
         use super::{Holds, LIVE_CACHE_CAP, Live, LiveCache};
         use std::sync::Arc;
 
-        let make = |list| {
+        let make = || {
             Arc::new(Live {
-                list,
                 table: Vec::new(),
                 offsets: Vec::new(),
                 entries: 0,
@@ -8873,8 +9266,8 @@ mod triangles_shader_tests {
         };
 
         let mut cache = LiveCache::new();
-        let a = make(Some(1));
-        let b = make(Some(2));
+        let a = make();
+        let b = make();
         assert!(cache.insert(10, 1, LiveKind::PerList, a.clone()).is_empty());
         assert!(cache.insert(10, 2, LiveKind::PerList, b.clone()).is_empty());
         assert!(Arc::ptr_eq(&cache.get(10, 1).unwrap(), &a));
@@ -8884,7 +9277,7 @@ mod triangles_shader_tests {
 
         // Foreign lists with no own pending builds share one `submitted_only` snapshot
         // instead of consuming `LIVE_CACHE_CAP` per-list slots.
-        let sub = make(None);
+        let sub = make();
         assert!(cache.insert(10, 10, LiveKind::SubmittedOnly, sub.clone()).is_empty());
         cache.note_submitted_user(11);
         cache.note_submitted_user(12);
@@ -8905,28 +9298,28 @@ mod triangles_shader_tests {
         // Bounded FIFO eviction for scoped entries at the same `at`.
         let mut first = None;
         for id in 100..(100 + LIVE_CACHE_CAP as u64) {
-            let entry = make(Some(id));
+            let entry = make();
             if first.is_none() {
                 first = Some(entry.clone());
             }
             let _ = cache.insert(20, id, LiveKind::PerList, entry);
         }
         assert!(cache.get(20, 100).is_some());
-        let evicted = cache.insert(20, 999, LiveKind::PerList, make(Some(999)));
+        let evicted = cache.insert(20, 999, LiveKind::PerList, make());
         assert_eq!(evicted.len(), 1);
         assert!(Arc::ptr_eq(&evicted[0], first.as_ref().unwrap()));
         assert!(cache.get(20, 100).is_none());
         assert!(cache.get(20, 999).is_some());
 
         // An unscoped entry serves every list and drains scoped entries for that `at`.
-        let unscoped = make(None);
+        let unscoped = make();
         let evicted = cache.insert(20, 1, LiveKind::Unscoped, unscoped.clone());
         assert_eq!(evicted.len(), LIVE_CACHE_CAP);
         assert!(Arc::ptr_eq(&cache.get(20, 42).unwrap(), &unscoped));
         assert!(Arc::ptr_eq(&cache.get(20, 999).unwrap(), &unscoped));
 
         // Advancing `at` clears both unscoped and scoped entries.
-        let next = make(Some(7));
+        let next = make();
         let evicted = cache.insert(21, 7, LiveKind::PerList, next.clone());
         assert_eq!(evicted.len(), 1);
         assert!(Arc::ptr_eq(&evicted[0], &unscoped));
@@ -9048,6 +9441,26 @@ mod triangles_shader_tests {
         let mut batch = BuildBatch::default();
         assert!(!batch.push_with_wrap(false, 0x1000, 256, 0x8000, 512, false));
         assert!(batch.push_with_wrap(false, 0x2000, 256, 0x9000, 512, true));
+    }
+
+    #[test]
+    fn kept_lease_preplan_deduplicates_within_and_across_jobs() {
+        use super::plan_kept_lease;
+        let mut guaranteed = crate::host::FastSet::default();
+        let mut seen = crate::host::FastSet::default();
+
+        // Duplicate keys within one job count bytes once.
+        assert_eq!(plan_kept_lease(&guaranteed, &mut seen, [(1u32, 256), (1, 256), (2, 128)]), Some(384));
+        guaranteed.extend(seen.drain());
+
+        // A later job referencing only guaranteed keys needs no lease at all (`None`).
+        assert_eq!(plan_kept_lease(&guaranteed, &mut seen, [(1u32, 256), (2, 128)]), None);
+
+        // A mixed job allocates only for the uncached key.
+        assert_eq!(plan_kept_lease(&guaranteed, &mut seen, [(1u32, 256), (3, 512)]), Some(512));
+
+        // An uncached 0-triangle key returns `Some(0)`, not `None`, so its donor still populates `kept_cache`.
+        assert_eq!(plan_kept_lease(&guaranteed, &mut seen, [(4u32, 0)]), Some(0));
     }
 
     #[test]

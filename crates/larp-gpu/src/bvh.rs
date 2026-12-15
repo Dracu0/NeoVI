@@ -255,33 +255,86 @@ pub fn arena_at(global: usize, failures: Option<usize>) {
     FAILURES.store(failures.unwrap_or(0), Ordering::Release);
 }
 
+/// Lock-free single-entry cache for the title arena's vtable slots (`+0x48` and `+0xC0`),
+/// guarded by an atomic sequence number so a concurrent arena swap can never pair one
+/// arena pointer with another arena's vtable entries.
+struct ArenaEntryCache {
+    /// Even = stable snapshot, odd = a writer holds the exclusive publish slot.
+    seq: AtomicU64,
+    arena: AtomicU64,
+    entry_48: AtomicU64,
+    entry_c0: AtomicU64,
+}
+
+impl ArenaEntryCache {
+    const fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            arena: AtomicU64::new(0),
+            entry_48: AtomicU64::new(0),
+            entry_c0: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn get(&self, arena: u64, slot: u64) -> Option<u64> {
+        let s1 = self.seq.load(Ordering::Acquire);
+        if s1 & 1 != 0 {
+            return None;
+        }
+        if self.arena.load(Ordering::Relaxed) != arena {
+            return None;
+        }
+        let cached = match slot {
+            0x48 => self.entry_48.load(Ordering::Relaxed),
+            0xC0 => self.entry_c0.load(Ordering::Relaxed),
+            _ => return None,
+        };
+        std::sync::atomic::fence(Ordering::Acquire);
+        let s2 = self.seq.load(Ordering::Relaxed);
+        (s1 == s2 && cached != 0).then_some(cached)
+    }
+
+    #[inline]
+    fn publish(&self, arena: u64, e48: u64, ec0: u64) {
+        let s = self.seq.load(Ordering::Relaxed);
+        if s & 1 != 0 {
+            return;
+        }
+        if self
+            .seq
+            .compare_exchange(s, s.wrapping_add(1), Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        // `AcqRel` on the CAS orders these stores after the odd sequence write;
+        // `Release` below publishes all three together.
+        self.arena.store(arena, Ordering::Relaxed);
+        self.entry_48.store(e48, Ordering::Relaxed);
+        self.entry_c0.store(ec0, Ordering::Relaxed);
+        self.seq.store(s.wrapping_add(2), Ordering::Release);
+    }
+}
+
 /// The title's arena object and its vtable entry at `slot`; `None` without one (not known for
 /// this build, none made yet, or after the device's end).
 #[inline]
 fn arena_entry(slot: u64) -> Option<(u64, u64)> {
-    static CACHED_ARENA: AtomicU64 = AtomicU64::new(0);
-    static CACHED_48: AtomicU64 = AtomicU64::new(0);
-    static CACHED_C0: AtomicU64 = AtomicU64::new(0);
+    static CACHE: ArenaEntryCache = ArenaEntryCache::new();
     let global = ARENA.load(Ordering::Acquire) as u64;
     let arena = read::<u64>(global).filter(|&a| a != 0)?;
-    if CACHED_ARENA.load(Ordering::Acquire) == arena {
-        let cached = match slot {
-            0x48 => CACHED_48.load(Ordering::Relaxed),
-            0xC0 => CACHED_C0.load(Ordering::Relaxed),
-            _ => 0,
-        };
-        if cached != 0 {
-            return Some((arena, cached));
-        }
+    if let Some(cached) = CACHE.get(arena, slot) {
+        return Some((arena, cached));
     }
     let vtable = read::<u64>(arena)?;
     let entry = read::<u64>(vtable + slot).filter(|&f| f != 0)?;
     if slot == 0x48 || slot == 0xC0 {
         let e48 = if slot == 0x48 { entry } else { read::<u64>(vtable + 0x48).unwrap_or(0) };
         let ec0 = if slot == 0xC0 { entry } else { read::<u64>(vtable + 0xC0).unwrap_or(0) };
-        CACHED_48.store(e48, Ordering::Relaxed);
-        CACHED_C0.store(ec0, Ordering::Relaxed);
-        CACHED_ARENA.store(arena, Ordering::Release);
+        if read::<u64>(global) == Some(arena) {
+            CACHE.publish(arena, e48, ec0);
+        }
     }
     Some((arena, entry))
 }
@@ -540,5 +593,34 @@ mod tests {
         // Empty block lists never invoke read_chunk and match packed_indices_len.
         assert_eq!(packed_indices_chunked(0, 0, |_, _| panic!("unexpected read")), packed_indices_len(0, 0, &[]));
         assert_eq!(packed_indices_chunked(0, 5, |_, _| panic!("unexpected read")), packed_indices_len(0, 5, &[]));
+    }
+
+    #[test]
+    fn arena_entry_cache_publishes_atomically_and_rejects_odd_seq() {
+        use std::sync::atomic::Ordering;
+        let cache = super::ArenaEntryCache::new();
+        assert_eq!(cache.get(0x1000, 0x48), None);
+
+        cache.publish(0x1000, 0x4800, 0xC000);
+        assert_eq!(cache.get(0x1000, 0x48), Some(0x4800));
+        assert_eq!(cache.get(0x1000, 0xC0), Some(0xC000));
+        assert_eq!(cache.get(0x1000, 0x80), None);
+        assert_eq!(cache.get(0x2000, 0x48), None);
+
+        // Zero slot entry misses cleanly without disturbing the populated slot.
+        cache.publish(0x2000, 0x4900, 0);
+        assert_eq!(cache.get(0x2000, 0x48), Some(0x4900));
+        assert_eq!(cache.get(0x2000, 0xC0), None);
+        assert_eq!(cache.get(0x1000, 0x48), None);
+
+        // While a writer holds an odd sequence number, readers miss and rival writers skip.
+        cache.seq.store(5, Ordering::Release);
+        assert_eq!(cache.get(0x2000, 0x48), None);
+        cache.publish(0x3000, 0x5000, 0xD000);
+        assert_eq!(cache.seq.load(Ordering::Acquire), 5);
+        assert_eq!(cache.arena.load(Ordering::Acquire), 0x2000);
+
+        cache.seq.store(6, Ordering::Release);
+        assert_eq!(cache.get(0x2000, 0x48), Some(0x4900));
     }
 }
