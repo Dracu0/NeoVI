@@ -403,6 +403,40 @@ fn share_blas_range(from: &Arc<Range>) -> Arc<Range> {
     from.clone()
 }
 
+/// Pins `source` via `access.copy` and marks a copied BLAS range `shared` only
+/// once the copy is admitted (leaving `range.shared == false` on failure).
+fn admit_copy_and_share<T>(
+    access: &mut ListAccess,
+    source: u64,
+    versions: &Versions<T>,
+    dest: u64,
+    top: bool,
+    range: Option<&Arc<Range>>,
+) -> bool {
+    if !access.copy(source, versions, dest) {
+        return false;
+    }
+    if !top
+        && let Some(r) = range
+    {
+        let _ = share_blas_range(r);
+    }
+    true
+}
+
+/// Classifies why a `COMPACT`-mode copy fell back to a whole clone.
+/// Under `LARP_RT_COMPACTION=0`, `req_flags` stripped `ALLOW_COMPACTION` at build time,
+/// so report `C_COMPACT_WHOLE` rather than miscounting as `C_COMPACT_UNFLAGGED`.
+fn compact_refusal_counter(compactable: bool, keep_whole: bool, compaction_on: bool) -> usize {
+    if !compaction_on || (compactable && keep_whole) {
+        C_COMPACT_WHOLE
+    } else if !compactable {
+        C_COMPACT_UNFLAGGED
+    } else {
+        C_COMPACT_UNREAD
+    }
+}
+
 /// Returns true only when `r` is exclusively owned (never shared by `copied()`)
 /// and large enough to hold `need_len` bytes in place.
 fn can_overwrite_range(r: &Range, need_len: u64) -> bool {
@@ -1046,11 +1080,38 @@ struct PostBuild {
     data: *mut u8,
 }
 
+thread_local! {
+    static IN_RETIRED_DROP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct RetiredDropGuard(bool);
+
+impl Drop for RetiredDropGuard {
+    fn drop(&mut self) {
+        IN_RETIRED_DROP.set(self.0);
+    }
+}
+
+/// Defers dropping `T` via `crate::host::retire` while marking any `PostBuild`
+/// dropped during that deferred drop as already GPU-finished so its slot is
+/// not re-tagged with a newer `host::started()` flight.
+struct RetiredPost<T>(Option<T>);
+
+impl<T> Drop for RetiredPost<T> {
+    fn drop(&mut self) {
+        if let Some(inner) = self.0.take() {
+            let _guard = RetiredDropGuard(IN_RETIRED_DROP.replace(true));
+            drop(inner);
+        }
+    }
+}
+
 impl Drop for PostBuild {
     fn drop(&mut self) {
+        let flight = if IN_RETIRED_DROP.get() { 0 } else { crate::host::started() };
         let emptied = {
             let mut pool = post_pool();
-            pool.give(self.slab_id, self.slot, crate::host::started())
+            pool.give(self.slab_id, self.slot, flight)
         };
         if let Some(res) = emptied {
             crate::host::retire(res);
@@ -1825,7 +1886,137 @@ fn bottom(s: &Structure) -> Option<(u64, usize, usize, Option<(u64, u32, u32)>)>
     })
 }
 
-/// MAP precedes HEAP_SLOTS and COPY_ACCESS. Never call a command list,
+/// Per-list count of `MAP` entries where `list` has an own pending BLAS diff
+/// relative to `submitted` (`bottom(pending) != bottom(submitted)`).
+/// Leaf lock: may be acquired under `LIVE` or `MAP`, never acquires either.
+#[derive(Default)]
+struct PendingBlasDiffs {
+    by_list: crate::host::FastMap<u64, usize>,
+}
+
+impl PendingBlasDiffs {
+    fn add(&mut self, list: u64) {
+        *self.by_list.entry(list).or_insert(0) += 1;
+    }
+
+    fn sub(&mut self, list: u64) {
+        if let Some(count) = self.by_list.get_mut(&list) {
+            if *count <= 1 {
+                self.by_list.remove(&list);
+            } else {
+                *count -= 1;
+            }
+        } else {
+            debug_assert!(false, "PendingBlasDiffs underflow for list {list}");
+        }
+    }
+
+    fn has(&self, list: u64) -> bool {
+        self.by_list.contains_key(&list)
+    }
+
+    fn apply_add(&mut self, before: &[u64], after: &[u64]) {
+        for &list in after {
+            if !before.contains(&list) {
+                self.add(list);
+            }
+        }
+    }
+
+    fn apply_sub(&mut self, before: &[u64], after: &[u64]) {
+        for &list in before {
+            if !after.contains(&list) {
+                self.sub(list);
+            }
+        }
+    }
+}
+
+static PENDING_BLAS: std::sync::RwLock<Option<PendingBlasDiffs>> = std::sync::RwLock::new(None);
+
+fn pending_blas_has(list: u64) -> bool {
+    PENDING_BLAS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|p| p.has(list))
+}
+
+fn pending_blas_add(list: u64) {
+    PENDING_BLAS
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(PendingBlasDiffs::default)
+        .add(list);
+}
+
+fn pending_blas_sub(list: u64) {
+    if let Some(p) = PENDING_BLAS.write().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        p.sub(list);
+    } else {
+        debug_assert!(false, "PendingBlasDiffs uninitialized on sub for list {list}");
+    }
+}
+
+fn pending_blas_apply_add(before: &[u64], after: &[u64]) {
+    if after.iter().any(|l| !before.contains(l)) {
+        PENDING_BLAS
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(PendingBlasDiffs::default)
+            .apply_add(before, after);
+    }
+}
+
+fn pending_blas_apply_sub(before: &[u64], after: &[u64]) {
+    if before.iter().any(|l| !after.contains(l)) {
+        if let Some(p) = PENDING_BLAS.write().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            p.apply_sub(before, after);
+        } else {
+            debug_assert!(false, "PendingBlasDiffs uninitialized on apply_sub");
+        }
+    }
+}
+
+fn own_pending_diff_with<T, B: PartialEq>(
+    versions: &Versions<T>,
+    list: u64,
+    bottom_of: impl Fn(&T) -> Option<B>,
+) -> bool {
+    if versions.pending.is_empty() {
+        return false;
+    }
+    let submitted_bottom = versions.submitted.as_ref().and_then(|g| bottom_of(g));
+    versions
+        .pending
+        .iter()
+        .rev()
+        .find(|g| g.list == list)
+        .is_some_and(|g| bottom_of(g) != submitted_bottom)
+}
+
+fn collect_own_pending_diff_lists_with<T, B: PartialEq>(
+    versions: &Versions<T>,
+    bottom_of: impl Fn(&T) -> Option<B>,
+    out: &mut smallvec::SmallVec<[u64; 4]>,
+) {
+    if versions.pending.is_empty() {
+        return;
+    }
+    let submitted_bottom = versions.submitted.as_ref().and_then(|g| bottom_of(g));
+    let mut seen: smallvec::SmallVec<[u64; 4]> = smallvec::SmallVec::new();
+    for g in versions.pending.iter().rev() {
+        if seen.contains(&g.list) {
+            continue;
+        }
+        seen.push(g.list);
+        if bottom_of(g) != submitted_bottom {
+            out.push(g.list);
+        }
+    }
+}
+
+/// MAP precedes HEAP_SLOTS, COPY_ACCESS, and PENDING_BLAS. Never call a command list,
 /// retire, release a lease or remake a descriptor under these locks.
 /// Callers must pass the returned `Displaced` to [`ended`] after dropping MAP
 /// so `LIVE` is invalidated outside the MAP lock.
@@ -1836,8 +2027,13 @@ struct Displaced {
 
 fn gone(m: &mut Structures, at: u64) -> Option<Displaced> {
     let versions = m.remove(&at)?;
+    let mut old_lists: smallvec::SmallVec<[u64; 4]> = smallvec::SmallVec::new();
+    collect_own_pending_diff_lists_with(&versions, bottom, &mut old_lists);
     if versions.readers().any(|g| !g.top) {
         BOTTOMS.fetch_add(1, Ordering::Release);
+    }
+    if !old_lists.is_empty() {
+        pending_blas_apply_sub(&old_lists, &[]);
     }
     let mut shown = Vec::new();
     if versions.submitted.as_ref().is_some_and(|g| g.top) {
@@ -1917,10 +2113,19 @@ impl Recordings {
                 self.push_prior(g);
             }
         }
-        let g = m.entry(at).or_insert_with(Versions::new).record_on(data, replacement, list);
+        let had_diff = old.is_some_and(|s| own_pending_diff_with(s, list, bottom));
+        let entry = m.entry(at).or_insert_with(Versions::new);
+        let g = entry.record_on(data, replacement, list);
+        let has_diff = own_pending_diff_with(entry, list, bottom);
         self.writes.push((at, g));
+        if has_diff && !had_diff {
+            pending_blas_add(list);
+        }
         if changed {
             BOTTOMS.fetch_add(1, Ordering::Release);
+        }
+        if !has_diff && had_diff {
+            pending_blas_sub(list);
         }
         #[cfg(feature = "diagnostics")]
         with(&ENDED, |e| e.remove(&at));
@@ -1947,14 +2152,20 @@ impl Recordings {
                 // remove pending writers from superseded allocations.
                 let changed = s.submitted.as_ref().and_then(|p| bottom(p)) != bottom(g)
                     || s.pending.iter().any(|p| p.allocation < g.allocation && bottom(p) != bottom(g));
+                let mut before_lists: smallvec::SmallVec<[u64; 4]> = smallvec::SmallVec::new();
+                collect_own_pending_diff_lists_with(s, bottom, &mut before_lists);
                 let Some((submission, previous)) = s.submit(g, replay) else { continue };
+                let mut after_lists: smallvec::SmallVec<[u64; 4]> = smallvec::SmallVec::new();
+                collect_own_pending_diff_lists_with(s, bottom, &mut after_lists);
                 if previous.as_ref().is_some_and(|p| p.top && p.allocation != g.allocation) {
                     unshow(*dest, &mut shown);
                 }
                 old.extend(previous);
+                pending_blas_apply_add(&before_lists, &after_lists);
                 if changed {
                     BOTTOMS.fetch_add(1, Ordering::Release);
                 }
+                pending_blas_apply_sub(&before_lists, &after_lists);
                 if g.top {
                     remakes.push(Remake { dest: *dest, generation: g.clone(), submission });
                 }
@@ -1963,7 +2174,7 @@ impl Recordings {
         // STARTED includes this submission. Retiring here covers readers
         // submitted after recording and before this writer actually ran.
         if !old.is_empty() || !shown.is_empty() {
-            crate::host::retire((old, shown));
+            crate::host::retire((RetiredPost(Some(old)), shown));
         }
         if !remakes.is_empty() {
             H[H_RETIRED].fetch_add(remakes.len() as u64, Ordering::Relaxed);
@@ -1983,17 +2194,25 @@ impl Drop for Recordings {
                 for (at, g) in self.writes.iter().rev() {
                     let Some(s) = m.get_mut(at) else { continue };
                     let before = s.for_list(g.list).and_then(|p| bottom(p));
+                    let had_diff = own_pending_diff_with(s, g.list, bottom);
                     // self.writes still owns the removed generation.
                     if s.take_pending(g).is_none() {
                         continue;
                     }
+                    let has_diff = own_pending_diff_with(s, g.list, bottom);
                     if s.latest().is_none() {
                         m.remove(at);
                     }
                     #[cfg(feature = "diagnostics")]
                     rolled_back.push((*at, g.build, g.top));
+                    if has_diff && !had_diff {
+                        pending_blas_add(g.list);
+                    }
                     if before != m.get(at).and_then(|v| v.for_list(g.list)).and_then(|p| bottom(p)) {
                         BOTTOMS.fetch_add(1, Ordering::Release);
+                    }
+                    if !has_diff && had_diff {
+                        pending_blas_sub(g.list);
                     }
                 }
             }
@@ -2185,20 +2404,24 @@ struct LiveGpu {
 
 fn upload_live_tables(table: &[u64], offsets: &[u32]) -> Option<LiveGpu> {
     let (offsets_at, total) = live_table_layout(table.len(), offsets.len());
-    let (slab, slice_at, evicted) = {
-        // Hold LIVE_SLAB across check+allocate to prevent TOCTOU double-allocation.
-        // `card_mapped_buffer` and `upload_buffer` are leaf allocations (never call
-        // back into `rt` or `host::retire`); evicted slabs drop after unlocking.
+    let is_free = |s: &Arc<LiveSlab>| Arc::strong_count(s) == 1;
+    let first = {
         let mut pool = LIVE_SLAB.lock().unwrap_or_else(|e| e.into_inner());
         let started = crate::host::started();
         let finished = crate::host::finished();
-        let is_free = |s: &Arc<LiveSlab>| Arc::strong_count(s) == 1;
         if let Some((slab, at)) = pool.bump(total, started) {
-            (slab, at, Vec::new())
+            Some((slab, at, Vec::new()))
         } else if let Some((slab, at)) = pool.reuse_retired(total, started, finished, is_free) {
             let evicted = pool.trim_retired(LIVE_SLAB_MAX_RETIRED, finished, is_free);
-            (slab, at, evicted)
+            Some((slab, at, evicted))
         } else {
+            None
+        }
+    };
+    let (slab, slice_at, evicted) = match first {
+        Some(hit) => hit,
+        None => {
+            // Allocate outside LIVE_SLAB, then re-check under lock (mirroring KeptLease::take).
             let host = host()?;
             let cap = total.max(LIVE_SLAB_MIN);
             let (resource, data) = host
@@ -2207,9 +2430,20 @@ fn upload_live_tables(table: &[u64], offsets: &[u32]) -> Option<LiveGpu> {
             crate::host::name(&resource, || "host ray tracing: live bottom-level table slab".into());
             // SAFETY: a live buffer.
             let gpu = unsafe { resource.GetGPUVirtualAddress() };
-            let slab = Arc::new(LiveSlab { resource: Some(resource), data, gpu });
-            let evicted = pool.install(slab.clone(), cap, total, started, finished, is_free);
-            (slab, 0, evicted)
+            let spare = Arc::new(LiveSlab { resource: Some(resource), data, gpu });
+            let mut pool = LIVE_SLAB.lock().unwrap_or_else(|e| e.into_inner());
+            let started = crate::host::started();
+            let finished = crate::host::finished();
+            if let Some((slab, at)) = pool.bump(total, started) {
+                (slab, at, vec![spare])
+            } else if let Some((slab, at)) = pool.reuse_retired(total, started, finished, is_free) {
+                let mut evicted = pool.trim_retired(LIVE_SLAB_MAX_RETIRED, finished, is_free);
+                evicted.push(spare);
+                (slab, at, evicted)
+            } else {
+                let evicted = pool.install(spare.clone(), cap, total, started, finished, is_free);
+                (spare, 0, evicted)
+            }
         }
     };
     drop(evicted);
@@ -2255,8 +2489,6 @@ static TABLES: AtomicU64 = AtomicU64::new(0);
 
 /// Maximum number of per-list scoped [`Live`] snapshots cached at the current [`BOTTOMS`] count.
 const LIVE_CACHE_CAP: usize = 32;
-/// Maximum number of foreign list IDs remembered as sharing `submitted_only`.
-const LIVE_SUBMITTED_LISTS_CAP: usize = LIVE_CACHE_CAP * 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LiveKind {
@@ -2269,13 +2501,13 @@ enum LiveKind {
 }
 
 /// Cached [`Live`] snapshots for one [`BOTTOMS`] count: an unscoped snapshot shared by every
-/// list, a `submitted_only` snapshot shared by foreign lists with no own pending BLAS diffs,
-/// and up to [`LIVE_CACHE_CAP`] per-list scoped snapshots evicted FIFO.
+/// list, a `submitted_only` snapshot shared by foreign lists with no own pending BLAS diffs
+/// (checked in O(1) via [`PENDING_BLAS`]), and up to [`LIVE_CACHE_CAP`] per-list scoped
+/// snapshots evicted FIFO.
 struct LiveCache {
     at: u64,
     unscoped: Option<Arc<Live>>,
     submitted_only: Option<Arc<Live>>,
-    submitted_lists: Vec<u64>,
     by_list: std::collections::VecDeque<(u64, Arc<Live>)>,
     /// Counts from the last built snapshot: `(entries, ranges, leases, spans)`.
     hints: Option<(usize, usize, usize, usize)>,
@@ -2287,7 +2519,6 @@ impl LiveCache {
             at: 0,
             unscoped: None,
             submitted_only: None,
-            submitted_lists: Vec::new(),
             by_list: std::collections::VecDeque::new(),
             hints: None,
         }
@@ -2297,7 +2528,7 @@ impl LiveCache {
         self.unscoped.is_none() && self.submitted_only.is_none() && self.by_list.is_empty()
     }
 
-    fn get(&self, at: u64, list: u64) -> Option<Arc<Live>> {
+    fn get(&self, at: u64, list: u64, has_own_pending: impl FnOnce(u64) -> bool) -> Option<Arc<Live>> {
         if self.at != at {
             return None;
         }
@@ -2305,21 +2536,11 @@ impl LiveCache {
             return Some(live.clone());
         }
         if let Some(sub) = &self.submitted_only
-            && self.submitted_lists.contains(&list)
+            && !has_own_pending(list)
         {
             return Some(sub.clone());
         }
         self.by_list.iter().find(|(id, _)| *id == list).map(|(_, live)| live.clone())
-    }
-
-    fn note_submitted_user(&mut self, list: u64) {
-        if self.submitted_lists.contains(&list) {
-            return;
-        }
-        if self.submitted_lists.len() >= LIVE_SUBMITTED_LISTS_CAP {
-            self.submitted_lists.remove(0);
-        }
-        self.submitted_lists.push(list);
     }
 
     /// Drops every cached snapshot and returns them to drop outside the cache lock.
@@ -2327,7 +2548,6 @@ impl LiveCache {
         let mut evicted = Vec::new();
         evicted.extend(self.unscoped.take());
         evicted.extend(self.submitted_only.take());
-        self.submitted_lists.clear();
         evicted.extend(self.by_list.drain(..).map(|(_, old)| old));
         self.at = 0;
         evicted
@@ -2340,7 +2560,6 @@ impl LiveCache {
         if self.at != at {
             evicted.extend(self.unscoped.take());
             evicted.extend(self.submitted_only.take());
-            self.submitted_lists.clear();
             evicted.extend(self.by_list.drain(..).map(|(_, old)| old));
             self.at = at;
         }
@@ -2348,25 +2567,19 @@ impl LiveCache {
             LiveKind::Unscoped => {
                 evicted.extend(self.unscoped.replace(live));
                 evicted.extend(self.submitted_only.take());
-                self.submitted_lists.clear();
                 evicted.extend(self.by_list.drain(..).map(|(_, old)| old));
             }
             LiveKind::SubmittedOnly => {
                 if let Some(old) = self.submitted_only.replace(live) {
                     evicted.push(old);
-                    self.submitted_lists.clear();
                 }
                 if let Some(pos) = self.by_list.iter().position(|(id, _)| *id == list)
                     && let Some((_, old)) = self.by_list.remove(pos)
                 {
                     evicted.push(old);
                 }
-                self.note_submitted_user(list);
             }
             LiveKind::PerList => {
-                if let Some(pos) = self.submitted_lists.iter().position(|id| *id == list) {
-                    self.submitted_lists.swap_remove(pos);
-                }
                 if let Some(pos) = self.by_list.iter().position(|(id, _)| *id == list)
                     && let Some((_, old)) = self.by_list.remove(pos)
                 {
@@ -2411,38 +2624,21 @@ fn trim_live_vec<T>(v: &mut Vec<T>) {
 /// entry while no bottom level changed since, else made here (the map is locked for reading only).
 fn live(list: u64) -> Arc<Live> {
     let current = BOTTOMS.load(Ordering::Acquire);
-    if let Some(found) = LIVE.read().unwrap_or_else(|e| e.into_inner()).get(current, list) {
+    if let Some(found) = LIVE.read().unwrap_or_else(|e| e.into_inner()).get(current, list, |l| {
+        // Re-check BOTTOMS after reading PENDING_BLAS: submit/drop/gone bump BOTTOMS
+        // before decrementing PENDING_BLAS, so an unchanged `current` guarantees no
+        // own pending diff disappeared after `current` was loaded.
+        pending_blas_has(l) || BOTTOMS.load(Ordering::Acquire) != current
+    }) {
         return found;
     }
-    let mut kept = LIVE.write().unwrap_or_else(|e| e.into_inner());
     let (at, kind, table, offsets, buffers, mut ranges, mut leases, mut spans) = {
+        let kept = LIVE.write().unwrap_or_else(|e| e.into_inner());
         let m = map_read();
         let at = BOTTOMS.load(Ordering::Acquire);
-        if let Some(found) = kept.get(at, list) {
+        let has_own = pending_blas_has(list);
+        if let Some(found) = kept.get(at, list, |_| has_own) {
             return found;
-        }
-        // Fast path: if another foreign list already materialized `submitted_only` at this
-        // generation, only check whether `list` has any own pending BLAS diff before reusing it.
-        if kept.at == at
-            && let Some(sub) = kept.submitted_only.clone()
-        {
-            let saw_own_pending = m.as_ref().is_some_and(|m| {
-                m.values().any(|versions| {
-                    !versions.pending.is_empty() && {
-                        let submitted_bottom = versions.submitted.as_ref().and_then(|g| bottom(g));
-                        versions
-                            .pending
-                            .iter()
-                            .rev()
-                            .find(|g| g.list == list)
-                            .is_some_and(|g| bottom(g) != submitted_bottom)
-                    }
-                })
-            });
-            if !saw_own_pending {
-                kept.note_submitted_user(list);
-                return sub;
-            }
         }
         let mut has_any_pending = false;
         let mut saw_own_pending = false;
@@ -2508,8 +2704,10 @@ fn live(list: u64) -> Arc<Live> {
     trim_live_vec(&mut ranges);
     trim_live_vec(&mut leases);
     trim_live_vec(&mut spans);
-    kept.hints = Some((table.len() / 2, ranges.len(), leases.len(), spans.len()));
     let entries = (table.len() / 2) as u32;
+    let hints = (table.len() / 2, ranges.len(), leases.len(), spans.len());
+    // Upload outside both LIVE and MAP so buffer creation, WC copies, and any
+    // evicted LiveSlab drops (host::retire) never run under LIVE.write().
     let gpu = upload_live_tables(&table, &offsets);
     #[cfg(not(feature = "diagnostics"))]
     let (table, offsets) = if gpu.is_some() { (Vec::new(), Vec::new()) } else { (table, offsets) };
@@ -2521,9 +2719,21 @@ fn live(list: u64) -> Arc<Live> {
         ranges: Arc::new(ranges),
         holds: Arc::new(Holds { buffers, leases, spans }),
     });
-    TABLES.fetch_add(1, Ordering::Relaxed);
-    let old = kept.insert(at, list, kind, live.clone());
-    drop(kept);
+    let old = {
+        let mut kept = LIVE.write().unwrap_or_else(|e| e.into_inner());
+        kept.hints = Some(hints);
+        if BOTTOMS.load(Ordering::Acquire) == at && kept.at <= at {
+            if let Some(found) = kept.get(at, list, |_| kind == LiveKind::PerList) {
+                drop(kept);
+                return found;
+            }
+            TABLES.fetch_add(1, Ordering::Relaxed);
+            kept.insert(at, list, kind, live.clone())
+        } else {
+            TABLES.fetch_add(1, Ordering::Relaxed);
+            Vec::new()
+        }
+    };
     drop(old);
     live
 }
@@ -2646,7 +2856,7 @@ pub(crate) fn forget_range(start: u64, end: u64) {
     let dropped: Vec<SlotAnswer> = gone.into_iter().filter_map(|k| slots.remove(&k)).collect();
     drop(slots);
     if !dropped.is_empty() {
-        crate::host::retire(dropped);
+        crate::host::retire(RetiredPost(Some(dropped)));
     }
 }
 
@@ -2666,9 +2876,9 @@ fn ended(at: u64, gone: Option<Displaced>) {
             invalidate_live();
         }
         if had_top {
-            prune_none_handles(at);
+            prune_none_handles(&[at]);
         }
-        crate::host::retire(old);
+        crate::host::retire(RetiredPost(Some(old)));
     }
 }
 
@@ -2706,9 +2916,7 @@ fn drain_ended(items: Vec<(u64, Displaced)>) -> Vec<Displaced> {
     if had_bottom {
         invalidate_live();
     }
-    for at in top_titles {
-        prune_none_handles(at);
-    }
+    prune_none_handles(&top_titles);
     retired
 }
 
@@ -2759,7 +2967,7 @@ pub(crate) fn released(at: usize, len: usize) {
             }
         });
         let retired = drain_ended(ended_here);
-        crate::host::retire(retired);
+        crate::host::retire(RetiredPost(Some(retired)));
     }
 }
 
@@ -3062,7 +3270,10 @@ impl KeptLease {
     /// Allocates a 256-byte-aligned range of `size` bytes without holding [`KEPT_SLABS`]
     /// across device buffer creation or `crate::host::retire`.
     fn take(size: u64) -> Option<KeptLease> {
-        let len = size.max(1).next_multiple_of(256);
+        if size == 0 {
+            return None;
+        }
+        let len = size.next_multiple_of(256);
         if len <= KEPT_SLAB_OWN {
             let mut s = kept_slabs();
             if let Some((id, at)) =
@@ -3295,11 +3506,14 @@ pub(crate) fn freed(at: u64) -> bool {
             return true;
         }
     }
-    let (block, title) = {
+    let (block, title, len_in_use) = {
         let mut b = blocks();
         match b.by_gpu.remove(&at) {
-            Some(block) => (Some(block), false),
-            None => (None, b.title.remove(&at)),
+            Some(block) => {
+                let len_in_use = !block.arena && b.by_gpu.values().any(|other| other.len == block.len);
+                (Some(block), false, len_in_use)
+            }
+            None => (None, b.title.remove(&at), false),
         }
     };
     if let Some(block) = block {
@@ -3314,12 +3528,11 @@ pub(crate) fn freed(at: u64) -> bool {
         let is_arena = block.arena;
         let retired = drain_ended(ended_here);
         arrays_end(at, block_len);
-        // Clean unused `TOP_ASKS` size entries once the table grows past normal capacity
-        // (avoid evicting cached sizes that the title may reuse without a new prebuild).
-        let len_in_use = !is_arena && blocks().by_gpu.values().any(|b| b.len == block_len);
+        // Clean unused `TOP_ASKS` size entries only past a very large cap so
+        // `instance_array` does not under-size reused TLAS capacities.
         if !is_arena && !len_in_use {
             let mut asked = top_asks();
-            if asked.len() > 64 {
+            if asked.len() > TOP_ASKS_CAP {
                 asked.remove(&block_len);
             }
         }
@@ -3328,7 +3541,7 @@ pub(crate) fn freed(at: u64) -> bool {
         if retired.is_empty() {
             crate::host::retire((block.resource, block.sparse));
         } else {
-            crate::host::retire((retired, block.resource, block.sparse));
+            crate::host::retire((RetiredPost(Some(retired)), block.resource, block.sparse));
         }
         return false;
     }
@@ -3635,15 +3848,18 @@ fn remove_stale(stale: &[(u64, u64)]) {
 }
 
 /// Prunes `HEAP_SLOTS.by_handle` `None` tombstones whose descriptor no longer names the same
-/// top level (called outside `MAP` and `HEAP_SLOTS` when a top level ends).
-fn prune_none_handles(ended_title: u64) {
+/// top level (called outside `MAP` and `HEAP_SLOTS` when one or more top levels end).
+fn prune_none_handles(ended_titles: &[u64]) {
+    if ended_titles.is_empty() {
+        return;
+    }
     let candidates: Vec<(u64, u64)> = {
         let guard = heap_slots();
         let Some(s) = guard.as_ref() else { return };
         let sweep_all = s.by_handle.len() > 64;
         s.by_handle
             .iter()
-            .filter(|(_, (t, now))| now.is_none() && (sweep_all || *t == ended_title))
+            .filter(|(_, (t, now))| now.is_none() && (sweep_all || ended_titles.contains(t)))
             .map(|(&h, &(t, _))| (h, t))
             .collect()
     };
@@ -4167,10 +4383,11 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     // Size against a retained generation, then guarantee its execution order
     // under MAP and COPY_ACCESS before encoding either native copy.
     // Never hold MAP over the title's arena entries ([`placed`]).
+    let compaction_on = compaction_enabled();
     let sized = map_read().as_ref().and_then(|m| m.get(&source)).map(|versions| {
         let from = versions.latest().unwrap().clone();
         let access = COPY_ACCESS.lock().unwrap_or_else(|e| e.into_inner());
-        let keep_whole = ready.rt_host.keep_whole(from.updatable) || !compaction_enabled();
+        let keep_whole = ready.rt_host.keep_whole(from.updatable) || !compaction_on;
         let plan = copy_plan(
             versions,
             access.get(&source),
@@ -4180,15 +4397,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             Structure::compacted_size,
         );
         if mode == COMPACT && plan.compact.is_none() {
-            let why = if !from.compactable {
-                C_COMPACT_UNFLAGGED
-            } else if keep_whole {
-                C_COMPACT_WHOLE
-            } else {
-                // Includes pending queries, unstable sources, and unqueried non-AMD refits
-                // (whose ALLOW_COMPACTION query was stripped by `resolved_build_flags`).
-                C_COMPACT_UNREAD
-            };
+            let why = compact_refusal_counter(from.compactable, keep_whole, compaction_on);
             C[why].fetch_add(1, Ordering::Relaxed);
         }
         (plan, from)
@@ -4224,7 +4433,9 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         if from.top {
             instance_array(dest, f.len)
         } else {
-            Some(share_blas_range(f))
+            // Defer setting `shared = true` until `admit_copy_and_share` succeeds inside
+            // `with_recording` so failed copies never freeze the source range.
+            Some(f.clone())
         }
     });
     if from.top && from.range.is_some() && range.is_none() {
@@ -4271,7 +4482,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 discard_previous(dest, previous.as_ref());
                 return;
             }
-            if !access.copy(source, src, dest) {
+            if !admit_copy_and_share(&mut access, source, src, dest, top, range.as_ref()) {
                 C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
                 return;
             }
@@ -5113,6 +5324,15 @@ mod compaction_tests {
             assert_eq!(plan.size, 4096);
             assert!(plan.keep_query);
         }
+
+        // `COMPACT` refusal accounting under LARP_RT_COMPACTION=0 reports C_COMPACT_WHOLE
+        // even though `req_flags` stripped `ALLOW_COMPACTION` (`compactable = false`).
+        assert_eq!(super::compact_refusal_counter(false, true, false), super::C_COMPACT_WHOLE);
+        assert_eq!(super::compact_refusal_counter(true, true, false), super::C_COMPACT_WHOLE);
+        assert_eq!(super::compact_refusal_counter(false, false, true), super::C_COMPACT_UNFLAGGED);
+        assert_eq!(super::compact_refusal_counter(false, true, true), super::C_COMPACT_UNFLAGGED);
+        assert_eq!(super::compact_refusal_counter(true, true, true), super::C_COMPACT_WHOLE);
+        assert_eq!(super::compact_refusal_counter(true, false, true), super::C_COMPACT_UNREAD);
     }
 
     #[test]
@@ -5643,9 +5863,10 @@ impl KeptSlot {
 }
 
 /// Computes the exact kept-index byte requirement for one `ALLOW_UPDATE` job after
-/// skipping keys already guaranteed to be populated by earlier jobs in this batch
-/// (and deduplicating repeated keys within the job itself). Returns `None` iff every
-/// key in `items` is already guaranteed cached (so no `KeptLease` is needed at all).
+/// skipping 0-triangle keys (which bind `ready.empty_gpu` directly without allocating
+/// a lease/slab) and keys already guaranteed to be populated by earlier jobs in this batch
+/// (and deduplicating repeated keys within the job itself). Returns `None` iff no
+/// non-empty uncached keys remain (so no `KeptLease` is needed at all).
 fn plan_kept_lease<K: Copy + Eq + std::hash::Hash>(
     batch_guaranteed: &crate::host::FastSet<K>,
     job_seen: &mut crate::host::FastSet<K>,
@@ -5654,11 +5875,32 @@ fn plan_kept_lease<K: Copy + Eq + std::hash::Hash>(
     job_seen.clear();
     let mut needed = 0u64;
     for (key, step) in items {
+        if step == 0 {
+            continue;
+        }
         if !batch_guaranteed.contains(&key) && job_seen.insert(key) {
             needed += step;
         }
     }
-    if job_seen.is_empty() { None } else { Some(needed) }
+    if needed == 0 { None } else { Some(needed) }
+}
+
+/// Captures `is_owned(dest, 8)` once per post-build destination so `post_copy_needed`
+/// barriers and `give_sizes()` always operate on the exact same ownership snapshot.
+fn snapshot_post_owned(posts: &[u64], mut is_owned: impl FnMut(usize, usize) -> bool) -> smallvec::SmallVec<[bool; 2]> {
+    posts.iter().map(|&dest| is_owned(dest as usize, 8)).collect()
+}
+
+fn post_needs_copy(post_owned: &[bool]) -> bool {
+    post_owned.iter().any(|&owned| !owned)
+}
+
+struct BuildDesc {
+    desc: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC,
+    job_index: usize,
+    slot: Option<SizeAnswer>,
+    unflagged_update: bool,
+    post_owned: smallvec::SmallVec<[bool; 2]>,
 }
 
 /// [`record`] on the host list `l`; whether a pass of ours ran.
@@ -5803,14 +6045,14 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // SAFETY: a live buffer.
         (unsafe { o.GetGPUVirtualAddress() }, 0u64)
     });
-    if jobs.iter().any(|j| j.kept.is_none() && !j.decodes.is_empty()) {
+    if jobs.iter().any(|j| j.kept.is_none() && j.decodes.iter().any(|d| d.2 > 0)) {
         ready.decode.bind(l);
         passes = true;
     }
     let mut indices = LastDecode::default();
     // Deduplicate decoded kept-index buffers across all jobs in this batch; each reusing
     // job holds the donor's `Arc<KeptLease>` so freeing the donor cannot dangle it.
-    let mut kept_cache: HashMap<(u64, [u32; 5]), (u64, Arc<KeptLease>)> = HashMap::new();
+    let mut kept_cache: crate::host::FastMap<(u64, [u32; 5]), (u64, Arc<KeptLease>)> = crate::host::FastMap::default();
     let mut kept_slots_iter = kept_slots.into_iter();
     for job in &mut jobs {
         let KeptSlot { lease, all_cached } = kept_slots_iter.next().unwrap_or_default();
@@ -5823,6 +6065,14 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let mut wrote_own = false;
         let mut own = lease.as_ref().map(|kl| (kl.gpu, 0u64));
         for &(g, (source, bias), triangles, swap, ib_bytes) in &job.decodes {
+            if triangles == 0 {
+                // Avoid allocating a 256 B slot (or 4 MiB slab) and dispatching an empty DECODE.
+                job.geometries[g].Anonymous.Triangles.IndexBuffer = ready.empty_gpu;
+                if use_kept {
+                    at_kept.push((g, ready.empty_gpu, 0, swap));
+                }
+                continue;
+            }
             // SAFETY: geometry() produces only triangle descriptions.
             let vertex_count = unsafe { job.geometries[g].Anonymous.Triangles.VertexCount };
             let constants = [triangles, u32::from(swap), bias as u32, vertex_count, ib_bytes];
@@ -5985,6 +6235,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // The bottom levels' copies to write (job, range).
     let mut writes: Vec<(usize, Arc<Range>)> = Vec::new();
     let amd = larp_shader::emit::host_is_amd();
+    let compaction_on = compaction_enabled();
     let mut post_failed = false;
     let mut recording = Recordings::default();
     {
@@ -5995,7 +6246,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let (source, was_compactable, old_lease) = previous.as_ref()
                 .map_or((None, false, None), |s| (Some(s.update_source()), s.compactable, s.lease.clone()));
             let geom_sig = job.geom_sig;
-            let req_flags = if compaction_enabled() { job.flags } else { job.flags & !ALLOW_COMPACTION };
+            let req_flags = if compaction_on { job.flags } else { job.flags & !ALLOW_COMPACTION };
             let flags = resolved_build_flags(req_flags, source, job.top, geom_sig, amd);
             let updating = flags & PERFORM_UPDATE != 0;
             if job.flags & PERFORM_UPDATE != 0 && !updating {
@@ -6030,7 +6281,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
             let info = job.info;
             let updatable = flags & ALLOW_UPDATE != 0;
-            let keep_whole = ready.rt_host.keep_whole(updatable) || !compaction_enabled();
+            let keep_whole = ready.rt_host.keep_whole(updatable) || !compaction_on;
             // Reuse a slab lease for a matching level if the build fits.
             // Refits stay in place and use the standing structure's size.
             let placed = match &job.placement {
@@ -6069,7 +6320,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 job.flags,
                 flags,
                 updating,
-                was_compactable || !compaction_enabled(),
+                was_compactable || !compaction_on,
                 !job.posts.is_empty(),
             ) {
                 PostBuildPlan::Value => (Some(SizeAnswer::Value(size)), false),
@@ -6082,6 +6333,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 },
                 PostBuildPlan::Query => (None, false),
                 PostBuildPlan::Skip { unflagged } => (None, unflagged),
+            };
+            // Snapshot `regions::owned` once before taking `MAP` so barrier transitions
+            // (`post_copy_needed`) and `give_sizes()` always agree even under concurrent flips.
+            let post_owned = if slot_answer.is_some() {
+                snapshot_post_owned(&job.posts, crate::regions::owned)
+            } else {
+                smallvec::SmallVec::new()
             };
             // A bottom level's copy: in its own range again only when its structure is built in
             // place, the range is exclusively owned (`!shared`: COW invariant), and it fits;
@@ -6126,7 +6384,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             collect_build_resource(&mut build_resources, &resource);
             if let Some(SizeAnswer::Query(p)) = &slot_answer {
                 collect_build_resource(&mut post_resources, &p.resource);
-                if job.posts.iter().any(|&dest| !crate::regions::owned(dest as usize, 8)) {
+                if post_needs_copy(&post_owned) {
                     post_copy_needed.insert(p.resource.as_raw() as usize);
                 }
             }
@@ -6173,17 +6431,18 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 },
             );
             drop(guard);
-            descs.push((
-                D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+            descs.push(BuildDesc {
+                desc: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
                     DestAccelerationStructureData: gpu,
                     Inputs: inputs,
                     SourceAccelerationStructureData: if updating { gpu } else { 0 },
                     ScratchAccelerationStructureData: 0,
                 },
-                k,
-                slot_answer,
-                unflagged_post,
-            ));
+                job_index: k,
+                slot: slot_answer,
+                unflagged_update: unflagged_post,
+                post_owned,
+            });
             let counter = match (rehydrate, job.top, updating) {
                 (true, ..) => C_REHYDRATES,
                 (_, true, _) => C_TOPS,
@@ -6285,9 +6544,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let mut bound_table = None;
     let mut table_cursor = 0;
     let mut wrote_instances = false;
-    for (_, k, _, _) in &descs {
-        let Some(table) = next_indexed(&tables, &mut table_cursor, *k) else { continue };
-        let job = &jobs[*k];
+    for entry in &descs {
+        let Some(table) = next_indexed(&tables, &mut table_cursor, entry.job_index) else { continue };
+        let job = &jobs[entry.job_index];
         let (source, bias) = job.instances.unwrap();
         let array = job.array.as_ref().unwrap();
         let addresses = table.addresses;
@@ -6380,8 +6639,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let title_scratch = build_memory.iter().any(|(at, ..)| at.is_ok());
         let mut ring = (scratch_len > 0).then(|| ScratchRing::new(scratch_len));
         let mut batch = (descs.len() > 1).then(BuildBatch::default);
-        for ((desc, k, slot, _), (at, scratch_size, result_size)) in descs.iter_mut().zip(build_memory) {
+        for (entry, (at, scratch_size, result_size)) in descs.iter_mut().zip(build_memory) {
             let mut wrap_barrier = false;
+            let desc = &mut entry.desc;
             desc.ScratchAccelerationStructureData = match at {
                 Ok(title) => title,
                 Err(()) => {
@@ -6392,7 +6652,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             };
             let need_batch_barrier = match batch.as_mut() {
                 Some(batch) => batch.push_with_wrap(
-                    jobs[*k].top,
+                    jobs[entry.job_index].top,
                     desc.DestAccelerationStructureData,
                     result_size,
                     desc.ScratchAccelerationStructureData,
@@ -6404,7 +6664,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             if need_batch_barrier {
                 l4.ResourceBarrier(&build_barriers(&build_resources, scratch.as_ref(), title_scratch));
             }
-            let info = match slot {
+            let info = match &entry.slot {
                 Some(SizeAnswer::Query(p)) => Some(D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
                     DestBuffer: p.gpu,
                     InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
@@ -6742,7 +7002,13 @@ impl PostBuildSlabState {
     fn give(&mut self, slot: u32, flight: u64) {
         debug_assert!(self.used > 0);
         self.used -= 1;
-        self.free.push_back((flight, slot));
+        if flight == 0 {
+            // Already GPU-finished (e.g. RetiredPost drop): keep `free` sorted ascending
+            // so `alloc` reuses it first and `is_idle`'s `back()` check remains exact.
+            self.free.push_front((0, slot));
+        } else {
+            self.free.push_back((flight, slot));
+        }
     }
 
     fn is_idle(&self, finished: u64) -> bool {
@@ -6821,26 +7087,33 @@ fn post_pool() -> std::sync::MutexGuard<'static, PostBuildPool> {
     POST_POOL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Allocates one zeroed 8-byte [`PostBuild`] slot from the shared 64 KiB `Kind::Shared` slab;
-/// `None` (counted: no buffer) when a new slab cannot be created.
+/// Allocates one zeroed 8-byte [`PostBuild`] slot from the shared 64 KiB `Kind::Shared` slab
+/// without holding [`POST_POOL`] across buffer creation; `None` (counted: no buffer) when a
+/// new slab cannot be created.
 fn post_build_slot() -> Option<Arc<PostBuild>> {
     let finished = crate::host::finished();
+    if let Some((slab_id, slot, resource, gpu, offset, data)) = post_pool().take_existing(finished) {
+        return Some(Arc::new(PostBuild { slab_id, slot, resource, gpu, offset, data }));
+    }
+    let (resource, data) = host()?
+        .shared_scratch(crate::hostmem::Pool::RayTracing, POST_BUILD_SLAB_BYTES)
+        .or_else(|| {
+            C[C_NO_MEMORY].fetch_add(1, Ordering::Relaxed);
+            None
+        })?;
+    crate::host::name(&resource, || "host ray tracing: compacted sizes slab".into());
+    // SAFETY: a live buffer mapped whole.
+    let gpu = unsafe { resource.GetGPUVirtualAddress() };
+    // No whole-slab 64 KiB zero here: `install` zeroes slot 0 and `take_existing`
+    // zeroes every subsequently allocated/reused 8-byte slot before publication.
     let (slab_id, slot, resource, gpu, offset, data) = {
         let mut pool = post_pool();
+        let finished = crate::host::finished();
         if let Some(existing) = pool.take_existing(finished) {
+            drop(pool);
+            crate::host::retire(resource);
             existing
         } else {
-            let (resource, data) = host()?
-                .shared_scratch(crate::hostmem::Pool::RayTracing, POST_BUILD_SLAB_BYTES)
-                .or_else(|| {
-                    C[C_NO_MEMORY].fetch_add(1, Ordering::Relaxed);
-                    None
-                })?;
-            crate::host::name(&resource, || "host ray tracing: compacted sizes slab".into());
-            // SAFETY: a live buffer mapped whole.
-            let gpu = unsafe { resource.GetGPUVirtualAddress() };
-            // SAFETY: fresh 64 KiB slab mapping.
-            unsafe { std::ptr::write_bytes(data, 0, POST_BUILD_SLAB_BYTES as usize) };
             pool.install(resource, gpu, data)
         }
     };
@@ -6850,14 +7123,12 @@ fn post_build_slot() -> Option<Arc<PostBuild>> {
 /// After the builds of [`record_jobs`] on `l`, each title ask for a compacted size of a
 /// structure built here is answered: either from its GPU-written [`PostBuild`] slab slot or
 /// directly as a scalar `Written::Value(size)` for `keep_whole`.
-fn give_sizes(
-    l: &HostList,
-    jobs: &[Job],
-    descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<SizeAnswer>, bool)],
-) {
+fn give_sizes(l: &HostList, jobs: &[Job], descs: &[BuildDesc]) {
     let mut post_barriers = PostCopyBarriers::new(uav_barrier);
-    for (_, k, slot, unflagged_update) in descs {
-        let job = &jobs[*k];
+    for entry in descs {
+        let job = &jobs[entry.job_index];
+        let slot = &entry.slot;
+        let unflagged_update = entry.unflagged_update;
         if let Some(SizeAnswer::Query(post)) = slot {
             // Keep the slot and backing slab alive for the build's post-build write even
             // when the title did not request a readback copy (`job.posts.is_empty()`).
@@ -6870,28 +7141,27 @@ fn give_sizes(
             continue;
         }
         let Some(slot) = slot else {
-            let why = if job.flags & ALLOW_COMPACTION == 0 || *unflagged_update {
-                if *unflagged_update {
-                    let dropped: Vec<SlotAnswer> = {
-                        let mut slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
-                        if slots.is_empty() {
-                            Vec::new()
-                        } else {
-                            job.posts.iter().filter_map(|dest| slots.remove(dest)).collect()
-                        }
-                    };
-                    if !dropped.is_empty() {
-                        crate::host::retire(dropped);
+            let is_unflagged = job.flags & ALLOW_COMPACTION == 0 || unflagged_update;
+            let why = if is_unflagged { C_POST_UNFLAGGED } else { C_POST_NO_BUFFER };
+            if unflagged_update || why == C_POST_NO_BUFFER {
+                let dropped: Vec<SlotAnswer> = {
+                    let mut slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+                    if slots.is_empty() {
+                        Vec::new()
+                    } else {
+                        job.posts.iter().filter_map(|dest| slots.remove(dest)).collect()
                     }
+                };
+                if !dropped.is_empty() {
+                    crate::host::retire(RetiredPost(Some(dropped)));
                 }
-                C_POST_UNFLAGGED
-            } else {
-                C_POST_NO_BUFFER
-            };
+            }
             C[why].fetch_add(job.posts.len() as u64, Ordering::Relaxed);
             continue;
         };
-        for &dest in &job.posts {
+        debug_assert_eq!(entry.post_owned.len(), job.posts.len());
+        for (idx, &dest) in job.posts.iter().enumerate() {
+            let owned = entry.post_owned.get(idx).copied().unwrap_or(false);
             // At a piece's address (`crate::pieces`): not memory; refused.
             if crate::pieces::holds(dest, 8) {
                 crate::pieces::refused(crate::pieces::Refused::PostBuild, dest, 8);
@@ -6904,7 +7174,7 @@ fn give_sizes(
                     // (the write-combined heap): the size is stored there when the list has run, and
                     // the slot remembers its answer for the title's own copy of it into the entry's
                     // readback buffer ([`size_copied`]), which is what its CPU reads.
-                    if crate::regions::owned(dest as usize, 8) {
+                    if owned {
                         let from = post.data as usize;
                         l.defer_write(dest as *mut u8, crate::queue::Written::Mapped(from), 8);
                         let old = SLOTS
@@ -6933,7 +7203,7 @@ fn give_sizes(
                     C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
                 }
                 SizeAnswer::Value(size) => {
-                    if crate::regions::owned(dest as usize, 8) {
+                    if owned {
                         l.defer_write(dest as *mut u8, crate::queue::Written::Value(*size), 8);
                         let old = SLOTS
                             .lock()
@@ -7011,6 +7281,10 @@ const MOST_GROUPS: u32 = 65535;
 /// The instance counts the title asked top-level sizes for ([`prebuild`]): the host's size to
 /// the largest count answered with it. The title sizes a top level's memory once, by a
 /// prebuild of its capacity (`xmem_bvh_tlas_prebuild`), and builds any count up to that there.
+/// Cap past which unused `TOP_ASKS` capacity entries may be evicted on block free.
+/// Kept high so `instance_array` does not under-size reused TLAS capacities.
+const TOP_ASKS_CAP: usize = 4096;
+
 static TOP_ASKS: Mutex<BTreeMap<u64, u32>> = Mutex::new(BTreeMap::new());
 
 fn top_asks() -> std::sync::MutexGuard<'static, BTreeMap<u64, u32>> {
@@ -9270,30 +9544,28 @@ mod triangles_shader_tests {
         let b = make();
         assert!(cache.insert(10, 1, LiveKind::PerList, a.clone()).is_empty());
         assert!(cache.insert(10, 2, LiveKind::PerList, b.clone()).is_empty());
-        assert!(Arc::ptr_eq(&cache.get(10, 1).unwrap(), &a));
-        assert!(Arc::ptr_eq(&cache.get(10, 2).unwrap(), &b));
-        assert!(cache.get(10, 3).is_none());
-        assert!(cache.get(11, 1).is_none());
+        assert!(Arc::ptr_eq(&cache.get(10, 1, |_| true).unwrap(), &a));
+        assert!(Arc::ptr_eq(&cache.get(10, 2, |_| true).unwrap(), &b));
+        assert!(cache.get(10, 3, |_| true).is_none());
+        assert!(cache.get(11, 1, |_| false).is_none());
 
         // Foreign lists with no own pending builds share one `submitted_only` snapshot
-        // instead of consuming `LIVE_CACHE_CAP` per-list slots.
+        // in O(1) without any 128-entry list cap or consuming `LIVE_CACHE_CAP` slots.
         let sub = make();
         assert!(cache.insert(10, 10, LiveKind::SubmittedOnly, sub.clone()).is_empty());
-        cache.note_submitted_user(11);
-        cache.note_submitted_user(12);
-        assert!(Arc::ptr_eq(&cache.get(10, 10).unwrap(), &sub));
-        assert!(Arc::ptr_eq(&cache.get(10, 11).unwrap(), &sub));
-        assert!(Arc::ptr_eq(&cache.get(10, 12).unwrap(), &sub));
-        assert!(Arc::ptr_eq(&cache.get(10, 1).unwrap(), &a));
-        assert!(cache.get(10, 13).is_none());
+        for foreign in 10..260 {
+            assert!(Arc::ptr_eq(&cache.get(10, foreign, |_| false).unwrap(), &sub));
+        }
+        assert!(Arc::ptr_eq(&cache.get(10, 1, |_| true).unwrap(), &a));
+        assert!(cache.get(10, 13, |_| true).is_none());
         assert_eq!(cache.by_list.len(), 2);
 
-        // `clear()` drops unscoped, submitted_only, submitted_lists, and by_list entries.
+        // `clear()` drops unscoped, submitted_only, and by_list entries.
         let cleared = cache.clear();
         assert_eq!(cleared.len(), 3);
         assert!(cache.is_empty());
-        assert!(cache.get(10, 10).is_none());
-        assert!(cache.get(10, 1).is_none());
+        assert!(cache.get(10, 10, |_| false).is_none());
+        assert!(cache.get(10, 1, |_| true).is_none());
 
         // Bounded FIFO eviction for scoped entries at the same `at`.
         let mut first = None;
@@ -9304,27 +9576,27 @@ mod triangles_shader_tests {
             }
             let _ = cache.insert(20, id, LiveKind::PerList, entry);
         }
-        assert!(cache.get(20, 100).is_some());
+        assert!(cache.get(20, 100, |_| true).is_some());
         let evicted = cache.insert(20, 999, LiveKind::PerList, make());
         assert_eq!(evicted.len(), 1);
         assert!(Arc::ptr_eq(&evicted[0], first.as_ref().unwrap()));
-        assert!(cache.get(20, 100).is_none());
-        assert!(cache.get(20, 999).is_some());
+        assert!(cache.get(20, 100, |_| true).is_none());
+        assert!(cache.get(20, 999, |_| true).is_some());
 
         // An unscoped entry serves every list and drains scoped entries for that `at`.
         let unscoped = make();
         let evicted = cache.insert(20, 1, LiveKind::Unscoped, unscoped.clone());
         assert_eq!(evicted.len(), LIVE_CACHE_CAP);
-        assert!(Arc::ptr_eq(&cache.get(20, 42).unwrap(), &unscoped));
-        assert!(Arc::ptr_eq(&cache.get(20, 999).unwrap(), &unscoped));
+        assert!(Arc::ptr_eq(&cache.get(20, 42, |_| true).unwrap(), &unscoped));
+        assert!(Arc::ptr_eq(&cache.get(20, 999, |_| false).unwrap(), &unscoped));
 
         // Advancing `at` clears both unscoped and scoped entries.
         let next = make();
         let evicted = cache.insert(21, 7, LiveKind::PerList, next.clone());
         assert_eq!(evicted.len(), 1);
         assert!(Arc::ptr_eq(&evicted[0], &unscoped));
-        assert!(cache.get(20, 42).is_none());
-        assert!(Arc::ptr_eq(&cache.get(21, 7).unwrap(), &next));
+        assert!(cache.get(20, 42, |_| false).is_none());
+        assert!(Arc::ptr_eq(&cache.get(21, 7, |_| true).unwrap(), &next));
     }
 
     #[test]
@@ -9395,6 +9667,19 @@ mod triangles_shader_tests {
         slab.give(1, 8);
         assert!(!slab.is_idle(7));
         assert!(slab.is_idle(8));
+
+        // Already-retired slot (`flight == 0`) jumps to the front so `alloc` reuses it
+        // immediately and `is_idle`'s `back()` check still reflects pending slot 0.
+        assert_eq!(slab.alloc(8), Some(0));
+        assert_eq!(slab.alloc(8), Some(1));
+        slab.give(0, 10);
+        slab.give(1, 0);
+        assert!(!slab.is_idle(9));
+        assert_eq!(slab.alloc(9), Some(1));
+        assert_eq!(slab.alloc(9), None);
+        slab.give(1, 0);
+        assert!(!slab.is_idle(9));
+        assert!(slab.is_idle(10));
     }
 
     #[test]
@@ -9459,8 +9744,199 @@ mod triangles_shader_tests {
         // A mixed job allocates only for the uncached key.
         assert_eq!(plan_kept_lease(&guaranteed, &mut seen, [(1u32, 256), (3, 512)]), Some(512));
 
-        // An uncached 0-triangle key returns `Some(0)`, not `None`, so its donor still populates `kept_cache`.
-        assert_eq!(plan_kept_lease(&guaranteed, &mut seen, [(4u32, 0)]), Some(0));
+        // Uncached 0-triangle keys skip `KeptLease` allocation (they bind `ready.empty_gpu`).
+        assert_eq!(plan_kept_lease(&guaranteed, &mut seen, [(4u32, 0)]), None);
+        assert!(seen.is_empty());
+        assert_eq!(plan_kept_lease(&guaranteed, &mut seen, [(4u32, 0), (5u32, 256)]), Some(256));
+        assert!(!seen.contains(&4));
+        assert!(seen.contains(&5));
+    }
+
+    #[test]
+    fn pending_blas_diffs_stay_balanced_across_put_submit_replay_drop_and_gone() {
+        use super::{
+            PendingBlasDiffs, Versions, collect_own_pending_diff_lists_with, own_pending_diff_with,
+        };
+        let mut map: BTreeMap<u64, Versions<Option<u64>>> = BTreeMap::new();
+        let mut diffs = PendingBlasDiffs::default();
+        let bottom_of = |v: &Option<u64>| *v;
+        let check = |map: &BTreeMap<u64, Versions<Option<u64>>>, diffs: &PendingBlasDiffs| {
+            for list in 1u64..=5 {
+                let oracle = map.values().any(|v| own_pending_diff_with(v, list, bottom_of));
+                assert_eq!(diffs.has(list), oracle, "mismatch for list {list}");
+            }
+        };
+        let put = |map: &mut BTreeMap<u64, Versions<Option<u64>>>,
+                   diffs: &mut PendingBlasDiffs,
+                   at: u64,
+                   list: u64,
+                   val: Option<u64>,
+                   replacement: bool| {
+            let had = map.get(&at).is_some_and(|s| own_pending_diff_with(s, list, bottom_of));
+            let entry = map.entry(at).or_insert_with(Versions::new);
+            let g = entry.record_on(val, replacement, list);
+            let has = own_pending_diff_with(entry, list, bottom_of);
+            if has && !had {
+                diffs.add(list);
+            } else if !has && had {
+                diffs.sub(list);
+            }
+            g
+        };
+        let submit = |map: &mut BTreeMap<u64, Versions<Option<u64>>>,
+                      diffs: &mut PendingBlasDiffs,
+                      at: u64,
+                      g: &Arc<super::Generation<Option<u64>>>,
+                      replay: bool| {
+            let s = map.get_mut(&at).unwrap();
+            let mut before = smallvec::SmallVec::<[u64; 4]>::new();
+            collect_own_pending_diff_lists_with(s, bottom_of, &mut before);
+            let res = s.submit(g, replay);
+            if res.is_some() {
+                let mut after = smallvec::SmallVec::<[u64; 4]>::new();
+                collect_own_pending_diff_lists_with(s, bottom_of, &mut after);
+                diffs.apply_add(&before, &after);
+                diffs.apply_sub(&before, &after);
+            }
+            res
+        };
+        let rollback = |map: &mut BTreeMap<u64, Versions<Option<u64>>>,
+                        diffs: &mut PendingBlasDiffs,
+                        at: u64,
+                        g: &super::Generation<Option<u64>>| {
+            let s = map.get_mut(&at).unwrap();
+            let had = own_pending_diff_with(s, g.list, bottom_of);
+            if s.take_pending(g).is_some() {
+                let has = own_pending_diff_with(s, g.list, bottom_of);
+                if has && !had {
+                    diffs.add(g.list);
+                } else if !has && had {
+                    diffs.sub(g.list);
+                }
+                if s.latest().is_none() {
+                    map.remove(&at);
+                }
+            }
+        };
+        let gone = |map: &mut BTreeMap<u64, Versions<Option<u64>>>, diffs: &mut PendingBlasDiffs, at: u64| {
+            if let Some(versions) = map.remove(&at) {
+                let mut old = smallvec::SmallVec::<[u64; 4]>::new();
+                collect_own_pending_diff_lists_with(&versions, bottom_of, &mut old);
+                diffs.apply_sub(&old, &[]);
+            }
+        };
+
+        // Top-level with no submitted entry stays diff-free.
+        let t1 = put(&mut map, &mut diffs, 0x100, 1, None, false);
+        check(&map, &diffs);
+        rollback(&mut map, &mut diffs, 0x100, &t1);
+        check(&map, &diffs);
+
+        // Two BLAS entries, multiple lists, duplicate entry matching submitted, and replay.
+        let a1 = put(&mut map, &mut diffs, 0x200, 1, Some(10), false);
+        check(&map, &diffs);
+        assert!(submit(&mut map, &mut diffs, 0x200, &a1, false).is_some());
+        check(&map, &diffs);
+
+        // List 2 records same bottom as submitted (no diff), then changes to a new bottom (diff).
+        let a2_same = put(&mut map, &mut diffs, 0x200, 2, Some(10), false);
+        check(&map, &diffs);
+        let a2_diff = put(&mut map, &mut diffs, 0x200, 2, Some(20), false);
+        check(&map, &diffs);
+        // Rolling back a2_diff falls back to a2_same (matches submitted -> diff clears).
+        rollback(&mut map, &mut diffs, 0x200, &a2_diff);
+        check(&map, &diffs);
+
+        // List 3 records replacement; submitting it supersedes older allocation a2_same
+        // and flips list 4 (pending with old bottom 10) from no-diff to diff.
+        let a4_old = put(&mut map, &mut diffs, 0x200, 4, Some(10), false);
+        let a3_rep = put(&mut map, &mut diffs, 0x200, 3, Some(30), true);
+        check(&map, &diffs);
+        assert!(submit(&mut map, &mut diffs, 0x200, &a3_rep, false).is_some());
+        check(&map, &diffs);
+        let _ = (a2_same, a4_old);
+
+        // Replay changes submitted from Some(30) back to Some(20), flipping list 5.
+        let b1 = put(&mut map, &mut diffs, 0x300, 1, Some(100), false);
+        assert!(submit(&mut map, &mut diffs, 0x300, &b1, false).is_some());
+        let b2 = put(&mut map, &mut diffs, 0x300, 2, Some(200), false);
+        assert!(submit(&mut map, &mut diffs, 0x300, &b2, false).is_some());
+        let _b5 = put(&mut map, &mut diffs, 0x300, 5, Some(100), false);
+        check(&map, &diffs);
+        assert!(submit(&mut map, &mut diffs, 0x300, &b1, true).is_some());
+        check(&map, &diffs);
+        assert!(submit(&mut map, &mut diffs, 0x300, &b2, true).is_some());
+        check(&map, &diffs);
+
+        // `gone` drains remaining pending diff counters to zero.
+        gone(&mut map, &mut diffs, 0x200);
+        check(&map, &diffs);
+        gone(&mut map, &mut diffs, 0x300);
+        check(&map, &diffs);
+        assert!(diffs.by_list.is_empty());
+    }
+
+    #[test]
+    fn admit_copy_and_share_leaves_range_unshared_on_failure() {
+        use super::{ListAccess, Versions, admit_copy_and_share};
+        let (src, dst) = (0x7300u64, 0x7400u64);
+        let range = Arc::new(Range {
+            at: 0x2000,
+            len: 512,
+            triangles: 8,
+            array: false,
+            shared: AtomicBool::new(false),
+            span: None,
+        });
+        let mut versions = Versions::<u64>::new();
+        let standing = versions.record_on(1, false, 10);
+
+        // Unsubmitted source on another list fails `access.copy`: range stays unshared.
+        let mut failing = ListAccess::new(11);
+        assert!(!admit_copy_and_share(&mut failing, src, &versions, dst, false, Some(&range)));
+        assert!(!range.shared.load(Ordering::Acquire));
+        assert!(can_overwrite_range(&range, 512));
+        drop(failing);
+
+        // Submitted source with no pending writers succeeds: range becomes COW-shared.
+        versions.submit(&standing, false).unwrap();
+        let mut succeeding = ListAccess::new(12);
+        assert!(admit_copy_and_share(&mut succeeding, src, &versions, dst, false, Some(&range)));
+        assert!(range.shared.load(Ordering::Acquire));
+        assert!(!can_overwrite_range(&range, 16));
+        drop(succeeding);
+    }
+
+    #[test]
+    fn post_owned_snapshot_keeps_copy_barrier_and_give_sizes_consistent() {
+        use super::{post_needs_copy, snapshot_post_owned};
+        let posts = [0x1000u64, 0x2000u64];
+
+        // Case 1: owned flips true -> false after snapshot. Both barrier and give_sizes
+        // see `[true, true]` so no `CopyBufferRegion` can be issued against a non-COPY_SOURCE slab.
+        let live_owned = std::cell::Cell::new(true);
+        let snap_owned = snapshot_post_owned(&posts, |_, _| live_owned.get());
+        live_owned.set(false);
+        assert!(!post_needs_copy(&snap_owned));
+        assert_eq!(snap_owned.as_slice(), &[true, true]);
+
+        // Case 2: owned flips false -> true after snapshot. Both barrier and give_sizes
+        // see `[false, false]` so COPY_SOURCE -> COMMON restore always pairs with the copy.
+        let live_owned = std::cell::Cell::new(false);
+        let snap_unowned = snapshot_post_owned(&posts, |_, _| live_owned.get());
+        live_owned.set(true);
+        assert!(post_needs_copy(&snap_unowned));
+        assert_eq!(snap_unowned.as_slice(), &[false, false]);
+
+        // Case 3: mixed destinations still request COPY_SOURCE for the shared slab.
+        let mut calls = 0usize;
+        let snap_mixed = snapshot_post_owned(&posts, |_, _| {
+            let res = calls == 0;
+            calls += 1;
+            res
+        });
+        assert!(post_needs_copy(&snap_mixed));
+        assert_eq!(snap_mixed.as_slice(), &[true, false]);
     }
 
     #[test]
