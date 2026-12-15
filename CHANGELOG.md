@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.1 — Wave 0.5 hotfixes: GPU RT/present/core, runtime and launcher fixes, and shared shader bodies
+
+- **GPU ray tracing (`gpu-rt-wave05-hotfixes`):** BLAS range sharing is marked only once a copy is admitted (`share_blas_range` no longer freezes a source range on failure), post-build slot ownership is snapshotted once so barriers and `give_sizes` agree, `drain_ended` and `KeptLease` handling is tightened, and the N19 fixes landed. Merged onto the batched `publish_builds` path, which keeps its own stale-generation guard.
+- **GPU presentation (`gpu-present-wave-05-hotfixes`):** Fixes N1, N4, N18 (DLSS), N20-N22, and overlay/DLSS corrections; overlay glyph blending uses the sRGB lookup table.
+- **GPU core (`wave05-lane-hc1-gpu-core`):** Tighter upload ordering, memory accounting and shader-cache work, plus structure-index bitmap tracking and heap-feed in-place write handling.
+- **Runtime & launcher (`wave05-lane-hb-runtime-launcher`):** Guards timer delivery, decommits and sampler lifetimes in HLE, fits the HUD hook code in one RX page, adds bounded-pool saturation handling to `xasync` (with a deadlock regression test), makes DStorage batch de-duplication linear, and carries the launcher fixes (N2, N29-N34).
+- **Shaders & compiler (`shader-compiler-hlsl-corpus`):** Fixes float bounds, atomic dependencies, liveness convergence and exact FMA lowering, shares equivalent shader bodies through common `.hlsli` files (about 24k fewer lines), and guards wave, buffer and meshlet access. `ray_safe` is applied to the shared screen-probe and deferred-gather bodies, and the TraceShadowRays 64-on-32 wave fix keeps the #1033 `_wave_pair` form.
+- **Verification:** `scripts/check.ps1` green on the merged tree (2,570 runtime tests, 56 launcher JS tests, 157 launcher Rust tests).
+
 ## 0.5.0 — Vodka 0.7.3 parity, community optimizations, 5x/6x frame generation, and faster CI/release builds
 
 - **Upstream parity & feature work:** Brought NeoVI to parity with skuza-oss/vodka v0.7.3 and landed the useful community optimizations: DLSS frame generation up to 6x where supported, `Frame Warp reach` (`LARP_FRAME_WARP_MAX_DEG`) and `Falling rain` (`LARP_RAIN_FIX`) settings, plus a broad `larp-gpu` / `larp-hle` / `larp-shader` performance and fix pass (ran-list bitmap recycling, queue/pipeline/heap updates, DStorage, audio and input fixes).
