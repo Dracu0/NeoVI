@@ -4,7 +4,7 @@
 // Interface (matches translated DXIL 1:1):
 // - b0, space0: UserData (20 dwords):
 //     ud[2].x = tab0, ud[2].y = tab1, ud[3].y = meshletParam (bit 28: indirect meshlet list),
-//     ud[4].x = USER_ZERO (Other(266), 0; #2811 NVIDIA dynamic row index)
+//     ud[4].y = USER_ZERO (Other(266), dword 17; #2811 NVIDIA dynamic row index)
 // - t252, space1: descriptor table slot lists
 // - t253, space1: per-slot raw buffer view byte shifts
 // - t3,   space1: vertex buffer raw SRV
@@ -229,7 +229,7 @@ void main(
     out vertices VertexOut verts[128],
     out indices uint3 tris[128])
 {
-    const uint  z            = ud[4].x;
+    const uint  z            = ud[4].y;
     const uint4 u2           = ud[2u + z];
     const uint  tab0         = u2.x;
     const uint  tab1         = u2.y;

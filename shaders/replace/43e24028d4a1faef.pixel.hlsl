@@ -2,7 +2,7 @@
 // Runs ~95 draws/frame across buildings, props, roads, vehicles, and world geometry (0.452 ms/frame).
 //
 // Interface (matches translation 1:1):
-// - b0, space0: UserData (20 dwords): ud[2].x = tabA, ud[2].y = tabB, ud[2].z = tabC, ud[3].z = matOff, ud[4].x = USER_ZERO
+// - b0, space0: UserData (20 dwords): ud[2].x = tabA, ud[2].y = tabB, ud[2].z = tabC, ud[3].z = matOff, ud[4].y = USER_ZERO (dword 17)
 // - s0, space0: SamplerComparisonState (rain PCF shadow)
 // - s1, space0: SamplerState (rain height map)
 // - t252, space1: descriptor table slot lists
@@ -97,7 +97,7 @@ struct PSOutput
 
 PSOutput main(PSInput input)
 {
-    const uint  z      = ud[4].x;
+    const uint  z      = ud[4].y;
     const uint4 u2     = ud[2u + z];
     const uint  tabA   = u2.x;
     const uint  tabB   = u2.y;

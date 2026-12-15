@@ -76,6 +76,8 @@ $env:LARP_FRAME_RATE = '60'
 
 Run `.\neovi.exe config` to see the active data and cache paths. On Windows they default to `%LOCALAPPDATA%\larp\data` and `%LOCALAPPDATA%\larp\cache`. If a `data` or `cache` folder already exists beside `neovi.exe`, as in a portable installation, that folder is used instead, and the launcher picks it up on first run too. Set `LARP_DATA_DIR` and `LARP_CACHE_DIR` to use other locations outside the source checkout.
 
+Keep the same cache directory when switching releases. Windows builds with content-based runtime keys can reuse matching pipeline entries across installation folders when the GPU, driver, D3D12 runtime bytes and mode match. Older builds used the DLL paths too, so the first transition may still require preparation. Shader translations have separate compatibility checks. The preparation counter includes work checked for reuse, so it does not measure recompilations alone.
+
 ### Native DLSS Frame Generation on RTX 20/30/40/50 (Built-in MFG-Unlocker)
 
 On NVIDIA RTX GPUs (including RTX 20/30/40 series), the launcher integrates [Universal MFG-Unlocker v1.7.3](https://github.com/dashdogy/MFG-Unlocker) directly alongside NVIDIA Streamline so you get **native DLSS Frame Generation (2×–4×) + NVIDIA Reflex** with much higher visual quality than FSR Frame Generation:

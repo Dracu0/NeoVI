@@ -602,19 +602,26 @@ impl<'a> Tracer<'a> {
         for &(_, v) in &self.p.inputs {
             o[v.0 as usize] = Some(Term::Value(v));
         }
-        // Precompute `copy_source` / `restored` once instead of every round.
-        let mut phis: Vec<(usize, usize)> = Vec::new();
-        let mut copies: Vec<(Value, Value)> = Vec::new();
+        // Precompute `copy_source` / `restored` once instead of every round,
+        // keeping phis and copies interleaved in exact reverse-postorder so
+        // acyclic copy/phi chains settle in a single round rather than one
+        // round per hop.
+        #[derive(Clone, Copy)]
+        enum CopyStep {
+            Phi(usize, usize),
+            Copy(Value, Value),
+        }
+        let mut steps: Vec<CopyStep> = Vec::new();
         for &b in order {
             let block = &self.p.blocks[b];
             for i in 0..block.phis.len() {
-                phis.push((b, i));
+                steps.push(CopyStep::Phi(b, i));
             }
             for inst in &block.insts {
                 for (k, &(_, v)) in inst.writes.iter().enumerate() {
                     match copy_source(inst, k).or_else(|| self.restored(inst)) {
                         Some(Moved::Const(c)) => o[v.0 as usize] = Some(Term::Const(c)),
-                        Some(Moved::Value(s)) => copies.push((v, s)),
+                        Some(Moved::Value(s)) => steps.push(CopyStep::Copy(v, s)),
                         None => o[v.0 as usize] = Some(Term::Value(v)),
                     }
                 }
@@ -622,27 +629,31 @@ impl<'a> Tracer<'a> {
         }
         for _ in 0..MAX_ROUNDS {
             let mut changed = false;
-            for &(b, i) in &phis {
-                let phi = &self.p.blocks[b].phis[i];
-                let own = Term::Value(phi.value);
-                let mut args = phi
-                    .args
-                    .iter()
-                    .filter_map(|a| o[a.0 as usize])
-                    .filter(|&t| t != own);
-                let new = args
-                    .next()
-                    .map(|first| if args.all(|t| t == first) { first } else { own });
-                if new.is_some() && new != o[phi.value.0 as usize] {
-                    o[phi.value.0 as usize] = new;
-                    changed = true;
-                }
-            }
-            for &(v, s) in &copies {
-                let new = o[s.0 as usize];
-                if new.is_some() && new != o[v.0 as usize] {
-                    o[v.0 as usize] = new;
-                    changed = true;
+            for &step in &steps {
+                match step {
+                    CopyStep::Phi(b, i) => {
+                        let phi = &self.p.blocks[b].phis[i];
+                        let own = Term::Value(phi.value);
+                        let mut args = phi
+                            .args
+                            .iter()
+                            .filter_map(|a| o[a.0 as usize])
+                            .filter(|&t| t != own);
+                        let new = args
+                            .next()
+                            .map(|first| if args.all(|t| t == first) { first } else { own });
+                        if new.is_some() && new != o[phi.value.0 as usize] {
+                            o[phi.value.0 as usize] = new;
+                            changed = true;
+                        }
+                    }
+                    CopyStep::Copy(v, s) => {
+                        let new = o[s.0 as usize];
+                        if new.is_some() && new != o[v.0 as usize] {
+                            o[v.0 as usize] = new;
+                            changed = true;
+                        }
+                    }
                 }
             }
             if !changed {
@@ -2559,6 +2570,27 @@ fn resolved_sampler_waterfall_collapses_only_when_its_words_are_local() {
     let live_words = track_sampler(true);
     assert!(live_words.waterfall.reads.is_empty());
     assert!(live_words.waterfall.compares.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn propagate_copies_settles_long_acyclic_phi_copy_chain() {
+    // 70 chained conditional diamonds (`s_cbranch_scc1 +1`, `s_mov_b32 s1, s0`,
+    // `s_mov_b32 s0, s1`) create > MAX_ROUNDS (64) alternating copy -> phi hops.
+    // Interleaving phis and copies in reverse-postorder settles the whole chain
+    // in a single pass instead of failing with "copies that do not settle".
+    let mut words = vec![0xBE80_0380u32]; // s_mov_b32 s0, 0
+    for _ in 0..70 {
+        words.push(0xBF85_0001); // s_cbranch_scc1 +1 (skip 1 dword to join)
+        words.push(0xBE81_0300); // s_mov_b32 s1, s0
+        words.push(0xBE80_0301); // s_mov_b32 s0, s1 (at join: s1 is a phi)
+    }
+    words.push(0xBF81_0000); // s_endpgm
+    let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let program = crate::ir::build(&bytes, true, 124).unwrap();
+    let structured = crate::structure::structure(&program).unwrap();
+    track(&program, &[], HwStage::Ps, Some(&structured))
+        .expect("long acyclic copy/phi chain must settle in RPO order");
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

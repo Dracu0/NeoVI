@@ -108,6 +108,21 @@ fn format_windows_v2_folder(adapter: &str, driver: &str, runtime: &str, mode: &s
     format!("blobs-windows-v2-{adapter}-{driver}-{runtime}-{mode}")
 }
 
+// Portable builds unpack the same Agility SDK under different release paths.
+// Only fall back to path isolation if we cannot fingerprint the DLL.
+fn hash_runtime_file(hasher: &mut blake3::Hasher, path: &Path) {
+    let mut contents = blake3::Hasher::new();
+    match std::fs::File::open(path).and_then(|file| contents.update_reader(file).map(|h| h.finalize())) {
+        Ok(digest) => {
+            hasher.update(digest.as_bytes());
+        }
+        Err(_) => {
+            hasher.update(b"unreadable:");
+            hasher.update(path.as_os_str().as_encoded_bytes());
+        }
+    }
+}
+
 fn runtime_modules_hash() -> String {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
@@ -131,18 +146,7 @@ fn runtime_modules_hash() -> String {
             continue;
         };
         let path = PathBuf::from(std::ffi::OsString::from_wide(slice));
-        hasher.update(path.as_os_str().as_encoded_bytes());
-        hasher.update(b":");
-        match std::fs::File::open(&path) {
-            Ok(mut file) => {
-                if hasher.update_reader(&mut file).is_err() {
-                    hasher.update(b"read-err");
-                }
-            }
-            Err(_) => {
-                hasher.update(b"open-err");
-            }
-        }
+        hash_runtime_file(&mut hasher, &path);
         hasher.update(b"\0");
     }
     hasher.finalize().to_hex()[..16].to_owned()
@@ -2554,6 +2558,27 @@ mod tests {
         assert_eq!(left, 42);
         assert!(waited >= Duration::from_millis(50));
         assert!(stalled_ticks >= 1);
+    }
+
+    #[test]
+    fn runtime_identity_follows_bytes_across_release_paths() -> std::io::Result<()> {
+        let fingerprint = |path: &Path| {
+            let mut h = blake3::Hasher::new();
+            hash_runtime_file(&mut h, path);
+            h.finalize()
+        };
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-runtime-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let a = dir.join("old.dll");
+        let b = dir.join("new.dll");
+        assert_ne!(fingerprint(&a), fingerprint(&b));
+        std::fs::write(&a, b"sdk")?;
+        std::fs::copy(&a, &b)?;
+        assert_eq!(fingerprint(&a), fingerprint(&b));
+        std::fs::write(&b, b"new sdk")?;
+        assert_ne!(fingerprint(&a), fingerprint(&b));
+        std::fs::remove_dir_all(dir)
     }
 
     #[test]

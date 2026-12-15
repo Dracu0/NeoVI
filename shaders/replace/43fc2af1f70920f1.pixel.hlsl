@@ -2,7 +2,7 @@
 // Paired with mesh shader a6a6702e5c2a8ba9 (MS_VS_TransformTerrainNormalTint).
 //
 // Interface (matches translation 1:1):
-// - b0, space0: UserData (20 dwords): ud[2].x = tabA, ud[2].y = tabB, ud[2].z = tabC, ud[3].z = matOff, ud[4].x = USER_ZERO
+// - b0, space0: UserData (20 dwords): ud[2].x = tabA, ud[2].y = tabB, ud[2].z = tabC, ud[3].z = matOff, ud[4].y = USER_ZERO (dword 17)
 // - t252, space1: descriptor table slot lists
 // - t253, space1: per-slot raw buffer view byte shifts
 // - SamplerDescriptorHeap[67] and SamplerDescriptorHeap[82]
@@ -87,7 +87,7 @@ struct PSOutput
 
 PSOutput main(PSInput input)
 {
-    const uint  z      = ud[4].x;
+    const uint  z      = ud[4].y;
     const uint4 u2     = ud[2u + z];
     const uint  tabA   = u2.x;
     const uint  tabB   = u2.y;

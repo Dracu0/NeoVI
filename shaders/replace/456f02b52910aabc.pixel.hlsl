@@ -3,7 +3,7 @@
 // into R16G16B16A16_FLOAT with SRC_ALPHA / INV_SRC_ALPHA RGB blend (write mask 0x7), no depth.
 //
 // Interface (matches translation 1:1):
-// - b0, space0: UserData (20 dwords): ud[2].x = slot 0 table (A), ud[2].y = slot 1 table (B), ud[4].x = USER_ZERO
+// - b0, space0: UserData (12 dwords): ud[2].x = slot 0 table (A), ud[2].y = slot 1 table (B), ud[2].z = USER_ZERO (dword 10)
 // - t252, space1: descriptor table slot lists
 // - t253, space1: per-slot raw buffer view byte shifts
 // - s0 (linear clamp), s1 (point clamp), s2 (trilinear clamp), space0
@@ -21,7 +21,7 @@
 
 cbuffer UserData : register(b0, space0)
 {
-    uint4 ud[5];
+    uint4 ud[3];
 };
 
 ByteAddressBuffer t_tables : register(t252, space1);
@@ -75,7 +75,7 @@ struct PSInput
 
 float4 main(PSInput input) : SV_Target0
 {
-    const uint  z    = ud[4].x;
+    const uint  z    = ud[2].z;
     const uint4 u2   = ud[2u + z];
     const uint  tabA = u2.x;
     const uint  tabB = u2.y;
