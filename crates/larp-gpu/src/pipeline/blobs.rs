@@ -578,23 +578,17 @@ fn pass_over_if_on_disk(kind: &str, name: &str) -> bool {
     false
 }
 
-fn format_hex16<'a>(key: &[u8; 16], buf: &'a mut [u8; 32]) -> &'a str {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    for (i, &b) in key.iter().enumerate() {
-        buf[2 * i] = HEX[(b >> 4) as usize];
-        buf[2 * i + 1] = HEX[(b & 0x0f) as usize];
-    }
-    // SAFETY: `HEX` contains only ASCII digits and lowercase `a..=f`.
-    unsafe { std::str::from_utf8_unchecked(buf) }
+/// Checks whether the decoded 16-byte pipeline blob name is already in the
+/// on-disk index without locking `QUEUED` or counting unpersisted queued writes.
+/// Returns `None` if `DISK_INDEX` has not been scanned yet, avoiding a directory
+/// walk while callers hold `SHARED`.
+pub(crate) fn indexed_on_disk_hex16_if_ready(key: &[u8; 16]) -> Option<bool> {
+    Some(DISK_INDEX.get()?.contains(key))
 }
 
-/// Like [`on_disk`], taking a decoded 16-byte pipeline blob name directly.
-pub(crate) fn on_disk_hex16(key: &[u8; 16]) -> bool {
-    let mut hex = [0u8; 32];
-    let name = format_hex16(key, &mut hex);
-    if QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| q.contains_key(name)) {
-        return true;
-    }
+/// Checks whether the decoded 16-byte pipeline blob name is already indexed on
+/// disk (unlike [`on_disk`], does not lock `QUEUED` or count unpersisted queued writes).
+pub(crate) fn indexed_on_disk_hex16(key: &[u8; 16]) -> bool {
     let Some(dir) = entries() else { return false };
     disk_index(dir).contains(key)
 }
@@ -1202,6 +1196,56 @@ fn invalidate_parent_dir(parent: &Path) {
     created_dirs().invalidate(entries(), parent);
 }
 
+/// Minimum interval between `GlobalMemoryStatusEx` samples while queueing
+/// blobs, so preload bursts reuse the recent headroom reading.
+const HEADROOM_CACHE_MS: u64 = 250;
+
+/// Lock-free cache for the tightest commit/physical memory headroom sample.
+struct HeadroomCache {
+    epoch: OnceLock<Instant>,
+    /// Milliseconds since `epoch`, plus 1 (`0` means never sampled).
+    last_ms: AtomicU64,
+    /// Cached headroom in bytes (`UNKNOWN` encodes `None`).
+    bytes: AtomicU64,
+}
+
+impl HeadroomCache {
+    const UNKNOWN: u64 = u64::MAX;
+
+    const fn new() -> Self {
+        Self {
+            epoch: OnceLock::new(),
+            last_ms: AtomicU64::new(0),
+            bytes: AtomicU64::new(Self::UNKNOWN),
+        }
+    }
+
+    fn get_at(&self, now: Instant, sample: impl FnOnce() -> Option<u64>) -> Option<u64> {
+        let epoch = *self.epoch.get_or_init(|| now);
+        let elapsed = now.saturating_duration_since(epoch).as_millis();
+        let now_ms = u64::try_from(elapsed).unwrap_or(u64::MAX - 1).saturating_add(1);
+        let last = self.last_ms.load(Acquire);
+        if last != 0 && now_ms.saturating_sub(last) < HEADROOM_CACHE_MS {
+            let cached = self.bytes.load(Acquire);
+            return (cached != Self::UNKNOWN).then_some(cached);
+        }
+        if self
+            .last_ms
+            .compare_exchange(last, now_ms, AcqRel, Relaxed)
+            .is_ok()
+        {
+            let sampled = sample().map(|v| v.min(Self::UNKNOWN - 1));
+            let encoded = sampled.unwrap_or(Self::UNKNOWN);
+            self.bytes.store(encoded, Release);
+            return sampled;
+        }
+        let cached = self.bytes.load(Acquire);
+        (cached != Self::UNKNOWN).then_some(cached)
+    }
+}
+
+static HEADROOM_CACHE: HeadroomCache = HeadroomCache::new();
+
 /// Hands `blob` to the writer, once the writers' queue has room for it
 /// ([`QUEUED_BYTES`]): waited for here, before [`QUEUED`] is taken, so the
 /// lookups of other creating threads go on meanwhile. A blob that finds no
@@ -1209,7 +1253,9 @@ fn invalidate_parent_dir(parent: &Path) {
 /// [`ROOM_PATIENCE`], none for a title thread) is not kept.
 fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
     let len = blob.len() as u64;
-    let headroom = super::make::avail_memory_headroom().map(|(commit, phys)| commit.min(phys));
+    let headroom = HEADROOM_CACHE.get_at(Instant::now(), || {
+        super::make::avail_memory_headroom().map(|(commit, phys)| commit.min(phys))
+    });
     let cap = queue_cap(headroom);
     let patience = room_patience();
     let began = Instant::now();
@@ -2054,6 +2100,30 @@ mod tests {
             assert!(cap >= last && (QUEUE_FLOOR..=QUEUE_CAP).contains(&cap));
             last = cap;
         }
+    }
+
+    #[test]
+    fn headroom_cache_throttles_sampling_for_window() {
+        let cache = HeadroomCache::new();
+        let t0 = Instant::now();
+        let calls = std::cell::Cell::new(0usize);
+        let next = |v: Option<u64>, at: Instant| {
+            cache.get_at(at, || {
+                calls.set(calls.get() + 1);
+                v
+            })
+        };
+        assert_eq!(next(Some(4 * GIB), t0), Some(4 * GIB));
+        assert_eq!(calls.get(), 1);
+        assert_eq!(next(Some(1 * GIB), t0 + Duration::from_millis(100)), Some(4 * GIB));
+        assert_eq!(next(Some(1 * GIB), t0 + Duration::from_millis(HEADROOM_CACHE_MS - 1)), Some(4 * GIB));
+        assert_eq!(calls.get(), 1);
+        assert_eq!(next(None, t0 + Duration::from_millis(HEADROOM_CACHE_MS)), None);
+        assert_eq!(calls.get(), 2);
+        assert_eq!(next(Some(2 * GIB), t0 + Duration::from_millis(HEADROOM_CACHE_MS + 10)), None);
+        assert_eq!(calls.get(), 2);
+        assert_eq!(next(Some(u64::MAX), t0 + Duration::from_millis(HEADROOM_CACHE_MS * 2)), Some(u64::MAX - 1));
+        assert_eq!(calls.get(), 3);
     }
 
     #[test]

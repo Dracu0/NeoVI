@@ -1070,11 +1070,13 @@ fn evict_cold_psos_with(evict_drawn: bool, limit: usize) -> u64 {
     }
     let mut non_drawn = Vec::new();
     let mut drawn = Vec::new();
+    let mut all_checked = true;
     {
         let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
         let Some(map) = shared.as_ref() else {
             return 0;
         };
+        let cap = limit.saturating_mul(2);
         for p in map.values() {
             if p.computes()
                 || p.ever_borrowed.load(Ordering::Relaxed)
@@ -1084,12 +1086,31 @@ fn evict_cold_psos_with(evict_drawn: bool, limit: usize) -> u64 {
             {
                 continue;
             }
-            if p.preload_tier() == TIER_DRAWN {
-                if evict_drawn {
-                    drawn.push(Arc::clone(p));
+            let Some(blob) = p.blob_name.get() else {
+                continue;
+            };
+            let tier = p.preload_tier();
+            let target_cap = if all_checked { limit } else { cap };
+            if tier == TIER_DRAWN {
+                if !evict_drawn || (all_checked && non_drawn.len() >= limit) || drawn.len() >= target_cap {
+                    continue;
                 }
+            } else if non_drawn.len() >= target_cap {
+                continue;
+            }
+            match super::blobs::indexed_on_disk_hex16_if_ready(blob) {
+                Some(true) => {}
+                Some(false) => continue,
+                None => all_checked = false,
+            }
+            if tier == TIER_DRAWN {
+                drawn.push(Arc::clone(p));
             } else {
                 non_drawn.push(Arc::clone(p));
+                if all_checked && non_drawn.len() >= limit {
+                    drawn.clear();
+                    break;
+                }
             }
         }
     }
@@ -1101,11 +1122,13 @@ fn evict_cold_psos_with(evict_drawn: bool, limit: usize) -> u64 {
         if evicted as usize >= limit {
             break;
         }
-        let Some(blob) = p.blob_name.get() else {
-            continue;
-        };
-        if !super::blobs::on_disk_hex16(blob) {
-            continue;
+        if !all_checked {
+            let Some(blob) = p.blob_name.get() else {
+                continue;
+            };
+            if !super::blobs::indexed_on_disk_hex16(blob) {
+                continue;
+            }
         }
         if let Some(arc) = p.evict_if_unborrowed() {
             evicted += 1;

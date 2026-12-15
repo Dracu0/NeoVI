@@ -431,6 +431,11 @@ pub(crate) fn cached_dxil_variant(container: &[u8], quad: bool, unpromoted: bool
     CACHE.cached_dxil(|| translation_key(container, variant, postfx_strips(container)))
 }
 
+/// Whether a disk shader cache directory is open for reads and verification.
+pub(crate) fn disk_open() -> bool {
+    CACHE.disk.get().is_some()
+}
+
 /// Header-and-stream persistence check used before shedding DXIL: verifies the
 /// VSH5 header, exact DXIL bytes, metadata layout, and BLAKE3 entry digest
 /// without decoding a `HostShader` or duplicating the DXIL buffer.

@@ -45,7 +45,7 @@ use std::hash::{Hash, Hasher};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
@@ -312,6 +312,29 @@ impl Disk {
 }
 
 static DISK: Mutex<Option<Disk>> = Mutex::new(None);
+/// Persisted `(payload_offset, payload_len)` entries in `created-shaders.bin`,
+/// indexed during startup container replay and updated on save so `shed_dxil`
+/// and `read_shader_container` work on 100% warm runs without locking `DISK`.
+/// Lock order when both are acquired: `DISK` -> `SHADER_INDEX`.
+static SHADER_INDEX: RwLock<Option<HashMap<[u8; 8], (u64, u32)>>> = RwLock::new(None);
+
+fn merge_shader_index(entries: impl IntoIterator<Item = ([u8; 8], (u64, u32))>) {
+    let mut iter = entries.into_iter().peekable();
+    if iter.peek().is_none() {
+        return;
+    }
+    let mut guard = SHADER_INDEX.write().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    for (key, loc) in iter {
+        map.entry(key)
+            .and_modify(|cur| {
+                if loc.0 > cur.0 {
+                    *cur = loc;
+                }
+            })
+            .or_insert(loc);
+    }
+}
 
 const IO_BUFFER: usize = 1024 * 1024;
 
@@ -454,23 +477,35 @@ fn load_disk_shared(dir: &Path) -> io::Result<Disk> {
 /// (16 lowercase hex chars). Used to gate `Shader::container` shedding (`S6-02`).
 pub(super) fn shader_persisted(hash: &str) -> bool {
     let Some(h) = hex8(hash) else { return false };
-    DISK.lock()
+    SHADER_INDEX
+        .read()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
-        .is_some_and(|d| d.shaders.contains_key(&h))
+        .is_some_and(|m| m.contains_key(&h))
+}
+
+/// Holds one read lock on [`SHADER_INDEX`] for a full shedding sweep so
+/// callers never lock `DISK` or re-acquire the index once per shader.
+pub(super) fn with_persisted_shaders<R>(f: impl FnOnce(&dyn Fn(&str) -> bool) -> R) -> R {
+    let guard = SHADER_INDEX.read().unwrap_or_else(|e| e.into_inner());
+    let check = |hash: &str| {
+        guard
+            .as_ref()
+            .is_some_and(|m| hex8(hash).is_some_and(|h| m.contains_key(&h)))
+    };
+    f(&check)
 }
 
 /// Reloads a persisted shader container by its 16-hex-char BLAKE3 prefix using
-/// the exact `(offset, len)` recorded in [`DISK`], verifying the hash before
-/// returning.
+/// the exact `(offset, len)` recorded in [`SHADER_INDEX`], verifying the hash
+/// before returning.
 pub(super) fn read_shader_container(hash: &str) -> Option<Vec<u8>> {
     let dir = super::blobs::dir()?;
     let h = hex8(hash)?;
-    let (offset, len) = *DISK
-        .lock()
+    let (offset, len) = *SHADER_INDEX
+        .read()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()?
-        .shaders
         .get(&h)?;
     let mut file = std::fs::File::open(dir.join(SHADERS_FILE)).ok()?;
     file.seek(SeekFrom::Start(offset)).ok()?;
@@ -587,7 +622,11 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
         // A metadata checkpoint can beat the first blob writer, and some
         // drivers never return a blob. The history needs its own directory.
         None => match std::fs::create_dir_all(dir).and_then(|()| load_disk_shared(dir)) {
-            Ok(index) => disk.insert(index),
+            Ok(mut index) => {
+                // Move shader offsets into SHADER_INDEX so DISK does not hold a duplicate map.
+                merge_shader_index(std::mem::take(&mut index.shaders));
+                disk.insert(index)
+            }
             Err(e) => return Some(Err(e)),
         },
     };
@@ -604,10 +643,18 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
     if fresh.is_empty() && fresh_shaders.is_empty() && fresh_quads.is_empty() && fresh_drawn.is_empty() {
         return None;
     }
-    let new_shaders: Vec<_> = fresh_shaders
-        .into_iter()
-        .filter(|s| hex8(&s.hash).is_some_and(|h| !disk.shaders.contains_key(&h)))
-        .collect();
+    let new_shaders: Vec<_> = {
+        let index = SHADER_INDEX.read().unwrap_or_else(|e| e.into_inner());
+        fresh_shaders
+            .into_iter()
+            .filter(|s| {
+                hex8(&s.hash).is_some_and(|h| {
+                    !disk.shaders.contains_key(&h)
+                        && !index.as_ref().is_some_and(|m| m.contains_key(&h))
+                })
+            })
+            .collect()
+    };
     let new: Vec<_> = fresh.into_iter().filter(|(key, _)| !disk.keys.contains(key)).collect();
     let new_quads: Vec<_> = fresh_quads.into_iter().filter(|key| !disk.has_quad(key)).collect();
     let new_drawn: Vec<_> = fresh_drawn.into_iter().filter(|key| !disk.has_drawn(key)).collect();
@@ -637,11 +684,11 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
             match append_with_offsets(&dir.join(SHADERS_FILE), disk.shaders_whole, SHADERS_TAG, bodies) {
                 Ok((whole, offsets)) => {
                     disk.shaders_whole = whole;
-                    for ((s, _), loc) in held_shaders.iter().zip(offsets) {
-                        if let Some(h) = hex8(&s.hash) {
-                            disk.shaders.insert(h, loc);
-                        }
-                    }
+                    let persisted = held_shaders
+                        .iter()
+                        .zip(offsets)
+                        .filter_map(|((s, _), loc)| hex8(&s.hash).map(|h| (h, loc)));
+                    merge_shader_index(persisted);
                 }
                 Err(e) => {
                     drop(held_shaders);
@@ -711,35 +758,48 @@ fn parse_shaders(
     input: impl Read,
     needed: Option<&HashSet<&str>>,
 ) -> io::Result<(HashMap<String, StoredShader>, u64)> {
+    parse_shaders_indexed(input, needed).map(|(stored, whole, _)| (stored, whole))
+}
+
+fn parse_shaders_indexed(
+    input: impl Read,
+    needed: Option<&HashSet<&str>>,
+) -> io::Result<(HashMap<String, StoredShader>, u64, Vec<([u8; 8], (u64, u32))>)> {
     let mut stored = HashMap::new();
+    let mut indexed = Vec::new();
     let mut batch = Vec::new();
     let mut bytes = 0;
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
-    let whole = read_records(input, SHADERS_TAG, |body| {
+    let whole = read_records_at(input, SHADERS_TAG, |offset, body| {
         // Do not pin spare capacity from incremental growth in a shared shader.
         body.shrink_to_fit();
         bytes += body.len();
-        batch.push(std::mem::take(body));
+        batch.push((offset, std::mem::take(body)));
         if batch.len() == BATCH_RECORDS || bytes >= BATCH_BYTES {
-            index_shader_batch(&mut stored, &mut batch, bytes, threads, needed);
+            index_shader_batch(&mut stored, &mut indexed, &mut batch, bytes, threads, needed);
             bytes = 0;
         }
         true
     })?;
-    index_shader_batch(&mut stored, &mut batch, bytes, threads, needed);
-    Ok((stored, whole))
+    index_shader_batch(&mut stored, &mut indexed, &mut batch, bytes, threads, needed);
+    Ok((stored, whole, indexed))
 }
 
 /// Hash large batches in parallel, then insert in file order. A repeated
 /// short key must always select the last complete record, even across batches.
 fn index_shader_batch(
     stored: &mut HashMap<String, StoredShader>,
-    batch: &mut Vec<Vec<u8>>,
+    indexed: &mut Vec<([u8; 8], (u64, u32))>,
+    batch: &mut Vec<(u64, Vec<u8>)>,
     bytes: usize,
     max_threads: usize,
     needed: Option<&HashSet<&str>>,
 ) {
-    let mut insert = |hash: blake3::Hash, container| {
+    let mut insert = |hash: blake3::Hash, offset: u64, container: Vec<u8>| {
+        if let Ok(len) = u32::try_from(container.len()) {
+            let short: [u8; 8] = hash.as_bytes()[..8].try_into().expect("BLAKE3 >= 8 bytes");
+            indexed.push((short, (offset, len)));
+        }
         let hex = hash.to_hex();
         let key = &hex[..16];
         if needed.is_none_or(|keys| keys.contains(key)) {
@@ -748,8 +808,8 @@ fn index_shader_batch(
     };
     let threads = max_threads.min(batch.len() / 64);
     if threads <= 1 || bytes < 256 * 1024 {
-        for container in batch.drain(..) {
-            insert(blake3::hash(&container), container);
+        for (offset, container) in batch.drain(..) {
+            insert(blake3::hash(&container), offset, container);
         }
         return;
     }
@@ -763,12 +823,12 @@ fn index_shader_batch(
                 let Some((chunk, output)) = work.lock().unwrap_or_else(|e| e.into_inner()).next() else {
                     break;
                 };
-                output.extend(chunk.iter().map(|container| blake3::hash(container)));
+                output.extend(chunk.iter().map(|(_, container)| blake3::hash(container)));
             });
         }
     });
-    for (container, hash) in batch.drain(..).zip(hashes.into_iter().flatten()) {
-        insert(hash, container);
+    for ((offset, container), hash) in batch.drain(..).zip(hashes.into_iter().flatten()) {
+        insert(hash, offset, container);
     }
 }
 
@@ -812,7 +872,11 @@ pub(crate) fn selected_containers(needed: &HashSet<&str>) -> HashMap<String, Sto
 fn load_containers(needed: Option<&HashSet<&str>>) -> HashMap<String, StoredShader> {
     let Some(dir) = super::blobs::dir() else { return HashMap::new() };
     let Ok(file) = std::fs::File::open(dir.join(SHADERS_FILE)) else { return HashMap::new() };
-    parse_shaders(BufReader::with_capacity(IO_BUFFER, file), needed).unwrap_or_default().0
+    let Ok((stored, _, indexed)) = parse_shaders_indexed(BufReader::with_capacity(IO_BUFFER, file), needed) else {
+        return HashMap::new();
+    };
+    merge_shader_index(indexed);
+    stored
 }
 
 #[cfg(test)]
@@ -957,11 +1021,14 @@ mod replay_tests {
         let needed = HashSet::from([&hash[..16]]);
         for (filter, count) in [(None, 128), (Some(&needed), 1)] {
             let mut stored = HashMap::new();
-            for _ in 0..2 {
-                let mut batch: Vec<_> = (0..257).map(|i| vec![(i % 128) as u8; 2048]).collect();
+            let mut indexed = Vec::new();
+            for round in 0..2u64 {
+                let mut batch: Vec<_> = (0..257)
+                    .map(|i| (round * 257 * 2052 + i * 2052, vec![(i % 128) as u8; 2048]))
+                    .collect();
                 // Equal bytes have equal hashes. Track allocations to tell which copy won.
-                let last = batch.last().unwrap().as_ptr();
-                index_shader_batch(&mut stored, &mut batch, 257 * 2048, 4, filter);
+                let last = batch.last().unwrap().1.as_ptr();
+                index_shader_batch(&mut stored, &mut indexed, &mut batch, 257 * 2048, 4, filter);
                 assert!(batch.is_empty());
                 assert_eq!(stored.len(), count);
                 assert_eq!(container(&stored, &[0; 2048]).as_ptr(), last);
