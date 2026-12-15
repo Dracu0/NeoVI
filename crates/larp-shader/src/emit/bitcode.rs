@@ -8,9 +8,16 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
+mod lds_preload;
+mod load_vec;
 pub mod loops;
+mod mesh_fold;
 pub mod opt;
 mod pairs;
+mod reuse;
+mod structural;
+mod uniform_analysis;
+mod uniformity;
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
 /// tables that are never iterated (so output ordering never depends on hashes).
@@ -93,12 +100,20 @@ enum TypeDef {
     Int(u32),
     Float,
     Double,
+    Half,
     /// Pointee and address space.
     Ptr(Ty, u32),
     Struct(Option<String>, Vec<Ty>),
     Array(u32, Ty),
     Vector(u32, Ty),
     Func(Ty, Vec<Ty>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LdsState {
+    Absent,
+    Valid { global: V, dwords: u32 },
+    Unsupported,
 }
 
 /// A value: a global variable, a function, a module constant, or an
@@ -127,13 +142,14 @@ struct Global {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Const {
     Int(i64),
+    Half(u16),
     Float(u32),
     Undef,
     Aggregate(std::sync::Arc<[u32]>),
 }
 
 /// LLVM binary opcodes (the same codes serve the float forms).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Bin {
     Add = 0,
     Sub = 1,
@@ -188,6 +204,10 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    #[allow(dead_code)]
+    FpTrunc = 7,
+    #[allow(dead_code)]
+    FpExt = 8,
     Bitcast = 11,
 }
 
@@ -421,9 +441,105 @@ pub(crate) struct Module {
     /// ([`Self::note_class_input`]): a check on the bits is integer code, which
     /// [`Self::strict_fp_insts`] does not see.
     class_inputs: Vec<V>,
+    pub(crate) legacy_mul_sites: crate::det::HashSet<u32>,
+    /// `Bin::Add` instruction ids emitted by console `v_mad_legacy_f32` /
+    /// `v_mac_legacy_f32`, eligible for Bitwuzla-verified `FMad` contraction.
+    pub(crate) legacy_mad_sites: Vec<(u32, u32)>,
+    /// `Select` instruction ids emitted by `Lower::legacy_mul` eligible for post-FACTS
+    /// elimination in `Module::simplify_legacy_mul_guards`.
+    legacy_mul_guards: Vec<u32>,
+    /// `Bin::Add` instruction ids emitted by `v_mad_legacy_f32`/`v_mac_legacy_f32` eligible
+    /// for post-guard `FMad` fusion in `Module::fuse_fmad_candidates`.
+    fmad_candidates: Vec<u32>,
+    /// Synthetic `LOOP_LIMIT` compare instruction ids eligible for `Module::strip_bounded_loop_guards`.
+    loop_limit_guards: Vec<u32>,
+    /// Allows byte-loop stripping when exact mesh counts are active.
+    allow_byte_loop: bool,
+    /// Before CSE, direct t252 projections keyed by original base and byte displacement.
+    table_words: Vec<(usize, V, u32, V)>,
+    /// Set only for an all-lane, exact count plan with real count operands.
+    pub(crate) exact_mesh_counts: bool,
+    /// Optional live-in dword budget for a profiled cliff.
+    cliff_cap: Option<usize>,
+    /// Whether `Rule::LanePairs` pairing was applied to this module.
+    pub(crate) lane_pairs: bool,
 }
 
 impl Module {
+    pub(crate) fn mark_legacy_mad_site(&mut self, add: V, prod: V) {
+        let V::Inst(add_i) = add else { return };
+        let V::Inst(mut prod_i) = prod else { return };
+        for _ in 0..4 {
+            match self.insts[prod_i as usize].op {
+                Op::Bin(Bin::Mul, _, _) => {
+                    self.legacy_mad_sites.push((add_i, prod_i));
+                    return;
+                }
+                Op::Select(_, a, b) => {
+                    if let V::Inst(bi) = b
+                        && matches!(self.insts[bi as usize].op, Op::Bin(Bin::Mul, _, _) | Op::Select(..))
+                    {
+                        prod_i = bi;
+                    } else if let V::Inst(ai) = a
+                        && matches!(self.insts[ai as usize].op, Op::Bin(Bin::Mul, _, _) | Op::Select(..))
+                    {
+                        prod_i = ai;
+                    } else {
+                        return;
+                    }
+                }
+                _ => return,
+            }
+        }
+    }
+
+    pub(crate) fn mark_legacy_mul_guard(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.legacy_mul_guards.push(i);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn mark_fmad_candidate(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.fmad_candidates.push(i);
+        }
+    }
+
+    pub(crate) fn resolve_lds_state(&self) -> LdsState {
+        let mut found: Option<(u32, u32)> = None;
+        for (idx, g) in self.globals.iter().enumerate() {
+            if g.space != 3 {
+                continue;
+            }
+            if found.is_some() || g.init.is_some() || g.name != "lds" {
+                return LdsState::Unsupported;
+            }
+            let TypeDef::Array(len, elem_ty) = self.types[g.ty.0 as usize] else {
+                return LdsState::Unsupported;
+            };
+            if len == 0 || self.types[elem_ty.0 as usize] != TypeDef::Int(32) {
+                return LdsState::Unsupported;
+            }
+            if !matches!(self.types[g.ptr.0 as usize], TypeDef::Ptr(ty, 3) if ty == g.ty) {
+                return LdsState::Unsupported;
+            }
+            found = Some((idx as u32, len));
+        }
+        match found {
+            None => LdsState::Absent,
+            Some((idx, dwords)) => LdsState::Valid {
+                global: V::Global(idx),
+                dwords,
+            },
+        }
+    }
+
+    pub(crate) fn mark_loop_limit_guard(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.loop_limit_guards.push(i);
+        }
+    }
     fn ty(&mut self, def: TypeDef) -> Ty {
         if let Some(&t) = self.type_ids.get(&def) {
             return Ty(t);
@@ -530,6 +646,20 @@ impl Module {
     pub fn f32(&mut self, bits: u32) -> V {
         let t = self.float();
         self.constant(t, Const::Float(bits))
+    }
+    pub fn half(&mut self) -> Ty {
+        self.ty(TypeDef::Half)
+    }
+    pub fn f16(&mut self, bits: u16) -> V {
+        let t = self.half();
+        self.constant(t, Const::Half(bits))
+    }
+    pub(crate) fn half_bits(&self, v: V) -> Option<u16> {
+        let V::Const(c) = v else { return None };
+        match self.consts[c as usize].1 {
+            Const::Half(bits) => Some(bits),
+            _ => None,
+        }
     }
     pub fn undef(&mut self, ty: Ty) -> V {
         self.constant(ty, Const::Undef)
@@ -2033,6 +2163,26 @@ impl Module {
         let V::Inst(i) = phi else { panic!() };
         self.insts[i as usize].op = Op::Phi(incoming);
     }
+    /// Move the outgoing edges along with the suffix, preserving successor phis.
+    #[allow(dead_code)]
+    pub(super) fn split_tail(&mut self, block: usize, pos: usize) -> usize {
+        let tail = self.new_block();
+        self.blocks[tail].body = self.blocks[block].body.split_off(pos);
+        self.blocks[tail].term = self.blocks[block].term.take();
+        for &s in successors(self.blocks[tail].term).iter() {
+            for &id in &self.blocks[s].phis {
+                if let Op::Phi(inc) = &mut self.insts[id as usize].op {
+                    for (_, p) in inc {
+                        if *p == block {
+                            *p = tail;
+                        }
+                    }
+                }
+            }
+        }
+        tail
+    }
+
     pub fn terminate(&mut self, block: usize, t: Term) {
         self.blocks[block].term = Some(t);
     }
@@ -2753,6 +2903,7 @@ impl Module {
                 TypeDef::Void => w.record(2, &[]),
                 TypeDef::Float => w.record(3, &[]),
                 TypeDef::Double => w.record(4, &[]),
+                TypeDef::Half => w.record(10, &[]),
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
                 TypeDef::Ptr(p, space) => w.record(8, &[u64::from(p.0), u64::from(*space)]),
                 TypeDef::Array(n, e) => w.record(11, &[u64::from(*n), u64::from(e.0)]),
@@ -2845,6 +2996,7 @@ impl Module {
             match c {
                 Const::Undef => w.record(3, &[]),
                 Const::Int(v) => w.record(4, &[signed(*v)]),
+                Const::Half(bits) => w.record(6, &[u64::from(*bits)]),
                 Const::Float(bits) => w.record(6, &[u64::from(*bits)]),
                 Const::Aggregate(ids) => {
                     r.clear();
