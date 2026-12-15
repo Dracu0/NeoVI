@@ -2582,7 +2582,8 @@ enum LiveKind {
 /// Cached [`Live`] snapshots for one [`BOTTOMS`] count: an unscoped snapshot shared by every
 /// list, a `submitted_only` snapshot shared by foreign lists with no own pending BLAS diffs
 /// (checked in O(1) via [`PENDING_BLAS`]), and up to [`LIVE_CACHE_CAP`] per-list scoped
-/// snapshots evicted FIFO.
+/// snapshots evicted FIFO. Entries of an older count leave the cache on replacement or in
+/// [`trim_live_tables`].
 struct LiveCache {
     at: u64,
     unscoped: Option<Arc<Live>>,
@@ -2635,6 +2636,9 @@ impl LiveCache {
     /// Inserts `live` for `at`, clearing stale entries when `at` changed and
     /// returning any evicted entries to drop outside the cache lock.
     fn insert(&mut self, at: u64, list: u64, kind: LiveKind, live: Arc<Live>) -> Vec<Arc<Live>> {
+        if at < self.at {
+            return vec![live];
+        }
         let mut evicted = Vec::new();
         if self.at != at {
             evicted.extend(self.unscoped.take());
@@ -2676,8 +2680,44 @@ impl LiveCache {
     }
 }
 
+/// A change of bottom levels can be followed by a long gap with no top-level
+/// builds. No list can reuse the old tables then, but the cache still holds
+/// their position ranges, slab leases and sparse spans. Retire them only if
+/// already obsolete at the previous sweep, letting normal rebuilds evict them.
+fn take_stale_tables(
+    cache: &std::sync::RwLock<LiveCache>,
+    current: u64,
+    previous: &AtomicU64,
+) -> Option<LiveCache> {
+    let cutoff = previous.swap(current, Ordering::Relaxed).min(current);
+    // Skip a busy cache. In particular a rebuild can be uploading a table.
+    let mut kept = match cache.try_write() {
+        Ok(kept) => kept,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    if kept.at >= cutoff || kept.is_empty() {
+        return None;
+    }
+    let empty = LiveCache {
+        at: current,
+        hints: kept.hints,
+        ..LiveCache::new()
+    };
+    Some(std::mem::replace(&mut *kept, empty))
+}
+
 /// The cached [`Live`] snapshots at the current count of [`BOTTOMS`].
 static LIVE: std::sync::RwLock<LiveCache> = std::sync::RwLock::new(LiveCache::new());
+
+/// Once per host sweep. Retire outside the cache lock. Recordings and
+/// standing top levels keep their own references to the resources they use.
+pub(crate) fn trim_live_tables() {
+    static PREVIOUS: AtomicU64 = AtomicU64::new(0);
+    if let Some(old) = take_stale_tables(&LIVE, BOTTOMS.load(Ordering::Acquire), &PREVIOUS) {
+        crate::host::retire(old);
+    }
+}
 
 /// Invalidates all cached [`Live`] snapshots. Must never be called under `MAP`.
 fn invalidate_live() {
@@ -10395,19 +10435,10 @@ mod triangles_shader_tests {
 
     #[test]
     fn live_cache_tracks_unscoped_and_bounded_per_list_entries() {
-        use super::{Holds, LIVE_CACHE_CAP, Live, LiveCache};
+        use super::{LIVE_CACHE_CAP, LiveCache};
         use std::sync::Arc;
 
-        let make = || {
-            Arc::new(Live {
-                table: Vec::new(),
-                offsets: Vec::new(),
-                entries: 0,
-                gpu: None,
-                holds: Arc::new(Holds { buffers: Vec::new(), leases: Vec::new(), spans: Vec::new() }),
-                ranges: Arc::new(Vec::new()),
-            })
-        };
+        let make = || dummy_live(0);
 
         let mut cache = LiveCache::new();
         let a = make();
@@ -10467,6 +10498,75 @@ mod triangles_shader_tests {
         assert!(Arc::ptr_eq(&evicted[0], &unscoped));
         assert!(cache.get(20, 42, |_| false).is_none());
         assert!(Arc::ptr_eq(&cache.get(21, 7, |_| true).unwrap(), &next));
+    }
+
+    fn dummy_live(entries: u32) -> Arc<Live> {
+        Arc::new(Live {
+            table: Vec::new(),
+            offsets: Vec::new(),
+            entries,
+            gpu: None,
+            holds: Arc::new(Holds { buffers: Vec::new(), leases: Vec::new(), spans: Vec::new() }),
+            ranges: Arc::new(Vec::new()),
+        })
+    }
+
+    #[test]
+    fn stale_tables_retire_together_without_releasing_recorded_owners() {
+        let cache = std::sync::RwLock::new(LiveCache::new());
+        let previous = std::sync::atomic::AtomicU64::new(0);
+        let sweep = |current| super::take_stale_tables(&cache, current, &previous);
+        let mut tables: Vec<_> = (0..4u64)
+            .map(|id| {
+                let table = dummy_live(id as u32);
+                let weak = Arc::downgrade(&table);
+                cache.write().unwrap().insert(5, id, LiveKind::PerList, table);
+                weak
+            })
+            .collect();
+        let submitted = dummy_live(100);
+        tables.push(Arc::downgrade(&submitted));
+        cache.write().unwrap().insert(5, 10, LiveKind::SubmittedOnly, submitted);
+        let recording = cache.read().unwrap().get(5, 0, |_| true).unwrap();
+        assert!(sweep(5).is_none());
+        assert!(sweep(5).is_none());
+        assert!(sweep(6).is_none());
+        let reader = cache.read().unwrap();
+        assert!(sweep(6).is_none());
+        drop(reader);
+
+        let old = sweep(7).unwrap();
+        assert!(cache.read().unwrap().get(5, 0, |_| true).is_none());
+        assert!(cache.read().unwrap().get(5, 10, |_| false).is_none());
+        assert!(sweep(8).is_none());
+        assert!(sweep(8).is_none());
+        assert!(tables.iter().all(|t| t.upgrade().is_some()));
+        drop(old);
+        assert!(tables[1..].iter().all(|t| t.upgrade().is_none()));
+        assert_eq!(recording.entries, 0);
+        drop(recording);
+        assert!(tables[0].upgrade().is_none());
+    }
+
+    #[test]
+    fn rebuild_between_sweeps_keeps_the_new_table() {
+        let cache = std::sync::RwLock::new(LiveCache::new());
+        let previous = std::sync::atomic::AtomicU64::new(0);
+        let sweep = |current| super::take_stale_tables(&cache, current, &previous);
+        cache.write().unwrap().hints = Some((1, 2, 3, 4));
+        cache.write().unwrap().insert(5, 1, LiveKind::Unscoped, dummy_live(50));
+        assert!(sweep(6).is_none());
+        let old = cache.write().unwrap().insert(6, 1, LiveKind::Unscoped, dummy_live(60));
+        assert_eq!(old.len(), 1);
+        assert!(sweep(7).is_none());
+        assert_eq!(cache.read().unwrap().get(6, 1, |_| false).unwrap().entries, 60);
+        assert!(sweep(7).is_some());
+        let mut kept = cache.write().unwrap();
+        assert_eq!(kept.hints, Some((1, 2, 3, 4)));
+        kept.insert(6, 1, LiveKind::Unscoped, dummy_live(61));
+        assert!(kept.get(6, 1, |_| false).is_none());
+        kept.insert(7, 1, LiveKind::Unscoped, dummy_live(70));
+        assert_eq!(kept.get(7, 1, |_| false).unwrap().entries, 70);
     }
 
     #[test]

@@ -994,6 +994,7 @@ fn sweep() {
     crate::pipeline::evict_cold_psos();
     crate::memory::let_go_idle();
     crate::shadow::let_go_idle();
+    crate::rt::trim_live_tables();
     crate::heaps::trim_idle_card_spare();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
