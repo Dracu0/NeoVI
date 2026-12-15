@@ -55,6 +55,7 @@
 // API would trust.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
@@ -637,6 +638,71 @@ fn report() {
 /// `CREATE_SUSPENDED`.
 const CREATE_SUSPENDED: u32 = 4;
 
+/// Maps `CreateThread` handle -> real RAGE 9 thread entry RVA (when started
+/// via the title's trampoline at `title+0x2215ea0`) so `SetThreadPriority`
+/// can apply per-RVA priority tiering and hybrid audio placement.
+static THREAD_ENTRY_RVA: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
+
+const TITLE_MIX_WORKER: usize = 0x221_c1f0;
+const SUBRENDER_WORKER: usize = 0x43c_4140;
+const RENDER_WRAPPER: usize = 0x23c_efb0;
+const RENDER_WORKER: usize = 0x23c_efe0;
+
+fn record_thread_entry(thread: *mut c_void, start: *const c_void, parameter: *mut c_void) -> Option<usize> {
+    if thread.is_null() || parameter.is_null() {
+        return None;
+    }
+    let base = crate::runtime::main_image()?;
+    if (start as usize).wrapping_sub(base) != 0x221_5ea0 {
+        return None;
+    }
+    // SAFETY: title's thread-start wrapper block `[real_fn, real_arg, handle]`.
+    let real_fn = unsafe { (parameter as *const usize).read_unaligned() };
+    let rva = real_fn.wrapping_sub(base);
+    let mut map = THREAD_ENTRY_RVA.lock().unwrap_or_else(|e| e.into_inner());
+    map.get_or_insert_with(HashMap::new).insert(thread as usize, rva);
+    Some(rva)
+}
+
+/// Computes the effective Windows thread priority for a title `SetThreadPriority`
+/// call, combining per-RVA tiering (Render/Subrender boost, `SysDependency`
+/// lowering) with NeoVI's non-realtime cap and `TIME_CRITICAL` (`>= 15`) audio
+/// protection.
+fn tier_priority(
+    rva: Option<usize>,
+    priority: i32,
+    audio_override: Option<&str>,
+    job_override: Option<&str>,
+    cap: Option<i32>,
+) -> i32 {
+    const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
+    let tiered = match rva {
+        // Subrender recording workers (0 -> +2 HIGHEST)
+        Some(SUBRENDER_WORKER) if priority < 2 => 2,
+        // Render thread (+1 -> +2 HIGHEST); `0x23cefb0` tail-calls `0x23cefe0`.
+        Some(RENDER_WRAPPER | RENDER_WORKER) if priority < 2 => 2,
+        // Title audio mixer: ALWAYS preserve TIME_CRITICAL (>= 15) unless the
+        // user explicitly sets `LARP_AUDIO_PRIO`.
+        Some(TITLE_MIX_WORKER) if priority >= THREAD_PRIORITY_TIME_CRITICAL => audio_override
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .unwrap_or(priority),
+        // SysDependency job workers (+2 -> 0 NORMAL by default, overridable via
+        // `LARP_JOB_PRIO`) so job workers stay below Render & Subrender.
+        Some(TITLE_MIX_WORKER) if priority == 2 => job_override
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .unwrap_or(0),
+        _ => priority,
+    };
+    if priority >= THREAD_PRIORITY_TIME_CRITICAL {
+        tiered
+    } else {
+        match cap {
+            Some(max_p) if tiered > max_p => max_p,
+            _ => tiered,
+        }
+    }
+}
+
 /// A title image's new thread, bound where the title's threads run (the
 /// module's text) before it runs: created suspended, bound, then let go
 /// unless the title asked for it suspended.
@@ -649,6 +715,8 @@ pub extern "system" fn CreateThread(
     id: *mut u32,
 ) -> *mut c_void {
     let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
+    let orig_start = start;
+    let orig_parameter = parameter;
     let (start, parameter, wrapped) = if !start.is_null() && flush_denormals() {
         // SAFETY: the title passes a thread start routine with this signature.
         let routine = unsafe { std::mem::transmute::<*const c_void, extern "system" fn(*mut c_void) -> u32>(start) };
@@ -665,10 +733,13 @@ pub extern "system" fn CreateThread(
             // SAFETY: Windows did not create a thread to take ownership.
             drop(unsafe { Box::from_raw(wrapped) });
         }
-    } else if bind_before_start {
-        bind(thread, Side::Title);
-        if flags & CREATE_SUSPENDED == 0 {
-            host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
+    } else {
+        let _ = record_thread_entry(thread, orig_start, orig_parameter);
+        if bind_before_start {
+            bind(thread, Side::Title);
+            if flags & CREATE_SUSPENDED == 0 {
+                host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
+            }
         }
     }
     thread
@@ -905,21 +976,46 @@ fn record_at_priority<T>(
     record()
 }
 
-/// Clamps non-realtime title `SetThreadPriority` requests to [`title_priority_max`]
-/// so high-priority Xbox worker threads cannot starve D3D12/submit threads on 6C/12T,
-/// while ALWAYS preserving `THREAD_PRIORITY_TIME_CRITICAL` (`>= 15`) so the title's
-/// real-time audio mixer never drops below audio priority (fixes v0.5.0 audio crackle).
+/// Applies per-RVA thread priority tiering (boosting Render/Subrender, lowering
+/// `SysDependency` job workers) and clamps non-realtime title `SetThreadPriority`
+/// requests to [`title_priority_max`], while ALWAYS preserving
+/// `THREAD_PRIORITY_TIME_CRITICAL` (`>= 15`) so the title's real-time audio mixer
+/// never drops below audio priority (fixes v0.5.0 audio crackle) and placing the
+/// mixer off LP-E cores on hybrid CPUs via `SetThreadSelectedCpuSets`.
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
     const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
-    let clamped = if priority >= THREAD_PRIORITY_TIME_CRITICAL {
-        priority
-    } else {
-        match title_priority_max() {
-            Some(max_p) if priority > max_p => max_p,
-            _ => priority,
-        }
-    };
-    host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32)(thread, clamped)
+    let rva = THREAD_ENTRY_RVA
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(&(thread as usize)).copied());
+    if rva == Some(TITLE_MIX_WORKER) && priority >= THREAD_PRIORITY_TIME_CRITICAL {
+        larp_core::thread_policy::place_audio_thread(
+            thread,
+            larp_core::thread_policy::AudioThread::Mixer,
+            "title audio mixer",
+        );
+    }
+    let audio_override = std::env::var("LARP_AUDIO_PRIO").ok();
+    let job_override = std::env::var("LARP_JOB_PRIO").ok();
+    let adjusted = tier_priority(
+        rva,
+        priority,
+        audio_override.as_deref(),
+        job_override.as_deref(),
+        title_priority_max(),
+    );
+    if let Some(rva) = rva
+        && adjusted != priority
+    {
+        tracing::info!(
+            entry = format_args!("title+{rva:#x}"),
+            from = priority,
+            to = adjusted,
+            "thread priority adjusted for PC scheduling"
+        );
+    }
+    host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32)(thread, adjusted)
 }
 
 /// Keeps Windows wake boosts active when the title tries to disable them.
@@ -1237,5 +1333,24 @@ mod tests {
         assert!(super::disable_ecoqos_enabled_from(Some("1")));
         assert!(!super::disable_ecoqos_enabled_from(Some("0")));
         assert!(!super::disable_ecoqos_enabled_from(Some("off")));
+    }
+
+    #[test]
+    fn rva_priority_tiering_preserves_time_critical_audio_and_tiers_workers() {
+        // Audio mixer keeps TIME_CRITICAL (15) by default even with a non-realtime cap.
+        assert_eq!(super::tier_priority(Some(super::TITLE_MIX_WORKER), 15, None, None, Some(1)), 15);
+        assert_eq!(super::tier_priority(None, 15, None, None, Some(1)), 15);
+        // Explicit LARP_AUDIO_PRIO still overrides the mixer when requested.
+        assert_eq!(super::tier_priority(Some(super::TITLE_MIX_WORKER), 15, Some("2"), None, Some(1)), 2);
+
+        // Render and Subrender boost to HIGHEST (+2) when uncapped, or respect the <=12T cap (+1).
+        assert_eq!(super::tier_priority(Some(super::SUBRENDER_WORKER), 0, None, None, None), 2);
+        assert_eq!(super::tier_priority(Some(super::RENDER_WRAPPER), 1, None, None, None), 2);
+        assert_eq!(super::tier_priority(Some(super::RENDER_WORKER), 1, None, None, None), 2);
+        assert_eq!(super::tier_priority(Some(super::SUBRENDER_WORKER), 0, None, None, Some(1)), 1);
+
+        // SysDependency job workers lower from +2 to 0 (NORMAL) by default, overridable via LARP_JOB_PRIO.
+        assert_eq!(super::tier_priority(Some(super::TITLE_MIX_WORKER), 2, None, None, None), 0);
+        assert_eq!(super::tier_priority(Some(super::TITLE_MIX_WORKER), 2, None, Some("1"), None), 1);
     }
 }

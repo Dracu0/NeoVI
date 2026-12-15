@@ -1432,6 +1432,14 @@ fn wake_decoder_slot(index: u32) {
                 .spawn(move || {
                     let workers = DECODERS.wait().len();
                     super::placement::console_float_mode();
+                    // Place XMA decoder off LP-E cores on hybrid CPUs via SetThreadSelectedCpuSets.
+                    // SAFETY: GetCurrentThread returns the calling worker's pseudo-handle.
+                    let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThread() };
+                    larp_core::thread_policy::place_audio_thread(
+                        thread,
+                        larp_core::thread_policy::AudioThread::Xma,
+                        "larp-xma",
+                    );
                     if tuning().priority {
                         raise_for_audio();
                     }
