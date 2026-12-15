@@ -17034,6 +17034,7 @@ struct Presenter {
     ahead: Vec<(HostList, u64)>,
     hwnd: HWND,
     meter: Meter,
+    display: DisplayTracker,
 }
 
 /// The profiler's plots (`larp_tracy`), at each present: the frame's
@@ -17815,6 +17816,7 @@ impl Host {
         }
         // Select one scene for generation, both warp paths, readbacks and direct
         // presentation. The title keeps its unmodified image and temporal history.
+        sync_display_state(p);
         crate::dlssfg::begin_present();
         let enhanced = crate::dlss::nr::present(self, shown, size, format);
         let shown = enhanced.as_deref().unwrap_or(shown);
@@ -18309,16 +18311,21 @@ impl Host {
             let asked = DISPLAY_ASKED.load(Ordering::Acquire);
             let env_mode = std::env::var("LARP_DISPLAY_MODE").ok();
             if startup_borderless(asked, env_mode.as_deref()) {
-                let _ = PostMessageW(
+                if PostMessageW(
                     Some(hwnd),
                     WM_APP_BORDERLESS,
                     WPARAM(usize::from(ASKED_BORDERLESS)),
                     LPARAM(0),
-                );
+                )
+                .is_ok()
+                {
+                    mark_refit_pending();
+                }
                 tracing::info!("display mode: borderless fullscreen queued");
             } else {
                 tracing::info!("display mode: windowed");
             }
+            mark_display_dirty();
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(
@@ -18340,6 +18347,7 @@ impl Host {
                 ahead: Vec::new(),
                 hwnd,
                 meter: Meter::new(),
+                display: DisplayTracker::new(),
             })
         }
     }
@@ -19395,14 +19403,18 @@ pub fn ask_display_mode(borderless: bool) {
     let hwnd = SHOWN_IN.load(Ordering::Acquire);
     if hwnd != 0 {
         // SAFETY: posts to our presentation window; handled on its own thread (`alt_enter`).
-        let _ = unsafe {
+        if unsafe {
             PostMessageW(
                 Some(HWND(hwnd as *mut std::ffi::c_void)),
                 WM_APP_BORDERLESS,
                 WPARAM(usize::from(asked)),
                 LPARAM(0),
             )
-        };
+        }
+        .is_ok()
+        {
+            mark_refit_pending();
+        }
     }
 }
 
@@ -19428,27 +19440,72 @@ pub fn display_mode_status() -> String {
 /// generation (made for the picture's size) is told anything.
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
     let shown = SHOWN_IN.load(Ordering::Acquire);
+    let is_shown = shown != 0 && hwnd as usize == shown;
     #[cfg(windows)]
-    if shown != 0 && hwnd as usize == shown && matches!(message, WM_ACTIVATE | WM_SIZE) {
+    if is_shown && matches!(message, WM_ACTIVATE | WM_SIZE) {
         CHECK_FULLSCREEN.store(true, Ordering::Relaxed);
     }
-    if message == WM_APP_BORDERLESS && hwnd as usize == shown {
+    if message == WM_APP_BORDERLESS && is_shown {
         if wparam == REFIT {
             refit_borderless(HWND(hwnd));
-            return true;
+        } else {
+            let is_borderless = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+            let want_windowed = wparam == usize::from(ASKED_WINDOWED);
+            if is_borderless == want_windowed {
+                switch_borderless(HWND(hwnd));
+            }
         }
-        let is_borderless = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some();
-        let want_windowed = wparam == usize::from(ASKED_WINDOWED);
-        if is_borderless == want_windowed {
-            switch_borderless(HWND(hwnd));
-        }
+        clear_refit_pending();
+        mark_display_dirty();
+        crate::hdr::invalidate_cache();
         return true;
+    }
+    if is_shown {
+        match message {
+            WM_ENTERSIZEMOVE => {
+                IN_SIZE_MOVE.store(true, Ordering::Release);
+                mark_display_dirty();
+            }
+            WM_EXITSIZEMOVE | WM_NCDESTROY => {
+                IN_SIZE_MOVE.store(false, Ordering::Release);
+                mark_display_dirty();
+                crate::hdr::invalidate_cache();
+            }
+            WM_DISPLAYCHANGE | WM_DPICHANGED => {
+                mark_display_dirty();
+                crate::hdr::invalidate_cache();
+            }
+            WM_MOVE | WM_SIZE => {
+                if !IN_FIT_BORDERLESS.with(std::cell::Cell::get) {
+                    mark_display_dirty();
+                }
+            }
+            WM_WINDOWPOSCHANGED => {
+                if !IN_FIT_BORDERLESS.with(std::cell::Cell::get) {
+                    mark_display_dirty();
+                }
+                if lparam != 0 {
+                    // SAFETY: Win32 passes a valid `WINDOWPOS` pointer for `WM_WINDOWPOSCHANGED`.
+                    let pos = unsafe { &*(lparam as *const WINDOWPOS) };
+                    if (pos.flags.0 & SWP_HIDEWINDOW.0) != 0 || pos.cx <= 0 || pos.cy <= 0 {
+                        crate::hdr::invalidate_cache();
+                    }
+                }
+            }
+            WM_ACTIVATE => {
+                mark_display_dirty();
+                if (wparam & 0xFFFF) == WA_INACTIVE as usize {
+                    IN_SIZE_MOVE.store(false, Ordering::Release);
+                }
+            }
+            _ => {}
+        }
     }
     let watched = matches!(
         message,
-        WM_ACTIVATE | WM_SIZE | WM_DISPLAYCHANGE | WM_DPICHANGED | WM_WINDOWPOSCHANGED
+        WM_ACTIVATE | WM_SIZE | WM_DISPLAYCHANGE | WM_DPICHANGED | WM_WINDOWPOSCHANGED | WM_EXITSIZEMOVE
     );
-    let borderless = if watched && hwnd as usize == shown {
+    let borderless = if watched && is_shown {
         WINDOWED
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -19528,11 +19585,13 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
                 // The title's own procedure may still move the window for these:
                 // fit again once it has.
                 WM_DISPLAYCHANGE | WM_DPICHANGED => post_refit(window),
-                WM_WINDOWPOSCHANGED => {
+                WM_WINDOWPOSCHANGED | WM_EXITSIZEMOVE => {
                     use windows::Win32::Graphics::Gdi::{
                         MONITOR_DEFAULTTONEAREST, MonitorFromWindow,
                     };
-                    if !IsIconic(window).as_bool()
+                    if !IN_FIT_BORDERLESS.with(std::cell::Cell::get)
+                        && !IsIconic(window).as_bool()
+                        && IsWindowVisible(window).as_bool()
                         && MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST).0 as isize != monitor
                     {
                         post_refit(window);
@@ -19632,7 +19691,248 @@ fn hide_backdrop() {
 /// Asks the shown window's thread to fit the borderless window again.
 fn post_refit(hwnd: HWND) {
     // SAFETY: posts to our presentation window; handled on its own thread (`alt_enter`).
-    let _ = unsafe { PostMessageW(Some(hwnd), WM_APP_BORDERLESS, WPARAM(REFIT), LPARAM(0)) };
+    if unsafe { PostMessageW(Some(hwnd), WM_APP_BORDERLESS, WPARAM(REFIT), LPARAM(0)) }.is_ok() {
+        mark_refit_pending();
+    }
+}
+
+/// Settled display properties for the presentation window: monitor identity,
+/// virtual-screen monitor bounds, and current refresh rate in Hz.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DisplayState {
+    pub monitor: isize,
+    pub rect: [i32; 4],
+    pub refresh_hz: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WindowDisplayProbe {
+    Ready(DisplayState),
+    Transient,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DisplayObservation {
+    Transient,
+    Steady(DisplayState),
+    Changed {
+        previous: Option<DisplayState>,
+        current: DisplayState,
+    },
+}
+
+pub(crate) struct DisplayTracker {
+    settled: Option<DisplayState>,
+    in_transition: bool,
+    last_probed: Option<std::time::Instant>,
+}
+
+impl DisplayTracker {
+    pub(crate) const fn new() -> Self {
+        Self {
+            settled: None,
+            in_transition: false,
+            last_probed: None,
+        }
+    }
+
+    pub(crate) fn needs_refresh(&self, now: std::time::Instant, interval: std::time::Duration) -> bool {
+        self.settled.is_none()
+            || self.in_transition
+            || self.last_probed.is_none_or(|at| now.duration_since(at) >= interval)
+    }
+
+    pub(crate) fn observe(
+        &mut self,
+        transitioning: bool,
+        probe: WindowDisplayProbe,
+        now: std::time::Instant,
+    ) -> DisplayObservation {
+        self.last_probed = Some(now);
+        if transitioning {
+            self.in_transition = true;
+            return DisplayObservation::Transient;
+        }
+        let WindowDisplayProbe::Ready(current) = probe else {
+            self.in_transition = true;
+            return DisplayObservation::Transient;
+        };
+        let was_in_transition = std::mem::replace(&mut self.in_transition, false);
+        match self.settled {
+            None => {
+                self.settled = Some(current);
+                if was_in_transition {
+                    DisplayObservation::Changed {
+                        previous: None,
+                        current,
+                    }
+                } else {
+                    DisplayObservation::Steady(current)
+                }
+            }
+            Some(prev) if prev != current => {
+                self.settled = Some(current);
+                DisplayObservation::Changed {
+                    previous: Some(prev),
+                    current,
+                }
+            }
+            Some(_) => DisplayObservation::Steady(current),
+        }
+    }
+}
+
+const REFIT_PENDING_TIMEOUT_MS: u64 = 250;
+static MONOTONIC_ORIGIN: OnceLock<std::time::Instant> = OnceLock::new();
+static REFIT_PENDING_MS: AtomicU64 = AtomicU64::new(0);
+static IN_SIZE_MOVE: AtomicBool = AtomicBool::new(false);
+static DISPLAY_DIRTY: AtomicBool = AtomicBool::new(true);
+static DISPLAY_TRANSITIONING_PRESENT: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static IN_FIT_BORDERLESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn monotonic_ms() -> u64 {
+    let origin = MONOTONIC_ORIGIN.get_or_init(std::time::Instant::now);
+    (origin.elapsed().as_millis() as u64).saturating_add(1)
+}
+
+fn mark_refit_pending() {
+    REFIT_PENDING_MS.store(monotonic_ms(), Ordering::Release);
+}
+
+fn clear_refit_pending() {
+    REFIT_PENDING_MS.store(0, Ordering::Release);
+}
+
+fn is_refit_pending_at(pending_ms: u64, now_ms: u64) -> bool {
+    pending_ms != 0 && now_ms.saturating_sub(pending_ms) < REFIT_PENDING_TIMEOUT_MS
+}
+
+fn mark_display_dirty() {
+    DISPLAY_DIRTY.store(true, Ordering::Release);
+}
+
+fn is_window_transitioning() -> bool {
+    IN_SIZE_MOVE.load(Ordering::Acquire)
+        || is_refit_pending_at(REFIT_PENDING_MS.load(Ordering::Acquire), monotonic_ms())
+}
+
+/// Whether the presentation window is currently in a transient placement or
+/// off-monitor state where Streamline / DLSS-G should pause rather than query
+/// display refresh rate or enable generation.
+pub(crate) fn display_transitioning() -> bool {
+    DISPLAY_TRANSITIONING_PRESENT.load(Ordering::Acquire) || is_window_transitioning()
+}
+
+fn probe_window_display(hwnd: HWND) -> WindowDisplayProbe {
+    if hwnd.0.is_null() {
+        return WindowDisplayProbe::Transient;
+    }
+    let _dpi = PerMonitorDpiAwareness::enter();
+    use windows::Win32::Graphics::Gdi::{
+        DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW,
+        MONITOR_DEFAULTTONULL, MONITORINFO, MONITORINFOEXW, MonitorFromWindow,
+    };
+    // SAFETY: plain read-only queries on our live presentation window and its monitor.
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool()
+            || !IsWindowVisible(hwnd).as_bool()
+            || IsIconic(hwnd).as_bool()
+        {
+            return WindowDisplayProbe::Transient;
+        }
+        let mut wrect = RECT::default();
+        let mut crect = RECT::default();
+        if GetWindowRect(hwnd, &mut wrect).is_err()
+            || GetClientRect(hwnd, &mut crect).is_err()
+            || wrect.right <= wrect.left
+            || wrect.bottom <= wrect.top
+            || crect.right <= crect.left
+            || crect.bottom <= crect.top
+        {
+            return WindowDisplayProbe::Transient;
+        }
+        let handle = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
+        if handle.0.is_null() {
+            return WindowDisplayProbe::Transient;
+        }
+        let mut info = MONITORINFOEXW {
+            monitorInfo: MONITORINFO {
+                cbSize: size_of::<MONITORINFOEXW>() as u32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(handle, (&raw mut info).cast::<MONITORINFO>()).as_bool() {
+            return WindowDisplayProbe::Transient;
+        }
+        let mut devmode = DEVMODEW {
+            dmSize: size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        let refresh_hz = if EnumDisplaySettingsW(
+            PCWSTR(info.szDevice.as_ptr()),
+            ENUM_CURRENT_SETTINGS,
+            &mut devmode,
+        )
+        .as_bool()
+            && devmode.dmDisplayFrequency > 1
+        {
+            devmode.dmDisplayFrequency
+        } else {
+            0
+        };
+        let m = info.monitorInfo.rcMonitor;
+        WindowDisplayProbe::Ready(DisplayState {
+            monitor: handle.0 as isize,
+            rect: [m.left, m.top, m.right, m.bottom],
+            refresh_hz,
+        })
+    }
+}
+
+fn sync_display_state(p: &mut Presenter) {
+    let now = std::time::Instant::now();
+    let dirty = DISPLAY_DIRTY.swap(false, Ordering::AcqRel);
+    let transitioning = is_window_transitioning();
+    if !(dirty
+        || transitioning
+        || p.display.needs_refresh(now, std::time::Duration::from_millis(500)))
+    {
+        return;
+    }
+    let probe = probe_window_display(p.hwnd);
+    match p.display.observe(transitioning, probe, now) {
+        DisplayObservation::Transient => {
+            DISPLAY_TRANSITIONING_PRESENT.store(true, Ordering::Release);
+        }
+        DisplayObservation::Steady(state) => {
+            DISPLAY_TRANSITIONING_PRESENT.store(false, Ordering::Release);
+            crate::dlssfg::set_display_refresh_hz(state.refresh_hz);
+        }
+        DisplayObservation::Changed { previous, current } => {
+            DISPLAY_TRANSITIONING_PRESENT.store(false, Ordering::Release);
+            tracing::info!(
+                prev_monitor = previous.map(|d| d.monitor),
+                prev_rect = ?previous.map(|d| d.rect),
+                prev_refresh_hz = previous.map(|d| d.refresh_hz),
+                monitor = current.monitor,
+                rect = ?current.rect,
+                refresh_hz = current.refresh_hz,
+                "display: monitor or refresh rate changed"
+            );
+            crate::hdr::invalidate_cache();
+            if crate::hdr::hdr_enabled()
+                || crate::hdr::hdr_active()
+                || crate::hdr::scrgb_active()
+            {
+                crate::hdr::apply_swap_chain(&p.swap_chain, p.format);
+            }
+            crate::dlssfg::notify_display_changed(current.refresh_hz);
+        }
+    }
 }
 
 extern "system" fn backdrop_proc(
@@ -19840,6 +20140,14 @@ struct Fit {
 /// it is on, with the black backdrop over the rest of the monitor when that
 /// leaves bars; `None` if the monitor is not known. On the window's thread.
 fn fit_borderless(hwnd: HWND) -> Option<Fit> {
+    struct RefitGuard;
+    impl Drop for RefitGuard {
+        fn drop(&mut self) {
+            IN_FIT_BORDERLESS.with(|c| c.set(false));
+        }
+    }
+    IN_FIT_BORDERLESS.with(|c| c.set(true));
+    let _refit_guard = RefitGuard;
     let _dpi = PerMonitorDpiAwareness::enter();
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
@@ -20912,8 +21220,9 @@ mod prelude_sends_tests {
 #[cfg(test)]
 mod borderless_tests {
     use super::{
-        ASKED_BORDERLESS, ASKED_WINDOWED, Borderless, PerMonitorDpiAwareness, fit_aspect,
-        startup_borderless,
+        ASKED_BORDERLESS, ASKED_WINDOWED, Borderless, DisplayObservation, DisplayState,
+        DisplayTracker, PerMonitorDpiAwareness, REFIT_PENDING_TIMEOUT_MS, WindowDisplayProbe,
+        fit_aspect, is_refit_pending_at, startup_borderless,
     };
 
     #[cfg(windows)]
@@ -20996,6 +21305,103 @@ mod borderless_tests {
             let after = GetThreadDpiAwarenessContext();
             assert_ne!(AreDpiAwarenessContextsEqual(before, after), 0);
         }
+    }
+
+    #[test]
+    fn display_tracker_waits_for_settled_placement_and_detects_monitor_and_refresh_changes() {
+        let now = std::time::Instant::now();
+        let d120 = DisplayState {
+            monitor: 1,
+            rect: [0, 0, 1920, 1080],
+            refresh_hz: 120,
+        };
+        let d60 = DisplayState {
+            monitor: 2,
+            rect: [1920, 0, 3840, 1080],
+            refresh_hz: 60,
+        };
+        let mut tracker = DisplayTracker::new();
+        assert!(tracker.needs_refresh(now, std::time::Duration::from_millis(500)));
+
+        // First steady observation establishes baseline without triggering a change resync.
+        assert_eq!(
+            tracker.observe(false, WindowDisplayProbe::Ready(d120), now),
+            DisplayObservation::Steady(d120)
+        );
+        assert!(!tracker.needs_refresh(now, std::time::Duration::from_millis(500)));
+
+        // During a borderless refit or off-monitor window state, observation stays Transient.
+        assert_eq!(
+            tracker.observe(true, WindowDisplayProbe::Ready(d60), now),
+            DisplayObservation::Transient
+        );
+        assert!(tracker.needs_refresh(now, std::time::Duration::from_millis(500)));
+        assert_eq!(
+            tracker.observe(false, WindowDisplayProbe::Transient, now),
+            DisplayObservation::Transient
+        );
+
+        // Once settled on the 60 Hz display, Changed reports previous=120 Hz, current=60 Hz.
+        assert_eq!(
+            tracker.observe(false, WindowDisplayProbe::Ready(d60), now),
+            DisplayObservation::Changed {
+                previous: Some(d120),
+                current: d60,
+            }
+        );
+        assert_eq!(
+            tracker.observe(false, WindowDisplayProbe::Ready(d60), now),
+            DisplayObservation::Steady(d60)
+        );
+
+        // Same monitor changing refresh rate (WM_DISPLAYCHANGE 60 Hz -> 120 Hz) also fires Changed.
+        let d60_to_120 = DisplayState {
+            refresh_hz: 120,
+            ..d60
+        };
+        assert_eq!(
+            tracker.observe(false, WindowDisplayProbe::Ready(d60_to_120), now),
+            DisplayObservation::Changed {
+                previous: Some(d60),
+                current: d60_to_120,
+            }
+        );
+    }
+
+    #[test]
+    fn display_tracker_resumes_same_monitor_after_transient_and_expires_refit_timeout() {
+        let now = std::time::Instant::now();
+        let d120 = DisplayState {
+            monitor: 1,
+            rect: [0, 0, 1920, 1080],
+            refresh_hz: 120,
+        };
+        let mut tracker = DisplayTracker::new();
+        // If startup began in a transient state and settled later, emit Changed once.
+        assert_eq!(
+            tracker.observe(true, WindowDisplayProbe::Transient, now),
+            DisplayObservation::Transient
+        );
+        assert_eq!(
+            tracker.observe(false, WindowDisplayProbe::Ready(d120), now),
+            DisplayObservation::Changed {
+                previous: None,
+                current: d120,
+            }
+        );
+        // Transient drag that lands back on the same display returns Steady cleanly.
+        assert_eq!(
+            tracker.observe(true, WindowDisplayProbe::Ready(d120), now),
+            DisplayObservation::Transient
+        );
+        assert_eq!(
+            tracker.observe(false, WindowDisplayProbe::Ready(d120), now),
+            DisplayObservation::Steady(d120)
+        );
+
+        assert!(!is_refit_pending_at(0, 1000));
+        assert!(is_refit_pending_at(100, 100 + REFIT_PENDING_TIMEOUT_MS - 1));
+        assert!(!is_refit_pending_at(100, 100 + REFIT_PENDING_TIMEOUT_MS));
     }
 }
 

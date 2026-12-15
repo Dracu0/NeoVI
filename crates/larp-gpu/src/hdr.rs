@@ -308,6 +308,13 @@ fn info_from_desc(d: &DXGI_OUTPUT_DESC1) -> Option<[f32; 3]> {
 const CACHE_TTL: Duration = Duration::from_secs(1);
 static DISPLAY_CACHE: Mutex<Option<(usize, Instant, Option<[f32; 3]>)>> = Mutex::new(None);
 
+/// Clears the cached monitor HDR description so the next [`display_info`]
+/// query re-reads the current monitor's capabilities immediately after a
+/// monitor move or display change.
+pub(crate) fn invalidate_cache() {
+    *DISPLAY_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 /// Host display HDR luminance `[min, max, max_full_frame]` in nits when
 /// HDR10 is opted in and the monitor showing the game window is in HDR mode.
 pub fn display_info() -> Option<[f32; 3]> {

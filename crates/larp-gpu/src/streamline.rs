@@ -1255,13 +1255,49 @@ pub(crate) fn dlssg_rearm(count: u32) -> Option<u32> {
 /// Streamline releases its swap-chain references before resize, and resets
 /// `GIVEN` so the next present re-applies options.
 pub(crate) fn resizing() -> bool {
-    // Clear any transient step-down latch on resize so DLSS-G can retry the
-    // requested multiplier cleanly after swap chain recreation.
+    // Clear any transient step-down latch and cached VSync support on resize so
+    // DLSS-G can retry the requested multiplier and capabilities cleanly.
     STEPPED_DOWN_MAX.store(0, Relaxed);
+    VSYNC_SUPPORTED.store(0, Relaxed);
     if !active() { return false; }
     let released = dlssg(false, 1, false, false).is_some();
     GIVEN.store(0, Relaxed);
     released
+}
+
+/// Whether a cached [`GIVEN`] key means Streamline still holds active or
+/// retained DLSS-G display/pacing state (`on = true`, or `on = false` with
+/// `RETAIN_RESOURCES_WHEN_OFF`) that must be released before re-querying a
+/// new display's refresh rate and capabilities.
+#[inline]
+fn dlssg_display_release_needed(given: u32) -> bool {
+    given != 0
+        && !(1..=crate::dlssfg::MOST_GENERATED)
+            .any(|c| given == dlssg_options_key(false, c, false, false))
+}
+
+/// Releases Streamline's DLSS-G display/pacing state after a monitor or
+/// refresh-rate change (or while entering a transient window placement),
+/// clearing cached VSync support and multiplier step-downs so the next
+/// `dlssg(true, ...)` call re-queries the new display cleanly.
+///
+/// Returns `true` if `slDLSSGSetOptions(Off)` was issued on this frame (so the
+/// caller must not also issue `slDLSSGSetOptions(On)` on the same frame), or
+/// `false` if Streamline is inactive or already held no retained DLSS-G state.
+pub(crate) fn dlssg_release_for_display_change() -> bool {
+    VSYNC_SUPPORTED.store(0, Relaxed);
+    STEPPED_DOWN_MAX.store(0, Relaxed);
+    let given = GIVEN.load(Relaxed);
+    if !dlssg_display_release_needed(given) {
+        return false;
+    }
+    if !active() {
+        GIVEN.store(0, Relaxed);
+        return false;
+    }
+    GIVEN.store(0, Relaxed);
+    let _ = dlssg(false, 1, false, false);
+    true
 }
 
 /// Whether Streamline reported DLSS-G VSync support (`is_vsync_support_available`):
@@ -1509,5 +1545,28 @@ mod tests {
         assert_eq!(get(9, 0), Some(ptr(0)));
         assert_eq!(calls.get(), 7);
         super::end_frame_token();
+    }
+
+    #[test]
+    fn display_release_needed_only_when_dlssg_holds_state() {
+        use super::{
+            GIVEN, Relaxed, STEPPED_DOWN_MAX, VSYNC_SUPPORTED, dlssg_display_release_needed,
+            dlssg_options_key, dlssg_release_for_display_change,
+        };
+        assert!(!dlssg_display_release_needed(0));
+        for count in 1..=crate::dlssfg::MOST_GENERATED {
+            assert!(!dlssg_display_release_needed(dlssg_options_key(false, count, false, false)));
+            assert!(dlssg_display_release_needed(dlssg_options_key(false, count, false, true)));
+            assert!(dlssg_display_release_needed(dlssg_options_key(true, count, false, true)));
+            assert!(dlssg_display_release_needed(dlssg_options_key(true, count, true, true)));
+        }
+
+        VSYNC_SUPPORTED.store(2, Relaxed);
+        STEPPED_DOWN_MAX.store(1, Relaxed);
+        GIVEN.store(dlssg_options_key(true, 2, false, true), Relaxed);
+        assert!(!dlssg_release_for_display_change());
+        assert_eq!(VSYNC_SUPPORTED.load(Relaxed), 0);
+        assert_eq!(STEPPED_DOWN_MAX.load(Relaxed), 0);
+        assert_eq!(GIVEN.load(Relaxed), 0);
     }
 }
