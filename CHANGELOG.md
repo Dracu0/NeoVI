@@ -1,4 +1,17 @@
-# Changelog
+﻿# Changelog
+
+## 0.5.3 — GPU hot-path overhaul, AVX2 SafeCopy & DSP, DoF-off skip, Streamline display resync, and 8 GB VRAM / 16 GB RAM fixes
+
+- **GPU hot-path & memory fixes (69d964d, 85a61fb, 81af430):** Replaced leaked descriptor-heap snapshots with generation-keyed TLS buffers (#2886), added 1-bit MRU PromotedStageCache (#2879), removed hot-path locks/allocations across descriptor, draw, host, list, pieces, query, and shadow (#2870), detached stale RT instance tables during the 1 Hz host sweep (#2892), and reclaimed kept mip textures / D3D12MA empty blocks / loose shadow windows past placement_cap while enabling LARP_PIPELINE_RECOVERY by default on 16 GB systems (#2904).
+- **AVX2 SafeCopy & HLE DSP (69d964d):** Added AVX2 non-temporal movntdq + prefetcht0 + sfence copy path in safecopy.rs with full VEH fault recovery and LARP_SAFECOPY_NT=0 opt-out (#2869), plus AVX2+FMA 4-partition convolution reverb and radix-2 FFT butterflies in larp-hle dsp.rs (#2866).
+- **DoF-off composite skip (97543f4):** Skips both PSO compilation and draw/indirect submission for the 456f02b52910aabc DoF bokeh overlay pass when depth_of_field = off and blend/depth/store invariants hold (#2890).
+- **Streamline/DLSS-G monitor move resync (2dc231b):** Tracks settled monitor identity, bounds, and refresh rate across borderless and windowed moves, pauses Streamline/DLSS-G and FSR pacing during transient refits, and cleanly releases/re-arms DLSS-G, HDR cache, and pacing once settled (#2899).
+- **Opt-in submit-thread fast paths & unsigned DLSSNR (e1adc38, 69d964d):** Added default-off LARP_COPY_BATCH, LARP_SMALL_FAST, LARP_PRELUDE_FAST, LARP_WAITING_FAST, LARP_TEXTURE_FAST, and LARP_MIPS_FAST flags (with VODKA_* aliases and RUNTIME_ONLY manifest registration, #2882), and opt-in LARP_DLSS_NR_ALLOW_UNSIGNED=1 / RTX-gated launcher toggle for custom unsigned 
+vngx_dlssnr.dll builds (#2887).
+- **Verification:** scripts/check.ps1 green (2,601 runtime tests, 56 launcher JS tests, 158 launcher Rust tests), plus 1,367/1,367 larp-gpu tests with all #2882 fast-path flags enabled.
+## 0.5.3 — Release 0.5.3
+
+- Pending release notes.
 
 ## 0.5.2 — GPU promoted caches, priority inversion fix, and coalesced card-copy barriers
 
