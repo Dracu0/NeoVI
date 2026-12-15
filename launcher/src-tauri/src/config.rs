@@ -135,7 +135,7 @@ impl Default for LaunchOptions {
             dlss_int8: "off".into(),
             rt: "hardware".into(),
             mip_bias: None,
-            subrender_workers: 8,
+            subrender_workers: 5,
             lazy_pipelines: false,
             prepare_mode: "full".into(),
             perf_overlay: false,

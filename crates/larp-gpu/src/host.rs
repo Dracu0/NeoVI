@@ -2939,6 +2939,11 @@ pub(crate) struct HostList {
     /// Coalesced in-list enhanced barriers queued until the next GPU action
     /// or list close (`HostList::queue_barriers` / `flush_pending_barriers`).
     has_pending_barriers: std::sync::atomic::AtomicBool,
+    /// Deferred `card_copy_after` barriers coalesced across back-to-back
+    /// `card_constants_at` / `card_srv_padded` copies until the next draw,
+    /// dispatch, barrier, or list close (mutually exclusive with
+    /// `pending_barriers`).
+    has_pending_card_after: std::sync::atomic::AtomicBool,
     pending_barriers: Mutex<crate::barriers::Batch>,
     /// A logically closed title recording whose worker left the native list
     /// open. Only the submitter can append commands after that handoff.
@@ -3889,11 +3894,15 @@ fn take_card_const_slab(host: &Host, size: u64) -> Option<ID3D12Resource> {
 /// Detach active slabs before taking the global pool lock or releasing COM
 /// references. This is also used by lists dropped without a final reset.
 fn return_card_constants(constants: &Mutex<CardConstants>) {
-    let mut slabs = {
+    let (mut slabs, _dropped_dst, _dropped_srcs) = {
         let mut active = constants.lock().unwrap_or_else(|e| e.into_inner());
         active.used = 0;
         active.readable = false;
-        std::mem::take(&mut active.slabs)
+        (
+            std::mem::take(&mut active.slabs),
+            active.pending_dst.take(),
+            std::mem::take(&mut active.pending_srcs),
+        )
     };
     if !slabs.is_empty() {
         let mut spare = CARD_CONST_SPARE.lock().unwrap_or_else(|e| e.into_inner());
@@ -4410,6 +4419,8 @@ struct CardConstants {
     slabs: Vec<(ID3D12Resource, u64)>,
     used: u64,
     readable: bool,
+    pending_dst: Option<ID3D12Resource>,
+    pending_srcs: Vec<ID3D12Resource>,
 }
 
 impl CardConstants {
@@ -9277,6 +9288,7 @@ impl Host {
                 synced_twin: Mutex::new(TwinSyncTracker::default()),
                 barrier_batches: Mutex::default(),
                 has_pending_barriers: std::sync::atomic::AtomicBool::new(false),
+                has_pending_card_after: std::sync::atomic::AtomicBool::new(false),
                 pending_barriers: Mutex::default(),
                 pending_close: std::sync::atomic::AtomicBool::new(false),
                 dirty: std::sync::atomic::AtomicU32::new(0),
@@ -13990,6 +14002,7 @@ impl HostList {
         if self.has_pending_barriers.swap(false, Ordering::Relaxed) {
             self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
+        self.has_pending_card_after.store(false, Ordering::Relaxed);
         self.indirect_epoch.store(0, Ordering::Relaxed);
         {
             let mut deferred = self.deferred();
@@ -14091,6 +14104,9 @@ impl HostList {
         globals: &[crate::barriers::Global],
         textures: &[crate::barriers::Texture],
     ) {
+        if self.has_pending_card_after.swap(false, Ordering::Relaxed) {
+            self.flush_pending_card_after();
+        }
         let mut pending = self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner());
         if !pending.try_merge(globals, textures) {
             pending.record(&self.list7);
@@ -14115,11 +14131,42 @@ impl HostList {
         if !self.has_pending_barriers.swap(false, Ordering::Relaxed) {
             return;
         }
+        if self.has_pending_card_after.swap(false, Ordering::Relaxed) {
+            self.flush_pending_card_after();
+            return;
+        }
         // As on a merge conflict, record synchronously while this list
         // owns the batch. Keep both Vec allocations for its next barrier.
         let mut pending = self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner());
         pending.record(&self.list7);
         pending.clear();
+    }
+
+    #[cold]
+    fn flush_pending_card_after(&self) {
+        let mut c = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(dst) = c.pending_dst.take() {
+            crate::barriers::card_copy_after_batch(self, &c.pending_srcs, &dst);
+            c.pending_srcs.clear();
+            c.readable = true;
+        }
+    }
+
+    /// Flushes only pending title barriers (leaving any active `card_constants`
+    /// copy batch open so back-to-back snapshot copies coalesce their barriers)
+    /// and marks GPU command work while preserving synchronized depth twins.
+    fn note_card_copy_command(&self) {
+        if !self.has_pending_card_after.load(Ordering::Relaxed) {
+            self.flush_pending_barriers();
+        }
+        let work = self.gpu_work.load(Ordering::Relaxed);
+        let next = work_after_command(work, || true);
+        if next != work {
+            self.gpu_work.store(next, Ordering::Relaxed);
+            if work == GPU_TWIN_SYNCED && self.has_dirty(DIRTY_SYNCED_TWIN) {
+                self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            }
+        }
     }
 
     /// Commands that cannot modify either twin can retain a synchronized depth region.
@@ -14854,18 +14901,36 @@ impl HostList {
         }
         let room = len.next_multiple_of(256);
         self.mark_dirty(DIRTY_CARD_CONSTANTS | DIRTY_CARD_READS);
+        // Only the private Pool::Bind slab is written, never a depth twin.
+        self.note_card_copy_command();
         let mut c = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
         let (buffer, at, was_readable) = c.alloc(host, room)?;
         let buffer = buffer.clone();
-        // Only the private Pool::Bind slab is written, never a depth twin.
-        self.note_gpu_commands(|| true);
+        if let Some(prev) = c.pending_dst.as_ref()
+            && prev.as_raw() != buffer.as_raw()
+        {
+            let prev = c.pending_dst.take().unwrap();
+            crate::barriers::card_copy_after_batch(self, &c.pending_srcs, &prev);
+            c.pending_srcs.clear();
+        }
+        let need_dst_before = was_readable && c.pending_dst.is_none();
+        let need_src_before = (!c.pending_srcs.iter().any(|p| p.as_raw() == shadow.buffer.as_raw()))
+            .then_some(&shadow.buffer);
         // SAFETY: an open list; both buffers are live and the ranges inside
         // them (checked above).
         unsafe {
-            crate::barriers::card_copy_before(self, Some(&shadow.buffer), &buffer, was_readable);
+            if need_dst_before || need_src_before.is_some() {
+                crate::barriers::card_copy_before(self, need_src_before, &buffer, need_dst_before);
+            }
             self.list.CopyBufferRegion(&buffer, at, &shadow.buffer, offset, len);
-            crate::barriers::card_copy_after(self, Some(&shadow.buffer), &buffer);
-            c.readable = true;
+            if c.pending_dst.is_none() {
+                c.pending_dst = Some(buffer.clone());
+            }
+            if let Some(s) = need_src_before {
+                c.pending_srcs.push(s.clone());
+            }
+            self.has_pending_card_after.store(true, Ordering::Relaxed);
+            self.has_pending_barriers.store(true, Ordering::Relaxed);
             self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
                 std::ptr::from_ref(shadow) as usize,
                 address as usize,
@@ -14908,23 +14973,40 @@ impl HostList {
         };
         let room = need.next_multiple_of(256);
         self.mark_dirty(DIRTY_CARD_CONSTANTS | DIRTY_CARD_READS);
+        // Both the copy and its zero fill write only the private Pool::Bind slab.
+        self.note_card_copy_command();
         let mut c = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
         let (buffer, at, was_readable) = c.alloc(host, room)?;
         let buffer = buffer.clone();
+        if let Some(prev) = c.pending_dst.as_ref()
+            && prev.as_raw() != buffer.as_raw()
+        {
+            let prev = c.pending_dst.take().unwrap();
+            crate::barriers::card_copy_after_batch(self, &c.pending_srcs, &prev);
+            c.pending_srcs.clear();
+        }
         let src = (copy_len > 0).then_some(&shadow.buffer);
-        // Both the copy and its zero fill write only the private Pool::Bind slab.
-        self.note_gpu_commands(|| true);
+        let need_dst_before = was_readable && c.pending_dst.is_none();
+        let need_src_before = src.filter(|s| !c.pending_srcs.iter().any(|p| p.as_raw() == s.as_raw()));
         // SAFETY: an open list; all buffer ranges verified above.
         unsafe {
-            crate::barriers::card_copy_before(self, src, &buffer, was_readable);
+            if need_dst_before || need_src_before.is_some() {
+                crate::barriers::card_copy_before(self, need_src_before, &buffer, need_dst_before);
+            }
             if copy_len > 0 {
                 self.list.CopyBufferRegion(&buffer, at, &shadow.buffer, offset, copy_len);
             }
             if let Some(zsrc) = zeros_src {
                 self.list.CopyBufferRegion(&buffer, at + copy_len, zsrc, 0, pad_len);
             }
-            crate::barriers::card_copy_after(self, src, &buffer);
-            c.readable = true;
+            if c.pending_dst.is_none() {
+                c.pending_dst = Some(buffer.clone());
+            }
+            if let Some(s) = need_src_before {
+                c.pending_srcs.push(s.clone());
+            }
+            self.has_pending_card_after.store(true, Ordering::Relaxed);
+            self.has_pending_barriers.store(true, Ordering::Relaxed);
             if copy_len > 0 {
                 self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
                     std::ptr::from_ref(shadow) as usize,

@@ -1674,6 +1674,7 @@ pub(crate) fn card_copy_before(
 /// Scoped enhanced buffer barriers after copying into the list's private
 /// `card_constants` slab: makes the slab readable as a CBV/SRV and releases
 /// the shadow source from `SYNC_COPY` before subsequent GPU buffer writes.
+#[allow(dead_code)]
 pub(crate) fn card_copy_after(
     list: &HostList,
     src: Option<&ID3D12Resource>,
@@ -1685,6 +1686,80 @@ pub(crate) fn card_copy_after(
         dst.as_raw(),
     );
     record_buffers(list, &barriers[..count]);
+}
+
+fn card_copy_after_batch_barriers(
+    compute: bool,
+    srcs: &[*mut core::ffi::c_void],
+    dst: *mut core::ffi::c_void,
+) -> Vec<Buffer> {
+    let shader_sync = if compute { SYNC_COMPUTE_SHADING } else { SYNC_ALL_SHADING };
+    let dst_read_sync = if compute { SYNC_COMPUTE_SHADING } else { SYNC_DRAW | SYNC_ALL_SHADING };
+    let writer_sync = shader_sync | SYNC_CLEAR_UAV | SYNC_COPY;
+    let writer_access = ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST;
+    let mut out = Vec::with_capacity(1 + srcs.len());
+    out.push(Buffer {
+        sync: [SYNC_COPY, dst_read_sync],
+        access: [ACCESS_COPY_DEST, ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE],
+        resource: dst,
+        offset: 0,
+        size: u64::MAX,
+    });
+    for &src in srcs {
+        out.push(Buffer {
+            sync: [SYNC_COPY, writer_sync],
+            access: [ACCESS_COPY_SOURCE, writer_access],
+            resource: src,
+            offset: 0,
+            size: u64::MAX,
+        });
+    }
+    out
+}
+
+/// Batched scoped enhanced buffer barriers after one or more back-to-back
+/// copies into the list's private `card_constants` slab: emits a single
+/// `Barrier` group covering `dst` and every unique shadow source copied since
+/// the last flush.
+pub(crate) fn card_copy_after_batch(
+    list: &HostList,
+    srcs: &[ID3D12Resource],
+    dst: &ID3D12Resource,
+) {
+    if srcs.len() <= 7 {
+        let shader_sync = if list.compute { SYNC_COMPUTE_SHADING } else { SYNC_ALL_SHADING };
+        let dst_read_sync = if list.compute { SYNC_COMPUTE_SHADING } else { SYNC_DRAW | SYNC_ALL_SHADING };
+        let writer_sync = shader_sync | SYNC_CLEAR_UAV | SYNC_COPY;
+        let writer_access = ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST;
+        let mut buf = [Buffer {
+            sync: [0, 0],
+            access: [0, 0],
+            resource: std::ptr::null_mut(),
+            offset: 0,
+            size: u64::MAX,
+        }; 8];
+        buf[0] = Buffer {
+            sync: [SYNC_COPY, dst_read_sync],
+            access: [ACCESS_COPY_DEST, ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE],
+            resource: dst.as_raw(),
+            offset: 0,
+            size: u64::MAX,
+        };
+        for (i, src) in srcs.iter().enumerate() {
+            buf[1 + i] = Buffer {
+                sync: [SYNC_COPY, writer_sync],
+                access: [ACCESS_COPY_SOURCE, writer_access],
+                resource: src.as_raw(),
+                offset: 0,
+                size: u64::MAX,
+            };
+        }
+        record_buffers(list, &buf[..1 + srcs.len()]);
+    } else {
+        let raw_srcs: Vec<_> = srcs.iter().map(Interface::as_raw).collect();
+        let barriers = card_copy_after_batch_barriers(list.compute, &raw_srcs, dst.as_raw());
+        record_buffers(list, &barriers);
+    }
 }
 
 /// Intel auto-exposure pass ordering (adapted from larpcity-neo 40c084f648,
@@ -4300,6 +4375,16 @@ mod copy_source_layout_tests {
             assert_eq!(after[0].access, [ACCESS_COPY_DEST, readable]);
             assert_eq!(after[1].sync, [SYNC_COPY, expected_writer_sync]);
             assert_eq!(after[1].access, [ACCESS_COPY_SOURCE, writer_access]);
+
+            let src2 = 0x3000usize as *mut core::ffi::c_void;
+            let batch = card_copy_after_batch_barriers(compute, &[src, src2], dst);
+            assert_eq!(batch.len(), 3);
+            assert_eq!(batch[0].resource, dst);
+            assert_eq!(batch[0].sync, [SYNC_COPY, expected_dst_read_sync]);
+            assert_eq!(batch[1].resource, src);
+            assert_eq!(batch[1].sync, [SYNC_COPY, expected_writer_sync]);
+            assert_eq!(batch[2].resource, src2);
+            assert_eq!(batch[2].sync, [SYNC_COPY, expected_writer_sync]);
         }
     }
 

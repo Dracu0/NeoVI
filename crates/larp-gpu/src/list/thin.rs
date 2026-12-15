@@ -710,6 +710,66 @@ fn set_thread_priority_os(_handle: usize, _is_self: bool, _above_normal: bool) -
     false
 }
 
+/// RAII guard that temporarily boosts the submitting thread to `ABOVE_NORMAL`
+/// while draining incomplete recordings inline in `submitted()`, restoring its
+/// exact previous priority on drop (never lowering a higher-priority thread).
+struct SubmitterBoostGuard {
+    restore: Option<i32>,
+}
+
+impl SubmitterBoostGuard {
+    fn enter(enabled: bool) -> Self {
+        if !enabled {
+            return Self { restore: None };
+        }
+        Self { restore: boost_submitter_os() }
+    }
+}
+
+impl Drop for SubmitterBoostGuard {
+    fn drop(&mut self) {
+        if let Some(prev) = self.restore.take() {
+            restore_submitter_os(prev);
+        }
+    }
+}
+
+fn submitter_boost_from(old: i32, target: i32, error_return: i32) -> Option<i32> {
+    (old != error_return && old < target).then_some(old)
+}
+
+#[cfg(windows)]
+fn boost_submitter_os() -> Option<i32> {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+    };
+    // `THREAD_PRIORITY_ERROR_RETURN` is `i32::MAX` (`0x7FFF_FFFF`).
+    const ERROR_RETURN: i32 = i32::MAX;
+    // SAFETY: pseudo-handle used synchronously on the calling thread.
+    unsafe {
+        let cur = GetCurrentThread();
+        let prev = submitter_boost_from(GetThreadPriority(cur), THREAD_PRIORITY_ABOVE_NORMAL, ERROR_RETURN)?;
+        (SetThreadPriority(cur, THREAD_PRIORITY_ABOVE_NORMAL) != 0).then_some(prev)
+    }
+}
+
+#[cfg(not(windows))]
+fn boost_submitter_os() -> Option<i32> {
+    None
+}
+
+#[cfg(windows)]
+fn restore_submitter_os(prev: i32) {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+    // SAFETY: pseudo-handle used synchronously on the calling thread.
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), prev);
+    }
+}
+
+#[cfg(not(windows))]
+fn restore_submitter_os(_prev: i32) {}
+
 struct WorkerCtrl {
     handle: usize,
     boosted: bool,
@@ -1619,6 +1679,10 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     let closed_us = if threshold != 0 { thin_t0.elapsed().as_micros() as u64 } else { 0 };
     let incomplete = pending.len();
     if !pending.is_empty() {
+        // Keep the submitting thread at least `ABOVE_NORMAL` while draining
+        // incomplete recordings inline so background recording workers cannot
+        // preempt it.
+        let _submitter_boost = SubmitterBoostGuard::enter(demand_boost);
         // Immediately elevate any worker already translating an in-flight
         // recording from this batch so it runs in parallel with our inline work.
         if demand_boost {
@@ -2827,6 +2891,15 @@ mod scheduler_tests {
         drop(incoming);
         assert_eq!(owner.load(Acquire), 0);
         assert_eq!(next.epoch.load(Acquire), 2);
+    }
+
+    #[test]
+    fn submitter_boost_from_only_elevates_lower_valid_priorities() {
+        assert_eq!(submitter_boost_from(0, 1, i32::MAX), Some(0));
+        assert_eq!(submitter_boost_from(-1, 1, i32::MAX), Some(-1));
+        assert_eq!(submitter_boost_from(1, 1, i32::MAX), None);
+        assert_eq!(submitter_boost_from(2, 1, i32::MAX), None);
+        assert_eq!(submitter_boost_from(i32::MAX, 1, i32::MAX), None);
     }
 
     #[test]

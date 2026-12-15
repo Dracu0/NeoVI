@@ -7867,9 +7867,16 @@ impl State {
                 return Ok(gpu);
             }
             if crate::heapfeed::touches_cards_own(address, u64::from(size)) {
-                return Ok(list
+                if let Some(&cached) = self.cbv_gpu_cache.get(&(address, size)) {
+                    return Ok(cached);
+                }
+                let va = list
                     .card_constants(shadow, address, u64::from(size))
-                    .unwrap_or_else(|| crate::shadow::zeros().unwrap_or(0)));
+                    .unwrap_or_else(|| crate::shadow::zeros().unwrap_or(0));
+                if va != 0 {
+                    self.cbv_gpu_cache.insert((address, size), va);
+                }
+                return Ok(va);
             }
             if let Some(&cached) = self.cbv_gpu_cache.get(&(address, size)) {
                 return Ok(cached);
@@ -7912,7 +7919,9 @@ impl State {
                     return Ok(sg);
                 }
             }
-            return list.card_constants(shadow, address, u64::from(size)).ok_or(UploadUnavailable);
+            let va = list.card_constants(shadow, address, u64::from(size)).ok_or(UploadUnavailable)?;
+            self.cbv_gpu_cache.insert((address, size), va);
+            return Ok(va);
         }
         if crate::regions::touches_owned(address as usize, size as usize) {
             crate::regions::refused(crate::regions::Refused::Constants, address as usize, size as usize);
