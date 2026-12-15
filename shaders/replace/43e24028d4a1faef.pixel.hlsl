@@ -440,8 +440,8 @@ PSOutput main(PSInput input)
     float  f0Scale = saturate(mad(cbC32.y, 0.04f, 0.04f));
     float  f0Bias  = f0T * f0Scale;
     float3 diff    = baseColor * saturate(1.0f - specS.x);
-    float3 f0      = mad(-specS.x, baseColor - f0Bias, 1.0f - f0Bias);
-    float3 f0Enc   = sqrt(1.0f - sqrt(f0));
+    float3 f0      = saturate(mad(-specS.x, baseColor - f0Bias, 1.0f - f0Bias));
+    float3 f0Enc   = sqrt(max(1.0f - sqrt(f0), 0.0f));
 
     float ditherOff = mad(ign, 0.00784313772f, -0.00392156886f);
     float2 motionVec = (input.tc10.xy * rcp(input.tc10.w) - input.pos.xy) + c68.xy * 0.5f;

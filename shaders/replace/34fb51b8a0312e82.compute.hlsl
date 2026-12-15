@@ -132,7 +132,7 @@ float3 tonemap_fwd(float3 c, float s)
 
 float3 tonemap_inv(float3 c, float s)
 {
-    return c / mad(-dot(c, LUMA_WEIGHTS), s, 1.0f);
+    return c / max(mad(-dot(c, LUMA_WEIGHTS), s, 1.0f), 1e-6f);
 }
 
 float3 weighted_gather_rgb(float4 w, float4 gR, float4 gG, float4 gB)

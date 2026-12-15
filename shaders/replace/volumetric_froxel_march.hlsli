@@ -467,7 +467,7 @@ void intersect_shape2(
     float dy = g.ray_dir.y;
     float dz = g.ray_dir.z;
 
-    float hc = mul_legacy(cap_len, 0.5f);
+    float hc = cap_len * 0.5f;
     float3 cv = float3(ldir_w.x * r_max, ldir_w.y * r_max, ldir_w.z * r_max);
     float3 pa = float3(mad(ldir_w.x, hc, -px), mad(ldir_w.y, hc, -py), mad(ldir_w.z, hc, -pz));
     float c1 = f16tof32(lh.w112_124.w & 65535u);
@@ -575,10 +575,10 @@ void intersect_shape3(
     float inv_u = rsqrt(dot(up_r, up_r));
     float3 u_v = float3(mul_legacy(inv_u, up_r.x), mul_legacy(inv_u, up_r.y), mul_legacy(inv_u, up_r.z));
     // Exact Rodrigues rotations around s_axis and u_v (%1502..%1694):
-    float r_p0 = mad(ang0, asfloat(0x3e22f983u), -trunc(mul_legacy(asfloat(0x3e22f983u), ang0)));
-    float r_n0 = mad(asfloat(0xbe22f983u), ang0, -trunc(mul_legacy(ang0, asfloat(0xbe22f983u))));
-    float r_p1 = mad(ang1, asfloat(0x3e22f983u), -trunc(mul_legacy(asfloat(0x3e22f983u), ang1)));
-    float r_n1 = mad(asfloat(0xbe22f983u), ang1, -trunc(mul_legacy(ang1, asfloat(0xbe22f983u))));
+    float r_p0 = mad(ang0, asfloat(0x3e22f983u), -trunc(asfloat(0x3e22f983u) * ang0));
+    float r_n0 = mad(asfloat(0xbe22f983u), ang0, -trunc(ang0 * asfloat(0xbe22f983u)));
+    float r_p1 = mad(ang1, asfloat(0x3e22f983u), -trunc(asfloat(0x3e22f983u) * ang1));
+    float r_n1 = mad(asfloat(0xbe22f983u), ang1, -trunc(ang1 * asfloat(0xbe22f983u)));
     float t0 = (r_p0 - round(r_p0)) * asfloat(0x40c90fdbu);
     float t1 = (r_n0 - round(r_n0)) * asfloat(0x40c90fdbu);
     float t2 = (r_p1 - round(r_p1)) * asfloat(0x40c90fdbu);
@@ -1461,7 +1461,7 @@ void march_segment(
                             if (has_cookie0)
                             {
                                 Texture2D<float4> c0 = ResourceDescriptorHeap[cookie0_idx];
-                                float inv_z = mul_legacy(rcp(1.0f - dot_ld), 0.5f);
+                                float inv_z = rcp(1.0f - dot_ld) * 0.5f;
                                 float2 uv0 = float2(mad(d_s * w80_hi * f16tof32(w112 & 65535u), inv_z, 0.5f),
                                                     mad(-d_u * w80_lo * f16tof32(w112 >> 16u), inv_z, 0.5f));
                                 c0_rgb = c0.SampleLevel(s1, uv0, 0.0f).xyz;

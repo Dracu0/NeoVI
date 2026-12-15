@@ -227,10 +227,11 @@ PSOutput main(PSInput inp)
                 uint3 dims = uint3(dimsPacked & 1023u, (dimsPacked >> 10u) & 1023u, (dimsPacked >> 20u) & 1023u);
                 float3 fDims = float3(dims);
                 float3 voxelSize = (bMax - bMin) * rcp(fDims);
+                float3 invVoxelSize = fDims * rcp(bMax - bMin);
 
                 float3 d = relPos - float3(r0.w, r1.w, r2.w);
                 float3 local = d.x * r0.xyz + d.y * r1.xyz + d.z * r2.xyz;
-                float3 gridPos = (local - bMin) * rcp(voxelSize);
+                float3 gridPos = (local - bMin) * invVoxelSize;
 
                 float sdf;
                 if (all(gridPos >= 0.0f) && all(gridPos < fDims))

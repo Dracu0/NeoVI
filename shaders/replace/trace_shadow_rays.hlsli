@@ -121,7 +121,8 @@ struct ShadowRaysHit
 // (larpcity/larp #3958) so DXC cannot split the allocation mask across the two branch arms.
 // The candidate body (07c9 C 0x2450, J 0x4224): 0xFFFFFFFF commits the candidate, 0 rejects it. `kind` is the
 // hit kind the walk holds at its entry and `bound` the t the matched path compares with (below).
-uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s0, uint kind, float bound)
+uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s0, uint kind, float bound,
+                          uint records_shift, uint palette_shift, float zero_term_bias)
 {
     uint _10174 = c.contribution; // instance +52 (0x2484)
     uint _10280 = ((16777215u & _10174) >> 20u) & 15u;
@@ -144,7 +145,6 @@ uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s
     uint _10278 = _10272 + _10176; // r (0x250C)
     uint _10316 = _10278 * 116u;
     ByteAddressBuffer records = heap_srv_raw(p.records);
-    uint records_shift = shadow_rays_view_shift(p.records);
     uint _10329 = records.Load<uint>(shadow_rays_shift_off(records_shift, (min(_10316, 2147483584u) >> 2u) * 4)); // R[r] +0 (0x2524)
     uint _11558 = _10329;
     // Registers the body writes and the walk carries between candidates; nothing reads them after it.
@@ -168,7 +168,6 @@ uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s
             uint _12607;
             uint _12608;
             uint _12609;
-            if (0u == (245760u & _11689))
             {
                 uint _11798 = c.primitive; // triangle +52 / +56 by the pointer's kind (0x3538): CandidatePrimitiveIndex
                 precise float _11805 = 1.0f - c.i;
@@ -316,20 +315,12 @@ uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s
                     _12102 = asuint(_12098);
                     _12103 = asuint(_12100);
                 }
-                float _12110 = p.zero_term.y;
-                precise float _12111 = _12110 * _12110;
                 precise float _12113 = c.i * asfloat(_12052);
                 precise float _12115 = c.i * asfloat(_12053);
-                float _12116 = p.zero_term.x;
-                precise float _12117 = _12116 * _12116;
-                precise float _12118 = _12117 + _12111;
                 precise float _12120 = _11829 * asfloat(_12001);
                 precise float _12121 = _12120 + _12113;
                 precise float _12123 = _11829 * asfloat(_12002);
                 precise float _12124 = _12123 + _12115;
-                float _12125 = p.zero_term.z;
-                precise float _12126 = _12125 * _12125;
-                precise float _12127 = _12126 + _12118;
                 precise float _12129 = c.j * asfloat(_12102);
                 precise float _12130 = _12129 + _12121;
                 precise float _12132 = c.j * asfloat(_12103);
@@ -340,10 +331,8 @@ uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s
                 float4 _12153 = asfloat(records.Load4(shadow_rays_shift_off(records_shift, _12140 * 4)));
                 float _12157 = _12153.w;
                 uint _12165 = records.Load<uint>(shadow_rays_shift_off(records_shift, (min((_11682 + 52u), 2147483584u) >> 2u) * 4));
-                precise float _12172 = sqrt(_12127) * 0.0f;
-                precise float _12173 = _12172 + 0.0f;
                 precise float _12174 = _12135 * c.t;
-                precise float _12175 = _12174 + _12173;
+                precise float _12175 = _12174 + zero_term_bias;
                 precise float _12176 = _12153.x * _12130;
                 precise float _12177 = _12176 + _12153.z;
                 uint _12178 = _12165 << 5u;
@@ -383,7 +372,6 @@ uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s
                     uint _12310 = buf_11938.Load<uint>(shadow_rays_shift_off(shift_11938, 4u));
                     uint _12315 = buf_11938.Load<uint>(shadow_rays_shift_off(shift_11938, 16u));
                     ByteAddressBuffer palette = heap_srv_raw(p.palette);
-                    uint palette_shift = shadow_rays_view_shift(p.palette);
                     uint _12348 = _12315 >> 3u;
                     uint _12350 = 33554428u & (_12315 >> 7u);
                     uint _12351 = 60u & _12348;
@@ -537,12 +525,6 @@ uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s
                 _12608 = _12603;
                 _12609 = _12604;
             }
-            else
-            {
-                _12607 = 0u;
-                _12608 = _11559;
-                _12609 = _11560;
-            }
             _12612 = uint(4294967295u == _12607);
             _12613 = _12608;
             _12614 = _12609;
@@ -569,7 +551,9 @@ uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s
 // The body of a walk entered with hit kind 0 (the four programs above): the matched path's test always passes.
 uint shadow_rays_body(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s0)
 {
-    return shadow_rays_body_at(c, p, s0, 0u, 0.0f);
+    precise float zero_term_dot = p.zero_term.z * p.zero_term.z + (p.zero_term.x * p.zero_term.x + p.zero_term.y * p.zero_term.y);
+    precise float zero_term_bias = sqrt(zero_term_dot) * 0.0f + 0.0f;
+    return shadow_rays_body_at(c, p, s0, 0u, 0.0f, shadow_rays_view_shift(p.records), shadow_rays_view_shift(p.palette), zero_term_bias);
 }
 
 // No hit: what X reads after a walk that commits nothing (t is t max, I, J and the pointers 0), and a count of
@@ -631,6 +615,10 @@ ShadowRaysHit shadow_rays_trace_at(RaytracingAccelerationStructure scene, float3
     {
         return h;
     }
+    uint records_shift = shadow_rays_view_shift(p.records);
+    uint palette_shift = shadow_rays_view_shift(p.palette);
+    precise float zero_term_dot = p.zero_term.z * p.zero_term.z + (p.zero_term.x * p.zero_term.x + p.zero_term.y * p.zero_term.y);
+    precise float zero_term_bias = sqrt(zero_term_dot) * 0.0f + 0.0f;
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
     RayDesc ray = { origin, t0, direction, tmax };
     q.TraceRayInline(scene, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xD5u, ray);
@@ -655,7 +643,7 @@ ShadowRaysHit shadow_rays_trace_at(RaytracingAccelerationStructure scene, float3
         c.instance_id = q.CandidateInstanceID();
         c.primitive = q.CandidatePrimitiveIndex();
         // J (0x4224): v65 == -1 commits; the commit ends the lane's walk.
-        if (shadow_rays_body_at(c, p, s0, kind, bound) == 4294967295u)
+        if (shadow_rays_body_at(c, p, s0, kind, bound, records_shift, palette_shift, zero_term_bias) == 4294967295u)
         {
             q.CommitNonOpaqueTriangleHit();
             q.Abort();

@@ -128,14 +128,15 @@ float4 main(uint vid : SV_VertexID) : SV_Position
 
     // Secondary group bitmask (t86 at table B + 0x0c0, bit (matClass / 30) & 31).
     // When that bit is 0 AND (cb5[+0x3c] & 2) != 0, cull the tile.
-    Texture2D<float4> tex86 = ResourceDescriptorHeap[min(table_word(tabB, 192u), NULL_VIEW_SLOT)];
-    const uint m86 = asuint(tex86.Load(coord).x);
-    const uint mask86 = 1u << (groupIdx & 31u);
-
-    if ((m86 & mask86) == 0u)
+    const uint cbFlags = cb5.Load(min(cb5Base + 60u, RAW_MAX_OFFSET));
+    [branch]
+    if ((cbFlags & 2u) != 0u)
     {
-        const uint cbFlags = cb5.Load(min(cb5Base + 60u, RAW_MAX_OFFSET));
-        if ((cbFlags & 2u) != 0u)
+        Texture2D<float4> tex86 = ResourceDescriptorHeap[min(table_word(tabB, 192u), NULL_VIEW_SLOT)];
+        const uint m86 = asuint(tex86.Load(coord).x);
+        const uint mask86 = 1u << (groupIdx & 31u);
+
+        if ((m86 & mask86) == 0u)
         {
             return float4(nanVal, nanVal, z, 1.0f);
         }
