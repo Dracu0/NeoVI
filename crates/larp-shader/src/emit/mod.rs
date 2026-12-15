@@ -140,8 +140,8 @@ pub use lower::{
 pub use lower::{bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_is_amd, set_host_amd};
 pub use lower::{
     committed_guard, committed_guard_for, host_is_intel, host_is_rdna2, host_is_wine,
-    ps_keep_waterfall_enabled, set_host_intel, set_host_rdna2, set_host_wine,
-    set_ps_keep_waterfall_default,
+    host_on_wine, plain_ints_default, plain_ints_enabled, ps_keep_waterfall_enabled,
+    set_host_intel, set_host_rdna2, set_host_wine, set_ps_keep_waterfall_default,
 };
 pub use rect::rect_list_gs;
 pub use shader::{

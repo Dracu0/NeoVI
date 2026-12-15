@@ -321,6 +321,8 @@ pub(crate) fn hash_amd_settings(hash: &mut blake3::Hasher) {
         // RDNA 2 needs per-lane descriptor indices in one additional program,
         // even if a kill-policy override makes both generations look identical.
         hash.update(&[larp_shader::emit::host_is_rdna2() as u8]);
+        // The effective LARP_PLAIN_INTS: its default differs under Wine (#2402).
+        hash.update(&[larp_shader::emit::plain_ints_enabled() as u8]);
         hash.update(b"amd_split_joins=");
         hash.update(&[1, 0]);
         if let Some(value) = larp_shader::emit::kills_go_on_key() {

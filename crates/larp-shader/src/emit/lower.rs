@@ -3318,6 +3318,11 @@ pub fn host_is_wine() -> bool {
     HOST_IS_WINE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether [`set_host_wine`] said the process runs under Wine/Proton.
+pub fn host_on_wine() -> bool {
+    host_is_wine()
+}
+
 /// Records whether the host GPU is Intel's (`VendorId == 0x8086`, DISC-9,
 /// larpcity-neo c743742f20 / 9b96336382).
 pub fn set_host_intel(on: bool) {
@@ -3400,8 +3405,51 @@ fn amd_switch(name: &str) -> bool {
 /// 64-bit multiplies (as larp writes them), not as `Ubfe`, `Ibfe`, `UMad`, `IMad`, `UMul`
 /// and `IMul`: with those, `amdxc64` crashed compiling the ray tracing resolve programs
 /// (`+0xe8f875`, a write to `0x2000000c`; RX 7900 XTX).
+///
+/// Off by default under Wine/Proton (vkd3d-proton on RADV, not `amdxc64`): there it is linked
+/// to SQC page faults after minutes in the world (#2402, RDNA 2). `LARP_PLAIN_INTS=1` still
+/// turns it on.
 pub fn plain_ints_enabled() -> bool {
-    amd_switch("LARP_PLAIN_INTS")
+    plain_ints_default(host_is_amd(), host_on_wine(), std::env::var("LARP_PLAIN_INTS").ok().as_deref())
+}
+
+/// [`plain_ints_enabled`] from the host vendor, whether it runs under Wine and the
+/// `LARP_PLAIN_INTS` value.
+pub fn plain_ints_default(amd: bool, wine: bool, env: Option<&str>) -> bool {
+    match env.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => amd && !wine,
+    }
+}
+
+#[cfg(test)]
+mod plain_ints_default_tests {
+    use super::plain_ints_default;
+
+    #[test]
+    fn amd_windows_keeps_it_on() {
+        assert!(plain_ints_default(true, false, None));
+    }
+
+    #[test]
+    fn amd_wine_turns_it_off() {
+        assert!(!plain_ints_default(true, true, None));
+        assert!(!plain_ints_default(true, true, Some("")));
+    }
+
+    #[test]
+    fn other_vendors_stay_off() {
+        assert!(!plain_ints_default(false, false, None));
+        assert!(!plain_ints_default(false, true, None));
+    }
+
+    #[test]
+    fn env_overrides() {
+        assert!(plain_ints_default(true, true, Some("1")));
+        assert!(plain_ints_default(false, false, Some(" 1 ")));
+        assert!(!plain_ints_default(true, false, Some("0")));
+    }
 }
 
 /// `LARP_COHERENT_VIEWS` (larp #1119): the UAVs of a compute program that hands data between
