@@ -24,9 +24,12 @@ use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
 
 mod cardwait;
+mod ime;
 mod small_fast;
 mod sweepfree;
 pub(crate) mod sendprep;
+
+pub use ime::{ProcessImeResult, detach_window_ime, disable_process_ime, suppress_ime_message};
 
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
@@ -19654,6 +19657,9 @@ extern "system" fn window_proc(
     if alt_enter(hwnd.0, message, wparam.0, lparam.0) {
         return LRESULT(0);
     }
+    if ime::suppress_ime_message(hwnd.0, message) {
+        return LRESULT(0);
+    }
     if let Some(handled) = window_input(hwnd.0, message, wparam.0, lparam.0) {
         return LRESULT(handled);
     }
@@ -20567,7 +20573,7 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             bottom: height as i32,
         };
         AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, false)?;
-        CreateWindowExW(
+        let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
             w!("larp"),
@@ -20580,7 +20586,9 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             None,
             Some(instance.into()),
             None,
-        )
+        )?;
+        ime::detach_window_ime(hwnd.0);
+        Ok(hwnd)
     }
 }
 

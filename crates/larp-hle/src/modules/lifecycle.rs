@@ -160,6 +160,7 @@ fn hook(hwnd: HWND) {
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
     }
+    larp_gpu::detach_window_ime(hwnd);
 }
 
 extern "system" fn window_proc(
@@ -190,6 +191,11 @@ extern "system" fn window_proc(
     // window the picture is shown in becomes a borderless one over its
     // monitor, or goes back.
     if larp_gpu::alt_enter(hwnd, message, wparam, lparam) {
+        return 0;
+    }
+    // Suppress IMM32 / TSF IME composition and candidate windows on the game
+    // window (pressing Shift to sprint or CapsLock must not toggle CJK IMEs).
+    if larp_gpu::suppress_ime_message(hwnd, message) {
         return 0;
     }
     // Mouse and keyboard (`gameinput::mnk`): buttons, the wheel, the cursor.

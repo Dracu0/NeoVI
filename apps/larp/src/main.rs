@@ -309,6 +309,19 @@ fn main() -> Result<()> {
         per_monitor_v2 = dpi_aware,
         "start: DPI awareness (false: already set, e.g. by compatibility settings, or refused)"
     );
+    // Before any window: disable IMM32 and TSF input methods for all threads in
+    // the game process so Shift/CapsLock never pops up a CJK IME composition or
+    // candidate window over gameplay (`LARP_KEEP_IME=1` opts out).
+    #[cfg(windows)]
+    {
+        let ime = larp_gpu::disable_process_ime();
+        tracing::info!(
+            suppressed = ime.suppressed,
+            imm32_disabled = ime.imm32_disabled,
+            tsf_disabled = ime.tsf_disabled,
+            "start: IME suppression (set LARP_KEEP_IME=1 to keep system IME)"
+        );
+    }
     // The baseline launcher inspects this marker before starting a v3 binary
     // on older CPUs. Leave custom builds targeting a lower baseline alone.
     #[cfg(all(
