@@ -226,27 +226,28 @@ PSOutput main(PSInput inp)
                 float3 bMin = asfloat(dMin.yzw);
                 uint3 dims = uint3(dimsPacked & 1023u, (dimsPacked >> 10u) & 1023u, (dimsPacked >> 20u) & 1023u);
                 float3 fDims = float3(dims);
-                float3 voxelSize = (bMax - bMin) * rcp(fDims);
-                float3 invVoxelSize = fDims * rcp(bMax - bMin);
-
+                float3 extent = bMax - bMin;
                 float3 d = relPos - float3(r0.w, r1.w, r2.w);
                 float3 local = d.x * r0.xyz + d.y * r1.xyz + d.z * r2.xyz;
-                float3 gridPos = (local - bMin) * invVoxelSize;
+                float3 relLocal = local - bMin;
 
                 float sdf;
-                if (all(gridPos >= 0.0f) && all(gridPos < fDims))
+                bool inside = all(extent > 0.0f) && all(relLocal >= 0.0f) && all(local < bMax);
+                if (inside)
                 {
-                    float3 edgeDist = min(fDims - gridPos, gridPos) * voxelSize;
+                    float3 edgeDist = min(bMax - local, relLocal);
                     sdf = -min(edgeDist.x, min(edgeDist.y, edgeDist.z));
                 }
                 else
                 {
-                    float3 delta = (gridPos - clamp(gridPos, 0.0f, fDims)) * voxelSize;
+                    float3 delta = relLocal - clamp(relLocal, 0.0f, max(extent, 0.0f));
                     sdf = length(delta);
                 }
 
                 if (bfByteOff != 0xffffffffu && sdf <= maxDist)
                 {
+                    float3 safeExtent = select(extent > 0.0f, extent, 1.0f);
+                    float3 gridPos = select(extent > 0.0f, relLocal * fDims * rcp(safeExtent), 0.0f);
                     foundVol = true;
                     foundBfOff = bfByteOff;
                     foundDims = dims;

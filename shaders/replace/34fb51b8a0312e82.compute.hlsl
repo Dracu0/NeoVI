@@ -135,6 +135,12 @@ float3 tonemap_inv(float3 c, float s)
     return c / max(mad(-dot(c, LUMA_WEIGHTS), s, 1.0f), 1e-6f);
 }
 
+float3 clamp_hdr_finite(float3 rgb)
+{
+    float3 c = select(isnan(rgb), 0.0f, rgb);
+    return min(max(c, 0.0f), 65408.0f);
+}
+
 float3 weighted_gather_rgb(float4 w, float4 gR, float4 gG, float4 gB)
 {
     bool4 pos = (w > 0.0f);
@@ -486,7 +492,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
             tmSpec = lerp(tmSpec, tmPrevSpec, (blendFactor * specHistFactor) * viewAlign);
         }
 
-        float3 specFinal = tonemap_inv(tmSpec, tonemapScale) * expCur.y;
+        float3 specFinal = clamp_hdr_finite(tonemap_inv(tmSpec, tonemapScale) * expCur.y);
 
         if (packSpecFlag != 0u)
         {
@@ -529,7 +535,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
             }
         }
 
-        transFinal = transVal * expCur.y;
+        transFinal = clamp_hdr_finite(transVal * expCur.y);
     }
 
     if (packSpecFlag != 0u)

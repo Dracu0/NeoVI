@@ -10,13 +10,14 @@
 //! The short form uses only operations whose result D3D fixes exactly:
 //! integer arithmetic, bit casts, `Round_ne` / `Round_z` (to an integer,
 //! exact by definition) and `fptoui` of an integer-valued float under 2^11.
-//! It needs no device feature beyond SM 6.6.
+//! It needs no device feature beyond SM 6.6. (OWN-2: `FAST_FP` no longer
+//! bypasses `f16native` with RTZ `legacyF32ToF16`; see `Lower::f16_bits`.)
 //!
 //! Modes (unset, `1`, `on`: short exact form by default; `0`, `off`: 41-op emulation):
 //! - `report`: emulation unchanged; every narrowing the lowering emits is
 //!   counted by its producing operation, per program and in total.
-//! - `1` (default): the short exact form (18–22 ops) at every narrowing.
-//!   Counts are available in `report` mode.
+//! - `1` (default): the short exact form (18–22 ops) at every narrowing;
+//!   bookkeeping/counting is skipped (counts only in `report` mode).
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
