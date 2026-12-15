@@ -35,6 +35,16 @@ fn pressure_active() -> bool {
     crate::cardmem::under_pressure() || crate::heaps::low_ram()
 }
 
+fn trim_keep(pressure: bool, over_target: bool) -> usize {
+    if pressure {
+        0
+    } else if over_target {
+        1
+    } else {
+        MAX_IDLE_ARENAS
+    }
+}
+
 fn parse_idle_ms(raw: Option<&str>) -> u64 {
     raw.and_then(|v| v.trim().parse::<u64>().ok())
         .map(|ms| ms.clamp(1_000, 600_000))
@@ -385,7 +395,8 @@ impl<B: Clone> RingCore<B> {
     }
 
     fn trim(&mut self, finished: u64, now: u64) -> Vec<B> {
-        let keep = if pressure_active() { 0 } else { MAX_IDLE_ARENAS };
+        let over_target = crate::cardmem::figures().is_some_and(|f| f.used >= f.target());
+        let keep = trim_keep(pressure_active(), over_target);
         self.trim_with(finished, now, keep)
     }
 
@@ -1426,6 +1437,14 @@ mod tests {
         assert!(r.trim_with(12, t_unpinned, MAX_IDLE_ARENAS).is_empty());
         assert!(r.trim_with(12, t_unpinned + limit - 1, MAX_IDLE_ARENAS).is_empty());
         assert_eq!(r.trim_with(12, t_unpinned + limit, MAX_IDLE_ARENAS), vec![3]);
+    }
+
+    #[test]
+    fn trim_keep_tightens_under_target_and_pressure() {
+        assert_eq!(trim_keep(false, false), MAX_IDLE_ARENAS);
+        assert_eq!(trim_keep(false, true), 1);
+        assert_eq!(trim_keep(true, false), 0);
+        assert_eq!(trim_keep(true, true), 0);
     }
 
     #[test]

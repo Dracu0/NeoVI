@@ -129,16 +129,40 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             uint raw_v = src_args[src_at];
             uint raw_i = src_args[src_at + 1u];
             uint raw_svert = src_args[src_at + 2u];
+            uint eff_svert = raw_svert;
+            bool svert_ok = raw_svert < 0x80000000u;
+            if ((has_count & 32u) != 0) {
+                // `D3D12_DRAW_INDEXED_ARGUMENTS::BaseVertexLocation` is signed;
+                // fold it into `StartVertexLocation` without 32-bit UB/overflow
+                // so zero-GS shaders reading `SV_VertexID` see the shifted grid.
+                // A zero `BaseVertexLocation` matches the unshifted path.
+                int raw_bvert = asint(src_args[src_at + 3u]);
+                if (raw_bvert >= 0) {
+                    uint pos_bvert = uint(raw_bvert);
+                    if (svert_ok && pos_bvert < 0x80000000u - raw_svert) {
+                        eff_svert = raw_svert + pos_bvert;
+                    } else {
+                        svert_ok = false;
+                    }
+                } else {
+                    uint mag = 0u - uint(raw_bvert);
+                    if (svert_ok && mag <= raw_svert) {
+                        eff_svert = raw_svert - mag;
+                    } else {
+                        svert_ok = false;
+                    }
+                }
+            }
             uint vcount = 0u;
             uint icount = 0u;
             uint svert = 0u;
             // Guard before scaling so unfilled sentinels (>= MOST_DRAW) and
             // start offsets that would overflow 32-bit * 2 run empty, and
             // cap instances to match the normal draw clamp without group sync.
-            if (raw_v < MOST_DRAW && raw_svert < 0x80000000u) {
+            if (raw_v < MOST_DRAW && svert_ok) {
                 vcount = (raw_v / 3u) * 6u;
                 icount = min(raw_i, (1u << 26) / max(vcount, 1u));
-                svert = (raw_svert / 3u) * 6u;
+                svert = (eff_svert / 3u) * 6u;
             }
             if ((has_count & 32u) != 0) {
                 uint dst_at = id.x * 4u;
@@ -224,16 +248,16 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         // Mesh dispatches: the console's are one-dimensional.
         uint3 g = uint3(src_args[src_at], src_args[src_at + 1u], src_args[src_at + 2u]);
         orig = g;
-        // A record over the most a dispatch runs is a slot the title has
-        // not filled (all ones): empty, and not counted as asked either.
-        // As 65,535 groups, its meshlets would read through the garbage
+        // A record with any dimension over the most a dispatch runs is a slot
+        // the title has not filled (all ones): empty, and not counted as asked
+        // either. As 65,535 groups, its meshlets would read through the garbage
         // beside it, past every buffer.
-        if (g.x > PART) {
+        if (max(g.x, max(g.y, g.z)) > PART) {
             g = uint3(0, 0, 0);
         }
-        asked = g.x;
         g = uint3(g.x, min(g.y, 1u), min(g.z, 1u));
-        cost = g.x * g.y * g.z * 128u;
+        asked = g.x * g.y * g.z;
+        cost = asked * 128u;
         groups = g;
     }
     costs[gi] = cost;
@@ -578,7 +602,14 @@ pub(crate) const BUDGET: u32 = 1 << 27;
 /// mode). Four parts cover 32,767 full-rate tiles. Larger requests fall back
 /// to one part. The GPU can write the count after recording. Neither the
 /// output size nor a previous upscale dispatch establishes this grid.
-/// Each extra part costs an ExecuteIndirect and scratch even when empty.
+///
+/// Kept at `4` intentionally: `draw.rs` issues `SPLIT` `ExecuteIndirect` calls
+/// unconditionally per split dispatch even when tail parts are `(0, 1, 1)`,
+/// `SPLIT_BYTES` grows linearly (`48 -> 96` for 8, `192` for 16), five tests
+/// assert `SPLIT == 4`, and raising `SPLIT` alone still leaves unsplit
+/// `Bound::Screen` passes and packed lighting tiles exceeding `PART` at 8K.
+/// Under `diagnostics`, `FINAL_GATHER` requests above `SPLIT * PART` are
+/// counted on the GPU in `budget[4]` (`host.rs` `GATHER_ASKED`).
 pub(crate) const SPLIT: u32 = 4;
 pub(crate) const PART: u32 = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
 pub(crate) const PART_BYTES: u64 = size_of::<D3D12_DISPATCH_ARGUMENTS>() as u64;
@@ -629,6 +660,18 @@ const RECT_EXPAND_INDEXED: u32 = 32;
 /// rectangle, 2 triangles).
 pub(crate) fn expand_rect_vertices(count: u32) -> u32 {
     (count / 3).saturating_mul(6)
+}
+
+/// Folds a console `TOPO(19)` indexed draw's signed `BaseVertexLocation` into
+/// `StartIndexLocation` before scaling `3 -> 6` triangle-list vertices per
+/// rectangle. Returns `None` if the combined offset is negative or would
+/// overflow 32-bit `StartVertexLocation` scaling.
+pub(crate) fn expand_rect_start(first: u32, base: i32) -> Option<u32> {
+    let eff = i64::from(first).checked_add(i64::from(base))?;
+    if !(0..0x8000_0000).contains(&eff) {
+        return None;
+    }
+    Some(expand_rect_vertices(eff as u32))
 }
 
 /// Single global 256-byte device-local UAV buffer bound to root UAV 4
@@ -1462,6 +1505,19 @@ mod tests {
     }
 
     #[test]
+    fn expand_rect_start_preserves_signed_base_vertex() {
+        assert_eq!(expand_rect_start(0, 0), Some(0));
+        assert_eq!(expand_rect_start(6, 0), Some(12));
+        assert_eq!(expand_rect_start(0, 3), Some(6));
+        assert_eq!(expand_rect_start(1, 2), Some(6));
+        assert_eq!(expand_rect_start(6, -3), Some(6));
+        assert_eq!(expand_rect_start(0, -1), None);
+        assert_eq!(expand_rect_start(0, i32::MIN), None);
+        assert_eq!(expand_rect_start(1, i32::MAX), None);
+        assert_eq!(expand_rect_start(0x8000_0000, 0), None);
+    }
+
+    #[test]
     fn validate_layout_accepts_draw_and_indexed_rect_expand() {
         assert_eq!(validate_layout((0, 16, 4), 0, None), Some(64));
         assert_eq!(validate_layout((1, 20, 4), 4, Some(8)), Some(80));
@@ -1487,7 +1543,11 @@ mod tests {
 
     #[test]
     fn indirect_clamp_source_compiles_with_rect_expand() {
-        assert!(SOURCE.contains("if (raw_v < MOST_DRAW && raw_svert < 0x80000000u)"));
+        assert!(SOURCE.contains("if (raw_v < MOST_DRAW && svert_ok)"));
+        assert!(SOURCE.contains("int raw_bvert = asint(src_args[src_at + 3u]);"));
+        assert!(SOURCE.contains("uint mag = 0u - uint(raw_bvert);"));
+        assert!(SOURCE.contains("if (max(g.x, max(g.y, g.z)) > PART)"));
+        assert!(SOURCE.contains("asked = g.x * g.y * g.z;"));
         assert!(SOURCE.contains("icount = min(raw_i, (1u << 26) / max(vcount, 1u));"));
         let _ = clamp_shader_tests::compile_hlsl(&clamp_source(SPLIT));
     }

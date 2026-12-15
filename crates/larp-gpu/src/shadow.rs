@@ -159,6 +159,10 @@ pub(crate) struct Shadow {
     /// Never read back over PCIe: every snapshot, compare and merge path
     /// only ever takes copies the GPU owns without one (`owned`).
     object_direct: Option<Box<objdirect::Direct>>,
+    /// Backing slab slot when `object_direct` is placed inside a shared
+    /// `GPU_UPLOAD` heap (`direct_slab`). Declared after `buffer` so `buffer`
+    /// releases its reference before `Slot::drop` queues the slot for reclaim.
+    direct_slot: Option<direct_slab::Slot>,
     /// Of a taken buffer's copy: a readback object (`crate::copyback`),
     /// whose ranges the lists declare written are copied back into title
     /// memory behind their submission.
@@ -2609,12 +2613,8 @@ pub(crate) fn let_go_idle() {
         retire_idle,
     );
     // Also trim the snapshot pool and bloated per-shadow containers even when
-    // no loose windows are present.
+    // no loose windows are present (`CARDED` pruning runs once in `let_go_idle_with`).
     trim_snapshot_pool();
-    if let Ok(mut carded) = CARDED.try_lock() {
-        carded.retain(|weak| weak.strong_count() > 0);
-        shrink_vec_if_bloated(&mut carded);
-    }
     if let Ok(loose) = LOOSE.try_read() {
         for s in loose.values() {
             shrink_shadow_containers(s);
@@ -2654,42 +2654,42 @@ fn let_go_idle_with<T>(
     // RAM floor gate. Never hold a window lock across the system query.
     let have_windows = !loose.read().unwrap_or_else(|e| e.into_inner()).is_empty();
     let available = sample(have_windows);
-    if !have_windows {
-        return;
-    }
-    let idle_ms = idle_ms_for(available);
-    // Pre-filter under the shared read lock so active sweeps never stall
-    // recording threads on `LOOSE.write()` when zero windows are eligible,
-    // and only candidate keys are re-verified under the exclusive write lock.
-    let candidates: Vec<_> = {
-        let map = loose.read().unwrap_or_else(|e| e.into_inner());
-        map.iter()
-            .filter(|(_, s)| Arc::strong_count(s) == 1 && pre_idle(s, idle_ms))
-            .map(|(key, _)| *key)
-            .collect()
-    };
-    let gone: Vec<_> = if candidates.is_empty() {
-        Vec::new()
-    } else {
-        // Held from the look to the removal: `loose` hands a copy out
-        // under the same lock, so none is handed out in between.
-        let mut map = loose.write().unwrap_or_else(|e| e.into_inner());
-        candidates
-            .into_iter()
-            .filter_map(|key| {
-                if map.get(&key).is_some_and(|s| Arc::strong_count(s) == 1 && idle(s, idle_ms)) {
-                    map.remove(&key)
-                } else {
-                    None
-                }
-            })
-            .collect()
-    };
-    if !gone.is_empty() {
-        retire(gone);
+    if have_windows {
+        let idle_ms = idle_ms_for(available);
+        // Pre-filter under the shared read lock so active sweeps never stall
+        // recording threads on `LOOSE.write()` when zero windows are eligible,
+        // and only candidate keys are re-verified under the exclusive write lock.
+        let candidates: Vec<_> = {
+            let map = loose.read().unwrap_or_else(|e| e.into_inner());
+            map.iter()
+                .filter(|(_, s)| Arc::strong_count(s) == 1 && pre_idle(s, idle_ms))
+                .map(|(key, _)| *key)
+                .collect()
+        };
+        let gone: Vec<_> = if candidates.is_empty() {
+            Vec::new()
+        } else {
+            // Held from the look to the removal: `loose` hands a copy out
+            // under the same lock, so none is handed out in between.
+            let mut map = loose.write().unwrap_or_else(|e| e.into_inner());
+            candidates
+                .into_iter()
+                .filter_map(|key| {
+                    if map.get(&key).is_some_and(|s| Arc::strong_count(s) == 1 && idle(s, idle_ms)) {
+                        map.remove(&key)
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        if !gone.is_empty() {
+            retire(gone);
+        }
     }
     // Periodically reap dropped Weak<Shadow> entries from CARDED even when
-    // card_dirty takes its lock-free O(1) fast path (LarpCity #5646).
+    // no loose windows are present or card_dirty takes its lock-free O(1)
+    // fast path (LarpCity #5646).
     if let Ok(mut carded) = carded.try_lock() {
         carded.retain(|weak| weak.strong_count() > 0);
         shrink_vec_if_bloated(&mut carded);
@@ -2734,6 +2734,398 @@ pub(crate) fn memory() -> [u64; 6] {
         kept,
         kept_bytes,
     ]
+}
+
+/// `LARP_OBJECT_DIRECT=1`: suballocates 64 KiB-aligned placed UAV buffers for
+/// small buffer objects inside 4 MiB `D3D12_HEAP_TYPE_GPU_UPLOAD` heaps instead
+/// of creating a committed buffer per object (each rounds to 256 KiB on WDDM).
+///
+/// Each placed buffer remains its own `ID3D12Resource` starting at offset 0 of
+/// the object's address range so callers outside this module stay unchanged.
+/// Slots are retired behind `crate::host::started()` when `Shadow` drops and
+/// reclaimed strictly outside the leaf `SLABS` lock once `fence <= finished`
+/// and `references(&buffer) == 1`.
+mod direct_slab {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES,
+        D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_RANGE, ID3D12Heap, ID3D12Resource,
+    };
+
+    use crate::host::host;
+
+    const SLAB_BYTES: u64 = 4 << 20;
+    const SLAB_MAX: u64 = 1 << 20;
+    const SLAB_ALIGN: u64 = 64 << 10;
+    const SLAB_IDLE_MS: u64 = 15_000;
+
+    static HAS_SLABS: AtomicBool = AtomicBool::new(false);
+    static HAS_RETIRED: AtomicBool = AtomicBool::new(false);
+    static SLABS: Mutex<State> = Mutex::new(State::new());
+
+    struct State {
+        slabs: Vec<Slab>,
+        retired: Vec<Retired>,
+        next_id: u64,
+    }
+
+    impl State {
+        const fn new() -> Self {
+            Self { slabs: Vec::new(), retired: Vec::new(), next_id: 1 }
+        }
+    }
+
+    struct Slab {
+        id: u64,
+        heap: ID3D12Heap,
+        /// Sorted, disjoint, coalesced `(offset, bytes)` free intervals.
+        free: Vec<(u64, u64)>,
+        live: usize,
+        retired_count: usize,
+        retired_bytes: u64,
+        idle_since: Option<u64>,
+    }
+
+    struct Retired {
+        slab_id: u64,
+        buffer: ID3D12Resource,
+        offset: u64,
+        bytes: u64,
+        fence: u64,
+    }
+
+    pub(super) struct Slot {
+        slab_id: u64,
+        buffer: Option<ID3D12Resource>,
+        offset: u64,
+        bytes: u64,
+    }
+
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            let Some(buffer) = self.buffer.take() else {
+                return;
+            };
+            let fence = crate::host::started();
+            let mut state = SLABS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(slab) = state.slabs.iter_mut().find(|s| s.id == self.slab_id) {
+                slab.live = slab.live.saturating_sub(1);
+                slab.retired_count += 1;
+                slab.retired_bytes = slab.retired_bytes.saturating_add(self.bytes);
+                slab.idle_since = None;
+            }
+            state.retired.push(Retired {
+                slab_id: self.slab_id,
+                buffer,
+                offset: self.offset,
+                bytes: self.bytes,
+                fence,
+            });
+            HAS_RETIRED.store(true, Ordering::Release);
+            HAS_SLABS.store(true, Ordering::Release);
+        }
+    }
+
+    /// Best-fit allocation from sorted disjoint free intervals.
+    fn take_interval(free: &mut Vec<(u64, u64)>, size: u64) -> Option<u64> {
+        let (idx, _) = free
+            .iter()
+            .enumerate()
+            .filter(|&(_, &(_, len))| len >= size)
+            .min_by_key(|&(_, &(_, len))| len)?;
+        let (start, len) = free[idx];
+        if len == size {
+            free.remove(idx);
+        } else {
+            free[idx] = (start + size, len - size);
+        }
+        Some(start)
+    }
+
+    /// Returns `[offset, offset + bytes)` and coalesces with adjacent free runs.
+    fn free_interval(free: &mut Vec<(u64, u64)>, offset: u64, bytes: u64) {
+        let end = offset + bytes;
+        let idx = free.partition_point(|&(s, _)| s < offset);
+        let merge_prev = idx > 0 && free[idx - 1].0 + free[idx - 1].1 == offset;
+        let merge_next = idx < free.len() && free[idx].0 == end;
+        match (merge_prev, merge_next) {
+            (true, true) => {
+                let next_len = free[idx].1;
+                free[idx - 1].1 += bytes + next_len;
+                free.remove(idx);
+            }
+            (true, false) => free[idx - 1].1 += bytes,
+            (false, true) => {
+                free[idx].0 = offset;
+                free[idx].1 += bytes;
+            }
+            (false, false) => free.insert(idx, (offset, bytes)),
+        }
+    }
+
+    fn take_free_locked(state: &mut State, size: u64) -> Option<(u64, ID3D12Heap, u64)> {
+        for slab in &mut state.slabs {
+            if let Some(offset) = take_interval(&mut slab.free, size) {
+                slab.live += 1;
+                slab.idle_since = None;
+                return Some((slab.id, slab.heap.clone(), offset));
+            }
+        }
+        None
+    }
+
+    fn abort_live(slab_id: u64, offset: u64, bytes: u64) -> bool {
+        let dropped_heap = {
+            let mut state = SLABS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut dropped = None;
+            if let Some(pos) = state.slabs.iter().position(|s| s.id == slab_id) {
+                let slab = &mut state.slabs[pos];
+                slab.live = slab.live.saturating_sub(1);
+                free_interval(&mut slab.free, offset, bytes);
+                if slab.live == 0 && slab.retired_count == 0 {
+                    dropped = Some(state.slabs.swap_remove(pos).heap);
+                }
+            }
+            HAS_SLABS.store(!state.slabs.is_empty() || !state.retired.is_empty(), Ordering::Release);
+            dropped
+        };
+        let released = dropped_heap.is_some();
+        drop(dropped_heap);
+        released
+    }
+
+    /// Two-phase reclaim: `slab.retired_count` stays elevated while entries are
+    /// inspected and dropped outside `SLABS`, preventing concurrent `trim_idle`
+    /// from releasing the slab early.
+    fn reclaim_retired(finished: u64) {
+        if !HAS_RETIRED.load(Ordering::Acquire) {
+            return;
+        }
+        let due = {
+            let mut state = SLABS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut due = Vec::new();
+            let mut i = 0;
+            while i < state.retired.len() {
+                if state.retired[i].fence <= finished {
+                    due.push(state.retired.swap_remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            if due.is_empty() && state.retired.is_empty() {
+                HAS_RETIRED.store(false, Ordering::Release);
+            }
+            due
+        };
+        if due.is_empty() {
+            return;
+        }
+        let mut reclaimed = Vec::new();
+        let mut still_held = Vec::new();
+        for entry in due {
+            if crate::host::references(&entry.buffer) == 1 {
+                let (slab_id, offset, bytes) = (entry.slab_id, entry.offset, entry.bytes);
+                drop(entry.buffer);
+                reclaimed.push((slab_id, offset, bytes));
+            } else {
+                still_held.push(entry);
+            }
+        }
+        let mut state = SLABS.lock().unwrap_or_else(|e| e.into_inner());
+        for (slab_id, offset, bytes) in reclaimed {
+            if let Some(slab) = state.slabs.iter_mut().find(|s| s.id == slab_id) {
+                slab.retired_count = slab.retired_count.saturating_sub(1);
+                slab.retired_bytes = slab.retired_bytes.saturating_sub(bytes);
+                free_interval(&mut slab.free, offset, bytes);
+            }
+        }
+        state.retired.extend(still_held);
+        HAS_RETIRED.store(!state.retired.is_empty(), Ordering::Release);
+    }
+
+    pub(super) fn alloc(size: u64, len: u64) -> Option<(ID3D12Resource, *mut u8, Slot)> {
+        if size == 0 || size > SLAB_MAX || size % SLAB_ALIGN != 0 {
+            return None;
+        }
+        let host = host()?;
+        if !host.card_mapped_supported() {
+            return None;
+        }
+        reclaim_retired(crate::host::finished());
+        let existing = {
+            let mut state = SLABS.lock().unwrap_or_else(|e| e.into_inner());
+            take_free_locked(&mut state, size)
+        };
+        let mut created_place = None;
+        let (slab_id, heap, offset) = match existing {
+            Some(found) => found,
+            None => {
+                let place = crate::cardmem::reserve_place(SLAB_BYTES)?;
+                let desc = D3D12_HEAP_DESC {
+                    SizeInBytes: SLAB_BYTES,
+                    Properties: D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+                        ..Default::default()
+                    },
+                    Alignment: 0,
+                    Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+                };
+                let mut new_heap: Option<ID3D12Heap> = None;
+                // SAFETY: plain heap creation in GPU-upload memory.
+                let made = unsafe { host.device.CreateHeap(&desc, &mut new_heap) };
+                let Some(new_heap) = made.ok().and(new_heap) else {
+                    crate::cardmem::release_place(place);
+                    return None;
+                };
+                let (picked, discarded_heap) = {
+                    let mut state = SLABS.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(found) = take_free_locked(&mut state, size) {
+                        (found, Some(new_heap))
+                    } else {
+                        let id = state.next_id;
+                        state.next_id += 1;
+                        let mut free = Vec::new();
+                        if size < SLAB_BYTES {
+                            free.push((size, SLAB_BYTES - size));
+                        }
+                        let heap_clone = new_heap.clone();
+                        state.slabs.push(Slab {
+                            id,
+                            heap: new_heap,
+                            free,
+                            live: 1,
+                            retired_count: 0,
+                            retired_bytes: 0,
+                            idle_since: None,
+                        });
+                        HAS_SLABS.store(true, Ordering::Release);
+                        ((id, heap_clone, 0), None)
+                    }
+                };
+                if let Some(unused) = discarded_heap {
+                    drop(unused);
+                    crate::cardmem::release_place(place);
+                } else {
+                    created_place = Some(place);
+                    crate::made::at("card buffer", SLAB_BYTES);
+                    crate::hostmem::heap(crate::hostmem::Pool::Copies, &picked.1);
+                    crate::residency::set_heap(
+                        &host.device,
+                        &picked.1,
+                        crate::residency::Priority::Elevated,
+                    );
+                    crate::host::name(&picked.1, || "direct buffer object slab".to_owned());
+                }
+                picked
+            }
+        };
+        let abort = |heap, place: Option<crate::cardmem::PlaceReservation>| {
+            drop(heap);
+            if abort_live(slab_id, offset, size)
+                && let Some(place) = place
+            {
+                crate::cardmem::release_place(place);
+            }
+        };
+        let Some(buffer) = host.uav_buffer_from(&heap, offset, size) else {
+            abort(heap, created_place);
+            return None;
+        };
+        if !crate::poolheap::hold(&buffer, &heap) {
+            drop(buffer);
+            abort(heap, created_place);
+            return None;
+        }
+        let read = D3D12_RANGE::default();
+        let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: live buffer placed in a CPU-visible GPU_UPLOAD heap; empty
+        // read range marks the mapping write-only over PCIe.
+        if unsafe { buffer.Map(0, Some(&raw const read), Some(&mut data)) }.is_err()
+            || data.is_null()
+        {
+            drop(buffer);
+            abort(heap, created_place);
+            return None;
+        }
+        // Clear padded bytes after `len` so reused slots never expose a prior object's tail.
+        let tail_end = len.next_multiple_of(256).min(size);
+        if tail_end > len {
+            // SAFETY: `data` maps `size` writable bytes and `len < tail_end <= size`.
+            unsafe {
+                std::ptr::write_bytes(
+                    data.cast::<u8>().add(len as usize),
+                    0,
+                    (tail_end - len) as usize,
+                );
+            }
+        }
+        let slot = Slot {
+            slab_id,
+            buffer: Some(buffer.clone()),
+            offset,
+            bytes: size,
+        };
+        Some((buffer, data.cast(), slot))
+    }
+
+    pub(super) fn trim_idle(finished: u64, now: u64) {
+        if !HAS_SLABS.load(Ordering::Acquire) {
+            return;
+        }
+        reclaim_retired(finished);
+        let pressure = crate::cardmem::under_pressure() || crate::heaps::low_ram();
+        let dropped_heaps = {
+            let mut state = SLABS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut dropped = Vec::new();
+            let mut i = 0;
+            while i < state.slabs.len() {
+                let slab = &mut state.slabs[i];
+                if slab.live == 0 && slab.retired_count == 0 {
+                    let since = *slab.idle_since.get_or_insert(now);
+                    if pressure || now.saturating_sub(since) >= SLAB_IDLE_MS {
+                        dropped.push(state.slabs.swap_remove(i).heap);
+                        continue;
+                    }
+                } else {
+                    slab.idle_since = None;
+                }
+                i += 1;
+            }
+            if state.slabs.is_empty() && state.slabs.capacity() > 4 {
+                state.slabs.shrink_to(0);
+            }
+            if state.retired.is_empty() && state.retired.capacity() > 32 {
+                state.retired.shrink_to(0);
+            }
+            HAS_RETIRED.store(!state.retired.is_empty(), Ordering::Release);
+            HAS_SLABS.store(!state.slabs.is_empty() || !state.retired.is_empty(), Ordering::Release);
+            dropped
+        };
+        drop(dropped_heaps);
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn intervals_use_best_fit_and_coalesce() {
+            let mut free = vec![(0, SLAB_BYTES)];
+            assert_eq!(take_interval(&mut free, 64 << 10), Some(0));
+            assert_eq!(take_interval(&mut free, 128 << 10), Some(64 << 10));
+            assert_eq!(take_interval(&mut free, 64 << 10), Some(192 << 10));
+            free_interval(&mut free, 0, 64 << 10);
+            free_interval(&mut free, 192 << 10, 64 << 10);
+            // Best-fit picks the exact 64 KiB hole rather than splitting the tail.
+            assert_eq!(take_interval(&mut free, 64 << 10), Some(0));
+            free_interval(&mut free, 0, 64 << 10);
+            // Middle free coalesces with both neighbors into a single span.
+            free_interval(&mut free, 64 << 10, 128 << 10);
+            assert_eq!(free, vec![(0, SLAB_BYTES)]);
+        }
+    }
 }
 
 // SAFETY: D3D12 resources are free-threaded; `data` is a persistent mapping
@@ -2987,6 +3379,7 @@ impl Shadow {
             lines: None,
             uploaded: None,
             object_direct: None,
+            direct_slot: None,
             readback: None,
             held: Default::default(),
             slab: None,
@@ -3181,11 +3574,13 @@ impl Shadow {
     /// memory and show the copy's bytes, which
     /// reach the card through the copy's own buffer alone (the feed's
     /// copies, in submissions of their own ahead of the lists'; shaders'
-    /// writes). No aliasing barrier is recorded between a list's write
-    /// through the copy's buffer and its read of the same bytes through
-    /// one of these, which D3D12 asks for of overlapping placed resources
-    /// within one submission: the host is taken to read a buffer's bytes
-    /// where they lie.
+    /// writes). Coalesced `heap_scatter_send` emits a legacy
+    /// `D3D12_RESOURCE_BARRIER_TYPE_ALIASING` barrier (`host.rs`), copy-queue
+    /// and card-sync uploads run in separate submissions ahead of the title
+    /// lists, and in-list writes are ordered by Enhanced Global Barriers
+    /// (`barriers.rs` `D3D12_BARRIER_TYPE_GLOBAL`), which replace legacy
+    /// aliasing barriers for overlapping placed buffers without mixing legacy
+    /// barriers into Enhanced Barrier title lists.
     ///
     /// A view in the heap's first line (or its first two, where its bytes
     /// lie 8 past an element) has no line below it to start from, and is
@@ -3258,15 +3653,29 @@ impl Shadow {
         // maps, written in place at first use and closes ([`objdirect`]); else, or where it
         // cannot be made, as before.
         let direct = if crate::bufobj::direct_wanted() {
-            host()?.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true).filter(|(_, map)| !map.is_null())
+            if let Some((buffer, map, slot)) = direct_slab::alloc(size, len) {
+                Some((buffer, map, Some(slot)))
+            } else if let Some(place) = crate::cardmem::reserve_place(size) {
+                let made = host()
+                    .and_then(|h| h.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true))
+                    .filter(|(_, map)| !map.is_null());
+                if made.is_none() {
+                    crate::cardmem::release_place(place);
+                }
+                made.map(|(buffer, map)| (buffer, map, None))
+            } else {
+                None
+            }
         } else {
             None
         };
-        let (buffer, object_direct, slab) = match direct {
-            Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map))), None),
+        let (buffer, object_direct, slab, direct_slot) = match direct {
+            Some((buffer, map, slot)) => {
+                (buffer, Some(Box::new(objdirect::Direct::new(map))), None, slot)
+            }
             None => match crate::ownedslab::shadow_buffer(size, false) {
-                Some((buffer, placed)) => (buffer, None, Some(placed)),
-                None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, None),
+                Some((buffer, placed)) => (buffer, None, Some(placed), None),
+                None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, None, None),
             },
         };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
@@ -3277,6 +3686,7 @@ impl Shadow {
         shadow.owned = true;
         shadow.uploaded = Some(object);
         shadow.object_direct = object_direct;
+        shadow.direct_slot = direct_slot;
         shadow.slab = slab;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
@@ -3685,6 +4095,7 @@ impl Shadow {
                     race(2, || format!("copy {id} at {start:#x}: snapshot given back with {noted} parts noted, {} ranges released now", ranges.len()));
                 }
             }
+            drop(pending);
             for chunk in snap.chunks {
                 give_back(chunk.bytes);
             }
@@ -5146,11 +5557,12 @@ static OWNED_SENDS: Mutex<Sends> = Mutex::new(Sends {
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
     let released = match OWNED_SENDS.try_lock() {
         Ok(mut sends) => sends.staging.trim(finished, now),
-        Err(_) => return,
+        Err(_) => Vec::new(),
     };
     if !released.is_empty() {
         tracing::debug!(arenas = released.len(), "buffer objects: released idle upload arenas");
     }
+    direct_slab::trim_idle(finished, now);
 }
 /// Whether [`OWNED_SENDS`] may hold any (asked at every submission).
 static OWNED_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -6869,7 +7281,7 @@ pub(crate) fn place_move(copy: &Arc<Shadow>, bytes: u64, frame: u64) -> bool {
         }
         window_mirror(start, len, true)
     } else {
-        if CARD_BYTES[0].load(Ordering::Relaxed) + bytes > CARD_MOST {
+        if CARD_BYTES[0].load(Ordering::Relaxed).saturating_add(bytes) > CARD_MOST {
             return false;
         }
         mirrored(start, len, true)
@@ -6910,10 +7322,13 @@ pub(crate) fn place_move(copy: &Arc<Shadow>, bytes: u64, frame: u64) -> bool {
         if !copy.place.recent(frame) {
             return false;
         }
+        if replacement.card.is_some() {
+            // Register before publishing `entry.shadow` so concurrent sends cannot miss it (clancy 04766f2).
+            CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&replacement));
+        }
         let old = entry.shadow.replace(replacement.clone()).expect("matched the old shadow");
         crate::descriptor::stage::changed(start, entry.end);
         drop(map);
-        CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&replacement));
         old
     };
     old.place.promoted();

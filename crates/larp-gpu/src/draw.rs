@@ -10118,15 +10118,26 @@ impl State {
                         static SNAPSHOT: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
                     }
                     let copied = SNAPSHOT.with_borrow_mut(|src| {
-                        if src.len() < src_len {
-                            piece.with_source(from, src_len, || Some(()))?;
-                            src.resize(src_len, 0);
+                        let copied = (|| {
+                            if src.len() < src_len {
+                                piece.with_source(from, src_len, || Some(()))?;
+                                src.resize(src_len, 0);
+                            }
+                            piece.with_source(from, src_len, || {
+                                crate::safecopy::copy_known(from as *const u8, src.as_mut_ptr(), src_len).then_some(())
+                            })?;
+                            crate::primitive::expand_rects(&src[..src_len], dst, stride, elements);
+                            Some(())
+                        })();
+                        if src.capacity() > 256 << 10 {
+                            let low_ram = crate::heaps::low_ram();
+                            if low_ram || src.capacity() > src_len.max(64 << 10).saturating_mul(4) {
+                                let keep = if low_ram { 0 } else { src_len.max(64 << 10) };
+                                src.truncate(keep);
+                                src.shrink_to(keep);
+                            }
                         }
-                        piece.with_source(from, src_len, || {
-                            crate::safecopy::copy_known(from as *const u8, src.as_mut_ptr(), src_len).then_some(())
-                        })?;
-                        crate::primitive::expand_rects(&src[..src_len], dst, stride, elements);
-                        Some(())
+                        copied
                     });
                     if copied.is_none() {
                         dst.fill(0);
@@ -10185,6 +10196,7 @@ impl State {
                     list,
                     pipeline,
                     !expand_rects,
+                    true,
                     #[cfg(feature = "diagnostics")]
                     PrepPath::Direct,
                 )
@@ -10207,12 +10219,15 @@ impl State {
             // SAFETY: an open list with everything set.
             unsafe {
                 if expand_rects {
-                    list.list.DrawInstanced(
-                        crate::indirect::expand_rect_vertices(indices),
-                        instances,
-                        crate::indirect::expand_rect_vertices(first),
-                        first_instance,
-                    )
+                    match crate::indirect::expand_rect_start(first, base) {
+                        Some(from) => list.list.DrawInstanced(
+                            crate::indirect::expand_rect_vertices(indices),
+                            instances,
+                            from,
+                            first_instance,
+                        ),
+                        None => list.list.DrawInstanced(0, 0, 0, first_instance),
+                    }
                 } else {
                     list.list
                         .DrawIndexedInstanced(indices, instances, first, base, first_instance)

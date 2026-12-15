@@ -486,13 +486,23 @@ fn trim_copy_pool<L>(
 /// [`SMALL_LISTS`], [`SMALL_COMPUTE_LISTS`], and [`COPY_LISTS`], and caps idle
 /// finished lists per pool, dropping everything outside the pool locks.
 fn trim_small_and_copy_lists(finished: u64) {
+    let level = crate::cardmem::pressure_level();
+    let low_ram = crate::heaps::low_ram();
+    let over_target = crate::cardmem::figures().is_some_and(|f| f.used >= f.target());
+    let (small_cap, copy_cap) = if level >= 2 || low_ram {
+        (0, 0)
+    } else if level > 0 || over_target {
+        (4, 2)
+    } else {
+        (SMALL_LIST_IDLE_CAP, COPY_LIST_IDLE_CAP)
+    };
     for pool_lock in [&SMALL_LISTS, &SMALL_COMPUTE_LISTS] {
         let (dropped_lists, dropped_leases, dropped_held) = {
             let mut pool = pool_lock.lock().unwrap_or_else(|e| e.into_inner());
             if pool.is_empty() {
                 continue;
             }
-            trim_small_pool(&mut pool, finished, SMALL_LIST_IDLE_CAP)
+            trim_small_pool(&mut pool, finished, small_cap)
         };
         drop(dropped_leases);
         drop(dropped_held);
@@ -503,7 +513,7 @@ fn trim_small_and_copy_lists(finished: u64) {
         if pool.is_empty() {
             return;
         }
-        trim_copy_pool(&mut pool, finished, COPY_LIST_IDLE_CAP)
+        trim_copy_pool(&mut pool, finished, copy_cap)
     };
     drop(dropped_leases);
     drop(dropped_lists);
@@ -3908,7 +3918,13 @@ static INDIRECT_ARGS_SPARE_HAS: std::sync::atomic::AtomicBool =
 /// earlier commands) cannot fit `at + size` and the next write restarts at
 /// offset `0` in the new buffer.
 fn indirect_growth_plan(prev: u64, size: u64) -> u64 {
-    prev.saturating_mul(2)
+    // Above 8 MiB step linearly so growth past 16 MiB stays within the 32 MiB spare pool.
+    let grown = if prev >= 8 << 20 {
+        prev.saturating_add(4 << 20)
+    } else {
+        prev.saturating_mul(2)
+    };
+    grown
         .max(size.max(INDIRECT_ARGS_FIRST))
         .next_multiple_of(INDIRECT_ARGS_FIRST)
 }
@@ -4857,42 +4873,82 @@ const CARD_WORK_PRELUDE_CAP: usize = 16;
 const CARD_FETCH_TRIM_BYTES: u64 = 16 << 20;
 
 static CARD_WORK: Mutex<Option<CardWork>> = Mutex::new(None);
-static CARD_WORK_FETCH_OVERSIZED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static CARD_WORK_FETCH_BYTES: AtomicU64 = AtomicU64::new(0);
 static CARD_WORK_FETCH_USED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-static RELAY_FETCH_OVERSIZED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static RELAY_FETCH_BYTES: AtomicU64 = AtomicU64::new(0);
 static RELAY_FETCH_USED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-static RELAY_FETCH_TRIM: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static RELAY_FETCH_TRIM_TO: AtomicU64 = AtomicU64::new(u64::MAX);
 
 fn trim_card_work() {
-    let pressure = crate::cardmem::under_pressure()
-        || crate::heaps::low_ram()
+    let level = crate::cardmem::pressure_level();
+    let low_ram = crate::heaps::low_ram();
+    let pressure = level > 0
+        || low_ram
         || crate::cardmem::figures().is_some_and(|f| f.used >= f.target());
     let card_used = CARD_WORK_FETCH_USED.swap(false, Ordering::Relaxed);
-    if CARD_WORK_FETCH_OVERSIZED.load(Ordering::Acquire) && (pressure || !card_used) {
-        let dropped = CARD_WORK.try_lock().ok().and_then(|mut guard| {
-            let work = guard.as_mut()?;
-            if work.out == 0
-                && work
+    let card_limit = if !card_used || low_ram {
+        0
+    } else if pressure {
+        CARD_FETCH_TRIM_BYTES
+    } else {
+        u64::MAX
+    };
+    let prelude_keep = if level >= 2 || low_ram {
+        1
+    } else if pressure || !card_used {
+        4
+    } else {
+        CARD_WORK_PRELUDE_CAP
+    };
+    let need_fetch_trim = CARD_WORK_FETCH_BYTES.load(Ordering::Acquire) > card_limit;
+    if need_fetch_trim || pressure || !card_used {
+        let (dropped_fetch, dropped_preludes) = CARD_WORK
+            .try_lock()
+            .ok()
+            .and_then(|mut guard| {
+                let work = guard.as_mut()?;
+                if work.out != 0 {
+                    return None;
+                }
+                let dropped_fetch = if work
                     .fetched
                     .as_ref()
-                    .is_some_and(|f| f.2 > CARD_FETCH_TRIM_BYTES)
-            {
-                CARD_WORK_FETCH_OVERSIZED.store(false, Ordering::Release);
-                work.fetched.take()
-            } else {
-                None
-            }
-        });
-        drop(dropped);
+                    .is_some_and(|f| f.2 > card_limit)
+                {
+                    CARD_WORK_FETCH_BYTES.store(0, Ordering::Release);
+                    work.fetched.take()
+                } else {
+                    None
+                };
+                let mut dropped_preludes = Vec::new();
+                for pool in [&mut work.sync, &mut work.check] {
+                    if pool.len() > prelude_keep {
+                        dropped_preludes.extend(pool.drain(prelude_keep..));
+                    }
+                    if pool.capacity() > prelude_keep.saturating_mul(2)
+                        && pool.len() <= prelude_keep
+                    {
+                        pool.shrink_to(prelude_keep);
+                    }
+                }
+                Some((dropped_fetch, dropped_preludes))
+            })
+            .unwrap_or_default();
+        drop(dropped_fetch);
+        drop(dropped_preludes);
     }
     let relay_used = RELAY_FETCH_USED.swap(false, Ordering::Relaxed);
-    if RELAY_FETCH_OVERSIZED.load(Ordering::Acquire) && (pressure || !relay_used) {
-        RELAY_FETCH_TRIM.store(true, Ordering::Release);
+    let relay_limit = if !relay_used || low_ram {
+        0
+    } else if pressure {
+        CARD_FETCH_TRIM_BYTES
+    } else {
+        u64::MAX
+    };
+    if RELAY_FETCH_BYTES.load(Ordering::Acquire) > relay_limit {
+        RELAY_FETCH_TRIM_TO.fetch_min(relay_limit, Ordering::Release);
         RELAY_MOVED.notify_one();
     }
 }
@@ -5179,7 +5235,8 @@ impl HeapScatter {
             let mut bufs = self.bufs.lock().unwrap_or_else(|e| e.into_inner());
             let chosen = bufs
                 .iter_mut()
-                .find(|b| b.until <= finished && b.cap_bytes >= need_bytes)
+                .filter(|b| b.until <= finished && b.cap_bytes >= need_bytes)
+                .min_by_key(|b| b.cap_bytes)
                 .map(|buf| {
                     buf.until = number;
                     (buf.gpu_va, buf.data as *mut u8)
@@ -8325,7 +8382,7 @@ fn relay_worker() {
             let mut line = line();
             loop {
                 if line.line.is_empty() {
-                    if RELAY_FETCH_TRIM.swap(false, Ordering::AcqRel) {
+                    if RELAY_FETCH_TRIM_TO.load(Ordering::Acquire) != u64::MAX {
                         break Next::Trim;
                     }
                     let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
@@ -8342,22 +8399,24 @@ fn relay_worker() {
         };
         match next {
             Next::Trim => {
+                let limit = RELAY_FETCH_TRIM_TO.swap(u64::MAX, Ordering::AcqRel);
                 if let Some(f) = fetch.as_mut()
-                    && f.buffer.as_ref().is_some_and(|b| b.2 > CARD_FETCH_TRIM_BYTES)
+                    && f.buffer.as_ref().is_some_and(|b| b.2 > limit)
                 {
                     f.buffer = None;
-                    RELAY_FETCH_OVERSIZED.store(false, Ordering::Release);
+                    RELAY_FETCH_BYTES.store(0, Ordering::Release);
                 }
             }
             Next::Ready => {
                 let items = std::mem::take(&mut ready_items);
                 host.relay_land(items, &mut fetch);
-                if RELAY_FETCH_TRIM.swap(false, Ordering::AcqRel)
+                let limit = RELAY_FETCH_TRIM_TO.swap(u64::MAX, Ordering::AcqRel);
+                if limit != u64::MAX
                     && let Some(f) = fetch.as_mut()
-                    && f.buffer.as_ref().is_some_and(|b| b.2 > CARD_FETCH_TRIM_BYTES)
+                    && f.buffer.as_ref().is_some_and(|b| b.2 > limit)
                 {
                     f.buffer = None;
-                    RELAY_FETCH_OVERSIZED.store(false, Ordering::Release);
+                    RELAY_FETCH_BYTES.store(0, Ordering::Release);
                 }
             }
             Next::Wait(queue, target) => {
@@ -11193,8 +11252,8 @@ impl Host {
         if f.buffer.as_ref().is_none_or(|b| b.2 < total) {
             let size = total.next_multiple_of(16 << 20);
             f.buffer = self.shared_buffer(Pool::ReadBack, size).map(|(buffer, data)| (buffer, data as usize, size));
-            RELAY_FETCH_OVERSIZED.store(
-                f.buffer.as_ref().is_some_and(|b| b.2 > CARD_FETCH_TRIM_BYTES),
+            RELAY_FETCH_BYTES.store(
+                f.buffer.as_ref().map_or(0, |b| b.2),
                 Ordering::Release,
             );
         }
@@ -11653,8 +11712,8 @@ impl Host {
                 let size = total.next_multiple_of(16 << 20);
                 work.fetched =
                     self.shared_buffer(Pool::ReadBack, size).map(|(buffer, data)| (buffer, data as usize, size));
-                CARD_WORK_FETCH_OVERSIZED.store(
-                    work.fetched.as_ref().is_some_and(|f| f.2 > CARD_FETCH_TRIM_BYTES),
+                CARD_WORK_FETCH_BYTES.store(
+                    work.fetched.as_ref().map_or(0, |f| f.2),
                     Ordering::Release,
                 );
             }
@@ -16415,10 +16474,14 @@ fn read_to(src: *const u8, dst: *mut u8, len: usize, in_place: bool) -> bool {
         return true;
     }
     if !in_place {
-        // When both source and destination lie inside committed RW title heaps
-        // (zero guard pages), copy in-place via AVX2/VEH instead of ReadProcessMemory.
-        if crate::regions::in_committed_heap(src as usize, len)
-            && crate::regions::in_committed_heap(dst as usize, len)
+        // When both source and destination lie inside disjoint committed RW title
+        // heaps (zero guard pages), copy in-place via AVX2/VEH instead of ReadProcessMemory.
+        // `safecopy::copy_known` is forward-only and not overlap-safe.
+        let (s, d) = (src as usize, dst as usize);
+        let disjoint = s.saturating_add(len) <= d || d.saturating_add(len) <= s;
+        if disjoint
+            && crate::regions::in_committed_heap(s, len)
+            && crate::regions::in_committed_heap(d, len)
             && crate::safecopy::copy_known(src, dst, len)
         {
             crate::safecopy::step_read(crate::safecopy::how::HEAPS);
@@ -17649,6 +17712,15 @@ impl Host {
             } else {
                 None
             };
+            {
+                static DIRECT_UI_IDLE: std::sync::atomic::AtomicU32 =
+                    std::sync::atomic::AtomicU32::new(0);
+                if direct_ui.is_some() || xefg_ui.is_some() || sl_ui.is_some() {
+                    DIRECT_UI_IDLE.store(0, Ordering::Relaxed);
+                } else if DIRECT_UI_IDLE.fetch_add(1, Ordering::Relaxed).saturating_add(1) == 120 {
+                    crate::ui_surface::clear_idle();
+                }
+            }
             let direct_ui_includes_overlay = direct_ui.is_some() && !want_capture;
             let single_ui = sl_ui.is_some()
                 || xefg_ui.is_some()
