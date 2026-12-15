@@ -5077,6 +5077,8 @@ impl Module {
                         (Bin::Sub, _, _) if a == b => return Some(self.f32(0)),
                         (Bin::Mul, _, Some(y)) if y == 1.0 => return Some(a),
                         (Bin::Mul, Some(x), _) if x == 1.0 => return Some(b),
+                        (Bin::Mul, _, Some(y)) if y == -1.0 => return self.negated_float(a),
+                        (Bin::Mul, Some(x), _) if x == -1.0 => return self.negated_float(b),
                         (Bin::Mul, _, Some(y)) if y == 0.0 => return Some(self.f32(0)),
                         (Bin::Mul, Some(x), _) if x == 0.0 => return Some(self.f32(0)),
                         (Bin::Mul, None, Some(y)) => {
@@ -5518,24 +5520,45 @@ impl Module {
             Op::Cmp(p, a, b) if p <= pred::TRUE => {
                 // Two float constants compare one way (`v_mul_legacy` asks
                 // whether its constant factor is zero).
-                let (V::Const(x), V::Const(y)) = (a, b) else {
-                    return None;
-                };
-                let (Const::Float(x), Const::Float(y)) =
-                    (&self.consts[x as usize].1, &self.consts[y as usize].1)
-                else {
-                    return None;
-                };
-                let (x, y) = (f32::from_bits(*x), f32::from_bits(*y));
-                let unordered = x.is_nan() || y.is_nan();
-                // Bits 0-2 of a predicate: equal, greater, less; bit 3:
-                // or unordered.
-                let holds = if unordered {
-                    p & 8 != 0
-                } else {
-                    (p & 1 != 0 && x == y) || (p & 2 != 0 && x > y) || (p & 4 != 0 && x < y)
-                };
-                Some(self.bool(holds))
+                if let (V::Const(x), V::Const(y)) = (a, b) {
+                    let (Const::Float(x), Const::Float(y)) =
+                        (&self.consts[x as usize].1, &self.consts[y as usize].1)
+                    else {
+                        return None;
+                    };
+                    let (x, y) = (f32::from_bits(*x), f32::from_bits(*y));
+                    let unordered = x.is_nan() || y.is_nan();
+                    // Bits 0-2 of a predicate: equal, greater, less; bit 3:
+                    // or unordered.
+                    let holds = if unordered {
+                        p & 8 != 0
+                    } else {
+                        (p & 1 != 0 && x == y) || (p & 2 != 0 && x > y) || (p & 4 != 0 && x < y)
+                    };
+                    return Some(self.bool(holds));
+                }
+                if a == b {
+                    match p {
+                        pred::FALSE | pred::OLT | pred::OGT | pred::ONE => {
+                            return Some(self.bool(false));
+                        }
+                        pred::TRUE | pred::UEQ | pred::UGE | pred::ULE => {
+                            return Some(self.bool(true));
+                        }
+                        pred::OEQ | pred::OGE | pred::OLE | pred::ORD
+                            if fast || self.is_provably_finite(a, 4) =>
+                        {
+                            return Some(self.bool(true));
+                        }
+                        pred::UNO | pred::UGT | pred::ULT | pred::UNE
+                            if fast || self.is_provably_finite(a, 4) =>
+                        {
+                            return Some(self.bool(false));
+                        }
+                        _ => {}
+                    }
+                }
+                None
             }
             Op::Cmp(p, a, b) => {
                 if !(pred::EQ..=pred::SLE).contains(&p) {
@@ -7384,21 +7407,47 @@ impl Module {
         kinds
     }
 
+    /// Precomputes instruction use counts across all phis, bodies, and conditional branches.
+    fn inst_use_counts(&self) -> Vec<u32> {
+        let mut counts = vec![0u32; self.insts.len()];
+        let mut bump = |v: V| {
+            if let V::Inst(id) = v
+                && let Some(c) = counts.get_mut(id as usize)
+            {
+                *c += 1;
+            }
+        };
+        for blk in &self.blocks {
+            for &p in &blk.phis {
+                for_each_operand(&self.insts[p as usize].op, &mut bump);
+            }
+            for &k in &blk.body {
+                for_each_operand(&self.insts[k as usize].op, &mut bump);
+            }
+            if let Some(Term::CondBr(c, _, _)) = blk.term {
+                bump(c);
+            }
+        }
+        counts
+    }
+
     /// Rewrites a single-use Wave32 `waveActiveBallot(cond).x == 0` into
     /// `!waveAnyTrue(cond)` by inserting `waveAnyTrue(cond)` at `ballot_id` in
     /// `kept` and updating `i` in-place to `xor any, true`.
+    /// `use_counts` excludes the current instruction `i` (whose operands are
+    /// temporarily uncounted until `kept.push(i)`), so `word_id` must have 0
+    /// uses and `ballot_id` must have 1 use (from `word_id` in `kept`).
     #[allow(clippy::too_many_arguments)]
     fn try_fold_wave32_ballot_eq_zero(
         &mut self,
-        b: usize,
         i: u32,
         kept: &mut Vec<u32>,
-        body_tail: &[u32],
         index_kinds: &mut Vec<u8>,
         strict: &mut Option<Vec<bool>>,
         repl: &mut Vec<Option<V>>,
         uniform: &mut Vec<bool>,
         facts_bits: &mut Vec<u8>,
+        use_counts: &mut Vec<u32>,
     ) -> bool {
         if !wave32_intrinsics() {
             return false;
@@ -7426,6 +7475,11 @@ impl Module {
         let V::Inst(ballot_id) = ballot else {
             return false;
         };
+        if use_counts.get(word_id as usize).copied().unwrap_or(0) != 0
+            || use_counts.get(ballot_id as usize).copied().unwrap_or(0) != 1
+        {
+            return false;
+        }
         let Some(&[op, cond]) = self.call_args(ballot, "dx.op.waveActiveBallot") else {
             return false;
         };
@@ -7435,47 +7489,8 @@ impl Module {
         let Some(ballot_pos) = kept.iter().position(|&k| k == ballot_id) else {
             return false;
         };
-        let op_uses = |op: &Op, target: u32| -> bool {
-            let mut found = false;
-            for_each_operand(op, |v| {
-                if v == V::Inst(target) {
-                    found = true;
-                }
-            });
-            found
-        };
-        for &k in kept.iter() {
-            let op = &self.insts[k as usize].op;
-            if op_uses(op, word_id) || (k != word_id && op_uses(op, ballot_id)) {
-                return false;
-            }
-        }
-        for &k in body_tail {
-            let op = &self.insts[k as usize].op;
-            if op_uses(op, word_id) || op_uses(op, ballot_id) {
-                return false;
-            }
-        }
-        for (ob, blk) in self.blocks.iter().enumerate() {
-            for &k in &blk.phis {
-                let op = &self.insts[k as usize].op;
-                if op_uses(op, word_id) || op_uses(op, ballot_id) {
-                    return false;
-                }
-            }
-            if ob != b {
-                for &k in &blk.body {
-                    let op = &self.insts[k as usize].op;
-                    if op_uses(op, word_id) || op_uses(op, ballot_id) {
-                        return false;
-                    }
-                }
-            }
-            if let Some(Term::CondBr(c, _, _)) = blk.term
-                && (c == V::Inst(word_id) || c == V::Inst(ballot_id))
-            {
-                return false;
-            }
+        if !kept[ballot_pos + 1..].contains(&word_id) {
+            return false;
         }
         let i1t = self.int(1);
         let i32t = self.int(32);
@@ -7498,6 +7513,12 @@ impl Module {
         repl.push(None);
         uniform.push(true);
         facts_bits.push(0);
+        use_counts.push(0);
+        if let V::Inst(c) = cond
+            && let Some(cnt) = use_counts.get_mut(c as usize)
+        {
+            *cnt += 1;
+        }
         kept.insert(ballot_pos, any_id);
         self.insts[i as usize].op = Op::Bin(Bin::Xor, V::Inst(any_id), k_true);
         true
@@ -7539,6 +7560,12 @@ impl Module {
             .then(|| self.memory_regions(&tree, &effects));
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut uniform = (passes & IDIOMS != 0).then(|| vec![false; self.insts.len()]);
+        let mut use_counts = (passes & DEAD != 0
+            && passes & IDIOMS != 0
+            && wave32_intrinsics()
+            && matches!(crate::emit::lower::host_max_wave(), 1..=32)
+            && self.funcs.iter().any(|f| f.name == "dx.op.waveActiveBallot"))
+        .then(|| self.inst_use_counts());
         let mut changed = false;
         // Joins of one value: until none is left (one gone can leave
         // another with one value).
@@ -7710,7 +7737,16 @@ impl Module {
             }
             let body = std::mem::take(&mut self.blocks[b].body);
             let mut kept = Vec::with_capacity(body.len());
-            for (pos, &i) in body.iter().enumerate() {
+            for &i in &body {
+                if let Some(counts) = use_counts.as_mut() {
+                    for_each_operand(&self.insts[i as usize].op, |v| {
+                        if let V::Inst(id) = v
+                            && let Some(c) = counts.get_mut(id as usize)
+                        {
+                            *c -= 1;
+                        }
+                    });
+                }
                 map_operands(&mut self.insts[i as usize].op, |v| {
                     let v = resolve(&repl, v);
                     if !has_bits {
@@ -7756,16 +7792,16 @@ impl Module {
                         continue;
                     }
                     if passes & DEAD != 0
+                        && let Some(counts) = use_counts.as_mut()
                         && self.try_fold_wave32_ballot_eq_zero(
-                            b,
                             i,
                             &mut kept,
-                            &body[pos + 1..],
                             &mut index_kinds,
                             &mut strict,
                             &mut repl,
                             uniform,
                             &mut facts.bits,
+                            counts,
                         )
                     {
                         changed = true;
@@ -20569,5 +20605,152 @@ mod pr3145_tests {
         assert!(matches!(s.m.insts[store_i as usize].op, Op::Store(_, v) if v == yes));
         assert!(matches!(s.m.insts[store_sat as usize].op, Op::Store(_, v) if v == yes));
         assert!(matches!(s.m.insts[store_f as usize].op, Op::Store(_, v) if v == eq_f));
+    }
+
+    #[test]
+    fn simplify_float_cmp_self_folds_and_fast_mul_neg_one() {
+        let mut s = crate::emit::shader::Shader::new(false);
+        let b = s.entry;
+        let ptr_f = s.m.global("in", s.t.f32, 3);
+        let x = s.m.load(b, ptr_f);
+        let sat = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 7, &[x]);
+        let zero_f = s.m.f32(0);
+        let neg_one = s.m.f32((-1.0f32).to_bits());
+        let neg_x = s.m.bin(b, Bin::Sub, zero_f, x);
+
+        let cmp_olt = s.m.cmp(b, pred::OLT, x, x);
+        let cmp_ogt = s.m.cmp(b, pred::OGT, x, x);
+        let cmp_one = s.m.cmp(b, pred::ONE, x, x);
+        let cmp_uge = s.m.cmp(b, pred::UGE, x, x);
+        let cmp_ule = s.m.cmp(b, pred::ULE, x, x);
+        let cmp_ueq = s.m.cmp(b, pred::UEQ, x, x);
+
+        let cmp_oeq_unbounded = s.m.cmp(b, pred::OEQ, x, x);
+        let cmp_oge_unbounded = s.m.cmp(b, pred::OGE, x, x);
+        let cmp_ole_unbounded = s.m.cmp(b, pred::OLE, x, x);
+        let cmp_ord_unbounded = s.m.cmp(b, pred::ORD, x, x);
+
+        let cmp_oeq_sat = s.m.cmp(b, pred::OEQ, sat, sat);
+        let cmp_oge_sat = s.m.cmp(b, pred::OGE, sat, sat);
+        let cmp_ole_sat = s.m.cmp(b, pred::OLE, sat, sat);
+        let cmp_ord_sat = s.m.cmp(b, pred::ORD, sat, sat);
+
+        let mul_neg1_r = s.m.bin(b, Bin::Mul, neg_x, neg_one);
+        let mul_neg1_l = s.m.bin(b, Bin::Mul, neg_one, neg_x);
+        let mul_plain = s.m.bin(b, Bin::Mul, x, neg_one);
+        s.m.terminate(b, Term::Ret);
+
+        let k_true = s.m.bool(true);
+        let k_false = s.m.bool(false);
+        let mut changed = false;
+
+        for cmp in [cmp_olt, cmp_ogt, cmp_one] {
+            let V::Inst(id) = cmp else { unreachable!() };
+            assert_eq!(s.m.simplify(id, None, &mut changed), Some(k_false));
+        }
+        for cmp in [cmp_uge, cmp_ule, cmp_ueq] {
+            let V::Inst(id) = cmp else { unreachable!() };
+            assert_eq!(s.m.simplify(id, None, &mut changed), Some(k_true));
+        }
+        for cmp in [
+            cmp_oeq_unbounded,
+            cmp_oge_unbounded,
+            cmp_ole_unbounded,
+            cmp_ord_unbounded,
+        ] {
+            let V::Inst(id) = cmp else { unreachable!() };
+            assert_eq!(s.m.simplify(id, None, &mut changed), None);
+        }
+        for cmp in [cmp_oeq_sat, cmp_oge_sat, cmp_ole_sat, cmp_ord_sat] {
+            let V::Inst(id) = cmp else { unreachable!() };
+            assert_eq!(s.m.simplify(id, None, &mut changed), Some(k_true));
+        }
+
+        // Under fast_fp, ordered self-compares and (-x) * -1.0 fold as well.
+        s.m.fast_fp = true;
+        for cmp in [
+            cmp_oeq_unbounded,
+            cmp_oge_unbounded,
+            cmp_ole_unbounded,
+            cmp_ord_unbounded,
+        ] {
+            let V::Inst(id) = cmp else { unreachable!() };
+            assert_eq!(s.m.simplify(id, None, &mut changed), Some(k_true));
+        }
+        let V::Inst(mul_r_id) = mul_neg1_r else {
+            unreachable!()
+        };
+        let V::Inst(mul_l_id) = mul_neg1_l else {
+            unreachable!()
+        };
+        let V::Inst(mul_p_id) = mul_plain else {
+            unreachable!()
+        };
+        assert_eq!(s.m.simplify(mul_r_id, None, &mut changed), Some(x));
+        assert_eq!(s.m.simplify(mul_l_id, None, &mut changed), Some(x));
+        assert_eq!(s.m.simplify(mul_p_id, None, &mut changed), None);
+    }
+
+    #[test]
+    fn merge_wave32_ballot_eq_zero_uses_precomputed_use_counts() {
+        let before = crate::emit::lower::TEST_HOST_WAVE32.replace(Some(true));
+        let result = std::panic::catch_unwind(|| {
+            let Kit {
+                mut m,
+                b: entry,
+                writes,
+                ..
+            } = kit();
+            let i32t = m.int(32);
+            let four = m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+            let k0 = m.i32(0);
+            let k1 = m.i32(1);
+            let tid = m.emit_dx_op(entry, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
+            let cond1 = m.cmp(entry, pred::NE, tid, k0);
+            let cond2 = m.cmp(entry, pred::NE, tid, k1);
+
+            // Single-use ballot.x == 0 should fold to !waveAnyTrue(cond1).
+            let b1 = m.emit_dx_op(entry, "waveActiveBallot", Attr::NoUnwind, four, 116, &[cond1]);
+            let w1 = m.extract(entry, b1, 0);
+            let eq1 = m.cmp(entry, pred::EQ, w1, k0);
+            let eq1_i = m.cast(entry, Cast::ZExt, eq1, i32t);
+
+            // Extra use of w2 in `writes` must prevent folding b2.
+            let b2 = m.emit_dx_op(entry, "waveActiveBallot", Attr::NoUnwind, four, 116, &[cond2]);
+            let w2 = m.extract(entry, b2, 0);
+            let eq2 = m.cmp(entry, pred::EQ, w2, k0);
+            let eq2_i = m.cast(entry, Cast::ZExt, eq2, i32t);
+
+            let _w = m.call(entry, writes, vec![eq1_i, eq2_i]);
+            let _w2 = m.call(entry, writes, vec![w2, k0]);
+            m.terminate(entry, Term::Ret);
+
+            m.optimise(ALL);
+
+            let any_true_count = m.blocks[entry]
+                .body
+                .iter()
+                .filter(|&&id| {
+                    matches!(
+                        &m.insts[id as usize].op,
+                        Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.waveAnyTrue"
+                    )
+                })
+                .count();
+            let ballot_count = m.blocks[entry]
+                .body
+                .iter()
+                .filter(|&&id| {
+                    matches!(
+                        &m.insts[id as usize].op,
+                        Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.waveActiveBallot"
+                    )
+                })
+                .count();
+            assert_eq!(any_true_count, 1, "only single-use ballot==0 should fold");
+            assert_eq!(ballot_count, 1, "multi-use ballot must be preserved");
+        });
+        crate::emit::lower::TEST_HOST_WAVE32.set(before);
+        result.unwrap();
     }
 }
