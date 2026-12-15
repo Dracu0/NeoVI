@@ -1359,6 +1359,28 @@ impl Recording {
     }
 }
 
+/// At the last recording reference the title has reset or released its front
+/// and translation has finished. Detached submissions already took their own
+/// host lists, uploads, earlier parts, and draw state; any unsubmitted or
+/// abandoned payload still on the back-list is released here before an idle
+/// back can retain it indefinitely in `BACKS`.
+fn retire_back(list: &mut List) -> Option<usize> {
+    list.recorded.publish();
+    if !list.taken.load(Acquire) {
+        // Synchronous or abandoned. No queue took this payload or replaced
+        // its host with an empty spare. Release it outside the pool lock.
+        if let Some(host) = &list.host {
+            host.release();
+        }
+        *list.uploads.get_mut().unwrap_or_else(|e| e.into_inner()) = super::Uploads::default();
+        list.earlier.clear();
+        list.gate.clear();
+        list.state.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+    // A hostless back cannot be opened on reuse.
+    list.host.as_ref().map(|host| usize::from(host.compute))
+}
+
 impl Drop for Recording {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
@@ -1367,14 +1389,15 @@ impl Drop for Recording {
                 // Left in the middle.
                 super::close(inner.back as This);
             }
-            let pool = usize::from(compute_for(self.kind));
-            let keep = {
+            // SAFETY: `back_list` transferred this box to the recording. At
+            // final drop no recorder or submitter still borrows the back.
+            let mut back = unsafe { Box::from_raw(inner.back as *mut List) };
+            crate::dlssfg::discard_recording(inner.back as This);
+            if let Some(pool) = retire_back(&mut back) {
                 let mut backs = held(&BACKS[pool]);
-                (backs.len() < BACKS_MOST).then(|| backs.push(inner.back)).is_some()
-            };
-            if !keep {
-                // SAFETY: `back_list` made it with `Box::into_raw`; nobody uses it.
-                unsafe { drop(Box::from_raw(inner.back as *mut List)) };
+                if backs.len() < BACKS_MOST {
+                    backs.push(Box::into_raw(back) as usize);
+                }
             }
         }
         // A partial recording can still refer to its words while close flushes it.
@@ -1391,15 +1414,8 @@ impl Drop for Recording {
 /// takes ([`compute_for`]).
 fn back_list(kind: u32) -> This {
     let compute = compute_for(kind);
-    let kept = {
-        let mut backs = held(&BACKS[usize::from(compute)]);
-        let at = backs.iter().rposition(|&back| {
-            // SAFETY: a list of ours nobody uses.
-            let host = unsafe { &(*(back as *const List)).host };
-            host.as_ref().is_some_and(|host| host.compute == compute)
-        });
-        at.map(|at| backs.swap_remove(at))
-    };
+    // `retire_back` indexes by the actual host type and excludes hostless lists.
+    let kept = held(&BACKS[usize::from(compute)]).pop();
     if let Some(back) = kept {
         // SAFETY: a list of ours nobody uses.
         unsafe { (*(back as *mut List)).kind = kind };
@@ -3497,6 +3513,67 @@ mod upload_tests {
         // Leaving/dropping the recording must release the pinned ref and free `Dummy`.
         list.thin.leave();
         assert!(dropped.load(Ordering::SeqCst), "pinned COM object must be released when recording ends");
+    }
+
+    #[test]
+    fn idle_back_discards_undetached_uploads_and_gate() {
+        let mut back = closed_list();
+        back.uploads.get_mut().unwrap().push(vec![42; 4096]);
+        back.gate.push(PendingWait::new(ValueWait {
+            address: 0,
+            comparison: 8,
+            reference: 0,
+            mask: None,
+        }));
+
+        assert_eq!(super::retire_back(&mut back), None);
+        assert!(back.uploads.get_mut().unwrap().blocks.is_empty());
+        assert!(back.earlier.is_empty());
+        assert!(back.gate.is_empty());
+    }
+
+    #[test]
+    fn idle_back_skips_taken_payload_and_excludes_hostless_lists() {
+        let mut back = closed_list();
+        back.taken.store(true, std::sync::atomic::Ordering::Relaxed);
+        back.uploads.get_mut().unwrap().push(vec![7; 64]);
+
+        assert_eq!(super::retire_back(&mut back), None);
+        assert_eq!(back.uploads.get_mut().unwrap().blocks.len(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires an isolated D3D12 device and empty back-list pools"]
+    fn idle_back_reopens_after_abandonment_and_detach() {
+        use std::ptr::{NonNull, null};
+        let allocator = NonNull::<u64>::dangling().as_ptr().cast_const().cast();
+        for kind in [0, 2] {
+            let back = super::back_list(kind);
+            let mut recording = super::Recording::new(kind);
+            recording.inner.get_mut().unwrap().back = back as usize;
+            assert_eq!(reset(back, allocator, null()), S_OK);
+            assert!(!allocate_upload(back, 256, 16).is_null());
+            assert!(!unsafe { &*back.cast::<List>() }.host.as_ref().unwrap().released());
+            drop(recording);
+
+            let reused = super::back_list(kind);
+            let mut recording = super::Recording::new(kind);
+            recording.inner.get_mut().unwrap().back = reused as usize;
+            assert_eq!(back, reused);
+            {
+                let list = unsafe { &*reused.cast::<List>() };
+                assert!(list.uploads.lock().unwrap().blocks.is_empty());
+                assert!(list.host.as_ref().unwrap().released());
+            }
+            assert_eq!(reset(reused, allocator, null()), S_OK);
+            close(reused);
+            recording.inner.get_mut().unwrap().closed = true;
+            let (queued, _) = detach(&[reused]);
+            assert_eq!(queued.len(), 1);
+            drop(recording);
+            assert!(!queued[0].host().released());
+        }
     }
 
     #[test]

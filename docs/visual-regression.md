@@ -51,6 +51,16 @@ For developer builds with the `replay` feature, retain the full log and put ever
 
 Keep the original timestamps, including their time zones. The capture meter reports once a second. The checker rejects out-of-order intervals, duplicates and gaps of two seconds or more. Such a gap can reflect a real stall or a missing sample. Preserve it for diagnosis. Include an `interval_review` object with `intervals` and `frames` counts from the full selected window to catch truncated evidence at either end.
 
+### NVIDIA material flicker
+
+For [#2396](https://github.com/skuza-oss/vodka/issues/2396), compare the same save and camera across separate launches on NVIDIA. Start with the variable unset. Then set `$env:LARP_NVIDIA_MATERIAL_FLICKER = '1'` in PowerShell and launch the same build from that shell. To restore the original behavior, run `Remove-Item Env:LARP_NVIDIA_MATERIAL_FLICKER` and restart. Leave shader replacements and global promotion settings unchanged.
+
+Watch several outfits and a parked car's plate, then window trim, labels on small props and foliage. Check both a fixed camera and movement. Log the GPU, lighting and frame times after warmup. Evaluate moving vehicle shadows separately. The workaround did not resolve that symptom in testing.
+
+The [profile](../crates/larp-gpu/src/pipeline/nvidia_materials.txt) groups shader hashes by names found in a local history of drawn pipelines on an RTX 4070. A match in any graphics stage sends the whole pipeline through the existing unpromoted translation without replacements. With `LARP_LOG=info`, look for `NVIDIA material flicker workaround` at the first matching pipeline build. This can happen during preload before the scene is visible.
+
+Changing the switch changes the warm pipeline manifest identity. Allow pipeline preparation to finish. The translation cache stays usable. The profile covers many materials and may affect performance. The responsible subset is still unknown.
+
 ### Investigating late geometry
 
 Use a fresh private capture directory per run. A replay build records successful graphics pipeline keys in `phase-ready-graphics.txt` when the render phases finish loading. Compare these keys with earlier `capture: requested pipeline still unavailable` entries. The log records up to 128 distinct missing keys per process. A base miss can skip a draw. A quad mask miss can use the base pipeline and change coverage during a fade even if the draw counters stay clean. Flag both for review. Retain the interval counts and inspect the affected scene even when every expected key is present.
