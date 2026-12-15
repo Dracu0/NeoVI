@@ -272,6 +272,12 @@ export const launchFields: LaunchFieldMeta[] = [
     ],
   },
   {
+    key: 'allowUnsignedDlssNr',
+    label: 'Allow unsigned DLSS 5 DLL',
+    description: 'Only enable for trusted community builds such as RTX 30-series optimized nvngx_dlssnr.dll.',
+    control: 'toggle',
+  },
+  {
     key: 'mipBias',
     label: 'Texture Mip Bias',
     description: 'Negative values sharpen textures (e.g. -0.5); positive blur. Leave blank for Off.',
@@ -541,6 +547,7 @@ export const upscalingTabFields: string[] = [
   'frame_warp_reach',
   'neural_rendering',
   'neural_rendering_scale',
+  'allowUnsignedDlssNr',
 ]
 
 /** Game & everyday paths tab (launch preference + core user directories). */

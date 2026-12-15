@@ -1,4 +1,6 @@
 export default {
+  "Allow unsigned DLSS 5 DLL": "İmzasız DLSS 5 DLL dosyasına izin ver",
+  "Only enable for trusted community builds such as RTX 30-series optimized nvngx_dlssnr.dll.": "Yalnızca RTX 30 serisi için optimize edilmiş nvngx_dlssnr.dll gibi güvenilir topluluk derlemeleri için etkinleştirin.",
   "Aircraft Pitch Forward": "Burnu aşağı indir",
   "Lower the nose. Bind both pitch directions to use forward/back for throttle.": "Burnu aşağı indirir. İleri ve geri tuşlarıyla gazı ayarlamak için her iki yunuslama yönüne de tuş atayın.",
   "Aircraft Pitch Back": "Burnu yukarı kaldır",

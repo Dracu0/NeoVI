@@ -1,4 +1,6 @@
 export default {
+  "Allow unsigned DLSS 5 DLL": "السماح بملف DLSS 5 DLL غير موقّع",
+  "Only enable for trusted community builds such as RTX 30-series optimized nvngx_dlssnr.dll.": "فعّل هذا الخيار فقط لإصدارات المجتمع الموثوقة مثل nvngx_dlssnr.dll المحسّن لسلسلة RTX 30.",
   "Aircraft Pitch Forward": "خفض مقدمة الطائرة",
   "Lower the nose. Bind both pitch directions to use forward/back for throttle.": "اخفض مقدمة الطائرة. عيّن مفتاحين للتحكم في الميل لاستخدام مفتاحي التقدم والتراجع للتحكم في الدفع.",
   "Aircraft Pitch Back": "رفع مقدمة الطائرة",

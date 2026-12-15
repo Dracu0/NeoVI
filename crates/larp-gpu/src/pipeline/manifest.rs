@@ -147,6 +147,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_TITLE_WATCHDOG",
     "LARP_D3D12_DRED",
     "LARP_SUBMIT_AHEAD",
+    "LARP_SAFECOPY_NT",
     "LARP_HIDE_PIPELINE_BANNER",
     "LARP_GAME_LANGUAGE",
     "LARP_WEATHER_FIX",
@@ -207,6 +208,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_BATCH_DETILE",
     "LARP_DLSS_KEEP_SR",
     "LARP_DLSS_BIAS_MASK",
+    "LARP_DLSS_NR_ALLOW_UNSIGNED",
     "LARP_MMCSS_RELAY",
     "LARP_ALIAS_TILED",
     "LARP_ALIAS_SHARE",
@@ -1025,6 +1027,7 @@ mod tests {
             "LARP_GEOMETRY_WHOLE", "LARP_NEO_PSO_PACK", "LARP_VERIFY_BLOBS",
             "LARP_DLSS_PATH", "LARP_FSR_PATH", "LARP_XESS_PATH", "LARP_FRAME_WARP_MAX_DEG",
             "LARP_STRIPED_SWEEP", "LARP_UPLOAD_TAILS",
+            "LARP_SAFECOPY_NT", "LARP_DLSS_NR_ALLOW_UNSIGNED",
         ] {
             let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));

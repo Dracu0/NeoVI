@@ -1,5 +1,7 @@
 // Simplified Chinese launcher translations — originally contributed by @megumiss (PR #137).
 export default {
+  "Allow unsigned DLSS 5 DLL": "允许未签名的 DLSS 5 DLL",
+  "Only enable for trusted community builds such as RTX 30-series optimized nvngx_dlssnr.dll.": "仅对受信任的社区版本启用，例如针对 RTX 30 系列优化的 nvngx_dlssnr.dll。",
   "Aircraft Pitch Forward": "机头下俯",
   "Lower the nose. Bind both pitch directions to use forward/back for throttle.": "压低机头。为两个俯仰方向都绑定按键后，即可用前进和后退键控制油门。",
   "Aircraft Pitch Back": "机头上仰",

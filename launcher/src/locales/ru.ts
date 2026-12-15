@@ -1,5 +1,7 @@
 // English keys are also the fallback strings used by the launcher.
 export default {
+  "Allow unsigned DLSS 5 DLL": "Разрешить неподписанную DLL DLSS 5",
+  "Only enable for trusted community builds such as RTX 30-series optimized nvngx_dlssnr.dll.": "Включайте только для доверенных сборок сообщества, например nvngx_dlssnr.dll, оптимизированной для серии RTX 30.",
   "Aircraft Pitch Forward": "Опустить нос",
   "Lower the nose. Bind both pitch directions to use forward/back for throttle.": "Опускает нос. Назначьте обе клавиши тангажа, чтобы управлять тягой клавишами движения вперёд и назад.",
   "Aircraft Pitch Back": "Поднять нос",

@@ -7,6 +7,7 @@ use super::{Host, Map, OnceLock, succeeded};
 use crate::dlss::{CreateFeature, DestroyParams, EvaluateFeature, Ngx, ReleaseFeature};
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, RawHandle};
@@ -16,6 +17,7 @@ use windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList;
 use windows::core::Interface;
 
 const RUNTIME: &str = "nvngx_dlssnr.dll";
+const ALLOW_UNSIGNED_ENV: &str = "LARP_DLSS_NR_ALLOW_UNSIGNED";
 const SIGNER: &str = "NVIDIA Corporation";
 const INVALID: &str = "Invalid NVIDIA signature on nvngx_dlssnr.dll";
 const MISSING: &str = "Install DLSS 5 NR via Get Runtimes";
@@ -307,13 +309,84 @@ fn local_copy(dir: &Path) -> Result<Option<LocalCopy>, &'static str> {
     }))
 }
 
+fn allow_unsigned() -> bool {
+    crate::explicit_bool_env(ALLOW_UNSIGNED_ENV) == Some(true)
+}
+
+fn validate_x64_pe_dll(mut file: &File) -> bool {
+    const IMAGE_DOS_HEADER_SIZE: usize = 64;
+    const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
+    const IMAGE_FILE_DLL: u16 = 0x2000;
+    const IMAGE_NT_OPTIONAL_HDR64_MAGIC: u16 = 0x020B;
+
+    if file.seek(SeekFrom::Start(0)).is_err() {
+        return false;
+    }
+    let mut dos = [0u8; IMAGE_DOS_HEADER_SIZE];
+    if file.read_exact(&mut dos).is_err() || &dos[0..2] != b"MZ" {
+        return false;
+    }
+    let e_lfanew = u32::from_le_bytes(dos[0x3C..0x40].try_into().unwrap());
+    if (e_lfanew as usize) < IMAGE_DOS_HEADER_SIZE {
+        return false;
+    }
+    if file.seek(SeekFrom::Start(u64::from(e_lfanew))).is_err() {
+        return false;
+    }
+    // 4-byte PE signature + 20-byte IMAGE_FILE_HEADER + 2-byte OptionalHeader.Magic.
+    let mut nt = [0u8; 26];
+    if file.read_exact(&mut nt).is_err() || &nt[0..4] != b"PE\0\0" {
+        return false;
+    }
+    let machine = u16::from_le_bytes(nt[4..6].try_into().unwrap());
+    let size_of_optional = u16::from_le_bytes(nt[20..22].try_into().unwrap());
+    let characteristics = u16::from_le_bytes(nt[22..24].try_into().unwrap());
+    let optional_magic = u16::from_le_bytes(nt[24..26].try_into().unwrap());
+    if machine != IMAGE_FILE_MACHINE_AMD64
+        || (characteristics & IMAGE_FILE_DLL) == 0
+        || size_of_optional < 2
+        || optional_magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC
+    {
+        return false;
+    }
+    let Some(header_end) = u64::from(e_lfanew)
+        .checked_add(24)
+        .and_then(|v| v.checked_add(u64::from(size_of_optional)))
+    else {
+        return false;
+    };
+    file.metadata()
+        .ok()
+        .is_some_and(|meta| meta.len() >= header_end)
+}
+
+fn pinned_sha256(mut file: &File) -> Option<String> {
+    file.seek(SeekFrom::Start(0)).ok()?;
+    digest::sha256(file)
+}
+
 fn verify_copy(dir: &Path) -> Result<Option<LocalCopy>, &'static str> {
+    verify_copy_with(dir, allow_unsigned())
+}
+
+fn verify_copy_with(dir: &Path, allow_unsigned_dll: bool) -> Result<Option<LocalCopy>, &'static str> {
     let Some(copy) = local_copy(dir)? else {
         return Ok(None);
     };
     let path = dir.join(RUNTIME);
-    // Do not expose paths or certificate details in diagnostics.
-    crate::streamline::verify_signed_by(&path, SIGNER).map_err(|_| INVALID)?;
+    if allow_unsigned_dll {
+        if !validate_x64_pe_dll(&copy.model) {
+            return Err(INVALID);
+        }
+        let sha256 = pinned_sha256(&copy.model).ok_or(UNVERIFIED)?;
+        tracing::warn!(
+            sha256 = %sha256,
+            "DLSS neural rendering: Authenticode signature verification bypassed for nvngx_dlssnr.dll because {ALLOW_UNSIGNED_ENV}=1 is set"
+        );
+    } else {
+        // Do not expose paths or certificate details in diagnostics.
+        crate::streamline::verify_signed_by(&path, SIGNER).map_err(|_| INVALID)?;
+    }
     copy.recheck(&path)?;
     Ok(Some(copy))
 }
@@ -334,13 +407,26 @@ struct Compatibility {
 }
 
 fn compatibility(program: &Path) -> Result<Compatibility, &'static str> {
+    compatibility_with(program, allow_unsigned())
+}
+
+fn compatibility_with(
+    program: &Path,
+    allow_unsigned_dll: bool,
+) -> Result<Compatibility, &'static str> {
     // NGX search overrides never select an unsigned runtime.
     let dir = program.join("dlss-nr-compat");
     let copy = local_copy(&dir)?.ok_or(MISSING)?;
     // Hash the pinned file itself. Never reopen by name to read the bytes.
-    let hash = digest::sha256(&copy.model).ok_or(UNVERIFIED)?;
+    let hash = pinned_sha256(&copy.model).ok_or(UNVERIFIED)?;
     if !digest::allowed(&hash) {
-        return Err(BAD_HASH);
+        if !allow_unsigned_dll || !validate_x64_pe_dll(&copy.model) {
+            return Err(BAD_HASH);
+        }
+        tracing::warn!(
+            sha256 = %hash,
+            "DLSS neural rendering: pinned openNR hash verification bypassed for nvngx_dlssnr.dll because {ALLOW_UNSIGNED_ENV}=1 is set"
+        );
     }
     let path = dir.join(RUNTIME);
     copy.recheck(&path)?;
@@ -1167,5 +1253,103 @@ mod tests {
     fn unsigned_executable_is_rejected_offline() {
         let unsigned = std::env::current_exe().unwrap();
         assert!(crate::streamline::verify_signed_by(&unsigned, SIGNER).is_err());
+    }
+
+    fn minimal_x64_pe_dll() -> Vec<u8> {
+        let mut bytes = vec![0u8; 0x100];
+        bytes[0..2].copy_from_slice(b"MZ");
+        let lfanew: u32 = 0x40;
+        bytes[0x3C..0x40].copy_from_slice(&lfanew.to_le_bytes());
+        let nt = lfanew as usize;
+        bytes[nt..nt + 4].copy_from_slice(b"PE\0\0");
+        // IMAGE_FILE_HEADER: Machine = AMD64 (0x8664), SizeOfOptionalHeader = 0x70, Characteristics = DLL (0x2000)
+        bytes[nt + 4..nt + 6].copy_from_slice(&0x8664u16.to_le_bytes());
+        bytes[nt + 20..nt + 22].copy_from_slice(&0x0070u16.to_le_bytes());
+        bytes[nt + 22..nt + 24].copy_from_slice(&0x2000u16.to_le_bytes());
+        // IMAGE_OPTIONAL_HEADER64.Magic = 0x020B
+        bytes[nt + 24..nt + 26].copy_from_slice(&0x020Bu16.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn allow_unsigned_opt_in_accepts_pinned_x64_pe_dll_and_default_rejects_it() {
+        let temp = TempDir(
+            std::env::temp_dir().join(format!("larp-nr-allow-unsigned-{}", std::process::id())),
+        );
+        let root = &temp.0;
+        let _ = std::fs::remove_dir_all(root);
+        let compat = root.join("dlss-nr-compat");
+        std::fs::create_dir_all(&compat).unwrap();
+
+        let dll_bytes = minimal_x64_pe_dll();
+        let ngxpath = root.join(RUNTIME);
+        let compat_path = compat.join(RUNTIME);
+        std::fs::write(&ngxpath, &dll_bytes).unwrap();
+        std::fs::write(&compat_path, &dll_bytes).unwrap();
+
+        // (a) Default mode still strictly rejects unsigned DLLs.
+        assert!(matches!(verify_copy_with(root, false), Err(INVALID)));
+        assert!(matches!(compatibility_with(root, false), Err(BAD_HASH)));
+
+        // (b) Opt-in mode accepts a pinned local valid x64 PE DLL without Authenticode signature.
+        let verified = verify_copy_with(root, true).unwrap().unwrap();
+        assert_eq!(
+            file_id(&verified.model).unwrap(),
+            file_id(&File::open(&ngxpath).unwrap()).unwrap()
+        );
+        drop(verified);
+
+        let compat_ok = compatibility_with(root, true).unwrap();
+        assert_eq!(compat_ok.path, compat_path);
+        assert_eq!(
+            file_id(&compat_ok.copy.model).unwrap(),
+            file_id(&File::open(&compat_path).unwrap()).unwrap()
+        );
+    }
+
+    #[test]
+    fn allow_unsigned_opt_in_still_rejects_non_pe_and_unc_paths() {
+        let temp = TempDir(
+            std::env::temp_dir().join(format!("larp-nr-bad-pe-{}", std::process::id())),
+        );
+        let root = &temp.0;
+        let _ = std::fs::remove_dir_all(root);
+        let compat = root.join("dlss-nr-compat");
+        std::fs::create_dir_all(&compat).unwrap();
+
+        // Plain non-PE garbage
+        std::fs::write(root.join(RUNTIME), b"not a pe dll").unwrap();
+        std::fs::write(compat.join(RUNTIME), b"not a pe dll").unwrap();
+        assert!(matches!(verify_copy_with(root, true), Err(INVALID)));
+        assert!(matches!(compatibility_with(root, true), Err(BAD_HASH)));
+
+        // x86 (32-bit) PE DLL must be rejected
+        let mut x86_dll = minimal_x64_pe_dll();
+        x86_dll[0x40 + 4..0x40 + 6].copy_from_slice(&0x014Cu16.to_le_bytes());
+        x86_dll[0x40 + 24..0x40 + 26].copy_from_slice(&0x010Bu16.to_le_bytes());
+        std::fs::write(root.join(RUNTIME), &x86_dll).unwrap();
+        std::fs::write(compat.join(RUNTIME), &x86_dll).unwrap();
+        assert!(matches!(verify_copy_with(root, true), Err(INVALID)));
+        assert!(matches!(compatibility_with(root, true), Err(BAD_HASH)));
+
+        // x64 EXE (missing IMAGE_FILE_DLL characteristic) must be rejected
+        let mut exe_not_dll = minimal_x64_pe_dll();
+        exe_not_dll[0x40 + 22..0x40 + 24].copy_from_slice(&0x0002u16.to_le_bytes());
+        std::fs::write(root.join(RUNTIME), &exe_not_dll).unwrap();
+        std::fs::write(compat.join(RUNTIME), &exe_not_dll).unwrap();
+        assert!(matches!(verify_copy_with(root, true), Err(INVALID)));
+        assert!(matches!(compatibility_with(root, true), Err(BAD_HASH)));
+
+        // Truncated NT headers must be rejected
+        let truncated = minimal_x64_pe_dll()[..0x50].to_vec();
+        std::fs::write(root.join(RUNTIME), &truncated).unwrap();
+        std::fs::write(compat.join(RUNTIME), &truncated).unwrap();
+        assert!(matches!(verify_copy_with(root, true), Err(INVALID)));
+        assert!(matches!(compatibility_with(root, true), Err(BAD_HASH)));
+
+        // UNC paths must still be rejected even when opt-in is enabled
+        let unc = Path::new(r"\\server\share\dlss");
+        assert!(matches!(verify_copy_with(unc, true), Err(NOT_LOCAL)));
+        assert!(matches!(compatibility_with(unc, true), Err(NOT_LOCAL)));
     }
 }

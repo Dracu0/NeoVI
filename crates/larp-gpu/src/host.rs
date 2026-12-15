@@ -2935,7 +2935,7 @@ pub(crate) struct HostList {
     synced_twin: Mutex<TwinSyncTracker>,
     /// Title barriers can be replayed on a submission prelude when the
     /// list only records barriers and no depth-twin work or other commands.
-    barrier_batches: Mutex<Vec<crate::barriers::Batch>>,
+    barrier_batches: Mutex<BarrierBatchBuf>,
     /// Coalesced in-list enhanced barriers queued until the next GPU action
     /// or list close (`HostList::queue_barriers` / `flush_pending_barriers`).
     has_pending_barriers: std::sync::atomic::AtomicBool,
@@ -6082,6 +6082,56 @@ pub(crate) const KEEP_BYTES: usize = 64 << 10;
 pub(crate) type FastHash = std::hash::BuildHasherDefault<crate::descriptor::stage::KeyHasher>;
 pub(crate) type FastMap<K, V> = std::collections::HashMap<K, V, FastHash>;
 pub(crate) type FastSet<K> = std::collections::HashSet<K, FastHash>;
+
+/// Flat reusable storage for [`HostList::barrier_batches`], avoiding per-call
+/// `Vec` allocations in `note_barriers` and frees in `HostList::clear` for the
+/// majority of command lists that also record draws and never fold barriers.
+#[derive(Default)]
+struct BarrierBatchBuf {
+    globals: Vec<crate::barriers::Global>,
+    textures: Vec<crate::barriers::Texture>,
+    /// Cumulative `(globals_end, textures_end)` endpoints for each recorded batch.
+    spans: Vec<(usize, usize)>,
+}
+
+impl BarrierBatchBuf {
+    #[inline]
+    fn push(&mut self, globals: &[crate::barriers::Global], textures: &[crate::barriers::Texture]) {
+        self.globals.extend_from_slice(globals);
+        self.textures.extend_from_slice(textures);
+        self.spans.push((self.globals.len(), self.textures.len()));
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.globals.reuse();
+        self.textures.reuse();
+        self.spans.reuse();
+    }
+
+    fn to_batches(&self) -> Vec<crate::barriers::Batch> {
+        let mut out = Vec::with_capacity(self.spans.len());
+        let (mut g0, mut t0) = (0usize, 0usize);
+        for &(g1, t1) in &self.spans {
+            out.push(crate::barriers::Batch::new(&self.globals[g0..g1], &self.textures[t0..t1]));
+            (g0, t0) = (g1, t1);
+        }
+        out
+    }
+
+    fn take_batches(&mut self) -> Vec<crate::barriers::Batch> {
+        let out = self.to_batches();
+        self.clear();
+        out
+    }
+}
+
+impl Reuse for BarrierBatchBuf {
+    #[inline]
+    fn reuse(&mut self) {
+        self.clear();
+    }
+}
 
 /// Emptied for the next use, with its capacity kept up to [`KEEP_BYTES`].
 /// The elements are dropped in the same order either way.
@@ -14223,7 +14273,7 @@ impl HostList {
             self.barrier_batches
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push(crate::barriers::Batch::new(globals, textures));
+                .push(globals, textures);
             self.gpu_work.store(GPU_BARRIERS, Ordering::Relaxed);
         }
     }
@@ -14240,7 +14290,7 @@ impl HostList {
         if enabled && self.gpu_work.load(Ordering::Relaxed) == GPU_BARRIERS {
             self.zones.reset();
             let mut batches = self.barrier_batches.lock().unwrap_or_else(|e| e.into_inner());
-            return Some(if take { std::mem::take(&mut *batches) } else { batches.clone() });
+            return Some(if take { batches.take_batches() } else { batches.to_batches() });
         }
         None
     }
@@ -17184,6 +17234,7 @@ fn hitch_copy_samples_straddle_the_second_counter_reset() {
 struct Meter {
     since: std::time::Instant,
     frames: u32,
+    logged_frames: u32,
     #[cfg(feature = "diagnostics")]
     copy_stats_frames: u64,
     drawn: u64,
@@ -17206,6 +17257,7 @@ impl Meter {
         Meter {
             since: now,
             frames: 0,
+            logged_frames: 0,
             #[cfg(feature = "diagnostics")]
             copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
@@ -17316,6 +17368,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
         self.frames += 1;
+        self.logged_frames += 1;
         #[cfg(feature = "diagnostics")]
         {
             self.copy_stats_frames += 1;
@@ -17519,8 +17572,9 @@ impl Meter {
         let drops = crate::pipeline::take_drops();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
+            let logged_frames = f64::from(std::mem::replace(&mut self.logged_frames, 0)).max(1.0);
             self.intervals_line();
-            crate::submitahead::line(frames);
+            crate::submitahead::line(logged_frames);
             crate::reflex::line();
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
@@ -21518,6 +21572,31 @@ mod removal_report_tests {
         let mut single = vec![(0x1000, 0x2000)];
         super::merge_ask_spans(&mut single);
         assert_eq!(single, vec![(0x1000, 0x2000)]);
+    }
+
+    #[test]
+    fn barrier_batch_buf_reuses_storage_and_preserves_batch_boundaries() {
+        let mut buf = BarrierBatchBuf::default();
+        let g1 = [crate::barriers::Global { sync: [1, 2], access: [3, 4] }];
+        let g2 = [
+            crate::barriers::Global { sync: [5, 6], access: [7, 8] },
+            crate::barriers::Global { sync: [9, 10], access: [11, 12] },
+        ];
+        buf.push(&g1, &[]);
+        buf.push(&g2, &[]);
+        let ptr_g = buf.globals.as_ptr();
+        let cap_g = buf.globals.capacity();
+
+        let peeked = buf.to_batches();
+        assert_eq!(peeked.len(), 2);
+        assert_eq!(buf.spans.len(), 2);
+
+        let taken = buf.take_batches();
+        assert_eq!(taken.len(), 2);
+        assert!(buf.spans.is_empty());
+        assert!(buf.globals.is_empty());
+        assert_eq!(buf.globals.as_ptr(), ptr_g);
+        assert_eq!(buf.globals.capacity(), cap_g);
     }
 }
 

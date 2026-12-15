@@ -1,6 +1,8 @@
 // Full Korean (ko) launcher translations for NeoVI.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "Allow unsigned DLSS 5 DLL": "서명되지 않은 DLSS 5 DLL 허용",
+  "Only enable for trusted community builds such as RTX 30-series optimized nvngx_dlssnr.dll.": "RTX 30 시리즈에 최적화된 nvngx_dlssnr.dll 등 신뢰할 수 있는 커뮤니티 빌드에만 사용하세요.",
   "Aircraft Pitch Forward": "기수 내리기",
   "Lower the nose. Bind both pitch directions to use forward/back for throttle.": "기수를 내립니다. 두 피치 방향에 모두 키를 지정하면 전진과 후진 키로 추력을 조절합니다.",
   "Aircraft Pitch Back": "기수 올리기",

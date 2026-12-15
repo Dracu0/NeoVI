@@ -30,6 +30,8 @@ struct Launcher {
     operations: Arc<Mutex<()>>,
     settings_io: Arc<Mutex<bool>>,
     runner: process::Runner,
+    preloaded_bootstrap: Arc<Mutex<Option<async_runtime::JoinHandle<Bootstrap>>>>,
+    preloaded_hardware: Arc<Mutex<Option<async_runtime::JoinHandle<hardware::Hardware>>>>,
 }
 
 type Reply<T> = std::result::Result<T, String>;
@@ -56,14 +58,13 @@ struct Bootstrap {
     notice: Option<String>,
 }
 
-#[tauri::command]
-fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
+fn build_bootstrap(base: &Path) -> Bootstrap {
     let build_id = env!("NEOVI_BUILD_ID");
     let (config, paired_core_exe, core_build_id, core_auto_updated_from, notice) =
-        match Config::load_with_notice(&state.base) {
+        match Config::load_with_notice(base) {
             Ok((config, paired, core_id, prev)) => (config, paired, core_id, prev, None),
             Err(error) => {
-                let config = Config::initial(&state.base);
+                let config = Config::initial(base);
                 let beside = std::env::current_exe()
                     .ok()
                     .and_then(|exe| exe.parent().map(Path::to_owned));
@@ -89,7 +90,7 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
         core_auto_updated_from,
         system_language: config::system_language(),
         config,
-        config_path: state.base.join("launcher-config.json"),
+        config_path: base.join("launcher-config.json"),
         default_launch: LaunchOptions::default(),
         single_key_actions: bindings::SINGLE_KEY_ACTIONS,
         definitions: settings::definitions(),
@@ -98,13 +99,45 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
 }
 
 #[tauri::command]
-fn hardware_info() -> hardware::Hardware {
-    hardware::detect()
+async fn bootstrap(state: State<'_, Launcher>) -> Reply<Bootstrap> {
+    let preloaded = state
+        .preloaded_bootstrap
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(handle) = preloaded
+        && let Ok(boot) = handle.await
+    {
+        return Ok(boot);
+    }
+    let base = state.base.clone();
+    Ok(async_runtime::spawn_blocking(move || build_bootstrap(&base))
+        .await
+        .unwrap_or_else(|_| build_bootstrap(&state.base)))
 }
 
 #[tauri::command]
-fn memory_info() -> hardware::MemoryInfo {
-    hardware::memory()
+async fn hardware_info(state: State<'_, Launcher>) -> Reply<hardware::Hardware> {
+    let preloaded = state
+        .preloaded_hardware
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(handle) = preloaded
+        && let Ok(hw) = handle.await
+    {
+        return Ok(hw);
+    }
+    Ok(async_runtime::spawn_blocking(hardware::detect)
+        .await
+        .unwrap_or_else(|_| hardware::detect()))
+}
+
+#[tauri::command]
+async fn memory_info() -> hardware::MemoryInfo {
+    async_runtime::spawn_blocking(hardware::memory)
+        .await
+        .unwrap_or_else(|_| hardware::memory())
 }
 
 #[tauri::command]
@@ -543,7 +576,7 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            updater::cleanup_old_launcher();
+            std::thread::spawn(updater::cleanup_old_launcher);
             let legacy = Path::new("F:/UserData/larp-launcher");
             let exe_dir = std::env::current_exe()
                 .ok()
@@ -558,6 +591,12 @@ fn main() {
                 migrate_legacy_app_config(&dir, exe_dir.as_deref());
                 dir
             };
+            // Preload config + core build ID + hardware detection on background
+            // threads in parallel with WebView2 initialization so `bootstrap`
+            // and `hardware_info` return immediately once the frontend mounts.
+            let preload_base = base.clone();
+            let preloaded_bootstrap = async_runtime::spawn_blocking(move || build_bootstrap(&preload_base));
+            let preloaded_hardware = async_runtime::spawn_blocking(hardware::detect);
             let webview_data = base.join("webview");
             fs::create_dir_all(&webview_data)?;
             app.manage(Launcher {
@@ -565,6 +604,8 @@ fn main() {
                 operations: Arc::default(),
                 settings_io: Arc::default(),
                 runner: process::Runner::default(),
+                preloaded_bootstrap: Arc::new(Mutex::new(Some(preloaded_bootstrap))),
+                preloaded_hardware: Arc::new(Mutex::new(Some(preloaded_hardware))),
             });
             let window = &app.config().app.windows[0];
             let result = tauri::WebviewWindowBuilder::from_config(app, window)?

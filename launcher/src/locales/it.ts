@@ -1,4 +1,6 @@
 export default {
+  "Allow unsigned DLSS 5 DLL": "Consenti DLL DLSS 5 non firmata",
+  "Only enable for trusted community builds such as RTX 30-series optimized nvngx_dlssnr.dll.": "Abilita solo per build della community attendibili, come nvngx_dlssnr.dll ottimizzata per la serie RTX 30.",
   "Aircraft Pitch Forward": "Picchiata",
   "Lower the nose. Bind both pitch directions to use forward/back for throttle.": "Abbassa il muso. Assegna entrambi i comandi di beccheggio per regolare la spinta con i tasti avanti e indietro.",
   "Aircraft Pitch Back": "Cabrata",

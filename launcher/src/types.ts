@@ -45,6 +45,7 @@ export interface LaunchOptions {
   viceCityPack: boolean
   dlssPreset: string
   dlssInt8: string
+  allowUnsignedDlssNr: boolean
   rt: string
   mipBias: number | null
   subrenderWorkers: number

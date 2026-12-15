@@ -494,6 +494,13 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     }
     return { disabled: false }
   }
+  if (key === 'allowUnsignedDlssNr') {
+    if (config.launch.allowUnsignedDlssNr) return { disabled: false }
+    if (rtxSeries(hardware) === null) {
+      return { disabled: true, offHint: t('Requires a GeForce RTX 20, 30, 40 or 50 series card.') }
+    }
+    return { disabled: false }
+  }
 
   if (!isNvidiaGpu() && ['dlssPreset', 'dlssInt8', 'ray_reconstruction', 'reflex', 'mfgUnlocker', 'useMfgUnlocker'].includes(key)) {
     return { disabled: true, offHint: t('DLSS needs an RTX card. FSR works on most GPUs.') }
@@ -5447,8 +5454,12 @@ async function main(): Promise<void> {
   applyThemeToDocument(config.theme)
   mountShell()
   definitions = new Map(boot.definitions.map(def => [def.key, def]))
+  wireEvents()
+  renderPane()
+  void syncWindowMaxState()
+  void applyUiScale()
 
-  await Promise.all([
+  void Promise.all([
     listen<ProcessStatus>('process-status', ({ payload }) => {
       const wasActive = !!process?.active
       process = payload
@@ -5537,10 +5548,6 @@ async function main(): Promise<void> {
     }),
   ])
 
-  wireEvents()
-  renderPane()
-  void syncWindowMaxState()
-  void applyUiScale()
   window.addEventListener('resize', () => {
     void syncWindowMaxState()
     void applyUiScale()

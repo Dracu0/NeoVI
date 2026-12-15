@@ -1,6 +1,8 @@
 // Traduction française du lanceur NeoVI.
 // La clé est le texte anglais source ; utilisez les mêmes arguments numérotés ({0}, {1}…) dans la traduction.
 export default {
+  "Allow unsigned DLSS 5 DLL": "Autoriser une DLL DLSS 5 non signée",
+  "Only enable for trusted community builds such as RTX 30-series optimized nvngx_dlssnr.dll.": "À activer uniquement pour des versions communautaires de confiance, comme nvngx_dlssnr.dll optimisée pour les séries RTX 30.",
   "Aircraft Pitch Forward": "Piquer",
   "Lower the nose. Bind both pitch directions to use forward/back for throttle.": "Baisse le nez de l’appareil. Assignez les deux sens du tangage pour régler la poussée avec les touches avancer et reculer.",
   "Aircraft Pitch Back": "Cabrer",

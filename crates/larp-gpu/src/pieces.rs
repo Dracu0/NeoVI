@@ -220,6 +220,7 @@ pub fn open(base: usize, len: usize) {
     RANGE[0].store(base as u64, Relaxed);
     RANGE[1].store(slots * LARGE, Relaxed);
     *SHADOWS.write().unwrap_or_else(|e| e.into_inner()) = vec![None; slots as usize];
+    SHADOWS_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     tracing::debug!(
         base = format_args!("{base:#x}"),
         len = format_args!("{:#x}", slots * LARGE),
@@ -454,6 +455,10 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 /// The host copy object of each slot (an own buffer's in each of its
 /// slots), read at every bind without the state's lock.
 static SHADOWS: RwLock<Vec<Option<Arc<Shadow>>>> = RwLock::new(Vec::new());
+/// Monotonic generation bumped under `SHADOWS.write()` whenever a slot changes.
+/// Lets hot-path readers keep a thread-local `Rc<Arc<Shadow>>` cache with zero
+/// `RwLock` and zero atomic `Arc` refcount traffic across worker threads.
+static SHADOWS_GEN: AtomicU64 = AtomicU64::new(1);
 
 fn slot_of(address: u64) -> u32 {
     ((address - RANGE[0].load(Relaxed)) / LARGE) as u32
@@ -582,6 +587,7 @@ impl State {
                 let start = slot_address(slot);
                 crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
             }
+            SHADOWS_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
         retired
     }
@@ -652,6 +658,7 @@ impl State {
                     *e = Some(shadow.clone());
                 }
             }
+            SHADOWS_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
         let free = large.then(|| BTreeMap::from([(0, UNITS)]));
@@ -1323,9 +1330,84 @@ pub(crate) fn released(system: usize, len: usize) {
     }
 }
 
+/// Thread-local 8-slot MRU cache of `pieces::SHADOWS` entries (release builds).
+/// Eliminates both `SHADOWS.read()` RwLock acquisitions and `Arc::clone`/`Arc::drop`
+/// atomic refcount contention across parallel command-list recording threads.
+#[cfg(not(feature = "diagnostics"))]
+struct PieceCache {
+    epoch: u64,
+    count: usize,
+    slots: [u32; 8],
+    shadows: [Option<std::rc::Rc<Arc<Shadow>>>; 8],
+}
+
+#[cfg(not(feature = "diagnostics"))]
+impl PieceCache {
+    const fn new() -> Self {
+        Self {
+            epoch: 0,
+            count: 0,
+            slots: [0; 8],
+            shadows: [const { None }; 8],
+        }
+    }
+
+    fn clear(&mut self, epoch: u64) {
+        for s in &mut self.shadows[..self.count] {
+            *s = None;
+        }
+        self.count = 0;
+        self.epoch = epoch;
+    }
+}
+
+#[cfg(not(feature = "diagnostics"))]
+thread_local! {
+    static PIECE_CACHE: std::cell::RefCell<PieceCache> = const { std::cell::RefCell::new(PieceCache::new()) };
+}
+
+/// Fast thread-local lookup of the host copy object holding piece `address`
+/// without `SHADOWS.read()` or `Arc` atomic refcount traffic on cache hits.
+#[cfg(not(feature = "diagnostics"))]
+pub(crate) fn answer_rc(address: u64) -> Option<std::rc::Rc<Arc<Shadow>>> {
+    if !holds(address, 1) {
+        return None;
+    }
+    let slot = slot_of(address);
+    let epoch = SHADOWS_GEN.load(std::sync::atomic::Ordering::Acquire);
+    PIECE_CACHE.with_borrow_mut(|cache| {
+        if cache.epoch != epoch {
+            cache.clear(epoch);
+        }
+        for i in 0..cache.count {
+            if cache.slots[i] == slot {
+                if i != 0 {
+                    cache.slots.swap(0, i);
+                    cache.shadows.swap(0, i);
+                }
+                return cache.shadows[0].as_ref().map(std::rc::Rc::clone);
+            }
+        }
+        let shadow = SHADOWS.read().unwrap_or_else(|e| e.into_inner()).get(slot as usize)?.clone()?;
+        let rc = std::rc::Rc::new(shadow);
+        let limit = cache.count.min(7);
+        if cache.count < 8 {
+            cache.count += 1;
+        }
+        for j in (1..=limit).rev() {
+            cache.slots[j] = cache.slots[j - 1];
+            cache.shadows.swap(j - 1, j);
+        }
+        cache.slots[0] = slot;
+        cache.shadows[0] = Some(std::rc::Rc::clone(&rc));
+        Some(rc)
+    })
+}
+
 /// The host copy object of the buffer that holds `address`, a piece's
 /// address (`crate::shadow` `found`, before anything else); None outside the
 /// range or in a slot with no buffer.
+#[cfg(feature = "diagnostics")]
 #[track_caller]
 pub(crate) fn answer(address: u64) -> Option<Arc<Shadow>> {
     if !holds(address, 1) {

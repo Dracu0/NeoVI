@@ -313,6 +313,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_DLSS_PRESET",
     "LARP_DLSS_INT8",
     "LARP_DLSS_INT8_DIR",
+    "LARP_DLSS_NR_ALLOW_UNSIGNED",
     "LARP_OWNED",
     "LARP_RT",
     "LARP_SUBRENDER_WORKERS",
@@ -540,6 +541,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         child
             .env("LARP_DLSS_INT8", &launch.dlss_int8)
             .env("LARP_DLSS_INT8_DIR", dir);
+    }
+    if launch.allow_unsigned_dlss_nr {
+        child.env("LARP_DLSS_NR_ALLOW_UNSIGNED", "1");
     }
     let owned = [
         (launch.ultimate_edition, "9PN4LLBR8RCH"),
@@ -2267,6 +2271,39 @@ mod tests {
         assert_eq!(
             env[std::ffi::OsStr::new("LARP_DLSS_INT8_DIR")],
             Some(runtime.as_os_str())
+        );
+    }
+
+    #[test]
+    fn play_sets_allow_unsigned_dlss_nr_only_when_enabled() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        let game = temp.path().join("game");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("neovi.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        assert!(!config.launch.allow_unsigned_dlss_nr);
+        let child = prepare_command(&config, &root, Kind::Play).unwrap();
+        assert!(child.get_envs().all(|(key, value)| {
+            key != std::ffi::OsStr::new("LARP_DLSS_NR_ALLOW_UNSIGNED") || value.is_none()
+        }));
+
+        config.launch.allow_unsigned_dlss_nr = true;
+        let child = prepare_command(&config, &root, Kind::Play).unwrap();
+        let env: std::collections::HashMap<_, _> = child.get_envs().collect();
+        assert_eq!(
+            env[std::ffi::OsStr::new("LARP_DLSS_NR_ALLOW_UNSIGNED")],
+            Some(std::ffi::OsStr::new("1"))
         );
     }
 

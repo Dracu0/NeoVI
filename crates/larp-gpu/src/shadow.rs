@@ -6022,8 +6022,24 @@ pub(crate) fn try_find_with_span(
 ) -> Result<Option<(Arc<Shadow>, u64, u64, u64)>, UploadUnavailable> {
     let Some(end) = address.checked_add(len.max(1)) else { return Ok(None) };
     if crate::pieces::meets(address, end) {
-        return Ok(crate::pieces::answer(address)
-            .map(|s| (s, address, address.saturating_add(1), end)));
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            return Ok(crate::pieces::answer_rc(address).map(|rc| {
+                let s = Arc::clone(&rc);
+                let from = s.start;
+                let span_end = from.saturating_add(s.len);
+                if from <= address && end <= span_end {
+                    (s, from, span_end, span_end)
+                } else {
+                    (s, address, address.saturating_add(1), end)
+                }
+            }));
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            return Ok(crate::pieces::answer(address)
+                .map(|s| (s, address, address.saturating_add(1), end)));
+        }
     }
     #[cfg(feature = "diagnostics")]
     if crate::pager::in_arena(address as usize, 1) {
@@ -6084,6 +6100,9 @@ pub(crate) fn try_found(address: u64, len: u64) -> Result<Option<Found>, UploadU
     let Some(end) = address.checked_add(len.max(1)) else { return Ok(None) };
     // A piece's address (`crate::pieces`): its buffer's host copy object.
     if crate::pieces::meets(address, end) {
+        #[cfg(not(feature = "diagnostics"))]
+        return Ok(crate::pieces::answer_rc(address).map(Found::Kept));
+        #[cfg(feature = "diagnostics")]
         return Ok(crate::pieces::answer(address).map(Found::Shared));
     }
     // An address of the streaming allocator's arena reaching the card with

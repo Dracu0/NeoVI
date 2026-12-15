@@ -1,4 +1,6 @@
 export default {
+  "Allow unsigned DLSS 5 DLL": "Permitir DLL do DLSS 5 sem assinatura",
+  "Only enable for trusted community builds such as RTX 30-series optimized nvngx_dlssnr.dll.": "Ative apenas para compilações confiáveis da comunidade, como nvngx_dlssnr.dll otimizada para a série RTX 30.",
   "Aircraft Pitch Forward": "Baixar o nariz",
   "Lower the nose. Bind both pitch directions to use forward/back for throttle.": "Baixa o nariz da aeronave. Atribua os dois sentidos de arfagem para controlar a potência com as teclas de avançar e recuar.",
   "Aircraft Pitch Back": "Levantar o nariz",

@@ -1,4 +1,6 @@
 export default {
+  "Allow unsigned DLSS 5 DLL": "Unsignierte DLSS-5-DLL zulassen",
+  "Only enable for trusted community builds such as RTX 30-series optimized nvngx_dlssnr.dll.": "Nur für vertrauenswürdige Community-Builds aktivieren, z. B. eine für RTX-30-Karten optimierte nvngx_dlssnr.dll.",
   "Aircraft Pitch Forward": "Flugzeugnase senken",
   "Lower the nose. Bind both pitch directions to use forward/back for throttle.": "Senkt die Nase. Belege beide Nickrichtungen, um den Schub mit Vorwärts/Rückwärts zu steuern.",
   "Aircraft Pitch Back": "Flugzeugnase heben",

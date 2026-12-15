@@ -1459,6 +1459,7 @@ impl DynamicSlots {
 
     /// Takes resources from slots that are still allocated. The caller holds
     /// the allocator lock until it also clears the range.
+    #[cfg(test)]
     fn take_kept<T>(
         &self,
         start: usize,
@@ -1467,7 +1468,19 @@ impl DynamicSlots {
         kept_bits: &[std::sync::atomic::AtomicU64],
         kept: &KeptSlots<T>,
     ) -> Vec<T> {
-        use std::sync::atomic::Ordering::{Acquire, AcqRel};
+        self.take_kept_clearing(start, end, base, kept_bits, kept, false)
+    }
+
+    fn take_kept_clearing<T>(
+        &self,
+        start: usize,
+        end: usize,
+        base: usize,
+        kept_bits: &[std::sync::atomic::AtomicU64],
+        kept: &KeptSlots<T>,
+        clear_raw: bool,
+    ) -> Vec<T> {
+        use std::sync::atomic::Ordering::{Acquire, AcqRel, Release};
         let mut old = Vec::new();
         let mut pos = start;
         while pos < end {
@@ -1481,10 +1494,14 @@ impl DynamicSlots {
                 while set != 0 {
                     let bit = set.trailing_zeros() as usize;
                     set &= set - 1;
-                    if let Some(slot) = kept.get(base + w * 64 + bit)
-                        && let Some(resource) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
-                    {
-                        old.push(resource);
+                    if let Some((slot, raw)) = kept.get_entry(base + w * 64 + bit) {
+                        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                        if clear_raw {
+                            raw.store(0, Release);
+                        }
+                        if let Some(resource) = guard.take() {
+                            old.push(resource);
+                        }
                     }
                 }
             }
@@ -1969,7 +1986,14 @@ impl HostHeap {
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
         // Keep extraction and recycling under the same allocator lock so
         // the next owner can install its resource as soon as it takes the slot.
-        let old = guard.take_kept(start, end, self.dynamic_base as usize, &self.kept_dynamic, &self.kept);
+        let old = guard.take_kept_clearing(
+            start,
+            end,
+            self.dynamic_base as usize,
+            &self.kept_dynamic,
+            &self.kept,
+            true,
+        );
         let given = guard.clear_range_count(start, end);
         if given > 0 {
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
@@ -2149,17 +2173,21 @@ impl HostHeap {
     /// Install the new hold before publishing the slot. A running submission
     /// may still read the displaced resource, so the caller must retire it.
     fn replace_kept(&self, index: u32, resource: Option<ID3D12Resource>) -> Option<ID3D12Resource> {
+        use std::sync::atomic::Ordering::Release;
+        use windows::core::Interface;
         #[cfg(feature = "diagnostics")]
         if let Some(resource) = &resource {
             crate::host::shown_after_let_go(resource, index, "kept by the slot");
         }
-        let slot = if resource.is_some() {
-            self.kept.get_or_init(index as usize)
+        let idx = index as usize;
+        let new_raw = resource.as_ref().map_or(0, |r| r.as_raw() as usize);
+        let entry = if resource.is_some() {
+            self.kept.get_or_init_entry(idx)
         } else {
-            self.kept.get(index as usize)
+            self.kept.get_entry(idx)
         };
-        if let Some(slot) = slot {
-            let has = resource.is_some();
+        if let Some((slot, raw_cell)) = entry {
+            let has = new_raw != 0;
             let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
             // A mip range can change without replacing the resource. The
             // existing reference already protects every reader of this slot.
@@ -2167,11 +2195,13 @@ impl HostHeap {
                 && old == new
             {
                 self.mark_kept_dynamic(index, true);
+                raw_cell.store(new_raw, Release);
                 return None;
             }
             let old = std::mem::replace(&mut *kept, resource);
-            drop(kept);
             self.mark_kept_dynamic(index, has);
+            raw_cell.store(new_raw, Release);
+            drop(kept);
             return old;
         }
         None
@@ -2183,18 +2213,29 @@ impl HostHeap {
     /// retired for each is a count all recording threads write, and with a
     /// submission running a lock they share and an allocation.
     fn keep_shown(&self, index: u32, resource: &ID3D12Resource) {
+        use std::sync::atomic::Ordering::{Acquire, Release};
         use windows::core::Interface;
         #[cfg(feature = "diagnostics")]
         crate::host::shown_after_let_go(resource, index, "kept by the slot");
-        if let Some(slot) = self.kept.get_or_init(index as usize) {
+        let idx = index as usize;
+        let raw = resource.as_raw() as usize;
+        if raw != 0
+            && let Some(cell) = self.kept.get_raw(idx)
+            && cell.load(Acquire) == raw
+        {
+            return;
+        }
+        if let Some((slot, raw_cell)) = self.kept.get_or_init_entry(idx) {
             let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
             if kept.as_ref().is_some_and(|k| k.as_raw() == resource.as_raw()) {
                 self.mark_kept_dynamic(index, true);
+                raw_cell.store(raw, Release);
                 return;
             }
             let old = kept.replace(resource.clone());
-            drop(kept);
             self.mark_kept_dynamic(index, true);
+            raw_cell.store(raw, Release);
+            drop(kept);
             // As in `keep`.
             if let Some(old) = old {
                 crate::host::retire(old);
@@ -3490,11 +3531,19 @@ impl<B> Shifts<B> {
 /// Slots per lazily allocated [`KeptSlots`] page (`4,096 * 16 B = 64 KiB` per touched page).
 const KEPT_PAGE: usize = 1 << 12;
 
+/// One lazily allocated page of [`KeptSlots`], pairing each slot mutex with
+/// its lock-free raw COM pointer shadow (`0` = none) so repeat `keep_shown`
+/// calls skip the slot mutex and atomic bitset write without upfront allocation.
+struct KeptPage<T> {
+    slots: Box<[Mutex<Option<T>>]>,
+    raw: Box<[std::sync::atomic::AtomicUsize]>,
+}
+
 /// Sparse paged storage for `HostHeap::kept`, avoiding upfront allocation of
 /// 737K–1.83M `Mutex<Option<ID3D12Resource>>` slots on view heaps.
 struct KeptSlots<T = ID3D12Resource> {
     len: usize,
-    pages: Box<[std::sync::OnceLock<Box<[Mutex<Option<T>>]>>]>,
+    pages: Box<[std::sync::OnceLock<KeptPage<T>>]>,
 }
 
 impl<T> KeptSlots<T> {
@@ -3506,26 +3555,58 @@ impl<T> KeptSlots<T> {
     }
 
     #[inline]
-    fn get(&self, index: usize) -> Option<&Mutex<Option<T>>> {
+    fn get_page(&self, index: usize) -> Option<(&KeptPage<T>, usize)> {
         if index >= self.len {
             return None;
         }
-        self.pages.get(index / KEPT_PAGE)?.get()?.get(index % KEPT_PAGE)
+        let page = self.pages.get(index / KEPT_PAGE)?.get()?;
+        Some((page, index % KEPT_PAGE))
     }
 
     #[inline]
-    fn get_or_init(&self, index: usize) -> Option<&Mutex<Option<T>>> {
+    fn get_or_init_page(&self, index: usize) -> Option<(&KeptPage<T>, usize)> {
         if index >= self.len {
             return None;
         }
         let page_idx = index / KEPT_PAGE;
         let slot_idx = index % KEPT_PAGE;
         let page_len = KEPT_PAGE.min(self.len - page_idx * KEPT_PAGE);
-        let page = self
-            .pages
-            .get(page_idx)?
-            .get_or_init(|| (0..page_len).map(|_| Mutex::new(None)).collect());
-        page.get(slot_idx)
+        let page = self.pages.get(page_idx)?.get_or_init(|| KeptPage {
+            slots: (0..page_len).map(|_| Mutex::new(None)).collect(),
+            raw: (0..page_len).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect(),
+        });
+        Some((page, slot_idx))
+    }
+
+    #[inline]
+    fn get(&self, index: usize) -> Option<&Mutex<Option<T>>> {
+        let (page, slot_idx) = self.get_page(index)?;
+        page.slots.get(slot_idx)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn get_or_init(&self, index: usize) -> Option<&Mutex<Option<T>>> {
+        let (page, slot_idx) = self.get_or_init_page(index)?;
+        page.slots.get(slot_idx)
+    }
+
+    #[inline]
+    fn get_entry(&self, index: usize) -> Option<(&Mutex<Option<T>>, &std::sync::atomic::AtomicUsize)> {
+        let (page, slot_idx) = self.get_page(index)?;
+        Some((page.slots.get(slot_idx)?, page.raw.get(slot_idx)?))
+    }
+
+    #[inline]
+    fn get_or_init_entry(&self, index: usize) -> Option<(&Mutex<Option<T>>, &std::sync::atomic::AtomicUsize)> {
+        let (page, slot_idx) = self.get_or_init_page(index)?;
+        Some((page.slots.get(slot_idx)?, page.raw.get(slot_idx)?))
+    }
+
+    #[inline]
+    fn get_raw(&self, index: usize) -> Option<&std::sync::atomic::AtomicUsize> {
+        let (page, slot_idx) = self.get_page(index)?;
+        page.raw.get(slot_idx)
     }
 
     #[cfg(feature = "diagnostics")]
@@ -3533,7 +3614,7 @@ impl<T> KeptSlots<T> {
         self.pages.iter().enumerate().flat_map(|(p, cell)| {
             cell.get()
                 .into_iter()
-                .flat_map(move |page| page.iter().enumerate().map(move |(i, slot)| (p * KEPT_PAGE + i, slot)))
+                .flat_map(move |page| page.slots.iter().enumerate().map(move |(i, slot)| (p * KEPT_PAGE + i, slot)))
         })
     }
 }

@@ -10,10 +10,12 @@
 //! come from the community integrations and may change with the driver.
 //!
 //! Native Windows, GeForce RTX only. Every copy of nvngx_dlssnr.dll on
-//! NGX's search path must be Authenticode-signed by NVIDIA Corporation.
-//! Prefer the signed model when NGX reports support. The separate openNR
-//! backend accepts only the pinned build in dlss-nr-compat, outside NGX's
-//! folders (larpcity/larp#3157, @Git-Uzair, @morphberry, @clshortfuse).
+//! NGX's search path must be Authenticode-signed by NVIDIA Corporation, and
+//! the separate openNR backend accepts only the pinned build in
+//! dlss-nr-compat outside NGX's folders (larpcity/larp#3157, @Git-Uzair,
+//! @morphberry, @clshortfuse), unless opt-in `LARP_DLSS_NR_ALLOW_UNSIGNED=1`
+//! is set to allow pinned local x64 PE DLL builds (with a SHA-256 warning).
+//! Prefer the signed model when NGX reports support.
 //!
 //! It runs at the title's present ([`present`], from `Host::present`), on
 //! the picture the title hands to the display, before frame generation
