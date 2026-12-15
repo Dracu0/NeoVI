@@ -1318,146 +1318,122 @@ impl Module {
         let words = (n_cross as usize).div_ceil(64);
         let mut live_in = vec![0u64; nb * words];
         if words > 0 {
-            // Strip wide bitsets so `blk_use`/`blk_def`/`blk_phi_def` stay
-            // bounded while `live_in` is held once (and `live_out` never is).
-            const STRIP_WORDS: usize = 32;
-            let s_cap = words.min(STRIP_WORDS);
-            let mut blk_use = vec![0u64; nb * s_cap];
-            let mut blk_def = vec![0u64; nb * s_cap];
-            let mut blk_phi_def = vec![0u64; nb * s_cap];
-            let mut s_in = if words > STRIP_WORDS {
-                vec![0u64; nb * s_cap]
-            } else {
-                Vec::new()
-            };
-            let mut new_out = vec![0u64; s_cap];
+            let mut blk_use = vec![0u64; nb * words];
+            let mut blk_def = vec![0u64; nb * words];
+            let mut blk_phi_def = vec![0u64; nb * words];
             let mut phi_edges: FxHashMap<(usize, usize), Vec<u32>> = FxHashMap::default();
-            let mut w0 = 0usize;
-            while w0 < words {
-                let w1 = (w0 + STRIP_WORDS).min(words);
-                let sw = w1 - w0;
-                let lo = w0 * 64;
-                let hi = w1 * 64;
-                blk_use[..nb * sw].fill(0);
-                blk_def[..nb * sw].fill(0);
-                blk_phi_def[..nb * sw].fill(0);
-                phi_edges.clear();
-                for &b in &tree.order {
-                    let base = b * sw;
-                    for &p in &self.blocks[b].phis {
-                        let ci = cross_idx[p as usize];
-                        if ci != u32::MAX && (ci as usize) >= lo && (ci as usize) < hi {
-                            let li = (ci as usize) - lo;
-                            blk_phi_def[base + li / 64] |= 1u64 << (li & 63);
-                        }
-                        if let Op::Phi(incoming) = &self.insts[p as usize].op {
-                            for &(v, from) in incoming {
-                                if let V::Inst(u) = v {
-                                    let uci = cross_idx[u as usize];
-                                    if uci != u32::MAX
-                                        && (uci as usize) >= lo
-                                        && (uci as usize) < hi
-                                    {
-                                        phi_edges
-                                            .entry((from, b))
-                                            .or_default()
-                                            .push(((uci as usize) - lo) as u32);
-                                    }
-                                }
-                            }
-                        }
+            let mut preds: Vec<Vec<usize>> = vec![Vec::new(); nb];
+            for &b in &tree.order {
+                let base = b * words;
+                for &p in &self.blocks[b].phis {
+                    let ci = cross_idx[p as usize];
+                    if ci != u32::MAX {
+                        blk_phi_def[base + (ci as usize) / 64] |= 1u64 << (ci & 63);
                     }
-                    for &id in &self.blocks[b].body {
-                        for_each_operand(&self.insts[id as usize].op, |v| {
+                    if let Op::Phi(incoming) = &self.insts[p as usize].op {
+                        for &(v, from) in incoming {
                             if let V::Inst(u) = v {
                                 let uci = cross_idx[u as usize];
-                                if uci != u32::MAX
-                                    && (uci as usize) >= lo
-                                    && (uci as usize) < hi
-                                {
-                                    let li = (uci as usize) - lo;
-                                    let lw = li / 64;
-                                    let bit = 1u64 << (li & 63);
-                                    if (blk_def[base + lw] | blk_phi_def[base + lw]) & bit == 0 {
-                                        blk_use[base + lw] |= bit;
-                                    }
+                                if uci != u32::MAX {
+                                    phi_edges.entry((from, b)).or_default().push(uci);
                                 }
-                            }
-                        });
-                        let ci = cross_idx[id as usize];
-                        if ci != u32::MAX && (ci as usize) >= lo && (ci as usize) < hi {
-                            let li = (ci as usize) - lo;
-                            blk_def[base + li / 64] |= 1u64 << (li & 63);
-                        }
-                    }
-                    if let Some(Term::CondBr(V::Inst(u), _, _)) = self.blocks[b].term {
-                        let uci = cross_idx[u as usize];
-                        if uci != u32::MAX && (uci as usize) >= lo && (uci as usize) < hi {
-                            let li = (uci as usize) - lo;
-                            let lw = li / 64;
-                            let bit = 1u64 << (li & 63);
-                            if (blk_def[base + lw] | blk_phi_def[base + lw]) & bit == 0 {
-                                blk_use[base + lw] |= bit;
                             }
                         }
                     }
                 }
-                let cur_in: &mut [u64] = if words > STRIP_WORDS {
-                    s_in[..nb * sw].fill(0);
-                    &mut s_in[..nb * sw]
-                } else {
-                    &mut live_in[..nb * sw]
+                for &id in &self.blocks[b].body {
+                    for_each_operand(&self.insts[id as usize].op, |v| {
+                        if let V::Inst(u) = v {
+                            let uci = cross_idx[u as usize];
+                            if uci != u32::MAX {
+                                let lw = (uci as usize) / 64;
+                                let bit = 1u64 << (uci & 63);
+                                if (blk_def[base + lw] | blk_phi_def[base + lw]) & bit == 0 {
+                                    blk_use[base + lw] |= bit;
+                                }
+                            }
+                        }
+                    });
+                    let ci = cross_idx[id as usize];
+                    if ci != u32::MAX {
+                        blk_def[base + (ci as usize) / 64] |= 1u64 << (ci & 63);
+                    }
+                }
+                if let Some(Term::CondBr(V::Inst(u), _, _)) = self.blocks[b].term {
+                    let uci = cross_idx[u as usize];
+                    if uci != u32::MAX {
+                        let lw = (uci as usize) / 64;
+                        let bit = 1u64 << (uci & 63);
+                        if (blk_def[base + lw] | blk_phi_def[base + lw]) & bit == 0 {
+                            blk_use[base + lw] |= bit;
+                        }
+                    }
+                }
+                match self.blocks[b].term {
+                    Some(Term::Br(t)) => preds[t].push(b),
+                    Some(Term::CondBr(_, t, f)) => {
+                        preds[t].push(b);
+                        if t != f {
+                            preds[f].push(b);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // Seed a reverse-RPO worklist so acyclic CFGs converge in one pass
+            // and looping/reverse chains run to exact least-fixpoint convergence.
+            let mut wl: std::collections::VecDeque<usize> = tree.order.iter().rev().copied().collect();
+            let mut in_wl = vec![false; nb];
+            for &b in &tree.order {
+                in_wl[b] = true;
+            }
+            let mut new_out = vec![0u64; words];
+            while let Some(b) = wl.pop_front() {
+                in_wl[b] = false;
+                new_out.fill(0);
+                let mut succ_buf = [0usize; 2];
+                let n_succ = match self.blocks[b].term {
+                    Some(Term::Br(t)) => {
+                        succ_buf[0] = t;
+                        1
+                    }
+                    Some(Term::CondBr(_, t, f)) => {
+                        succ_buf[0] = t;
+                        succ_buf[1] = f;
+                        if t == f { 1 } else { 2 }
+                    }
+                    _ => 0,
                 };
-                for _ in 0..16 {
-                    let mut changed = false;
-                    for &b in tree.order.iter().rev() {
-                        new_out[..sw].fill(0);
-                        let mut succ_buf = [0usize; 2];
-                        let n_succ = match self.blocks[b].term {
-                            Some(Term::Br(t)) => {
-                                succ_buf[0] = t;
-                                1
-                            }
-                            Some(Term::CondBr(_, t, f)) => {
-                                succ_buf[0] = t;
-                                succ_buf[1] = f;
-                                if t == f { 1 } else { 2 }
-                            }
-                            _ => 0,
-                        };
-                        for &s in &succ_buf[..n_succ] {
-                            let sb = s * sw;
-                            for w in 0..sw {
-                                new_out[w] |= cur_in[sb + w] & !blk_phi_def[sb + w];
-                            }
-                            if let Some(edge_vals) = phi_edges.get(&(b, s)) {
-                                for &li in edge_vals {
-                                    new_out[(li as usize) / 64] |= 1u64 << (li & 63);
-                                }
-                            }
-                        }
-                        let bb = b * sw;
-                        for w in 0..sw {
-                            let o = new_out[w];
-                            let i_val =
-                                blk_use[bb + w] | (o & !blk_def[bb + w]) | blk_phi_def[bb + w];
-                            if i_val != cur_in[bb + w] {
-                                cur_in[bb + w] = i_val;
-                                changed = true;
-                            }
+                for &s in &succ_buf[..n_succ] {
+                    let sb = s * words;
+                    for w in 0..words {
+                        new_out[w] |= live_in[sb + w] & !blk_phi_def[sb + w];
+                    }
+                    if let Some(edge_vals) = phi_edges.get(&(b, s)) {
+                        for &ci in edge_vals {
+                            new_out[(ci as usize) / 64] |= 1u64 << (ci & 63);
                         }
                     }
-                    if !changed {
-                        break;
+                }
+                let bb = b * words;
+                let mut changed = false;
+                for w in 0..words {
+                    let o = new_out[w];
+                    let i_val =
+                        blk_use[bb + w] | (o & !blk_def[bb + w]) | blk_phi_def[bb + w];
+                    if i_val != live_in[bb + w] {
+                        live_in[bb + w] = i_val;
+                        changed = true;
                     }
                 }
-                if words > STRIP_WORDS {
-                    for b in 0..nb {
-                        live_in[b * words + w0..b * words + w1]
-                            .copy_from_slice(&s_in[b * sw..(b + 1) * sw]);
+                if changed {
+                    for &p in &preds[b] {
+                        if !in_wl[p] {
+                            in_wl[p] = true;
+                            wl.push_back(p);
+                        }
                     }
                 }
-                w0 = w1;
             }
         }
 
@@ -1761,6 +1737,16 @@ impl Module {
             drop(last_blk);
             drop(cursor);
 
+            let mut high_live = vec![0u64; words];
+            for &x in &tree.order {
+                if peak_in_blk[x] >= REMAT_THRESHOLD {
+                    let base = x * words;
+                    for w in 0..words {
+                        high_live[w] |= live_in[base + w];
+                    }
+                }
+            }
+            let mut other_ubs: Vec<usize> = Vec::new();
             let mut remat_prefix: Vec<Vec<u32>> = vec![Vec::new(); nb];
             let mut per_blk_repl: FxHashMap<(usize, u32), V> = FxHashMap::default();
             for &b in &tree.order {
@@ -1775,21 +1761,19 @@ impl Module {
                     let is_tiny = self.is_remat_zero_or_one_cycle(&effects, id);
                     let max_clones = if is_tiny { 48 } else { 12 };
                     let ubs = &use_data[use_offsets[id as usize]..use_offsets[id as usize + 1]];
-                    let other_ubs: Vec<usize> = ubs
-                        .iter()
-                        .copied()
-                        .map(|ub| ub as usize)
-                        .filter(|&ub| ub != b)
-                        .collect();
+                    other_ubs.clear();
+                    for &ub in ubs {
+                        let ub = ub as usize;
+                        if ub != b {
+                            other_ubs.push(ub);
+                        }
+                    }
                     if other_ubs.is_empty() || other_ubs.len() > max_clones {
                         continue;
                     }
                     let uw = (uci as usize) / 64;
                     let ubit = 1u64 << (uci & 63);
-                    let hits_high = tree.order.iter().any(|&x| {
-                        peak_in_blk[x] >= REMAT_THRESHOLD && (live_in[x * words + uw] & ubit) != 0
-                    });
-                    if !hits_high {
+                    if (high_live[uw] & ubit) == 0 {
                         continue;
                     }
                     let ok = other_ubs.iter().all(|&ub| {
@@ -1819,7 +1803,7 @@ impl Module {
                         continue;
                     }
                     let template = self.insts[id as usize].clone();
-                    for ub in other_ubs {
+                    for &ub in &other_ubs {
                         let clone_id = self.insts.len() as u32;
                         self.insts.push(template.clone());
                         remat_prefix[ub].push(clone_id);
@@ -1880,7 +1864,10 @@ impl Module {
         }
         let mut live_out_b = vec![0u64; words];
         let mut live_out_tmp = vec![0u64; words];
-        let mut in_suffix: FxHashSet<u32> = FxHashSet::default();
+        let mut first_use_pos: FxHashMap<u32, (usize, u32)> = FxHashMap::default();
+        let mut head: Vec<u32> = Vec::new();
+        let mut next_link: Vec<u32> = Vec::new();
+        let mut is_moved: Vec<bool> = Vec::new();
         for &b in &tree.order {
             if self.blocks[b].body.len() < 12 {
                 continue;
@@ -1895,35 +1882,28 @@ impl Module {
                     &mut live_out_tmp,
                 );
             }
-            let mut body = std::mem::take(&mut self.blocks[b].body);
+            let body = std::mem::take(&mut self.blocks[b].body);
+            let n = body.len();
             let term_use = match self.blocks[b].term {
                 Some(Term::CondBr(V::Inst(u), _, _)) => Some(u),
                 _ => None,
             };
-            in_suffix.clear();
-            let mut idx = body.len();
+            first_use_pos.clear();
+            head.clear();
+            head.resize(n + 1, u32::MAX);
+            next_link.clear();
+            next_link.resize(n, u32::MAX);
+            is_moved.clear();
+            is_moved.resize(n, false);
+            let mut any_moved = false;
+            let mut idx = n;
             while idx > 0 {
                 idx -= 1;
                 let id = body[idx];
+                let mut placed_pos = (idx, u32::MAX);
                 if self.is_sinkable_pure(&effects, id) {
-                    let first_use = if in_suffix.contains(&id) {
-                        body.iter()
-                            .enumerate()
-                            .skip(idx + 1)
-                            .find_map(|(pos, &other)| {
-                                let mut uses_id = false;
-                                for_each_operand(&self.insts[other as usize].op, |v| {
-                                    if v == V::Inst(id) {
-                                        uses_id = true;
-                                    }
-                                });
-                                uses_id.then_some(pos)
-                            })
-                    } else {
-                        None
-                    };
-                    let target = match first_use {
-                        Some(pos) => Some(pos),
+                    let target = match first_use_pos.get(&id) {
+                        Some(&(pos, _)) => Some(pos),
                         None => {
                             let used_after = term_use == Some(id)
                                 || (words > 0
@@ -1931,7 +1911,7 @@ impl Module {
                                     && (live_out_b[(cross_idx[id as usize] as usize) / 64]
                                         & (1u64 << (cross_idx[id as usize] & 63)))
                                         != 0);
-                            used_after.then_some(body.len())
+                            used_after.then_some(n)
                         }
                     };
                     if let Some(target) = target
@@ -1956,7 +1936,7 @@ impl Module {
                                         && (live_out_b[(cross_idx[u as usize] as usize) / 64]
                                             & (1u64 << (cross_idx[u as usize] & 63)))
                                             != 0)
-                                    || in_suffix.contains(&u);
+                                    || first_use_pos.contains_key(&u);
                                 if !live_later {
                                     killed += 1;
                                 }
@@ -1964,18 +1944,48 @@ impl Module {
                         });
                         let max_killed = if self.is_counted_scalar(id) { 1 } else { 0 };
                         if killed <= max_killed {
-                            let moved = body.remove(idx);
-                            body.insert(target - 1, moved);
+                            next_link[idx] = head[target];
+                            head[target] = idx as u32;
+                            is_moved[idx] = true;
+                            any_moved = true;
+                            placed_pos = (target, idx as u32);
                         }
                     }
                 }
                 for_each_operand(&self.insts[id as usize].op, |v| {
                     if let V::Inst(u) = v {
-                        in_suffix.insert(u);
+                        first_use_pos
+                            .entry(u)
+                            .and_modify(|p| {
+                                if placed_pos < *p {
+                                    *p = placed_pos;
+                                }
+                            })
+                            .or_insert(placed_pos);
                     }
                 });
             }
-            self.blocks[b].body = body;
+            if any_moved {
+                let mut out = Vec::with_capacity(n);
+                for slot in 0..n {
+                    let mut cur = head[slot];
+                    while cur != u32::MAX {
+                        out.push(body[cur as usize]);
+                        cur = next_link[cur as usize];
+                    }
+                    if !is_moved[slot] {
+                        out.push(body[slot]);
+                    }
+                }
+                let mut cur = head[n];
+                while cur != u32::MAX {
+                    out.push(body[cur as usize]);
+                    cur = next_link[cur as usize];
+                }
+                self.blocks[b].body = out;
+            } else {
+                self.blocks[b].body = body;
+            }
         }
     }
 
@@ -3404,7 +3414,7 @@ impl Module {
                 if matches!(self.types[self.insts[i as usize].ty.0 as usize], TypeDef::Float) =>
             {
                 let eps = self.min_positive_bound(*b, depth)?;
-                held(of(*a)? - eps.max(1e-30).log2().floor())
+                held(of(*a)? - eps.log2().floor())
             }
             Op::Select(_, a, b) => Some(of(*a)?.max(of(*b)?)),
             Op::Phi(incoming) if !incoming.is_empty() && incoming.len() <= 4 => {
@@ -3427,13 +3437,13 @@ impl Module {
                     (23, [x]) if ng => {
                         let eps = self.min_positive_bound(*x, depth)?;
                         let hi = of(*x)?;
-                        let lo_mag = (-eps.max(1e-30).log2()).abs();
+                        let lo_mag = (-eps.log2()).abs();
                         held(lo_mag.max(hi).max(1.0).log2().ceil())
                     }
                     (24, [x]) if self.is_nonneg_not_nan(*x, depth) => Some((of(*x)? * 0.5).ceil()),
                     (25, [x]) => {
                         let eps = self.min_positive_bound(*x, depth)?;
-                        held((-0.5 * eps.max(1e-30).log2()).ceil())
+                        held((-0.5 * eps.log2()).ceil())
                     }
                     (26..=29, [x]) => held(of(*x)? + 1.0),
                     (35 | 36, [a, b]) => match (of(*a), of(*b)) {
@@ -14183,7 +14193,20 @@ impl Module {
         ni: u32,
         no: u32,
     ) -> Option<Vec<u128>> {
-        if !exact_view_id() || ni == 0 || no == 0 || ni > 128 || no > 128 || self.blocks.is_empty() {
+        if !exact_view_id() {
+            return None;
+        }
+        self.view_id_deps_inner(inputs, outputs, ni, no)
+    }
+
+    fn view_id_deps_inner(
+        &self,
+        inputs: &[crate::emit::container::SigElement],
+        outputs: &[crate::emit::container::SigElement],
+        ni: u32,
+        no: u32,
+    ) -> Option<Vec<u128>> {
+        if ni == 0 || no == 0 || ni > 128 || no > 128 || self.blocks.is_empty() {
             return None;
         }
         let nb = self.blocks.len();
@@ -14482,6 +14505,14 @@ impl Module {
                         }
                         Op::Load(..) => {
                             d |= mem_dep;
+                        }
+                        Op::AtomicRmw(..) | Op::CmpXchg(..) => {
+                            d |= mem_dep;
+                            let next = mem_dep | d | ctrl;
+                            if next != mem_dep {
+                                mem_dep = next;
+                                changed = true;
+                            }
                         }
                         Op::Call(f, args) => match call_dep[*f as usize] {
                             DepCall::Input => {
@@ -20791,5 +20822,133 @@ mod pr3145_tests {
         });
         crate::emit::lower::TEST_HOST_WAVE32.set(before);
         result.unwrap();
+    }
+
+    #[test]
+    fn oeq_sqrt_fma_counterexample_does_not_fold_when_not_fast() {
+        let mut s = crate::emit::shader::Shader::new(false);
+        let b = s.entry;
+        let a = s.m.f32(0x3F80_0001); // 1.0 + 2^-23
+        let c_b = s.m.f32(0x3F7F_FFFE); // 1.0 - 2^-23
+        let neg1 = s.m.f32((-1.0f32).to_bits());
+        let fma = s.op(b, "tertiary.f32", Attr::ReadNone, s.t.f32, 46, &[a, c_b, neg1]);
+        let sq = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 24, &[fma]);
+        let eq = s.m.cmp(b, pred::OEQ, sq, sq);
+        let V::Inst(eq_id) = eq else { unreachable!() };
+        let mut changed = false;
+        assert_eq!(s.m.simplify(eq_id, None, &mut changed), None);
+    }
+
+    #[test]
+    fn view_id_deps_propagates_through_atomic_rmw() {
+        check_atomic_deps(false);
+    }
+
+    #[test]
+    fn view_id_deps_propagates_through_cmpxchg() {
+        check_atomic_deps(true);
+    }
+
+    fn check_atomic_deps(cmpxchg: bool) {
+        let mut s = crate::emit::shader::Shader::new(false);
+        let b = s.entry;
+        let i32t = s.t.i32;
+        let k0 = s.m.i32(0);
+        let k1 = s.m.i32(1);
+        let k_undef = s.m.undef(i32t);
+        let arr = s.m.array(4, i32t);
+        let lds = s.m.global("lds", arr, 3);
+        let ptr = s.m.element(b, lds, k0);
+        let in_val = s.op(b, "loadInput.i32", Attr::ReadNone, i32t, 13, &[k0, k0, k0, k_undef]);
+        let atomic = |s: &mut crate::emit::shader::Shader, value| {
+            if cmpxchg {
+                s.m.cmpxchg(b, ptr, k0, value)
+            } else {
+                s.m.atomic(b, crate::emit::bitcode::Rmw::Add, ptr, value)
+            }
+        };
+        let _old = atomic(&mut s, in_val);
+        let loaded = s.m.load(b, ptr);
+        let _ = s.op(b, "storeOutput.i32", Attr::NoUnwind, s.t.void, 14, &[k0, k0, k0, loaded]);
+        // Also ensure a subsequent atomic return value picks up mem_dep from an earlier store.
+        let in_val2 = s.op(b, "loadInput.i32", Attr::ReadNone, i32t, 13, &[k1, k0, k0, k_undef]);
+        s.m.store(b, ptr, in_val2);
+        let old2 = atomic(&mut s, k1);
+        let _ = s.op(b, "storeOutput.i32", Attr::NoUnwind, s.t.void, 14, &[k1, k0, k0, old2]);
+        s.m.terminate(b, Term::Ret);
+
+        let elem = |col: u8| crate::emit::container::SigElement {
+            name: "TEXCOORD".to_string(),
+            index: u32::from(col),
+            kind: 0,
+            comp: 4,
+            interp: 0,
+            row: Some(0),
+            col,
+            cols: 1,
+            usage: 1,
+            half: false,
+        };
+        let deps = s
+            .m
+            .view_id_deps_inner(&[elem(0), elem(1)], &[elem(0), elem(1)], 2, 2)
+            .expect("view_id_deps_inner should compute deps");
+        assert_eq!(deps[0] & 1, 1, "output 0 must depend on input 0 via atomic -> Load");
+        assert_eq!(deps[1] & 2, 2, "output 1 must depend on input 1 via Store -> atomic return");
+    }
+
+    #[test]
+    fn peak_live_scalars_converges_past_16_deep_reverse_chain() {
+        let mut s = crate::emit::shader::Shader::new(false);
+        let entry = s.entry;
+        let ptr = s.m.global("in", s.t.i32, 3);
+        let k0 = s.m.i32(0);
+        let k1 = s.m.i32(1);
+        let x = s.m.load(entry, ptr);
+        let cond = s.m.cmp(entry, pred::NE, x, k0);
+        const DEPTH: usize = 20;
+        let blks: Vec<usize> = (0..DEPTH).map(|_| s.m.new_block()).collect();
+        let exit = s.m.new_block();
+        s.m.terminate(entry, Term::Br(blks[0]));
+
+        // Chain blks[0] -> blks[1] -> ... -> blks[19] -> exit, with reverse
+        // edges blks[k] -> blks[k - 1] so backward flow opposing reverse RPO
+        // needs DEPTH iterations to reach blks[19] (exceeds the old cap of 16).
+        for k in 0..DEPTH {
+            if k == 0 {
+                // Only blks[0] uses `x`.
+                let used = s.m.bin(blks[k], Bin::Add, x, k1);
+                s.m.store(blks[k], ptr, used);
+                s.m.terminate(blks[k], Term::CondBr(cond, blks[k + 1], exit));
+            } else {
+                let fwd = if k + 1 < DEPTH { blks[k + 1] } else { exit };
+                if k == DEPTH - 1 {
+                    // Keep two extra scalars live across blks[DEPTH - 1] so its
+                    // peak reflects whether `x` and `cond` propagated all 19 hops.
+                    let a = s.m.load(blks[k], ptr);
+                    let b_val = s.m.bin(blks[k], Bin::Add, a, k1);
+                    let c_val = s.m.bin(blks[k], Bin::Add, b_val, k1);
+                    s.m.store(blks[k], ptr, c_val);
+                    s.m.terminate(blks[k], Term::CondBr(cond, fwd, blks[k - 1]));
+                } else {
+                    s.m.terminate(blks[k], Term::CondBr(cond, fwd, blks[k - 1]));
+                }
+            }
+        }
+        s.m.terminate(exit, Term::Ret);
+
+        let tree = s.m.dominator_tree();
+        let (cross_idx, words, live_in, _, _) = s.m.compute_liveness_info(&tree);
+        let V::Inst(x_id) = x else { unreachable!() };
+        let xci = cross_idx[x_id as usize];
+        assert_ne!(xci, u32::MAX);
+        let last = blks[DEPTH - 1];
+        assert_ne!(
+            live_in[last * words + (xci as usize) / 64] & (1u64 << (xci & 63)),
+            0,
+            "x must propagate backward across all {DEPTH} reverse edges into blks[19]"
+        );
+        // At peak inside blks[DEPTH - 1], `x`, `cond`, and one of `a`/`b_val`/`c_val` are live.
+        assert_eq!(s.m.peak_live_scalars(), 3);
     }
 }

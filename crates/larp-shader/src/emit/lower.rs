@@ -6682,10 +6682,11 @@ impl<'a> Lower<'a> {
         let neg_126 = self.s.m.bin(c, Bin::Sub, k0, k126);
 
         let clz32 = |s: &mut Shader, x: V| -> V {
-            let rev = s.op(c, "unary.i32", Attr::ReadNone, s.t.i32, 30, &[x]);
-            let flo = s.op(c, "unaryBits.i32", Attr::ReadNone, s.t.i32, 32, &[rev]);
-            let is_z = s.m.cmp(c, pred::EQ, x, k0);
-            s.m.select(c, is_z, k32, flo)
+            // DXIL FirstbitHi counts from the MSB and returns -1 for zero.
+            const FIRSTBIT_HI: u32 = 33;
+            let fbh = s.op(c, "unaryBits.i32", Attr::ReadNone, s.t.i32, FIRSTBIT_HI, &[x]);
+            let is_zero = s.m.cmp(c, pred::EQ, x, k0);
+            s.m.select(c, is_zero, k32, fbh)
         };
 
         let unpack = |s: &mut Shader, x: V| {
@@ -14566,7 +14567,6 @@ impl<'a> Lower<'a> {
                 let vcc = self.boolean(m, c)?;
                 let tmp = self.fma_f32_exact(a, bb, cc);
                 let ci = self.as_int(cc);
-                self.s.m.note_class_input(ci);
                 let (k23, k255, k128) = (self.s.m.i32(23), self.s.m.i32(0xFF), self.s.m.i32(128));
                 let sh = self.s.m.bin(c, Bin::LShr, ci, k23);
                 let exp = self.s.m.bin(c, Bin::And, sh, k255);
