@@ -37,6 +37,7 @@ use windows_sys::Win32::System::Threading::{
     THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
 };
 
+mod destinations;
 mod inflate_cache;
 mod scratch;
 mod stats;
@@ -502,10 +503,21 @@ struct Queue {
 /// lanes first, then this lock. Never wait for lanes while holding a batch.
 struct Batch {
     commands: Vec<Command>,
+    /// Address destinations of unsubmitted reads in this batch, indexed in O(log N).
+    destinations: destinations::Destinations,
     // Upper bound on the batch size at last submit or capacity check.
     // Completions only make more room, so workers never need this lock.
     limit: usize,
     closed: bool,
+}
+
+impl Batch {
+    fn push(&mut self, command: Command) {
+        if let Command::Read(ref r, _) = command {
+            self.destinations.add(r.address_destination());
+        }
+        self.commands.push(command);
+    }
 }
 
 // SAFETY: the same retained requests and status references as in Lane,
@@ -561,6 +573,8 @@ struct Lanes {
     burst_threshold: Option<usize>,
     /// Threads currently waiting on `Scheduler::finished` (`queue` full / `close_lane`).
     finished_waiters: usize,
+    /// Address destinations of submitted and running reads across all lanes, indexed in O(log N).
+    destinations: destinations::Destinations,
 }
 
 /// A queue's requests in the scheduler.
@@ -741,6 +755,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                 busy_primaries: 0,
                 burst_threshold: None,
                 finished_waiters: 0,
+                destinations: Default::default(),
             }),
             work: Condvar::new(),
             finished: Condvar::new(),
@@ -1078,7 +1093,9 @@ impl Lanes {
         }
         self.staged -= job.staging;
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
-            lane.running.remove(&job.seq);
+            if let Some(dest) = lane.running.remove(&job.seq) {
+                self.destinations.remove(dest);
+            }
             if let Err(hr) = result {
                 lane.failures.insert(job.seq, hr);
             }
@@ -1101,11 +1118,18 @@ impl Lanes {
         {
             self.clock[class] = self.clock[class].max(self.now);
         }
-        let Some(lane) = self.lanes.get_mut(&id) else {
+        let Lanes {
+            lanes: queues,
+            next_seq,
+            lane_now,
+            destinations,
+            ..
+        } = self;
+        let Some(lane) = queues.get_mut(&id) else {
             return;
         };
         if lane.reads.is_empty() {
-            lane.clock = lane.clock.max(self.lane_now[class]);
+            lane.clock = lane.clock.max(lane_now[class]);
         }
         let submitted = Submission {
             stamp: Stamp::now(),
@@ -1114,12 +1138,14 @@ impl Lanes {
         // Reuse the lane's allocation across batches (larpcity/larp #1984).
         let mut batch = lane.unsubmitted.lock().unwrap_or_else(|e| e.into_inner());
         tracing::trace!(commands = batch.commands.len(), "dstorage: submit");
+        batch.destinations = Default::default();
         for command in batch.commands.drain(..) {
-            let seq = self.next_seq;
-            self.next_seq += 1;
+            let seq = *next_seq;
+            *next_seq += 1;
             match command {
                 Command::Read(request, into) => {
-                    lane.reads.push_back((seq, request, submitted, into))
+                    destinations.add(request.address_destination());
+                    lane.reads.push_back((seq, request, submitted, into));
                 }
                 Command::Status(mut status) => {
                     status.submitted = submitted.stamp;
@@ -1130,7 +1156,7 @@ impl Lanes {
         batch.limit = lane.room();
         drop(batch);
         lane.flush();
-        stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
+        stats::depth(queues.values().map(|l| l.reads.len()).sum());
     }
 }
 
@@ -1145,6 +1171,7 @@ impl Lane {
             bypasses: 0,
             unsubmitted: Arc::new(Mutex::new(Batch {
                 commands: Vec::new(),
+                destinations: Default::default(),
                 limit: capacity,
                 closed: false,
             })),
@@ -1220,30 +1247,40 @@ impl Scheduler {
         let mut dropped = Vec::new();
         let mut dropped_requests = Vec::new();
         let mut lanes = self.lock();
-        let Some(lane) = lanes.lanes.get_mut(&id) else {
-            return;
-        };
-        let pending = {
-            let mut batch = lane.unsubmitted.lock().unwrap_or_else(|e| e.into_inner());
-            batch.closed = true;
-            std::mem::take(&mut batch.commands)
-        };
-        for command in pending {
-            if let Command::Read(r, into) = command {
+        let had_reads = {
+            let Lanes {
+                lanes: queues,
+                destinations,
+                ..
+            } = &mut *lanes;
+            let Some(lane) = queues.get_mut(&id) else {
+                return;
+            };
+            let pending = {
+                let mut batch = lane.unsubmitted.lock().unwrap_or_else(|e| e.into_inner());
+                batch.closed = true;
+                batch.destinations = Default::default();
+                std::mem::take(&mut batch.commands)
+            };
+            for command in pending {
+                if let Command::Read(r, into) = command {
+                    dropped_requests.push(r);
+                    if let Some(into) = into {
+                        dropped.push(into);
+                    }
+                }
+            }
+            let had_reads = !lane.reads.is_empty();
+            for (_, r, _, into) in lane.reads.drain(..) {
+                destinations.remove(r.address_destination());
                 dropped_requests.push(r);
                 if let Some(into) = into {
                     dropped.push(into);
                 }
             }
-        }
-        let had_reads = !lane.reads.is_empty();
-        for (_, r, _, into) in lane.reads.drain(..) {
-            dropped_requests.push(r);
-            if let Some(into) = into {
-                dropped.push(into);
-            }
-        }
-        lane.statuses.clear(); // releases their arrays
+            lane.statuses.clear(); // releases their arrays
+            had_reads
+        };
         if had_reads {
             // A removed front may have been holding back other lanes. Wake
             // them before waiting for this lane's own outstanding reads.
@@ -1358,19 +1395,12 @@ pub fn destination_in_flight(at: usize, len: usize) -> bool {
 }
 
 fn in_flight(lanes: &Lanes, at: usize, len: usize) -> bool {
-    let end = at.saturating_add(len.max(1));
-    let meets = |d: Option<(usize, usize)>| d.is_some_and(|(a, n)| a < end && at < a.saturating_add(n.max(1)));
+    if lanes.destinations.meets(at, len) {
+        return true;
+    }
     lanes.lanes.values().any(|l| {
-        let pending = {
-            let batch = l.unsubmitted.lock().unwrap_or_else(|e| e.into_inner());
-            batch
-                .commands
-                .iter()
-                .any(|c| matches!(c, Command::Read(r, _) if meets(r.address_destination())))
-        };
-        pending
-            || l.reads.iter().any(|r| meets(r.1.address_destination()))
-            || l.running.values().any(|&d| meets(d))
+        let batch = l.unsubmitted.lock().unwrap_or_else(|e| e.into_inner());
+        batch.destinations.meets(at, len)
     })
 }
 
@@ -1492,7 +1522,7 @@ impl Scheduler {
         {
             let mut batch = pending.lock().unwrap_or_else(|e| e.into_inner());
             if !batch.closed && batch.commands.len() < batch.limit {
-                batch.commands.push(command);
+                batch.push(command);
                 return;
             }
         }
@@ -1509,7 +1539,7 @@ impl Scheduler {
             // Never flush a batch early against a stale capacity estimate.
             batch.limit = lane.room();
             if batch.commands.len() < batch.limit {
-                batch.commands.push(command);
+                batch.push(command);
                 return;
             }
             let submit = !batch.commands.is_empty();
@@ -2275,6 +2305,7 @@ mod queue_tests {
             busy_primaries: 0,
             burst_threshold: Some(4),
             finished_waiters: 0,
+            destinations: Default::default(),
         }
     }
 
