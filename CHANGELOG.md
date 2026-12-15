@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.5 — Lightweight system-tray mode with WebView2 teardown while playing
+
+- **Background system-tray mode (`ab957e3`):** Launches `neovi.exe` into a lightweight Windows system-tray host (~3.4 MB RAM, ~0% CPU/GPU) by destroying the WebView2 UI window while the game is running instead of merely minimizing it, eliminating WebView2's background CPU/GPU/RAM usage during gameplay.
+- **Tray menu & safe window close (`ab957e3`):** Adds a notification-area tray icon (`Open NeoVI`, `Stop Game`, `Open Logs Folder`, `Quit NeoVI`, plus left-click to restore), sends accidental `X` closes while playing to the tray instead of killing the game, and automatically reopens the launcher when the game exits.
+- **Zero-IPC background logging & instant hydration (`ab957e3`):** Skips Tauri IPC event emission while the UI is closed, keeps `launcher.log` and a bounded Rust ring buffer (`500` lines / `256 KB`) updated, hydrates live status/timer/logs via `process_snapshot` when reopened, and guards the frontend 1-second ticker with `document.hidden`.
+- **Verification:** Launcher JS tests (`56/56`, including all 12 locale catalogs), `tsc --noEmit` + `vite build`, and launcher Rust tests (`159/159`, 0 warnings) all green.
 ## 0.5.4 — AMD Wine/Proton fix, early deferred list retirement, NVIDIA material-flicker opt-in, scan buffer reuse, and CJK IME suppression
 
 - **AMD Wine/Proton stability (`b8118e5`):** Defaults `LARP_PLAIN_INTS` off on AMD under Wine/Proton (vkd3d-proton -> RADV/ACO) while keeping it on for native Windows AMD (`amdxc64`), and hashes effective `plain_ints_enabled()` into `shader_cache.rs` (`#2914`).
