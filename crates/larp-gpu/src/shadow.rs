@@ -6079,23 +6079,11 @@ pub(crate) fn try_find_with_span(
     let Some(end) = address.checked_add(len.max(1)) else { return Ok(None) };
     if crate::pieces::meets(address, end) {
         #[cfg(not(feature = "diagnostics"))]
-        {
-            return Ok(crate::pieces::answer_rc(address).map(|rc| {
-                let s = Arc::clone(&rc);
-                let from = s.start;
-                let span_end = from.saturating_add(s.len);
-                if from <= address && end <= span_end {
-                    (s, from, span_end, span_end)
-                } else {
-                    (s, address, address.saturating_add(1), end)
-                }
-            }));
-        }
+        return Ok(crate::pieces::answer_rc(address)
+            .map(|rc| (Arc::clone(&rc), address, address.saturating_add(1), end)));
         #[cfg(feature = "diagnostics")]
-        {
-            return Ok(crate::pieces::answer(address)
-                .map(|s| (s, address, address.saturating_add(1), end)));
-        }
+        return Ok(crate::pieces::answer(address)
+            .map(|s| (s, address, address.saturating_add(1), end)));
     }
     #[cfg(feature = "diagnostics")]
     if crate::pager::in_arena(address as usize, 1) {
