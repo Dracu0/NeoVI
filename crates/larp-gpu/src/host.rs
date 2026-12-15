@@ -7267,8 +7267,8 @@ thread_local! {
     /// and ahead of the submission's lists ([`Host::card_before`]).
     static CARD_COPIES: std::cell::RefCell<Vec<CardCopy>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The submitting thread's plan for the submission it prepares.
-    static PLANNED: std::cell::RefCell<std::collections::HashMap<usize, Planned>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
+    static PLANNED: std::cell::RefCell<FastMap<usize, Planned>> =
+        std::cell::RefCell::new(FastMap::default());
 }
 
 /// Whether the submission's plan takes `step` to the card.
@@ -7308,30 +7308,38 @@ fn clone_step_shadow(runs: &[&HostList], list: usize, step_idx: usize) -> Option
     }
 }
 
+enum PlanLine {
+    Unchecked,
+    Empty,
+    Snapshot(Vec<(usize, usize)>, Vec<(usize, usize, usize)>),
+}
+
 /// a flight's writes now.
-fn plan_card_order(runs: &[&HostList]) {
+fn plan_card_order(runs: &[&HostList]) -> PlanLine {
     let _zone = larp_tracy::zone!("plan_card_order");
     use std::sync::Arc;
     PLANNED.with(|p| p.borrow_mut().clear());
     CARD_COPIES.with(|c| c.borrow_mut().clear());
     if !(copy_late() || refresh_late() || fill_late()) {
-        return;
+        return PlanLine::Unchecked;
     }
     // The card copies go in a list of the card's own work.
     let card = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner()).is_some();
     let (written, by_copy, owners) = {
         let line = line();
         if line.written.is_empty() {
-            return;
+            return PlanLine::Empty;
         }
         let mut owners: Vec<(usize, Arc<crate::shadow::Shadow>)> = Vec::new();
-        for item in &line.line {
-            if let Late::Run(flight) = item {
-                // (Closed ranges count as the copy's they came from.)
-                for shadow in flight.back.iter().map(|(s, _)| s).chain(flight.closed.iter().map(|(_, _, from)| from)) {
-                    let key = Arc::as_ptr(shadow) as usize;
-                    if !owners.iter().any(|o| o.0 == key) {
-                        owners.push((key, shadow.clone()));
+        if refresh_late() && card {
+            for item in &line.line {
+                if let Late::Run(flight) = item {
+                    // (Closed ranges count as the copy's they came from.)
+                    for shadow in flight.back.iter().map(|(s, _)| s).chain(flight.closed.iter().map(|(_, _, from)| from)) {
+                        let key = Arc::as_ptr(shadow) as usize;
+                        if !owners.iter().any(|o| o.0 == key) {
+                            owners.push((key, shadow.clone()));
+                        }
                     }
                 }
             }
@@ -7393,7 +7401,7 @@ fn plan_card_order(runs: &[&HostList]) {
     // A step that may write title memory anywhere settles the submission
     // whatever is planned.
     if items.iter().any(|t| t.kind == 5) {
-        return;
+        return PlanLine::Snapshot(written, by_copy);
     }
     if fill_late() {
         let met = items.iter().filter(|t| t.kind == 1 && any_written(t.from, t.to)).count();
@@ -7409,7 +7417,7 @@ fn plan_card_order(runs: &[&HostList]) {
         !c.writes_stay() && c.offset_in(from as u64).is_some() && c.left(from as u64) >= len as u64
     };
     let key = |c: &Arc<crate::shadow::Shadow>| Arc::as_ptr(c) as usize;
-    let mut plan: std::collections::HashMap<usize, Planned> = std::collections::HashMap::new();
+    let mut plan = PLANNED.with(|p| std::mem::take(&mut *p.borrow_mut()));
     // The buffers the card copies read and write: one list does them all,
     // and a buffer is not both (each stays in one state there).
     let mut reads: Vec<usize> = Vec::new();
@@ -7594,6 +7602,7 @@ fn plan_card_order(runs: &[&HostList]) {
         }
     }
     PLANNED.with(|p| *p.borrow_mut() = plan);
+    PlanLine::Snapshot(written, by_copy)
 }
 
 /// After the submission's write-watch asking: takes off the plan
@@ -9431,7 +9440,7 @@ impl Host {
                     // Coalesced into the submission's `ExecuteCommandLists` batch:
                     // transition back to `COMMON` explicitly so subsequent lists
                     // in the same batch observe the copied bytes (no submit-end decay).
-                    let mut seen = std::collections::HashSet::with_capacity(owned.len());
+                    let mut seen = FastSet::with_capacity_and_hasher(owned.len(), Default::default());
                     let to_common: Vec<D3D12_RESOURCE_BARRIER> = owned
                         .iter()
                         .filter(|send| seen.insert(send.copy.buffer.as_raw() as usize))
@@ -10570,6 +10579,12 @@ impl Host {
         // The ranges this submission's shaders may write, per copy in card memory.
         let declared: Vec<Declared> =
             back.iter().filter(|(s, _)| s.carded()).map(|(s, r)| (s.clone(), r.clone())).collect();
+        if declared.is_empty()
+            && CARD_COPIES.with(|c| c.borrow().is_empty())
+            && !crate::shadow::card_dirty_due()
+        {
+            return None;
+        }
         // The compute flights in the air the sends below go behind
         // ([`Host::graphics_send`]): the newest, and the host copies they
         // name (`None`: one of them is not known). Taken before the order of
@@ -11123,7 +11138,7 @@ impl Host {
             // plans have run, and their dwords are given to no other plan
             // before these are done with (`card_done`).
             let differs = unsafe { std::slice::from_raw_parts(differs as *const u32, dwords) };
-            let mut seen = std::collections::HashSet::new();
+            let mut seen = FastSet::default();
             for plan in plans {
                 let flags: Vec<(usize, u32, bool)> = plan
                     .ranges
@@ -11347,7 +11362,7 @@ impl Host {
                     return false;
                 }
                 // Pieces (copy, number) the compare flagged, with their ticket.
-                let mut tickets: std::collections::HashMap<(usize, u32), u32> = std::collections::HashMap::new();
+                let mut tickets: FastMap<(usize, u32), u32> = FastMap::default();
                 let mut flags: Vec<(usize, u32, bool)> = Vec::new();
                 for r in &plan.ranges {
                     let copy = Arc::as_ptr(&r.shadow) as usize;
@@ -11370,7 +11385,7 @@ impl Host {
                     }
                 }
                 let fetched = flagged_pieces(&flags);
-                let mut seen = std::collections::HashSet::new();
+                let mut seen = FastSet::default();
                 for r in &plan.ranges {
                     let copy = Arc::as_ptr(&r.shadow) as usize;
                     for p in 0..r.span.pieces {
@@ -11602,7 +11617,7 @@ impl Host {
         &self,
         plan: &CardPlan,
         submitted: &mut [u64; 2],
-        seen: &mut std::collections::HashSet<(usize, usize, usize)>,
+        seen: &mut FastSet<(usize, usize, usize)>,
     ) {
         let _zone = larp_tracy::zone!("card copies back");
         if plan.ranges.is_empty() {
@@ -12392,15 +12407,26 @@ impl Host {
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
-        if late {
-            plan_card_order(runs);
+        let plan_line = if late {
+            plan_card_order(runs)
         } else {
             PLANNED.with(|p| p.borrow_mut().clear());
-        }
+            PlanLine::Unchecked
+        };
         crate::submitzones::to(crate::submitzones::Place::Blocked);
         if !late {
             self.settle(&mut submitted, WHY_SYNC);
-        } else if let Some(why) = late_blocked(runs) {
+        } else if let Some(why) = match plan_line {
+            PlanLine::Empty => None,
+            PlanLine::Snapshot(written, by_copy) => {
+                if blocked_by(&written, &by_copy, runs, false).is_none() {
+                    None
+                } else {
+                    late_blocked(runs)
+                }
+            }
+            PlanLine::Unchecked => late_blocked(runs),
+        } {
             sendprep::blocked();
             if why == WHY_READ {
                 #[cfg(feature = "diagnostics")]
@@ -13179,7 +13205,7 @@ impl Host {
         // For copies in the card's memory the compare has run there: the
         // pieces that differ are fetched and merged.
         if let Some(card) = &card {
-            self.card_back(card, &mut submitted, &mut std::collections::HashSet::new());
+            self.card_back(card, &mut submitted, &mut FastSet::default());
         }
         hand_back(&back);
         if let Some(card) = card {

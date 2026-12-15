@@ -340,15 +340,15 @@ fn quick_weight(lists: &[This], threshold: u64) -> u64 {
     total
 }
 
+fn has_duplicate_list(lists: &[This]) -> bool {
+    let mut seen = super::FastSet::<This>::default();
+    lists.iter().copied().filter(|list| !list.is_null()).any(|list| !seen.insert(list))
+}
+
 /// Plans the cuts of `lists` (the call's lists that run at once).
 #[cfg(test)]
 fn plan(lists: &[This]) -> Plan {
-    plan_with(lists, min_weight())
-}
-
-fn plan_with(lists: &[This], threshold: u64) -> Plan {
-    let mut seen = super::FastSet::<This>::default();
-    if lists.iter().copied().filter(|list| !list.is_null()).any(|list| !seen.insert(list)) {
+    if has_duplicate_list(lists) {
         add(CUT_TWICE, 1);
         return Plan {
             cuts: Cuts::Fallback,
@@ -357,22 +357,25 @@ fn plan_with(lists: &[This], threshold: u64) -> Plan {
             summaries: Vec::new(),
         };
     }
-    let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
-    let counts: Vec<usize> = hosts.iter().map(Vec::len).collect();
+    plan_with(lists, min_weight(), false)
+}
+
+fn plan_with(lists: &[This], threshold: u64, need_counts: bool) -> Plan {
+    let mut counts = if need_counts { Vec::with_capacity(lists.len()) } else { Vec::new() };
     let mut textures = TextureWrites::new();
     let mut refreshes: Vec<(usize, usize, usize, usize)> = Vec::new();
-    let mut sums: Vec<Summary> = lists
-        .iter()
-        .enumerate()
-        .zip(&hosts)
-        .map(|((idx, &list), hosts)| {
-            let mut summary = summary(hosts, idx, &mut refreshes, &mut textures);
-            // Keep setup syncs in the first group because they order the whole
-            // submission behind earlier work on the other queue.
-            summary.run |= crate::list::has_setup_sync(list);
-            summary
-        })
-        .collect();
+    let mut sums: Vec<Summary> = Vec::with_capacity(lists.len());
+    for (idx, &list) in lists.iter().enumerate() {
+        let hosts = crate::list::host_lists_of(list);
+        if need_counts {
+            counts.push(hosts.len());
+        }
+        let mut summary = summary(&hosts, idx, &mut refreshes, &mut textures);
+        // Keep setup syncs in the first group because they order the whole
+        // submission behind earlier work on the other queue.
+        summary.run |= crate::list::has_setup_sync(list);
+        sums.push(summary);
+    }
     // Lock `LINE` only if a list contains a `Step::Refresh`, solely to
     // snapshot `written` and `by_copy`, and drop `LINE` immediately.
     // Strictly conservative because `host.submitted` is already held.
@@ -535,9 +538,13 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
         add(SMALL, 1);
         return false;
     }
+    if has_duplicate_list(lists) {
+        add(CUT_TWICE, 1);
+        return false;
+    }
     let planning = Instant::now();
     let mut submitted = Some(host.submitted.lock().unwrap_or_else(|e| e.into_inner()));
-    let plan = plan_with(lists, threshold);
+    let plan = plan_with(lists, threshold, m == REPORT);
     add(PLAN_US, planning.elapsed().as_micros() as u64);
     let bounds = match plan.cuts {
         Cuts::Fallback => return false,

@@ -1922,17 +1922,25 @@ fn coalesce_batches(batches: &[Batch], enabled: bool, mut emit: impl FnMut(&Batc
         }
         return;
     }
-    let mut pending = Batch::default();
-    for batch in batches.iter().filter(|b| !b.is_empty()) {
-        if !pending.try_merge(&batch.globals, &batch.textures) {
-            emit(&pending);
-            pending.clear();
-            pending.try_merge(&batch.globals, &batch.textures);
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<Batch> = const {
+            std::cell::RefCell::new(Batch { globals: Vec::new(), textures: Vec::new() })
+        };
+    }
+    SCRATCH.with_borrow_mut(|pending| {
+        pending.clear();
+        for batch in batches.iter().filter(|b| !b.is_empty()) {
+            if !pending.try_merge(&batch.globals, &batch.textures) {
+                emit(pending);
+                pending.clear();
+                pending.try_merge(&batch.globals, &batch.textures);
+            }
         }
-    }
-    if !pending.is_empty() {
-        emit(&pending);
-    }
+        if !pending.is_empty() {
+            emit(pending);
+            pending.clear();
+        }
+    });
 }
 
 pub(crate) fn record_batches(list: &ID3D12GraphicsCommandList7, batches: &[Batch]) {
