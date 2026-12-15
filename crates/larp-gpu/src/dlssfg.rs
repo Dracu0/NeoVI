@@ -734,7 +734,7 @@ fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> Option<I
 }
 
 /// Reuses idle copies of the same shape, or makes a pair in a free slot.
-/// If all six are held by lists or presents, this frame skips generation.
+/// If all [`COPY_SLOTS`] are held by lists or presents, this frame skips generation.
 fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
@@ -1302,6 +1302,8 @@ struct Presenting {
     /// Batched UI surface for the latest FSR frame when multiple title planes
     /// are composed into one surface under HDR10.
     over_ui: Option<Arc<crate::ui_surface::Surface>>,
+    /// Consecutive FSR frames without batched multi-plane HDR10 UI.
+    over_ui_idle: u32,
     feature: Option<Arc<Feature>>,
     /// What a feature that could not be made was asked for: not asked again.
     refused: Option<Made>,
@@ -1412,6 +1414,7 @@ impl Presenting {
             lists: Vec::new(),
             pictures: None,
             over_ui: None,
+            over_ui_idle: 0,
             feature: None,
             refused: None,
             warp_field: None,
@@ -1795,10 +1798,16 @@ fn forget_inputs() {
 }
 
 /// Releases stopped FSR state only after its last submitted list finishes.
-fn drop_finished(presenting: &mut Option<Presenting>) {
-    if presenting.as_mut().is_some_and(|p| p.reap() >= p.sent) {
+/// Returns `true` when stopped state was released.
+fn drop_finished(presenting: &mut Option<Presenting>) -> bool {
+    let done = presenting.as_mut().is_some_and(|p| {
+        let finished = p.reap();
+        finished != u64::MAX && finished >= p.sent
+    });
+    if done {
         *presenting = None;
     }
+    done
 }
 
 /// Reclaims idle input copies once both presenting sides are gone and no
@@ -1869,7 +1878,9 @@ fn switch(
         return current;
     }
     if wanted == 0 {
-        drop_finished(presenting);
+        if drop_finished(presenting) {
+            crate::ui_surface::clear_idle();
+        }
         forget_inputs();
         GENERATED_EACH.store(0, Relaxed);
         RUNNING.store(0, Relaxed);
@@ -1937,8 +1948,13 @@ pub(crate) fn present(
             let mut presenting = held(&PRESENTING);
             switch(&mut presenting, host, swap_chain, (window, format), (Generator::Fsr, 0));
         } else {
-            let mut presenting = held(&PRESENTING);
-            drop_finished(&mut presenting);
+            let dropped = {
+                let mut presenting = held(&PRESENTING);
+                drop_finished(&mut presenting)
+            };
+            if dropped {
+                crate::ui_surface::clear_idle();
+            }
         }
         return streamline_frame(host, swap_chain, shown, over, size, window, format, plain, target.1);
     }
@@ -1946,12 +1962,18 @@ pub(crate) fn present(
     if SL_EACH.load(Relaxed) != 0 {
         streamline_off();
     } else if crate::streamline::active() {
-        drop_finished(&mut held(&SL_SIDE));
+        let dropped = drop_finished(&mut held(&SL_SIDE));
+        if dropped {
+            crate::ui_surface::clear_idle();
+        }
     }
     if target.1 == 0 && generated_each() == 0 {
-        {
+        let dropped = {
             let mut presenting = held(&PRESENTING);
-            drop_finished(&mut presenting);
+            drop_finished(&mut presenting)
+        };
+        if dropped {
+            crate::ui_surface::clear_idle();
         }
         trim_idle_copies(tick, COPY_IDLE_FRAMES);
         forget_inputs_if_idle();
@@ -2042,6 +2064,14 @@ pub(crate) fn present(
         return aside(p, failed);
     }
     let batch_over = crate::planes::uses_hdr_backdrop(format, true) && over.len() > 1;
+    if batch_over {
+        p.over_ui_idle = 0;
+    } else {
+        p.over_ui_idle = p.over_ui_idle.saturating_add(1);
+        if p.over_ui_idle == SL_IDLE_EVICT_FRAMES {
+            crate::ui_surface::clear_idle();
+        }
+    }
     let reuse_fallback_over = batch_over
         && p.over_ui.is_none()
         && p.pictures.as_ref().is_some_and(|pics| over_matches(pics, over));
@@ -2447,7 +2477,10 @@ fn streamline_frame(
         );
     }
     if count == 0 {
-        drop_finished(&mut held(&SL_SIDE));
+        let dropped = drop_finished(&mut held(&SL_SIDE));
+        if dropped {
+            crate::ui_surface::clear_idle();
+        }
         trim_idle_copies(PRESENT_TICK.load(Relaxed), COPY_IDLE_FRAMES);
         forget_inputs_if_idle();
         return false;
@@ -2496,6 +2529,11 @@ fn streamline_frame(
                 if let Some(old_field) = p.warp_field.take() {
                     p.retire(Box::new(old_field));
                 }
+                let finished = p.reap();
+                trim_idle_lists(&mut p.lists, finished, |l| l.sent, 0);
+            }
+            if paused == SL_IDLE_EVICT_FRAMES {
+                crate::ui_surface::clear_idle();
             }
             trim_idle_copies(PRESENT_TICK.load(Relaxed), COPY_IDLE_FRAMES);
         }
@@ -3016,13 +3054,16 @@ pub(crate) fn before_resize() {
     if let Some(p) = held(&SL_SIDE).as_mut() {
         p.wait();
         let finished = p.reap();
-        p.warp_field = None;
         p.field_refused = false;
         if finished != u64::MAX && finished >= p.sent {
+            p.warp_field = None;
             drop(held(&SL_STRETCHED).take());
             SL_STRETCHED_LIVE.store(false, Relaxed);
             p.pictures = None;
         } else {
+            if let Some(old_field) = p.warp_field.take() {
+                p.retire(Box::new(old_field));
+            }
             retire_sl_stretched(p);
             if let Some(old_pics) = p.pictures.take() {
                 p.retire(Box::new(old_pics));

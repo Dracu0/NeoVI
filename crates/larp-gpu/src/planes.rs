@@ -97,36 +97,112 @@ float4 decode_ui_linear(float4 raw, bool is_linear) {
     float3 base_srgb = min(rgb, alpha);
     float3 add_srgb = max(rgb - alpha, 0.0);
     float3 base_lin = (alpha > 1e-4)
-        ? srgb_to_linear(saturate(base_srgb / alpha)) * alpha
+        ? srgb_to_linear(saturate(base_srgb / max(alpha, 1e-4))) * alpha
         : float3(0.0, 0.0, 0.0);
     float3 add_lin = srgb_to_linear(saturate(add_srgb));
     return float4(base_lin + add_lin, alpha);
 }
+void downscale_params(float2 ratio, out uint2 taps, out float2 span) {
+    // Cap at 4 taps per axis (16 total); overlapping bilinear footprints cover
+    // every texel with zero gaps up to 8x downscale and hit exact box weights
+    // at 2x, 3x (4K->720p), 4x (4K->540p), and 8x.
+    taps = uint2(
+        (ratio.x <= 1.05) ? 1u : (uint)min(ceil(ratio.x), 4.0),
+        (ratio.y <= 1.05) ? 1u : (uint)min(ceil(ratio.y), 4.0)
+    );
+    span = float2(
+        (ratio.x <= 2.0) ? saturate(ratio.x - 1.0) * 2.0 : ratio.x,
+        (ratio.y <= 2.0) ? saturate(ratio.y - 1.0) * 2.0 : ratio.y
+    );
+}
 float4 sample_plane(float2 uv, float2 src_size, float2 dst_size) {
     float2 ratio = src_size / max(dst_size, 1.0);
+    float4 result = float4(0.0, 0.0, 0.0, 0.0);
     if (ratio.x <= 1.05 && ratio.y <= 1.05) {
-        return plane.SampleLevel(stretch, uv, 0.0);
+        result = plane.SampleLevel(stretch, uv, 0.0);
+    } else if (ratio.x <= 2.0 && ratio.y <= 2.0) {
+        // 4-tap area/tent bilinear downscale: hits exact 2x2 texel centers at 4K->1080p
+        // and avoids skipped texels/shimmer at 4K->1440p.
+        float2 off = saturate(ratio - 1.0) * (0.5 / src_size);
+        float4 s = plane.SampleLevel(stretch, uv + float2(-off.x, -off.y), 0.0);
+        s += plane.SampleLevel(stretch, uv + float2( off.x, -off.y), 0.0);
+        s += plane.SampleLevel(stretch, uv + float2(-off.x,  off.y), 0.0);
+        s += plane.SampleLevel(stretch, uv + float2( off.x,  off.y), 0.0);
+        result = s * 0.25;
+    } else {
+        uint2 taps;
+        float2 span;
+        downscale_params(ratio, taps, span);
+        float2 inv_src = 1.0 / max(src_size, 1.0);
+        float2 inv_taps = 1.0 / float2(taps);
+        float4 sum = float4(0.0, 0.0, 0.0, 0.0);
+        [loop]
+        for (uint y = 0u; y < taps.y; ++y) {
+            float oy = (((float)y + 0.5) * inv_taps.y - 0.5) * span.y * inv_src.y;
+            [loop]
+            for (uint x = 0u; x < taps.x; ++x) {
+                float ox = (((float)x + 0.5) * inv_taps.x - 0.5) * span.x * inv_src.x;
+                sum += plane.SampleLevel(stretch, uv + float2(ox, oy), 0.0);
+            }
+        }
+        result = sum * (inv_taps.x * inv_taps.y);
     }
-    // 4-tap area/tent bilinear downscale: hits exact 2x2 texel centers at 4K->1080p
-    // and avoids skipped texels/shimmer at 4K->1440p and 4K->720p.
-    float2 off = saturate(ratio - 1.0) * (0.5 / src_size);
-    float4 s = plane.SampleLevel(stretch, uv + float2(-off.x, -off.y), 0.0);
-    s += plane.SampleLevel(stretch, uv + float2( off.x, -off.y), 0.0);
-    s += plane.SampleLevel(stretch, uv + float2(-off.x,  off.y), 0.0);
-    s += plane.SampleLevel(stretch, uv + float2( off.x,  off.y), 0.0);
-    return s * 0.25;
+    return result;
+}
+float4 sample_ui_bilinear(float2 uv, float2 src_size, bool is_linear) {
+    float4 result = float4(0.0, 0.0, 0.0, 0.0);
+    if (is_linear) {
+        float4 raw = plane.SampleLevel(stretch, uv, 0.0);
+        result = float4(max(raw.rgb, 0.0), saturate(raw.a));
+    } else {
+        // Decode premultiplied sRGB texels to linear light before bilinear lerp so
+        // thin AA edges and additive glows are not darkened by sRGB-space blending.
+        float2 pos = uv * src_size - 0.5;
+        float2 base_f = floor(pos);
+        float2 f = pos - base_f;
+        int2 max_coord = max(int2(src_size) - 1, int2(0, 0));
+        int2 base_i = int2(base_f);
+        int2 p0 = clamp(base_i, int2(0, 0), max_coord);
+        int2 p1 = clamp(base_i + int2(1, 1), int2(0, 0), max_coord);
+        float4 c00 = decode_ui_linear(plane.Load(int3(p0.x, p0.y, 0)), false);
+        float4 c10 = decode_ui_linear(plane.Load(int3(p1.x, p0.y, 0)), false);
+        float4 c01 = decode_ui_linear(plane.Load(int3(p0.x, p1.y, 0)), false);
+        float4 c11 = decode_ui_linear(plane.Load(int3(p1.x, p1.y, 0)), false);
+        result = lerp(lerp(c00, c10, f.x), lerp(c01, c11, f.x), f.y);
+    }
+    return result;
 }
 float4 sample_ui_linear(float2 uv, float2 src_size, float2 dst_size, bool is_linear) {
     float2 ratio = src_size / max(dst_size, 1.0);
+    float4 result = float4(0.0, 0.0, 0.0, 0.0);
     if (ratio.x <= 1.05 && ratio.y <= 1.05) {
-        return decode_ui_linear(plane.SampleLevel(stretch, uv, 0.0), is_linear);
+        result = sample_ui_bilinear(uv, src_size, is_linear);
+    } else if (ratio.x <= 2.0 && ratio.y <= 2.0) {
+        float2 off = saturate(ratio - 1.0) * (0.5 / src_size);
+        float4 s = sample_ui_bilinear(uv + float2(-off.x, -off.y), src_size, is_linear);
+        s += sample_ui_bilinear(uv + float2( off.x, -off.y), src_size, is_linear);
+        s += sample_ui_bilinear(uv + float2(-off.x,  off.y), src_size, is_linear);
+        s += sample_ui_bilinear(uv + float2( off.x,  off.y), src_size, is_linear);
+        result = s * 0.25;
+    } else {
+        uint2 taps;
+        float2 span;
+        downscale_params(ratio, taps, span);
+        float2 inv_src = 1.0 / max(src_size, 1.0);
+        float2 inv_taps = 1.0 / float2(taps);
+        float4 sum = float4(0.0, 0.0, 0.0, 0.0);
+        [loop]
+        for (uint y = 0u; y < taps.y; ++y) {
+            float oy = (((float)y + 0.5) * inv_taps.y - 0.5) * span.y * inv_src.y;
+            [loop]
+            for (uint x = 0u; x < taps.x; ++x) {
+                float ox = (((float)x + 0.5) * inv_taps.x - 0.5) * span.x * inv_src.x;
+                sum += sample_ui_bilinear(uv + float2(ox, oy), src_size, is_linear);
+            }
+        }
+        result = sum * (inv_taps.x * inv_taps.y);
     }
-    float2 off = saturate(ratio - 1.0) * (0.5 / src_size);
-    float4 s = decode_ui_linear(plane.SampleLevel(stretch, uv + float2(-off.x, -off.y), 0.0), is_linear);
-    s += decode_ui_linear(plane.SampleLevel(stretch, uv + float2( off.x, -off.y), 0.0), is_linear);
-    s += decode_ui_linear(plane.SampleLevel(stretch, uv + float2(-off.x,  off.y), 0.0), is_linear);
-    s += decode_ui_linear(plane.SampleLevel(stretch, uv + float2( off.x,  off.y), 0.0), is_linear);
-    return s * 0.25;
+    return result;
 }
 float4 texel(Corner c) : SV_Target {
     uint sw, sh;
@@ -711,5 +787,66 @@ mod tests {
         let mixed_nits = pq_decode_f64(composite_gray_hdr(0.8, 0.2, pq_encode_f64(100.0), 150.0));
         let expected_mixed = (0.2 + srgb_to_linear_f64(0.6)) * 150.0 + 80.0;
         assert!((mixed_nits - expected_mixed).abs() < 1e-3, "mixed_nits={mixed_nits} expected={expected_mixed}");
+    }
+
+    fn decode_ui_linear_f64(raw: [f64; 4]) -> [f64; 4] {
+        let a = raw[3].clamp(0.0, 1.0);
+        let ch = |c: f64| {
+            let c = c.max(0.0);
+            let base_srgb = c.min(a);
+            let add_srgb = (c - a).max(0.0);
+            let base_lin = if a > 1e-4 {
+                srgb_to_linear_f64((base_srgb / a.max(1e-4)).clamp(0.0, 1.0)) * a
+            } else {
+                0.0
+            };
+            base_lin + srgb_to_linear_f64(add_srgb.clamp(0.0, 1.0))
+        };
+        [ch(raw[0]), ch(raw[1]), ch(raw[2]), a]
+    }
+
+    #[test]
+    fn downscale_grid_covers_footprint_without_gaps_above_2x() {
+        let params = |ratio: f64| {
+            let taps = if ratio <= 1.05 { 1u32 } else { ratio.ceil().min(4.0) as u32 };
+            let span = if ratio <= 2.0 { (ratio - 1.0).clamp(0.0, 1.0) * 2.0 } else { ratio };
+            (taps, span)
+        };
+        for ratio in [1.5, 2.0, 2.4, 3.0, 4.0, 6.0, 8.0] {
+            let (taps, span) = params(ratio);
+            let step = span / f64::from(taps);
+            assert!(step <= 2.0 + 1e-9, "ratio={ratio} taps={taps} step={step}");
+            if [2.0, 3.0, 4.0, 8.0].contains(&ratio) {
+                assert!(step == 1.0 || step == 2.0, "ratio={ratio} step={step}");
+            }
+        }
+        // At 4K->720p (ratio = 3.0), 3 taps land on exact relative texel centers -1, 0, +1.
+        let (taps, span) = params(3.0);
+        let offs: Vec<f64> = (0..taps).map(|k| ((f64::from(k) + 0.5) / f64::from(taps) - 0.5) * span).collect();
+        assert_eq!(offs, vec![-1.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn ui_linear_bilinear_decode_before_lerp_preserves_edges_and_zero_alpha() {
+        let zero = decode_ui_linear_f64([0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(zero, [0.0, 0.0, 0.0, 0.0]);
+        let lerp4 = |a: [f64; 4], b: [f64; 4], t: f64| -> [f64; 4] {
+            std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
+        };
+        // Premultiplied 50% white AA edge next to opaque black outline: midpoint stays 0.25 linear.
+        let aa_edge = [0.5, 0.5, 0.5, 0.5];
+        let black = [0.0, 0.0, 0.0, 1.0];
+        let lin_mid = lerp4(decode_ui_linear_f64(aa_edge), decode_ui_linear_f64(black), 0.5);
+        let srgb_mid = decode_ui_linear_f64(lerp4(aa_edge, black, 0.5));
+        assert!((lin_mid[0] - 0.25).abs() < 1e-6 && (lin_mid[3] - 0.75).abs() < 1e-6);
+        assert!(lin_mid[0] > srgb_mid[0] * 3.0);
+
+        // Additive glow (alpha == 0) next to transparent texel preserves linear glow midpoint.
+        let glow = [0.5, 0.5, 0.5, 0.0];
+        let glow_lin_mid = lerp4(decode_ui_linear_f64(glow), zero, 0.5);
+        let glow_srgb_mid = decode_ui_linear_f64(lerp4(glow, [0.0; 4], 0.5));
+        assert!((glow_lin_mid[0] - srgb_to_linear_f64(0.5) * 0.5).abs() < 1e-6);
+        assert_eq!(glow_lin_mid[3], 0.0);
+        assert!(glow_lin_mid[0] > glow_srgb_mid[0] * 2.0);
     }
 }

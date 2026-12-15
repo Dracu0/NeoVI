@@ -912,7 +912,8 @@ impl State {
             && (self.feature.is_some() || self.textures.is_some())
         {
             self.retire_made();
-            self.reap();
+            let finished = self.reap();
+            trim_idle_lists(&mut self.lists, finished, |l| l.sent, 0);
             tracing::info!(
                 idle_frames = self.idle_frames,
                 "DLSS neural rendering: idle; retiring feature and textures behind the submission fence"

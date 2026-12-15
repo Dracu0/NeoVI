@@ -62,7 +62,7 @@ impl Kinds {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=5))"
+#define RS "RootConstants(num32BitConstants=21, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=5))"
 cbuffer Constants : register(b0) {
     uint width;
     uint height;
@@ -76,6 +76,7 @@ cbuffer Constants : register(b0) {
     uint flags;
     uint2 hit_size;
     float2 hit_scale;
+    float pre_exposure;
 };
 Texture2D<float4> albedo_in : register(t0);
 Texture2D<float4> normals_in : register(t1);
@@ -149,7 +150,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     if ((flags & 2u) != 0u) {
         float3 c = color_in[id.xy].rgb;
         float3 safe = all(isfinite(c)) ? max(c, 0.0) : float3(0.0, 0.0, 0.0);
-        float luma = dot(safe, float3(0.2126, 0.7152, 0.0722));
+        float luma = dot(safe, float3(0.2126, 0.7152, 0.0722)) / max(pre_exposure, 1e-6);
         reactive_out[id.xy] = saturate((luma - 4.0) / 12.0) * 0.85;
     }
     float4 normal_texel = normals_in[id.xy];
@@ -614,10 +615,20 @@ fn make_views(
 /// The outputs in the order of the shader's `u0..u4`.
 const GUIDES: [Guide; 5] = [Guide::Albedo, Guide::Specular, Guide::Normals, Guide::Hit, Guide::Reactive];
 
-fn constants(render: [u32; 2], view: Option<super::View>, hit_size: Option<[u32; 2]>, reactive: bool) -> [u32; 20] {
+fn sanitize_pre_exposure(pre_exposure: f32) -> f32 {
+    if pre_exposure.is_finite() && pre_exposure > 0.0 { pre_exposure } else { 1.0 }
+}
+
+fn constants(
+    render: [u32; 2],
+    view: Option<super::View>,
+    hit_size: Option<[u32; 2]>,
+    reactive: bool,
+    pre_exposure: f32,
+) -> [u32; 21] {
     let camera = view.filter(|v| v.scale[0] > 0.0 && v.scale[1] > 0.0);
     let flags = u32::from(hit_size.is_some()) | (u32::from(reactive) << 1);
-    let mut words = [0u32; 20];
+    let mut words = [0u32; 21];
     words[0] = render[0];
     words[1] = render[1];
     words[2] = NOV.to_bits();
@@ -637,6 +648,7 @@ fn constants(render: [u32; 2], view: Option<super::View>, hit_size: Option<[u32;
             words[19] = (hs[1] as f32 / render[1] as f32).to_bits();
         }
     }
+    words[20] = sanitize_pre_exposure(pre_exposure).to_bits();
     words
 }
 
@@ -653,6 +665,7 @@ pub(super) fn record(
     hit: Option<&ID3D12Resource>,
     color: Option<&ID3D12Resource>,
     view: Option<super::View>,
+    pre_exposure: f32,
 ) -> Result<Outputs, String> {
     let Some(host) = crate::host::host() else {
         return Err("host device unavailable".to_owned());
@@ -673,7 +686,7 @@ pub(super) fn record(
     let (heap, slot, step) =
         views_slot(list, &host.device).map_err(|e| format!("failed creating RR guide descriptor heap: {e}"))?;
     let table = make_views(&host.device, &heap, slot, step, inputs, rough_shared, hit_view, color, &present);
-    let words = constants(render, view, hit_size, color.is_some());
+    let words = constants(render, view, hit_size, color.is_some(), pre_exposure);
     for tex in present.iter().flatten() {
         list.keep(*tex);
     }
@@ -871,8 +884,8 @@ mod tests {
         let inputs: [Input<'_>; 4] = std::array::from_fn(|i| Input { texture: &textures[i], view_format: 0 });
         let kinds = Kinds::of(&Map::parse(super::super::BUILT_IN).unwrap());
         let list = host.new_list().unwrap();
-        let first = record(&list, size, kinds, &inputs, None, None, None).unwrap();
-        let second = record(&list, size, kinds, &inputs, None, Some(&textures[0]), None).unwrap();
+        let first = record(&list, size, kinds, &inputs, None, None, None, 1.0).unwrap();
+        let second = record(&list, size, kinds, &inputs, None, Some(&textures[0]), None, 1.0).unwrap();
         assert!(first.hit.is_none() && first.reactive.is_none());
         assert!(second.reactive.is_some(), "a colour input makes the reactive mask");
         assert_eq!(first.albedo, second.albedo, "the guides are kept, not made again");
@@ -971,5 +984,23 @@ mod tests {
         .unwrap();
         assert_eq!(recreated.hit, first.hit);
         assert_ne!(recreated.reactive, first.reactive);
+    }
+
+    #[test]
+    fn reactive_fallback_constants_normalize_pre_exposure() {
+        for (raw, expected) in [
+            (0.0, 1.0),
+            (-0.0, 1.0),
+            (-2.0, 1.0),
+            (f32::NAN, 1.0),
+            (f32::INFINITY, 1.0),
+            (0.25, 0.25),
+            (4.0, 4.0),
+        ] {
+            let words = constants([1280, 720], None, None, true, raw);
+            assert_eq!(words.len(), 21);
+            assert_eq!(f32::from_bits(words[20]), expected);
+        }
+        assert!(SOURCE.contains("max(pre_exposure, 1e-6)"));
     }
 }

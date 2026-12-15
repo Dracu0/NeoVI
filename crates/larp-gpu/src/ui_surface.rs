@@ -249,6 +249,9 @@ fn create_tex(
 pub(crate) fn clear_idle() {
     let mut pool = SHARED_POOL.lock().unwrap_or_else(|e| e.into_inner());
     pool.retain(|s| Arc::strong_count(s) > 1);
+    if pool.is_empty() {
+        pool.shrink_to_fit();
+    }
     HAS_POOLED.store(!pool.is_empty(), Relaxed);
 }
 
@@ -297,30 +300,44 @@ fn create_alpha(device: &ID3D12Device, size: [u32; 2], backoff: &AtomicU32) -> O
 
 fn acquire_shared(device: &ID3D12Device, size: [u32; 2], want_alpha: bool) -> Option<Arc<Surface>> {
     let mut pool = SHARED_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let drop_alpha = !want_alpha && !crate::hdr::hdr_active();
     let mut idle_same_size = None;
     let mut idle_mismatch = None;
-    for (idx, item) in pool.iter().enumerate() {
+    let mut chosen = None;
+    for (idx, item) in pool.iter_mut().enumerate() {
         if Arc::strong_count(item) == 1 {
+            if drop_alpha
+                && item.alpha_only.is_some()
+                && let Some(surface) = Arc::get_mut(item)
+            {
+                // HDR10 -> SDR: drop unused R8 alpha masks from all idle slots.
+                surface.alpha_only = None;
+            }
             if item.size == size {
-                if (!want_alpha && item.alpha_only.is_none()) || (want_alpha && item.alpha_only.is_some()) {
-                    return Some(item.clone());
+                if chosen.is_none()
+                    && ((!want_alpha && item.alpha_only.is_none()) || (want_alpha && item.alpha_only.is_some()))
+                {
+                    chosen = Some(item.clone());
+                } else if idle_same_size.is_none() {
+                    idle_same_size = Some(idx);
                 }
-                idle_same_size = Some(idx);
-            } else {
+            } else if idle_mismatch.is_none() {
                 idle_mismatch = Some(idx);
             }
         }
     }
+    if let Some(surface) = chosen {
+        return Some(surface);
+    }
     if let Some(idx) = idle_same_size {
-        if let Some(surface) = Arc::get_mut(&mut pool[idx]) {
-            if !want_alpha {
-                // HDR10 -> SDR: drop the unused R8 alpha mask in place.
-                surface.alpha_only = None;
-            } else if surface.alpha_only.is_none() && should_retry_alpha(&ALPHA_RETRY_IN) {
-                // Reuse the existing RGBA8 `color_alpha` texture even if R8
-                // allocation fails, backing off retries instead of churning VRAM.
-                surface.alpha_only = create_alpha(device, size, &ALPHA_RETRY_IN);
-            }
+        if want_alpha
+            && let Some(surface) = Arc::get_mut(&mut pool[idx])
+            && surface.alpha_only.is_none()
+            && should_retry_alpha(&ALPHA_RETRY_IN)
+        {
+            // Reuse the existing RGBA8 `color_alpha` texture even if R8
+            // allocation fails, backing off retries instead of churning VRAM.
+            surface.alpha_only = create_alpha(device, size, &ALPHA_RETRY_IN);
         }
         return Some(pool[idx].clone());
     }

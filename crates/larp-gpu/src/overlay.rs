@@ -133,16 +133,15 @@ fn mark_shown(place: Place) {
 }
 
 fn take_away(place: Place) {
-    let any = {
+    let dropped = {
         let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
         SLOTS[place as usize].shown.store(false, Ordering::Release);
         let any = SLOTS.iter().any(|s| s.shown.load(Ordering::Acquire));
         SHOWN.store(any, Ordering::Release);
-        any
+        copy::take_place(place)
     };
-    if !any {
-        copy::clear_idle_uploads();
-    }
+    drop(dropped);
+    copy::clear_idle_uploads();
 }
 
 /// Shows `panel` in the middle from the next present on, in place of the
@@ -658,7 +657,9 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         let stripe = px(2).max(1);
         fill(one, one, width.saturating_sub(one), (one + stripe).min(height), p.accent);
     }
+    let lin = srgb_to_linear_lut();
     for (column, top, big, text, colour) in texts {
+        let fg_lin = colour.map(|c| lin[usize::from(c)]);
         for (i, c) in text.chars().enumerate() {
             let column = column + i as u32 * big;
             if column + big > u32::from(panel.columns) {
@@ -692,10 +693,15 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                     let cover = (cover / ((u1 - u0) * (v1 - v0))).clamp(0.0, 1.0);
                     if cover > 0.0 {
                         let at = (y * width + x) as usize;
-                        let under = pixels[at];
-                        pixels[at] = std::array::from_fn(|n| {
-                            (f32::from(under[n]) + (f32::from(colour[n]) - f32::from(under[n])) * cover).round() as u8
-                        });
+                        if cover >= 1.0 {
+                            pixels[at] = colour;
+                        } else {
+                            let under = pixels[at];
+                            pixels[at] = std::array::from_fn(|n| {
+                                let under_lin = lin[usize::from(under[n])];
+                                linear_to_srgb_u8(under_lin + (fg_lin[n] - under_lin) * cover)
+                            });
+                        }
                     }
                 }
             }
@@ -714,7 +720,7 @@ pub(crate) enum Texel {
     Rgba8,
     Bgra8,
     Rgb10a2,
-    /// Four half floats; the colours are made linear.
+    /// Four half floats; linear scRGB scaled by `paper_white() / 80.0`.
     Rgba16f,
 }
 
@@ -724,23 +730,91 @@ impl Texel {
     }
 }
 
-/// An f32 in [0, 1] as an IEEE half (normal values and zero only).
+/// Piece-wise IEC 61966-2-1 sRGB EOTF lookup table for 8-bit channels.
+fn srgb_to_linear_lut() -> &'static [f32; 256] {
+    static LUT: std::sync::LazyLock<[f32; 256]> = std::sync::LazyLock::new(|| {
+        std::array::from_fn(|i| {
+            let c = i as f32 / 255.0;
+            if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        })
+    });
+    &LUT
+}
+
+/// Converts linear light in `[0, 1]` to an 8-bit sRGB code value.
+fn linear_to_srgb_u8(v: f32) -> u8 {
+    let c = v.clamp(0.0, 1.0);
+    let s = if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
+    (s * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+/// A non-negative `f32` as an IEEE 754 binary16 half float with
+/// round-to-nearest-even. Zero, negative, and NaN inputs map to `+0.0`;
+/// values that round above binary16 max (`65504.0`) map to `+inf`.
 fn half(v: f32) -> u16 {
-    if v <= 0.0 {
+    if v.is_nan() || v <= 0.0 {
         return 0;
     }
     let bits = v.to_bits();
     let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
-    if exp <= 0 {
-        return 0;
+    let mant = bits & 0x007F_FFFF;
+    if exp >= 31 {
+        return 0x7C00;
     }
-    ((exp as u16) << 10) | ((bits >> 13) & 0x3FF) as u16
+    if exp <= 0 {
+        // Subnormal range (or underflow to +0.0). Halfway to the smallest
+        // subnormal (2^-24) is 2^-25 (exp == -10, mant == 0), which ties to 0.
+        if exp < -10 {
+            return 0;
+        }
+        let sig = mant | 0x0080_0000;
+        let shift = (14 - exp) as u32;
+        let half_ulp = 1u32 << (shift - 1);
+        let mask = (1u32 << shift) - 1;
+        let rem = sig & mask;
+        let mut frac = sig >> shift;
+        if rem > half_ulp || (rem == half_ulp && (frac & 1) != 0) {
+            frac += 1;
+        }
+        // When frac overflows to 0x0400, it encodes the smallest normal (2^-14).
+        return frac as u16;
+    }
+    let half_ulp = 1u32 << 12;
+    let rem = mant & 0x1FFF;
+    let mut frac = mant >> 13;
+    let mut hexp = exp as u16;
+    if rem > half_ulp || (rem == half_ulp && (frac & 1) != 0) {
+        frac += 1;
+        if frac == 0x0400 {
+            frac = 0;
+            hexp += 1;
+            if hexp >= 31 {
+                return 0x7C00;
+            }
+        }
+    }
+    (hexp << 10) | frac as u16
+}
+
+/// Packs an SDR 8-bit RGB colour into `R10G10B10A2_UNORM` with rounding.
+fn rgb10a2_word([r, g, b]: [u8; 3]) -> u32 {
+    let ten = |v: u8| (u32::from(v) * 1023 + 127) / 255;
+    ten(r) | ten(g) << 10 | ten(b) << 20 | 3 << 30
+}
+
+/// Builds the 8-bit sRGB -> linear scRGB half-float lookup table for
+/// `paper_white_nits` (Windows scRGB defines `1.0 == 80 nits`).
+fn scrgb_lut(paper_white_nits: f32) -> [u16; 256] {
+    let scale = paper_white_nits / 80.0;
+    let lin = srgb_to_linear_lut();
+    std::array::from_fn(|i| half(lin[i] * scale))
 }
 
 /// Writes `picture` into `to`, rows `pitch` bytes apart, as `texel`s.
 /// The colours are display values: stored as they are in the eight- and
-/// ten-bit formats (which the title's frame fills with display values),
-/// made linear for the float one.
+/// SDR ten-bit formats (which the title's frame fills with display values),
+/// PQ-encoded in HDR10 ten-bit, and linearized and scaled by
+/// `paper_white() / 80.0` for scRGB half-float.
 ///
 /// # Safety
 /// `to` must be writable for `pitch * picture.height` bytes, and `pitch`
@@ -748,13 +822,13 @@ fn half(v: f32) -> u16 {
 pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch: usize) {
     let pq = (texel == Texel::Rgb10a2 && crate::hdr::hdr_active()).then(crate::hdr::paper_white);
     let mut pq_cache: Option<std::collections::HashMap<[u8; 3], u32>> = None;
-    // Each input channel is a byte. Convert its 256 possible values only once.
-    static LINEAR: std::sync::LazyLock<[u16; 256]> = std::sync::LazyLock::new(|| {
-        std::array::from_fn(|i| {
-            let c = i as f32 / 255.0;
-            half(if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) })
-        })
-    });
+    let scrgb_white = if crate::hdr::display_info().is_some() {
+        crate::hdr::paper_white()
+    } else {
+        80.0
+    };
+    let scrgb = (texel == Texel::Rgba16f).then(|| scrgb_lut(scrgb_white));
+    let alpha_one = half(1.0);
     for y in 0..picture.height as usize {
         let row = &picture.pixels[y * picture.width as usize..(y + 1) * picture.width as usize];
         // SAFETY: inside the caller's rows.
@@ -772,20 +846,20 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
                         .cast::<[u8; 4]>()
                         .write_unaligned([b, g, r, 255]),
                     Texel::Rgb10a2 => {
-                        let ten = |v: u8| u32::from(v) * 1023 / 255;
                         let v = match pq {
                             Some(white) => *pq_cache
                                 .get_or_insert_with(std::collections::HashMap::new)
                                 .entry([r, g, b])
                                 .or_insert_with(|| crate::hdr::pq_word([r, g, b], white)),
-                            None => ten(r) | ten(g) << 10 | ten(b) << 20 | 3 << 30,
+                            None => rgb10a2_word([r, g, b]),
                         };
                         out.add(4 * x).cast::<u32>().write_unaligned(v);
                     }
                     Texel::Rgba16f => {
-                        let linear = &*LINEAR;
-                        let v = [linear[r as usize], linear[g as usize], linear[b as usize], half(1.0)];
-                        out.add(8 * x).cast::<[u16; 4]>().write_unaligned(v);
+                        if let Some(linear) = &scrgb {
+                            let v = [linear[r as usize], linear[g as usize], linear[b as usize], alpha_one];
+                            out.add(8 * x).cast::<[u16; 4]>().write_unaligned(v);
+                        }
                     }
                 }
             }
@@ -817,7 +891,7 @@ mod copy {
     /// back buffer's format, for one output, and the number of the panel in
     /// it. A changed panel is drawn into a new buffer; the one before lives
     /// on with the lists that copy from it.
-    struct Drawn {
+    pub(super) struct Drawn {
         output: Output,
         panel: Option<Prepared>,
         number: u64,
@@ -831,11 +905,22 @@ mod copy {
         height: u32,
         format: DXGI_FORMAT,
         panel_percent: Option<u32>,
+        hdr_active: bool,
     }
 
     impl Output {
         fn new(place: Place, width: u32, height: u32, format: DXGI_FORMAT) -> Self {
-            Self { width, height, format, panel_percent: (place == Place::Corner).then(super::panel_scale) }
+            Self {
+                width,
+                height,
+                format,
+                panel_percent: (place == Place::Corner).then(super::panel_scale),
+                hdr_active: match format {
+                    DXGI_FORMAT_R10G10B10A2_UNORM => crate::hdr::hdr_active(),
+                    DXGI_FORMAT_R16G16B16A16_FLOAT => crate::hdr::display_info().is_some(),
+                    _ => false,
+                },
+            }
         }
     }
 
@@ -887,6 +972,7 @@ mod copy {
         Arc::strong_count(&slot.hold) == 1
             && slot.capacity >= size
             && slot.marks.lock().unwrap_or_else(|e| e.into_inner()).retired(host_done, fsr_done, sl_done)
+            && crate::host::references(&slot.buffer) == 1
     }
 
     fn acquire_upload(
@@ -1219,7 +1305,7 @@ mod copy {
             let row = Row { spans: vec![Span { column: 0, text: "x".repeat(30), tone: Tone::Text }], band: Band::Plain };
             let panel = Panel { columns: 30, rows: vec![row; 40] };
             let fit = |width, height, dpi, panel_percent| {
-                let output = Output { width, height, format: DXGI_FORMAT_R8G8B8A8_UNORM, panel_percent };
+                let output = Output { width, height, format: DXGI_FORMAT_R8G8B8A8_UNORM, panel_percent, hdr_active: false };
                 fit_corner(&panel, output, dpi, height)
             };
             for scale in [0.5, 0.5625, 0.75, 0.9375, 1.125, 1.5] {
@@ -1319,5 +1405,99 @@ mod theme_tests {
         assert_eq!(custom.accent, [0xff, 0x55, 0x00]);
         assert_eq!(custom.ok, [0x00, 0xff, 0x88]);
         assert_eq!(custom.fg, OverlayPalette::OBSIDIAN.fg);
+    }
+
+    fn half_to_f32(h: u16) -> f32 {
+        let sign = ((h >> 15) as u32) << 31;
+        let exp = (h >> 10) & 0x1F;
+        let frac = h & 0x3FF;
+        if exp == 0 {
+            if frac == 0 {
+                return f32::from_bits(sign);
+            }
+            let val = f32::from(frac) * 2.0f32.powi(-24);
+            return if sign != 0 { -val } else { val };
+        }
+        if exp == 31 {
+            return f32::from_bits(sign | 0x7F80_0000 | (u32::from(frac) << 13));
+        }
+        let fexp = ((i32::from(exp) - 15 + 127) as u32) << 23;
+        f32::from_bits(sign | fexp | (u32::from(frac) << 13))
+    }
+
+    #[test]
+    fn half_rounds_to_nearest_even_and_handles_subnormal_and_overflow() {
+        // Zero, negative, and NaN clamp to +0.0.
+        assert_eq!(half(0.0), 0x0000);
+        assert_eq!(half(-0.0), 0x0000);
+        assert_eq!(half(-1.5), 0x0000);
+        assert_eq!(half(f32::NAN), 0x0000);
+
+        // Normal exact values and halfway ties-to-even.
+        assert_eq!(half(1.0), 0x3C00);
+        assert_eq!(half(1.0 + 2.0f32.powi(-11)), 0x3C00); // tie to even (0)
+        assert_eq!(half(1.0 + 3.0 * 2.0f32.powi(-11)), 0x3C02); // tie to even (2)
+        assert_eq!(half(1.0 + 2.0f32.powi(-11) + 2.0f32.powi(-23)), 0x3C01); // above halfway
+        assert_eq!(half(2.0 - 2.0f32.powi(-11)), 0x4000); // mantissa carry into next exponent
+
+        // Subnormals, boundary carry into smallest normal, and underflow.
+        assert_eq!(half(2.0f32.powi(-26)), 0x0000);
+        assert_eq!(half(2.0f32.powi(-25)), 0x0000); // tie to even (0)
+        assert_eq!(half(f32::from_bits(((127u32 - 25) << 23) | 1)), 0x0001); // just above halfway
+        assert_eq!(half(2.0f32.powi(-24)), 0x0001); // smallest subnormal
+        assert_eq!(half(3.0 * 2.0f32.powi(-25)), 0x0002); // tie to even (2)
+        assert_eq!(half(2.0f32.powi(-14) - 2.0f32.powi(-24)), 0x03FF); // largest subnormal
+        assert_eq!(half(2.0f32.powi(-14) - 2.0f32.powi(-25)), 0x0400); // carry to smallest normal
+        assert_eq!(half(2.0f32.powi(-14)), 0x0400);
+
+        // Max finite and overflow to +inf.
+        assert_eq!(half(65504.0), 0x7BFF);
+        assert_eq!(half(65519.0), 0x7BFF);
+        assert_eq!(half(65520.0), 0x7C00); // tie between odd 0x7BFF and +inf (even)
+        assert_eq!(half(65536.0), 0x7C00);
+        assert_eq!(half(f32::INFINITY), 0x7C00);
+    }
+
+    #[test]
+    fn rgb10a2_rounds_instead_of_truncating() {
+        assert_eq!(rgb10a2_word([0, 0, 0]), 3 << 30);
+        assert_eq!(rgb10a2_word([255, 255, 255]), 1023 | (1023 << 10) | (1023 << 20) | (3 << 30));
+        assert_eq!(rgb10a2_word([128, 254, 127]), 514 | (1019 << 10) | (509 << 20) | (3 << 30));
+        for v in 0u8..=255 {
+            let word = rgb10a2_word([v, v, v]);
+            let expected = (f64::from(v) * 1023.0 / 255.0).round() as u32;
+            assert_eq!(word >> 30, 3);
+            assert_eq!(word & 1023, expected, "r for {v}");
+            assert_eq!((word >> 10) & 1023, expected, "g for {v}");
+            assert_eq!((word >> 20) & 1023, expected, "b for {v}");
+        }
+    }
+
+    #[test]
+    fn scrgb_lut_scales_by_paper_white_over_80() {
+        let white = crate::hdr::paper_white();
+        assert!(white.is_finite() && (80.0..=500.0).contains(&white));
+        let lin = srgb_to_linear_lut();
+        for (nits, expected_white) in [(80.0, 1.0f32), (150.0, 1.875), (203.0, 203.0 / 80.0), (500.0, 6.25)] {
+            let lut = scrgb_lut(nits);
+            assert_eq!(lut[0], 0);
+            let decoded_white = half_to_f32(lut[255]);
+            assert!((decoded_white - expected_white).abs() <= 2e-3, "nits={nits} got={decoded_white}");
+            assert_eq!(lut[128], half(lin[128] * (nits / 80.0)));
+        }
+        assert_eq!(scrgb_lut(80.0)[255], 0x3C00);
+        assert_eq!(scrgb_lut(150.0)[255], 0x3F80);
+        assert_eq!(scrgb_lut(500.0)[255], 0x4640);
+    }
+
+    #[test]
+    fn linear_glyph_blend_round_trips_srgb_and_preserves_stroke_weight() {
+        let lin = srgb_to_linear_lut();
+        for i in 0u8..=255 {
+            assert_eq!(linear_to_srgb_u8(lin[usize::from(i)]), i);
+        }
+        // 50% linear coverage of white over black yields ~188 in sRGB rather than 128.
+        let mid = linear_to_srgb_u8(lin[0] + (lin[255] - lin[0]) * 0.5);
+        assert_eq!(mid, 188);
     }
 }

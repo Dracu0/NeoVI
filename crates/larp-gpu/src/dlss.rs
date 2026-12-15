@@ -1317,8 +1317,8 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             if render == 0 || out.is_null() {
                 return FFX_PARAMETER;
             }
-            // As FSR: 8 times the ratio of pixel areas.
-            let count = (8.0f32 * (display as f32 / render as f32).powf(2.0)) as i32;
+            // As FSR: 8 times the ratio of pixel areas, rounded to nearest phase (at least 1).
+            let count = (8.0f32 * (display as f32 / render as f32).powi(2)).round().max(1.0) as i32;
             // SAFETY: the title's out pointer.
             unsafe { out.write(count) };
             FFX_OK
@@ -1885,6 +1885,33 @@ Texture2D<float4> g_reactive : register(t0);
 Texture2D<float4> g_transparency : register(t1);
 RWTexture2D<unorm float> g_dst : register(u0);
 
+float safe_mask(float v) {
+    return isfinite(v) ? saturate(v) : 0.0;
+}
+
+float sample_mask(Texture2D<float4> tex, uint2 dst, bool direct, float2 scale, uint2 max_coord) {
+    float value = 0.0;
+    if (direct) {
+        uint2 at = min(dst, max_coord);
+        value = safe_mask(tex.Load(int3(int(at.x), int(at.y), 0)).r);
+    } else {
+        float2 pos = clamp((float2(dst) + 0.5) * scale - 0.5, float2(0.0, 0.0), float2(max_coord));
+        uint2 p0 = min((uint2)floor(pos), max_coord);
+        uint2 p1 = min(p0 + uint2(1u, 1u), max_coord);
+        float v00 = safe_mask(tex.Load(int3(int(p0.x), int(p0.y), 0)).r);
+        float v10 = safe_mask(tex.Load(int3(int(p1.x), int(p0.y), 0)).r);
+        float v01 = safe_mask(tex.Load(int3(int(p0.x), int(p1.y), 0)).r);
+        float v11 = safe_mask(tex.Load(int3(int(p1.x), int(p1.y), 0)).r);
+        if (scale.x > 1.0 || scale.y > 1.0) {
+            value = max(max(v00, v10), max(v01, v11));
+        } else {
+            float2 f = pos - float2(p0);
+            value = lerp(lerp(v00, v10, f.x), lerp(v01, v11, f.x), f.y);
+        }
+    }
+    return value;
+}
+
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= g_width || id.y >= g_height) {
@@ -1892,19 +1919,11 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
     float r = 0.0;
     if ((g_flags & 4u) != 0u) {
-        uint2 at = ((g_flags & 1u) != 0u)
-            ? id.xy
-            : min((uint2)((float2(id.xy) + 0.5) * g_r_scale), g_r_max);
-        float rv = g_reactive.Load(int3(at, 0)).r;
-        r = isfinite(rv) ? saturate(rv) : 0.0;
+        r = sample_mask(g_reactive, id.xy, (g_flags & 1u) != 0u, g_r_scale, g_r_max);
     }
     float t = 0.0;
     if ((g_flags & 8u) != 0u) {
-        uint2 at = ((g_flags & 2u) != 0u)
-            ? id.xy
-            : min((uint2)((float2(id.xy) + 0.5) * g_t_scale), g_t_max);
-        float tv = g_transparency.Load(int3(at, 0)).r;
-        t = isfinite(tv) ? saturate(tv) : 0.0;
+        t = sample_mask(g_transparency, id.xy, (g_flags & 2u) != 0u, g_t_scale, g_t_max);
     }
     g_dst[id.xy] = max(r, t);
 }
@@ -2540,6 +2559,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             });
         if rr_refused {
             ctx.rr_streak.store(0, Relaxed);
+            release_idle(&ctx.rr_feature);
             if crate::rr::has_targets() {
                 crate::rr::release_guides();
                 RR_LAST_FRAME.store(RR_LAST_UNSET, Relaxed);
@@ -2551,6 +2571,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 render,
                 ctx.flags,
                 color_res.as_ref().filter(|_| bias_mask::use_rr_fallback(reactive.is_some())),
+                pre_exposure,
             )
         {
             let request = FeatureRequest { packed: Some(guides.packed), ..request };

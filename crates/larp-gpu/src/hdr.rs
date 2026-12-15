@@ -15,8 +15,9 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_HDR_METADATA_HDR10, DXGI_HDR_METADATA_TYPE_HDR10, DXGI_OUTPUT_DESC1,
-    IDXGIFactory1, IDXGIOutput6, IDXGISwapChain3, IDXGISwapChain4,
+    CreateDXGIFactory1, DXGI_HDR_METADATA_HDR10, DXGI_HDR_METADATA_TYPE_HDR10,
+    DXGI_HDR_METADATA_TYPE_NONE, DXGI_OUTPUT_DESC1, IDXGIFactory1, IDXGIOutput6, IDXGISwapChain3,
+    IDXGISwapChain4,
 };
 use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
 use windows::Win32::System::Threading::GetCurrentProcessId;
@@ -346,29 +347,39 @@ pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT
         DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
     };
     let ok = unsafe { swap_chain.SetColorSpace1(cs) }.is_ok();
-    HDR_ACTIVE.store(want_hdr && ok, Ordering::Relaxed);
-    if want_hdr {
-        if ok {
-            if let (Some(info), Ok(sc4)) = (info, swap_chain.cast::<IDXGISwapChain4>()) {
-                let m = metadata(info);
-                // SAFETY: our live swap chain; the struct's own bytes (plain integers).
-                let set = unsafe {
-                    let bytes = std::slice::from_raw_parts(
-                        std::ptr::from_ref(&m).cast::<u8>(),
-                        std::mem::size_of_val(&m),
-                    );
-                    sc4.SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, Some(bytes))
-                };
-                if let Err(e) = set {
-                    tracing::debug!(error = %e, "swap chain: HDR10 metadata not set");
-                }
+    let now_hdr = want_hdr && ok;
+    let was_hdr = HDR_ACTIVE.swap(now_hdr, Ordering::Relaxed);
+    if now_hdr {
+        if let (Some(info), Ok(sc4)) = (info, swap_chain.cast::<IDXGISwapChain4>()) {
+            let m = metadata(info);
+            // SAFETY: our live swap chain; the struct's own bytes (plain integers).
+            let set = unsafe {
+                let bytes = std::slice::from_raw_parts(
+                    std::ptr::from_ref(&m).cast::<u8>(),
+                    std::mem::size_of_val(&m),
+                );
+                sc4.SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, Some(bytes))
+            };
+            if let Err(e) = set {
+                tracing::debug!(error = %e, "swap chain: HDR10 metadata not set");
             }
-            tracing::info!(
-                paper_white = paper_white(),
-                "swap chain: HDR10 (DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) active"
-            );
-        } else {
+        }
+        tracing::info!(
+            paper_white = paper_white(),
+            "swap chain: HDR10 (DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) active"
+        );
+    } else {
+        // SAFETY: our live swap chain; `DXGI_HDR_METADATA_TYPE_NONE` takes no payload.
+        if was_hdr
+            && let Ok(sc4) = swap_chain.cast::<IDXGISwapChain4>()
+            && let Err(e) = unsafe { sc4.SetHDRMetaData(DXGI_HDR_METADATA_TYPE_NONE, None) }
+        {
+            tracing::debug!(error = %e, "swap chain: HDR10 metadata not cleared");
+        }
+        if want_hdr {
             tracing::warn!("swap chain: SetColorSpace1(HDR10) failed; presenting SDR");
+        } else if was_hdr && ok {
+            tracing::info!("swap chain: reverted to SDR (DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)");
         }
     }
 }
