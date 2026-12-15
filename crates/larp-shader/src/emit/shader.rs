@@ -1048,8 +1048,9 @@ impl Shader {
         }
         let amd_heap_forms = super::lower::heap_first_lane_enabled();
         self.m.set_keep_first_lane(amd_heap_forms && self.pixel);
-        self.m.set_keep_non_uniform(amd_heap_forms && self.pixel);
-        let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        // Keep non-uniform marks across all stages on AMD (larp-amd 9fc9808c00).
+        self.m.set_keep_non_uniform(amd_heap_forms);
+        let passes = super::shader_opt() & (super::bitcode::opt::MODULE | super::bitcode::opt::OPT_IN);
         if passes != 0 {
             self.m.optimise(passes);
             if (self.threads.is_some() || self.pixel)
@@ -1490,6 +1491,16 @@ impl Shader {
         // A pixel shader with an SV_StencilRef output (as DXC collects it).
         if self.pixel && self.outputs.iter().any(|o| o.kind == 20) {
             self.flags |= flags::STENCIL_REF;
+        }
+        // A ray query can bind just an acceleration structure (kind 16).
+        // Match AMD ray shaders' raw-buffer bit to their static bindings and
+        // preserve it for real raw/structured or heap-buffer views (larpcity-neo d399e34eb9).
+        if self.flags & flags::RAYTRACING_TIER_1_1 != 0 && super::lower::host_is_amd() {
+            let has_raw_or_structured = bindings.iter().any(|b| matches!(b.dxil_kind, 11 | 12))
+                || (self.flags & flags::RESOURCE_HEAP != 0);
+            if !has_raw_or_structured {
+                self.flags &= !flags::RAW_BUFFERS;
+            }
         }
         // Entry properties: shader flags (tag 0), geometry state (1),
         // thread-group size (4), wave size (11).

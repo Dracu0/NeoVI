@@ -215,8 +215,7 @@ impl Made {
             .map_err(|e| format!("HLSL compile: {e}"))?;
         // SAFETY: valid compiled DXBC blob containing `[RootSignature(RS)]`.
         unsafe {
-            let root: ID3D12RootSignature = device
-                .CreateRootSignature(0, &code)
+            let root = crate::root_text::make(device, &source, &code)
                 .map_err(|e| format!("CreateRootSignature: {e}"))?;
             let pso: ID3D12PipelineState = device
                 .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {

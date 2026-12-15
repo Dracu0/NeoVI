@@ -163,7 +163,36 @@ impl WeaponMaskMode {
 /// Tunables (initialized once from `LARP_FRAME_WARP_*`, live-updatable).
 static WITH_FG: AtomicBool = AtomicBool::new(false);
 /// Default 1.9 deg keeps `nvngx_latewarp.dll` on its clean single-pass gather kernel (<2.0 deg).
-static MAX_DEG_BITS: AtomicU32 = AtomicU32::new(1.9f32.to_bits());
+const DEFAULT_REACH_DEG: f32 = 1.9;
+static MAX_DEG_BITS: AtomicU32 = AtomicU32::new(DEFAULT_REACH_DEG.to_bits());
+
+pub fn parse_reach_env(text: &str) -> Option<f32> {
+    text.trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|d| d.is_finite())
+        .map(|d| d.clamp(0.5, 15.0))
+}
+
+/// The most the warp turns a frame (degrees, before the camera's, frame rate's
+/// and zoom's shares): a valid `LARP_FRAME_WARP_MAX_DEG` wins, then the
+/// setting, then 1.9. Always within `0.5..=15`.
+fn resolve_reach(env: Option<&str>, setting: Option<f32>) -> f32 {
+    env.and_then(parse_reach_env)
+        .or(setting.filter(|d| d.is_finite()))
+        .unwrap_or(DEFAULT_REACH_DEG)
+        .clamp(0.5, 15.0)
+}
+
+/// `frame_warp_reach` from settings.ini or F10 (`None`: default 1.9 degrees).
+/// `LARP_FRAME_WARP_MAX_DEG` takes precedence when it holds a number.
+pub fn set_reach(degrees: Option<f32>) {
+    let env = std::env::var("LARP_FRAME_WARP_MAX_DEG").ok();
+    let reach = resolve_reach(env.as_deref(), degrees);
+    if MAX_DEG_BITS.swap(reach.to_bits(), Ordering::Relaxed) != reach.to_bits() {
+        tracing::info!(max_deg = reach, "frame warp: reach changed");
+    }
+}
 static INPUT_DELAY_MS_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
 static MATRIX_MODE: AtomicU8 = AtomicU8::new(MatrixMode::Auto as u8);
 static WEAPON_MASK_MODE: AtomicU8 = AtomicU8::new(WeaponMaskMode::Auto as u8);
@@ -262,6 +291,7 @@ pub fn set_mode(mode: Mode) {
     init_from_env();
     let prev = MODE.swap(mode as u8, Ordering::AcqRel);
     if prev != mode as u8 {
+        mark_state(WarpState::Ready);
         GENERATION.fetch_add(1, Ordering::AcqRel);
         tracing::info!(mode = mode.label(), "frame warp: mode changed");
         if mode == Mode::Off {
@@ -331,10 +361,15 @@ impl WarpPath {
 pub(crate) fn generation_path(refused: bool) -> Option<WarpPath> {
     static FIELD: OnceLock<bool> = OnceLock::new();
     if !with_fg_active() {
+        mark_state(WarpState::BlockedByFg);
         return None;
     }
     let field = *FIELD.get_or_init(|| std::env::var("LARP_FRAME_WARP_FG_FIELD").is_ok_and(|v| v.trim() == "1"));
-    WarpPath::for_generation(field, refused)
+    let path = WarpPath::for_generation(field, refused);
+    if path.is_none() {
+        mark_state(if refused { WarpState::FieldRefused } else { WarpState::BlockedByFg });
+    }
+    path
 }
 
 fn margin_pixels(value: Option<&str>) -> u32 {
@@ -347,35 +382,68 @@ fn edge_pad() -> u32 {
     *PAD.get_or_init(|| margin_pixels(std::env::var("LARP_FRAME_WARP_EDGE_PAD").ok().as_deref()))
 }
 
-/// Snapshot of live Reflex 2 Frame Warp metrics for the expanded F9 overlay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum WarpState {
+    /// Armed: nothing to warp on the last frame (a still camera or a reset).
+    Ready = 0,
+    /// The last frame was warped.
+    Active = 1,
+    /// `nvngx_latewarp.dll` was not found.
+    MissingDll = 2,
+    /// NGX or feature 15 failed (sticky for this session).
+    NgxFailed = 3,
+    /// FSR or XeSS frame generation, or `LARP_FRAME_WARP_WITH_FG=0` under DLSS-G.
+    BlockedByFg = 4,
+    /// Streamline refused the distortion field (until resize).
+    FieldRefused = 5,
+    /// The picture is stretched to the window, which bypasses the warp.
+    Stretched = 6,
+    /// Mouse input is in use and its scale is not yet known.
+    CalibratingMouse = 7,
+}
+
+impl WarpState {
+    pub(crate) fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Active,
+            2 => Self::MissingDll,
+            3 => Self::NgxFailed,
+            4 => Self::BlockedByFg,
+            5 => Self::FieldRefused,
+            6 => Self::Stretched,
+            7 => Self::CalibratingMouse,
+            _ => Self::Ready,
+        }
+    }
+
+
+}
+
+static STATE: AtomicU8 = AtomicU8::new(WarpState::Ready as u8);
+
+pub(crate) fn mark_state(state: WarpState) {
+    STATE.store(state as u8, Ordering::Relaxed);
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct OverlayStats {
-    /// `0` = armed/idle, `1` = NVIDIA Reflex 2 (NGX).
-    pub(crate) backend: u8,
-    pub(crate) missing_dll: bool,
-    pub(crate) trusted: bool,
+    pub(crate) state: WarpState,
+    pub(crate) with_fg: bool,
     pub(crate) gpu_us: u64,
     pub(crate) age_ms: f32,
     pub(crate) warp_deg: f32,
-    pub(crate) warped_frames: u64,
 }
 
-/// Lock-free live snapshot for the expanded overlay (`None` when Frame Warp is Off).
-#[inline]
 pub(crate) fn overlay_stats() -> Option<OverlayStats> {
-    if !active() {
-        return None;
-    }
-    let backend = ACTIVE_BACKEND.load(Ordering::Relaxed);
-    let missing_dll = backend == 0 && latewarp_dll_path().is_none();
+    if !active() { return None; }
     Some(OverlayStats {
-        backend,
-        missing_dll,
-        trusted: TRUSTED_NOW.load(Ordering::Relaxed),
+        state: WarpState::from_u8(STATE.load(Ordering::Relaxed)),
+        with_fg: WITH_FG.load(Ordering::Relaxed),
         gpu_us: u64::from(LAST_GPU_US.load(Ordering::Relaxed)),
         age_ms: LAST_AGE_MS_X10.load(Ordering::Relaxed) as f32 / 10.0,
         warp_deg: LAST_WARP_DEG_X100.load(Ordering::Relaxed) as f32 / 100.0,
-        warped_frames: WARPED_FRAMES.load(Ordering::Relaxed),
+
     })
 }
 
@@ -384,11 +452,15 @@ pub fn status() -> String {
     if !active() {
         return String::new();
     }
-    if ACTIVE_BACKEND.load(Ordering::Relaxed) == 0 && latewarp_dll_path().is_none() {
-        return "nvngx_latewarp.dll not found (place in dlss/ or streamline/)".to_owned();
-    }
-    if !TRUSTED_NOW.load(Ordering::Relaxed) {
-        return "NVIDIA Reflex 2 (calibrating camera...)".to_owned();
+    match WarpState::from_u8(STATE.load(Ordering::Relaxed)) {
+        WarpState::MissingDll => return "nvngx_latewarp.dll missing".into(),
+        WarpState::NgxFailed => return "NGX failed".into(),
+        WarpState::BlockedByFg => return "Blocked by frame generation".into(),
+        WarpState::FieldRefused => return "Distortion field refused".into(),
+        WarpState::Stretched => return "Disabled for stretched presentation".into(),
+        WarpState::CalibratingMouse => return "Calibrating mouse".into(),
+        WarpState::Ready => return "NVIDIA Reflex 2 ready".into(),
+        WarpState::Active => {}
     }
     let gpu_us = LAST_GPU_US.load(Ordering::Relaxed);
     let age = LAST_AGE_MS_X10.load(Ordering::Relaxed) as f32 / 10.0;
@@ -1041,6 +1113,7 @@ pub(crate) fn publish_view(view: Option<View>, c: ConsumedInput) {
 /// A submitted miss reached presentation. An abandoned recording or an
 /// earlier miss superseded on the same present does not take this path.
 pub(crate) fn missed_present() {
+    mark_state(WarpState::Ready);
     POSE.lock().unwrap_or_else(|e| e.into_inner()).missed_present();
 }
 
@@ -2169,6 +2242,7 @@ pub(crate) fn record_warp(
     if mode() == Mode::Off {
         return None;
     }
+    mark_state(WarpState::Ready);
     if path != WarpPath::Direct && !WITH_FG.load(Ordering::Relaxed) {
         SKIPPED_FRAMES.fetch_add(1, Ordering::Relaxed);
         return None;
@@ -2201,6 +2275,9 @@ pub(crate) fn record_warp(
     }
 
     if faded.is_none() {
+        if !pred.trusted && c.mouse_ts > c.stick_ts && now.saturating_sub(c.mouse_ts) < 100_000_000 {
+            mark_state(WarpState::CalibratingMouse);
+        }
         return None;
     }
 
@@ -2223,6 +2300,7 @@ pub(crate) fn record_warp(
         eng.ngx = NgxLatewarpState::new();
     }
     if eng.ngx.is_none() {
+        mark_state(if latewarp_dll_path().is_none() { WarpState::MissingDll } else { WarpState::NgxFailed });
         return None;
     }
     let pad = edge_pad();
@@ -2432,6 +2510,7 @@ pub(crate) fn record_warp(
     crate::barriers::record_textures(list, &unread);
 
     if !ok {
+        mark_state(WarpState::NgxFailed);
         PENDING_MATRIX.with(|cell| {
             *cell.borrow_mut() = None;
         });
@@ -2439,7 +2518,7 @@ pub(crate) fn record_warp(
         return None;
     }
 
-    ACTIVE_BACKEND.store(1, Ordering::Relaxed);
+    mark_state(WarpState::Active);
     LAST_USED_MATRIX_BUFFER.store(matrix_res.is_some(), Ordering::Relaxed);
     LAST_USED_WEAPON_MASK.store(used_mask, Ordering::Relaxed);
     let warped = WARPED_FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
@@ -2533,6 +2612,14 @@ mod tests {
         assert_eq!(Mode::parse("nvidia"), Some(Mode::On));
         assert_eq!(Mode::parse("reflex2"), Some(Mode::On));
         assert_eq!(Mode::parse("bogus"), None);
+    }
+
+    #[test]
+    fn reach_respects_overrides_and_ignores_nonfinite_values() {
+        assert_eq!(resolve_reach(Some(" 2.5 "), Some(3.0)), 2.5);
+        assert_eq!(resolve_reach(Some("NaN"), Some(3.0)), 3.0);
+        assert_eq!(resolve_reach(None, None), 1.9);
+        assert_eq!(resolve_reach(None, Some(99.0)), 15.0);
     }
 
     #[test]

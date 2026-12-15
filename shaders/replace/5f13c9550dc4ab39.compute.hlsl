@@ -54,6 +54,7 @@
 // v2..v5 = 0.5 where v10 == 0, else 0 (0xadc-0xaf0); stored to slot 1 +0xc0 at probe + row · v1 (0xb04). Nothing else
 // of W is read.
 
+#include "ray_safe.hlsli"
 static uint _160;
 
 ByteAddressBuffer table_lists : register(t252, space1);
@@ -187,7 +188,7 @@ void comp_main()
         {
             RayDesc _1ident = {float3(_497, _495, _496), 0.0f, float3(_352, _492, _351), _455};
             // Site 1 (console entry 0x3c8): structure view 0, flags RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, mask 0x40.
-            _531.TraceRayInline(_31, 5u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 64u, _1ident);
+            _531.TraceRayInline(_31, 5u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 64u, ray_safe(_1ident));
             bool _535;
             do
             {

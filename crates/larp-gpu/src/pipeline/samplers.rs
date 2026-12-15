@@ -12,7 +12,7 @@
 //! So the title's 27 static samplers ([`TITLE`]) are made right after the
 //! device, in the table's order, and kept ([`prime`]). The places are part of
 //! a blob's name ([`places`]): blobs written before this are not read.
-//! Only VODKA's own blob names change: the serialized root signatures stay
+//! Only the layer's blob names change: the serialized root signatures stay
 //! byte for byte the same, so the driver's own shader cache still serves
 //! what it holds, and pipelines without static samplers, AMD, Intel and Wine
 //! are as before.
@@ -81,10 +81,33 @@ unsafe impl Send for Made {}
 /// Set by [`prime`] where the order matters (NVIDIA, native Windows).
 static MADE: OnceLock<Mutex<Made>> = OnceLock::new();
 
+/// Wine + NVIDIA pre-PSO primes kept alive so vkd3d-proton retains the
+/// descriptor-heap static-sampler order across launches (Darner 2cda7a353a).
+struct WinePrimes {
+    _roots: Vec<ID3D12RootSignature>,
+    _psos: Vec<ID3D12PipelineState>,
+}
+
+// SAFETY: D3D12 objects are free-threaded; these are only held.
+unsafe impl Send for WinePrimes {}
+// SAFETY: as above.
+unsafe impl Sync for WinePrimes {}
+
+static WINE_PRIMES: OnceLock<WinePrimes> = OnceLock::new();
+
 /// Makes the title's samplers in their order. Called right after the device
 /// is made, before anything else has a static sampler.
+///
+/// On native Windows NVIDIA, the 27 pinned static root signatures in [`MADE`]
+/// remain completely untouched (Guardrail #2). On Wine + NVIDIA, pre-creates
+/// one tiny compute PSO per sampler in [`TITLE`] using `Texture2D`/`RWTexture2D`
+/// in fixed order so vkd3d-proton's descriptor-heap cache hits across launches.
 pub(crate) fn prime(device: &ID3D12Device) {
-    if crate::host::on_wine() || !nvidia(device) {
+    if !nvidia(device) {
+        return;
+    }
+    if crate::host::on_wine() {
+        prime_wine_nvidia(device);
         return;
     }
     let mut roots = Vec::with_capacity(TITLE.len());
@@ -100,6 +123,62 @@ pub(crate) fn prime(device: &ID3D12Device) {
     }
     tracing::info!(samplers = roots.len(), "static samplers: made first, in a fixed order (NVIDIA)");
     let _ = MADE.set(Mutex::new(Made { samplers: TITLE.to_vec(), _roots: roots }));
+}
+
+/// Wine + NVIDIA only: compile one tiny `Texture2D`/`RWTexture2D` compute
+/// shader and create one compute PSO per [`TITLE`] sampler in fixed order.
+fn prime_wine_nvidia(device: &ID3D12Device) {
+    const SRC: &str = "\
+Texture2D<float4> src : register(t0);
+RWTexture2D<float4> dst : register(u0);
+SamplerState smp : register(s0);
+[numthreads(1, 1, 1)]
+void main() {
+    dst[uint2(0, 0)] = src.SampleLevel(smp, float2(0.0, 0.0), 0.0);
+}";
+    let cs = match crate::host::compile(SRC, windows::core::s!("main"), windows::core::s!("cs_5_1")) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            tracing::warn!(error = %e, "static samplers (Wine+NVIDIA): failed to compile prime compute shader");
+            return;
+        }
+    };
+    let mut roots = Vec::with_capacity(TITLE.len());
+    let mut psos = Vec::with_capacity(TITLE.len());
+    for w in &TITLE {
+        let root = match wine_prime_root_with(device, w) {
+            Ok(root) => root,
+            Err(e) => {
+                tracing::warn!(error = %e, sampler = ?w, "static samplers (Wine+NVIDIA): prime root signature refused");
+                break;
+            }
+        };
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            // SAFETY: borrowed pointer; `root` outlives this call and is kept in `roots`.
+            pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+            CS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: cs.as_ptr().cast(),
+                BytecodeLength: cs.len(),
+            },
+            ..Default::default()
+        };
+        // SAFETY: `desc` points at live `root` and `cs` bytes.
+        match unsafe { device.CreateComputePipelineState(&desc) } {
+            Ok(pso) => {
+                roots.push(root);
+                psos.push(pso);
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, sampler = ?w, "static samplers (Wine+NVIDIA): prime compute PSO refused");
+                break;
+            }
+        }
+    }
+    tracing::info!(
+        samplers = psos.len(),
+        "static samplers (Wine+NVIDIA): pre-created compute PSOs in fixed order"
+    );
+    let _ = WINE_PRIMES.set(WinePrimes { _roots: roots, _psos: psos });
 }
 
 /// What the name of a blob takes besides its root signature: the places of
@@ -220,6 +299,65 @@ fn words(s: &StaticSampler) -> Words {
         s.min_lod.to_bits(),
         s.max_lod.to_bits(),
     ]
+}
+
+fn wine_prime_root_with(device: &ID3D12Device, w: &Words) -> windows::core::Result<ID3D12RootSignature> {
+    let ranges = [
+        D3D12_DESCRIPTOR_RANGE {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            NumDescriptors: 1,
+            BaseShaderRegister: 0,
+            RegisterSpace: 0,
+            OffsetInDescriptorsFromTableStart: 0,
+        },
+        D3D12_DESCRIPTOR_RANGE {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+            NumDescriptors: 1,
+            BaseShaderRegister: 0,
+            RegisterSpace: 0,
+            OffsetInDescriptorsFromTableStart: 1,
+        },
+    ];
+    let param = D3D12_ROOT_PARAMETER {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+        Anonymous: D3D12_ROOT_PARAMETER_0 {
+            DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                NumDescriptorRanges: ranges.len() as u32,
+                pDescriptorRanges: ranges.as_ptr(),
+            },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    };
+    let sampler = D3D12_STATIC_SAMPLER_DESC {
+        Filter: D3D12_FILTER(w[0] as i32),
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE(w[1] as i32),
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE(w[2] as i32),
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE(w[3] as i32),
+        MipLODBias: f32::from_bits(w[4]),
+        MaxAnisotropy: w[5],
+        ComparisonFunc: D3D12_COMPARISON_FUNC(w[6] as i32),
+        BorderColor: D3D12_STATIC_BORDER_COLOR(w[7] as i32),
+        MinLOD: f32::from_bits(w[8]),
+        MaxLOD: f32::from_bits(w[9]),
+        ShaderRegister: 0,
+        RegisterSpace: 0,
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    };
+    let desc = D3D12_ROOT_SIGNATURE_DESC {
+        NumParameters: 1,
+        pParameters: &param,
+        NumStaticSamplers: 1,
+        pStaticSamplers: &sampler,
+        ..Default::default()
+    };
+    // SAFETY: `param`, `ranges`, and `sampler` live through the call; blob is read before drop.
+    unsafe {
+        let mut blob: Option<ID3DBlob> = None;
+        D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
+        let blob = blob.ok_or_else(windows::core::Error::empty)?;
+        let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        device.CreateRootSignature(0, bytes)
+    }
 }
 
 fn root_with(device: &ID3D12Device, w: &Words) -> windows::core::Result<ID3D12RootSignature> {

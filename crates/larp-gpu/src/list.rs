@@ -114,7 +114,7 @@ struct List {
     /// Ours, after the console layout: memory handed out by
     /// [`allocate_upload`], kept until the list is reset; the host list the
     /// calls record into (decision 0007), and the draw state the title set.
-    uploads: std::sync::Mutex<Vec<Vec<u8>>>,
+    uploads: std::sync::Mutex<Uploads>,
     host: Option<crate::host::HostList>,
     state: std::sync::Mutex<crate::draw::State>,
     /// The parts of the recording before `host`, in order, each closed: the
@@ -131,13 +131,33 @@ struct List {
     /// The title's waits for earlier work (pipeline sync 0x420) recorded
     /// since its last reset ([`sync_wait`]).
     syncs: std::sync::atomic::AtomicU32,
+    recorded: RecordedCounts,
     /// With `LARP_DEFER_LISTS=1`/`auto`, of a title's list: its calls written
     /// down ([`thin`]); it has no host list then.
     thin: thin::Front,
 }
 
+// Keep the hot counters on the recording list. Only publish at recording
+// boundaries, including abandoned recordings and lists released without Close.
+#[derive(Default)]
+struct RecordedCounts {
+    draws: std::sync::atomic::AtomicU64,
+    dispatches: std::sync::atomic::AtomicU64,
+}
+
+impl RecordedCounts {
+    fn publish(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        for (local, total) in [(&self.draws, &DRAWS), (&self.dispatches, &DISPATCHES)] {
+            let count = local.swap(0, Relaxed);
+            if count != 0 { total.fetch_add(count, Relaxed); }
+        }
+    }
+}
+
 impl Drop for List {
     fn drop(&mut self) {
+        self.recorded.publish();
         crate::dlssfg::discard_recording(std::ptr::from_ref(self).cast());
     }
 }
@@ -269,10 +289,46 @@ pub(crate) fn with_recording<R>(
 /// commands name, kept until it has run.
 pub(crate) struct Detached {
     host: crate::host::HostList,
-    _uploads: Vec<Vec<u8>>,
-    /// The recording's draw state; none with an earlier part of a list cut
-    /// at waits (the state goes with the list's last part).
-    _state: Option<crate::draw::State>,
+    recording: std::sync::Arc<SplitRecording>,
+}
+
+// Each wait can release a different part first. Descriptor slots and upload
+// addresses stay live until the last owner retires, in any submission order.
+struct SplitRecording {
+    state: crate::draw::State,
+    _uploads: Uploads,
+}
+
+#[derive(Default)]
+struct Uploads {
+    blocks: Vec<Vec<u8>>,
+    cursor: usize,
+}
+
+impl Uploads {
+    fn allocate(&mut self, size: usize, align: usize) -> *mut u8 {
+        const PAGE: usize = 64 * 1024;
+        let small = size <= PAGE / 2 && align <= 4096;
+        if small && let Some(page) = self.blocks.last_mut() {
+            let at = page.as_mut_ptr().wrapping_add(self.cursor);
+            let pad = at.align_offset(align);
+            if self.cursor + pad + size <= page.len() {
+                self.cursor += pad + size;
+                return at.wrapping_add(pad);
+            }
+        }
+        let mut block = vec![0; if small { PAGE } else { size + align }];
+        let base = block.as_mut_ptr();
+        let pad = base.align_offset(align);
+        self.cursor = pad + size;
+        self.blocks.push(block);
+        base.wrapping_add(pad)
+    }
+
+    fn push(&mut self, block: Vec<u8>) {
+        self.cursor = block.len();
+        self.blocks.push(block);
+    }
 }
 
 impl Detached {
@@ -451,17 +507,17 @@ fn spare_list(compute: bool) -> Option<crate::host::HostList> {
 /// (their allocators with them) and kept for [`fresh_list`] and
 /// [`spare_list`].
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
-    for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
+    for (i, Detached { host, recording }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named
         // (the state cleared as dropping it did, and kept for another).
-        if let Some(mut state) = _state {
+        if let Some(SplitRecording { mut state, .. }) = std::sync::Arc::into_inner(recording) {
             state.clear();
             let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
             if spare.len() < SPARE_STATES_MOST {
                 spare.push(state);
             }
         }
-        drop(_uploads);
+
         if !ran.contains(&i) {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
@@ -767,6 +823,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let spare = spare_state();
         let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
+        let recording = std::sync::Arc::new(SplitRecording { state, _uploads: uploads });
         let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
             .into_iter()
@@ -775,8 +832,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
                     part.waits,
                     Detached {
                         host: part.host,
-                        _uploads: Vec::new(),
-                        _state: None,
+                        recording: recording.clone(),
                     },
                 )
             })
@@ -785,8 +841,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             gate,
             Detached {
                 host,
-                _uploads: uploads,
-                _state: Some(state),
+                recording,
             },
         ));
         let mut places = Vec::new();
@@ -865,18 +920,17 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let spare = spare_state();
         let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
+        let recording = std::sync::Arc::new(SplitRecording { state, _uploads: uploads });
         let start = taken.len();
         for part in earlier {
             taken.push(Detached {
                 host: part.host,
-                _uploads: Vec::new(),
-                _state: None,
+                recording: recording.clone(),
             });
         }
         taken.push(Detached {
             host,
-            _uploads: uploads,
-            _state: Some(state),
+            recording,
         });
         let places = start..taken.len();
         order.extend(places.clone());
@@ -1013,6 +1067,7 @@ fn boxed(kind: u32, pipeline: This, made: Made) -> Box<List> {
         taken: std::sync::atomic::AtomicBool::new(false),
         worked: std::sync::atomic::AtomicBool::new(false),
         syncs: std::sync::atomic::AtomicU32::new(0),
+        recorded: Default::default(),
         thin: thin::Front::default(),
     })
 }
@@ -1041,6 +1096,8 @@ extern "system" fn list_type(this: This) -> u32 {
 }
 extern "system" fn close(this: This) -> HRESULT {
     let _zone = larp_tracy::zone!("list: close");
+    // SAFETY: Close receives a live title list.
+    unsafe { &*this.cast::<List>() }.recorded.publish();
     if let Some(host) = host_list(this) {
         // SAFETY: the title passes one of our lists.
         let state = unsafe { &(*this.cast::<List>()).state };
@@ -1059,13 +1116,14 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
-    uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    *uploads.lock().unwrap_or_else(|e| e.into_inner()) = Uploads::default();
     // The parts of a recording that was cut and never submitted go with it
     // (a submission takes the parts it runs).
     {
         // SAFETY: the title passes one of our lists, and neither records
         // into it nor submits it during its reset.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        list.recorded.publish();
         list.earlier.clear();
         list.gate.clear();
         list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -1656,7 +1714,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         )
     }
 
-    fn subresource_extent(desc: &D3D12_RESOURCE_DESC, sub: u32) -> Option<(u32, u32, u32)> {
+    pub(super) fn subresource_extent(desc: &D3D12_RESOURCE_DESC, sub: u32) -> Option<(u32, u32, u32)> {
         let mips = u32::from(desc.MipLevels).max(1);
         let is_3d = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
         let slices = if is_3d {
@@ -1669,10 +1727,10 @@ void main(uint3 id : SV_DispatchThreadID) {
         if slice >= slices {
             return None;
         }
-        let w = (desc.Width >> mip).max(1);
-        let h = (desc.Height >> mip).max(1);
+        let w = (desc.Width.checked_shr(mip)?).max(1);
+        let h = (desc.Height.checked_shr(mip)?).max(1);
         let d = if is_3d {
-            (u32::from(desc.DepthOrArraySize) >> mip).max(1)
+            (u32::from(desc.DepthOrArraySize).checked_shr(mip)?).max(1)
         } else {
             1
         };
@@ -2986,6 +3044,74 @@ pub(crate) struct CopyLocation {
 /// Texture to texture on the GPU; buffer to texture through an upload
 /// buffer filled at submission. Texture to buffer (read back) is not done
 /// yet.
+#[cfg(test)]
+mod recording_tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    #[test]
+    fn upload_pages_are_aligned_disjoint_and_stable_across_growth() {
+        let mut uploads = Uploads::default();
+        let first = uploads.allocate(33, 256);
+        let second = uploads.allocate(4096, 4096);
+        assert_eq!(first.align_offset(256), 0);
+        assert_eq!(second.align_offset(4096), 0);
+        assert!(second as usize >= first as usize + 33);
+        assert_eq!(uploads.blocks.len(), 1);
+        for _ in 0..10 { uploads.allocate(32768, 16); }
+        assert!(uploads.blocks[0].as_ptr_range().contains(&first.cast_const()));
+        assert!(uploads.blocks[0].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn reject_invalid_resolves_and_compare_selected_mips() {
+        let mut dst = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 256, Height: 128,
+            DepthOrArraySize: 1, MipLevels: 2, ..Default::default()
+        };
+        dst.SampleDesc.Count = 1;
+        let mut src = dst;
+        src.SampleDesc.Count = 4;
+        src.MipLevels = 1;
+        assert_eq!(resolve_extents(&dst,1,&src,0), Some(((128,64,1),(256,128,1))));
+        assert!(resolve_extents(&dst,2,&src,0).is_none());
+        assert!(resolve_extents(&dst,0,&dst,0).is_none());
+        assert!(resolve_extents(&src,0,&dst,0).is_none());
+        dst.MipLevels = 64;
+        assert!(resolve_extents(&dst,32,&src,0).is_none());
+    }
+
+    #[test]
+    fn self_copy_rejects_overlap_but_allows_touching_edges() {
+        let region = Some([4,8,0,8,16,1]);
+        assert!(same_subresource_copy_conflicts([5,9,0],region));
+        assert!(same_subresource_copy_conflicts([0;3],None));
+        assert!(!same_subresource_copy_conflicts([8,8,0],region));
+        assert!(!same_subresource_copy_conflicts([4,0,0],region));
+    }
+}
+
+fn resolve_extents(
+    dst: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC, dst_sub: u32,
+    src: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC, src_sub: u32,
+) -> Option<((u32,u32,u32), (u32,u32,u32))> {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    if dst.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || src.Dimension != dst.Dimension
+        || dst.SampleDesc.Count != 1 || src.SampleDesc.Count <= 1 {
+        return None;
+    }
+    Some((stand_in::subresource_extent(dst, dst_sub)?, stand_in::subresource_extent(src, src_sub)?))
+}
+
+fn same_subresource_copy_conflicts(dst: [u32;3], region: Option<[u32;6]>) -> bool {
+    let Some(region) = region else { return true };
+    (0..3).all(|axis| {
+        let start = region[axis];
+        let end = region[axis + 3];
+        end <= start || (dst[axis] < end && dst[axis].saturating_add(end - start) > start)
+    })
+}
+
 extern "system" fn copy_texture_region(
     this: This,
     dst: *const CopyLocation,
@@ -3120,6 +3246,13 @@ extern "system" fn copy_texture_region(
         #[cfg(feature = "diagnostics")]
         if crate::texture::title_written(texture) {
             crate::texture::used(src.resource);
+        }
+        if to.as_raw() == texture.as_raw()
+            && dst.footprint.offset as u32 == src.footprint.offset as u32
+            // SAFETY: optional title source box, as for CopyTextureRegion below.
+            && same_subresource_copy_conflicts([x,y,z], unsafe { source_box.as_ref() }.copied())
+        {
+            return;
         }
         uses(list, src.resource, COPY_SOURCE);
         from.resource = texture.as_raw().cast_const().cast();
@@ -3471,6 +3604,9 @@ extern "system" fn resolve(
             }
             return;
         }
+        // SAFETY: live resources held by the title.
+        let (a, b) = unsafe { (to.GetDesc(), from.GetDesc()) };
+        let Some((dest, source)) = resolve_extents(&a, dst_sub, &b, src_sub) else { return };
         uses(list, dst, RESOLVE_DEST);
         uses(list, src, RESOLVE_SOURCE);
         crate::texture::host_written(dst);
@@ -3480,9 +3616,8 @@ extern "system" fn resolve(
         list.bump_indirect_epoch();
         // SAFETY: an open list and live textures; the region is inside both.
         unsafe {
-            let (a, b) = (to.GetDesc(), from.GetDesc());
             let format = if crate::resource::stands_in(dst) { a.Format } else { DXGI_FORMAT(format as i32) };
-            if (a.Width, a.Height) == (b.Width, b.Height) {
+            if dest == source {
                 list.list
                     .ResolveSubresource(to, dst_sub, from, src_sub, format);
             } else if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
@@ -3490,8 +3625,8 @@ extern "system" fn resolve(
                 let rect = RECT {
                     left: 0,
                     top: 0,
-                    right: a.Width.min(b.Width) as i32,
-                    bottom: a.Height.min(b.Height) as i32,
+                    right: dest.0.min(source.0) as i32,
+                    bottom: dest.1.min(source.1) as i32,
                 };
                 list1.ResolveSubresourceRegion(
                     to,
@@ -3911,20 +4046,13 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
     let _zone = larp_tracy::zone_fine!("list: allocate upload");
     // (both 32 bits wide: the upper halves of their registers are not the title's)
     let (size, align) = (u64::from(size), (alignment as usize).max(16));
-    let Some(len) = usize::try_from(size).ok().and_then(|s| s.checked_add(align)) else {
-        return std::ptr::null_mut();
-    };
     if this.is_null() || !align.is_power_of_two() {
         return std::ptr::null_mut();
     }
-    let mut block = vec![0u8; len];
-    let start = block.as_mut_ptr();
-    // SAFETY: the offset is below `align`, so `size` bytes fit after it.
-    let at = unsafe { start.add(start.align_offset(align)) };
-    // SAFETY: the title passes one of our lists.
+    // SAFETY: the title passes one of our lists. The backing blocks are
+    // retained across wait splits and never resized while in use.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
-    // Moving the vector keeps its heap block where it is.
-    uploads.lock().unwrap_or_else(|e| e.into_inner()).push(block);
+    let at = uploads.lock().unwrap_or_else(|e| e.into_inner()).allocate(size as usize, align);
     with_state(this, |_, s| s.upload_block(at as u64, size));
     at
 }
@@ -4152,27 +4280,27 @@ mod state {
         first_instance: u32,
     ) {
         let _zone = larp_tracy::zone_fine!("list: draw");
-        super::count_draw();
+        super::count_draw(this);
         with_state(this, |list, s| {
             s.draw(list, vertices, instances, first, first_instance)
         });
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         let _zone = larp_tracy::zone_fine!("list: dispatch");
-        super::count_dispatch();
+        super::count_dispatch(this);
         with_state(this, |list, s| s.dispatch(list, x, y, z, false));
     }
     /// `DispatchX`; `threads`: x, y and z count threads.
     pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
-        super::count_dispatch();
+        super::count_dispatch(this);
         with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
-        super::count_draw();
-        if y * z != 1 {
+        super::count_draw(this);
+        if y != 1 || z != 1 {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
         }
@@ -4189,7 +4317,7 @@ mod state {
         _payload: u64,
     ) {
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
-        super::count_draw();
+        super::count_draw(this);
         if indirect != 0 {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
@@ -4206,15 +4334,16 @@ mod state {
         first_instance: u32,
     ) {
         let _zone = larp_tracy::zone_fine!("list: draw");
-        super::count_draw();
+        super::count_draw(this);
         with_state(this, |list, s| {
             s.draw_indexed(list, indices, instances, first, base, first_instance)
         });
     }
 }
 
-fn count_draw() {
-    DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+fn count_draw(this: This) {
+    // SAFETY: the recording method receives a live title list.
+    unsafe { &*this.cast::<List>() }.recorded.draws.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     crate::framewaits::happened(crate::framewaits::Then::Draw);
 }
 
@@ -4237,7 +4366,7 @@ extern "system" fn execute_indirect(
     count_offset: u64,
 ) {
     let _zone = larp_tracy::zone_fine!("list: ExecuteIndirect");
-    count_draw();
+    count_draw(this);
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
@@ -4330,8 +4459,9 @@ pub(crate) fn take_indirect() -> u64 {
     INDIRECT.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-fn count_dispatch() {
-    DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+fn count_dispatch(this: This) {
+    // SAFETY: the recording method receives a live title list.
+    unsafe { &*this.cast::<List>() }.recorded.dispatches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

@@ -281,6 +281,29 @@ fn hash_source_normalized(hash: &mut blake3::Hasher, source: &str) {
     hash.update(&norm);
 }
 
+/// Switches filtered out of the global translation hash because they are
+/// either per-program (`LARP_NO_LIVE_QUADS`, keyed by `no_live_quads_takes` in
+/// [`translation_key`]) or keyed by their effective host-resolved boolean in
+/// [`hash_host_switches`] (`LARP_PS_KEEP_WATERFALL`, `LARP_COMMITTED_GUARD`).
+/// Adapted from GimzzyLarp 7090f79610, GPL-3.0-or-later.
+pub(crate) fn global_switches() -> impl Iterator<Item = &'static str> {
+    larp_shader::SWITCHES.iter().copied().filter(|&name| {
+        !matches!(
+            name,
+            "LARP_NO_LIVE_QUADS" | "LARP_PS_KEEP_WATERFALL" | "LARP_COMMITTED_GUARD"
+        )
+    })
+}
+
+/// Effective host-default switches shared by [`build`] and
+/// `pipeline::manifest::translation_settings_for`.
+pub(crate) fn hash_host_switches(hash: &mut blake3::Hasher) {
+    hash.update(b"ps_keep_waterfall=");
+    hash.update(&[u8::from(larp_shader::emit::ps_keep_waterfall_enabled()), 0]);
+    hash.update(b"committed_guard=");
+    hash.update(&[u8::from(larp_shader::emit::committed_guard()), 0]);
+}
+
 // Shared by the translation cache and the warm pipeline manifest.
 // Include the *effective* kill policy, which varies by Radeon generation
 // even when the environment is identical (vodka-rdna 48f5910).
@@ -290,6 +313,8 @@ pub(crate) fn hash_amd_settings(hash: &mut blake3::Hasher) {
         // RDNA 2 needs per-lane descriptor indices in one additional program,
         // even if a kill-policy override makes both generations look identical.
         hash.update(&[larp_shader::emit::host_is_rdna2() as u8]);
+        hash.update(b"amd_split_joins=");
+        hash.update(&[1, 0]);
         if let Some(value) = larp_shader::emit::kills_go_on_key() {
             hash.update(b"LARP_KILLS_GO_ON=");
             hash.update(value.as_bytes());
@@ -330,10 +355,10 @@ fn build() -> &'static [u8; 32] {
         // And whether the host is NVIDIA's, whose graphics stages read user
         // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
         hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
-        // So are the switches a translation reads: without them here a
-        // run with a translator switch set is served the translations an
-        // earlier run of the same executable cached with the switch unset.
-        for name in larp_shader::SWITCHES {
+        // So are the global switches a translation reads (excluding per-program
+        // `LARP_NO_LIVE_QUADS` and host-resolved switches keyed below).
+        hash_host_switches(&mut hash);
+        for name in global_switches() {
             hash.update(name.as_bytes());
             hash.update(b"=");
             if let Some(value) = std::env::var_os(name) {
@@ -401,13 +426,30 @@ fn variant_id(variant: Variant) -> &'static str {
     }
 }
 
+fn program_hash_of(container: &[u8]) -> u64 {
+    let h = blake3::hash(container);
+    u64::from_be_bytes(h.as_bytes()[..8].try_into().expect("BLAKE3 >= 8 bytes"))
+}
+
+fn per_program_rules_key(rules: [u8; 32], strips: Strips, no_live_quads: bool) -> [u8; 32] {
+    let base = postfx_key(rules, strips);
+    if !no_live_quads {
+        return base;
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&base);
+    hasher.update(b"no_live_quads=1");
+    *hasher.finalize().as_bytes()
+}
+
 fn translation_key(container: &[u8], variant: Variant, strips: Strips) -> CacheKey {
+    let no_live_quads = larp_shader::emit::no_live_quads_takes(program_hash_of(container));
     cache_key(
         variant_id(variant),
         build(),
         larp_shader::emit::host_uses_wave32(),
         larp_shader::emit::differs_by_diagnostics(container),
-        &postfx_key(larp_shader::emit::rules_for(container), strips),
+        &per_program_rules_key(larp_shader::emit::rules_for(container), strips, no_live_quads),
         container,
     )
 }
@@ -629,29 +671,10 @@ fn cache_key(
     container: &[u8],
 ) -> CacheKey {
     let _zone = larp_tracy::zone!("cache: look up");
-    // `larp_pipeline::CacheKey::for_version` hashes a contiguous `&[u8]` and its
-    // inner hash field is private; reuse a bounded thread-local scratch buffer
-    // to eliminate per-lookup heap allocations while keeping keys byte-identical.
-    thread_local! {
-        static KEY_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
-    KEY_BUF.with(|cell| {
-        let mut input = cell.borrow_mut();
-        input.clear();
-        input.reserve(build.len() + 2 + rules.len() + container.len());
-        input.extend_from_slice(build);
-        input.push(u8::from(wave32));
-        input.push(u8::from(diagnostics));
-        input.extend_from_slice(rules);
-        input.extend_from_slice(container);
-        // Version 2 distinguishes translations made for 32-lane hosts.
-        let key = CacheKey::for_version(id, 2, &input);
-        input.clear();
-        if input.capacity() > (256 << 10) {
-            input.shrink_to(64 << 10);
-        }
-        key
-    })
+    // Hash parts directly without concatenating `container` (Darner 698373f469).
+    // Version 2 distinguishes translations made for 32-lane hosts.
+    let flags = [u8::from(wave32), u8::from(diagnostics)];
+    CacheKey::from_parts(id, 2, &[build, &flags, rules, container])
 }
 
 fn verify_shader_dxil(path: &Path, key: &CacheKey, expected_dxil: &[u8]) -> bool {
@@ -1720,5 +1743,18 @@ mod tests {
             let actual = cache_key("shader.dxil", &[3; 32], true, false, &[7; 32], &container);
             assert_eq!(actual, expected, "container len {len}");
         }
+    }
+
+    #[test]
+    fn per_program_no_live_quads_and_global_switch_filtering() {
+        let switches = larp_shader::SWITCHES;
+        for filtered in ["LARP_NO_LIVE_QUADS", "LARP_PS_KEEP_WATERFALL", "LARP_COMMITTED_GUARD"] {
+            assert!(switches.contains(&filtered), "{filtered}");
+            assert!(!global_switches().any(|name| name == filtered), "{filtered}");
+        }
+        assert_eq!(global_switches().count() + 3, switches.len());
+        let none = Strips::default();
+        assert_eq!(per_program_rules_key([7; 32], none, false), [7; 32]);
+        assert_ne!(per_program_rules_key([7; 32], none, true), [7; 32]);
     }
 }

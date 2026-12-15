@@ -2,13 +2,11 @@
 //! the title program's hash (the binding contract: `shaders/replace/README.md`).
 //!
 //! The folder ([`folder`]) is `LARP_SHADER_REPLACE=<folder>` when that is
-//! set, else the first that exists of `shader-replace` in the executable's
-//! folder (a distribution's layout) and `..\..\shader-replace` from it (the
-//! build tree: the executable is `target\<target>\<profile>\vodka.exe`,
-//! and the build compiles the replacements into `target\shader-replace`).
-//! `larp run` and `translate` stop at their start, with the folders
-//! they looked for, when none is found or it cannot be read ([`open`]):
-//! the programs the layer runs are those with their replacements.
+//! set. Otherwise, look for `shader-replace` beside the executable and in
+//! the two ancestor folders, in order. Distributions bundle it beside the
+//! executable. Cargo builds place the replacement shaders in `target\shader-replace`.
+//! `neovi run` and `neovi translate` stop at startup if they cannot find
+//! or read the folder ([`open`]).
 //!
 //! The folder holds `<hash>.<stage>.dxil`: the 16 hex digits the layer
 //! prints for a program, and `vertex`, `pixel`, `compute` or `mesh`. Only
@@ -636,8 +634,10 @@ impl Replacements {
 }
 
 /// The replacements' folder: `LARP_SHADER_REPLACE` when set, else the
-/// first that exists of `<executable's folder>\shader-replace` and
-/// `<executable's folder>\..\..\shader-replace`.
+/// first that exists of `<executable's folder>\shader-replace`,
+/// `<executable's folder>\..\shader-replace` (plain `target\<profile>\neovi.exe`
+/// build tree without `--target`), and
+/// `<executable's folder>\..\..\shader-replace` (`target\<target>\<profile>\neovi.exe`).
 fn folder() -> Result<PathBuf, String> {
     if let Some(dir) = std::env::var_os("LARP_SHADER_REPLACE") {
         return Ok(PathBuf::from(dir));
@@ -645,8 +645,11 @@ fn folder() -> Result<PathBuf, String> {
     let exe = std::env::current_exe()
         .map_err(|e| format!("no replacement shaders: the executable's folder is not known ({e})"))?;
     let at = exe.parent().unwrap_or(Path::new("."));
-    let looked: Vec<PathBuf> =
-        [Some(at), at.parent().and_then(Path::parent)].into_iter().flatten().map(|d| d.join("shader-replace")).collect();
+    let looked: Vec<PathBuf> = [Some(at), at.parent(), at.parent().and_then(Path::parent)]
+        .into_iter()
+        .flatten()
+        .map(|d| d.join("shader-replace"))
+        .collect();
     looked.iter().find(|d| d.is_dir()).cloned().ok_or_else(|| {
         let looked: Vec<String> = looked.iter().map(|d| d.display().to_string()).collect();
         format!(
@@ -1694,9 +1697,11 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     host.packed_shifts = false;
     host.dxil = file.bytes.to_vec();
     // The replacement's own code says how it reads its views: no place is
-    // shown an unsigned twin for it (`crate::halves`).
+    // shown an unsigned twin for it (`crate::halves`), nor do the
+    // translation's constant-buffer read summaries apply to it.
     host.half_views.clear();
     host.half_accesses = 0;
+    host.constant_reads.clear();
     // And it takes every entry of its tables as a view's slot alone: none
     // is named by its bytes' place for it
     // (`larp_shader::emit::BYTES_IN_HEAP`).

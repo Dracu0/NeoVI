@@ -79,8 +79,11 @@ pub(crate) fn dir() -> Option<&'static PathBuf> {
 
 /// The entries' folder: one of its own with the GPU capture library in
 /// the process, which the host takes no other run's pipelines with
-/// (`crate::pix`), and under vkd3d-proton one for each host the blobs are
-/// made for ([`vkd3d_host`]).
+/// (`crate::pix`), under vkd3d-proton one for each host the blobs are made
+/// for ([`vkd3d_host`]), and on native Windows scoped to adapter, driver,
+/// loaded D3D12 runtime bytes, and mode (`blobs-windows-v2-...`) with
+/// one-time `adopt_v1` rename migration from legacy `blobs/`
+/// (Darner 7716f34cb6, GPL-3.0-or-later).
 fn entries() -> Option<&'static Path> {
     static ENTRIES: OnceLock<PathBuf> = OnceLock::new();
     let dir = DIR.get()?;
@@ -91,12 +94,126 @@ fn entries() -> Option<&'static Path> {
                     dir.join("blobs-pix")
                 } else if let Some(host) = vkd3d_host() {
                     dir.join(format!("blobs-{host}"))
+                } else if let Some(folder) = native_windows_folder() {
+                    adopt_v1(dir, &dir.join(folder))
                 } else {
                     dir.join("blobs")
                 }
             })
             .as_path(),
     )
+}
+
+fn format_windows_v2_folder(adapter: &str, driver: &str, runtime: &str, mode: &str) -> String {
+    format!("blobs-windows-v2-{adapter}-{driver}-{runtime}-{mode}")
+}
+
+fn runtime_modules_hash() -> String {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+    const ROOM: usize = 32_768;
+    let mut hasher = blake3::Hasher::new();
+    for name in ["d3d12.dll", "D3D12Core.dll"] {
+        hasher.update(name.as_bytes());
+        hasher.update(b":");
+        let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: NUL-terminated DLL name; no reference is taken.
+        let handle = unsafe { GetModuleHandleW(wide.as_ptr()) };
+        if handle.is_null() {
+            hasher.update(b"not-loaded\0");
+            continue;
+        }
+        let mut path = vec![0u16; ROOM];
+        // SAFETY: valid module handle and buffer of length ROOM.
+        let len = unsafe { GetModuleFileNameW(handle, path.as_mut_ptr(), ROOM as u32) } as usize;
+        let Some(slice) = path.get(..len).filter(|s| !s.is_empty() && s.len() < ROOM) else {
+            hasher.update(b"no-path\0");
+            continue;
+        };
+        let path = PathBuf::from(std::ffi::OsString::from_wide(slice));
+        hasher.update(path.as_os_str().as_encoded_bytes());
+        hasher.update(b":");
+        match std::fs::File::open(&path) {
+            Ok(mut file) => {
+                if hasher.update_reader(&mut file).is_err() {
+                    hasher.update(b"read-err");
+                }
+            }
+            Err(_) => {
+                hasher.update(b"open-err");
+            }
+        }
+        hasher.update(b"\0");
+    }
+    hasher.finalize().to_hex()[..16].to_owned()
+}
+
+fn native_windows_folder() -> Option<String> {
+    if crate::host::on_wine() {
+        return None;
+    }
+    let host = crate::host::host()?;
+    let desc = host.nr_adapter()?;
+    let adapter = format!(
+        "{:04x}{:04x}-{:08x}-{:02x}",
+        desc.VendorId, desc.DeviceId, desc.SubSysId, desc.Revision
+    );
+    let driver = {
+        use windows::Win32::Graphics::Dxgi::{
+            CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIDevice, IDXGIFactory4,
+        };
+        use windows::core::Interface;
+        // SAFETY: plain DXGI queries on the live host device's adapter LUID.
+        let ver = unsafe {
+            CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(host.device.GetAdapterLuid()))
+                .and_then(|a| a.CheckInterfaceSupport(&IDXGIDevice::IID))
+                .ok()
+        };
+        match ver {
+            Some(v) => {
+                let u = v as u64;
+                format!("{}.{}.{}.{}", (u >> 48) & 0xffff, (u >> 32) & 0xffff, (u >> 16) & 0xffff, u & 0xffff)
+            }
+            None => "unknown".to_owned(),
+        }
+    };
+    let runtime = runtime_modules_hash();
+    let mode = if std::env::var_os("LARP_D3D12_DEBUG").is_some_and(|v| v != "0") {
+        "debug"
+    } else {
+        "normal"
+    };
+    Some(format_windows_v2_folder(&adapter, &driver, &runtime, mode))
+}
+
+/// Adopts legacy `dir/blobs` into `target` by atomic rename on first run with
+/// Windows v2 scoping. Leaves `blobs/` completely intact if `target` already
+/// exists or if the rename fails.
+fn adopt_v1(dir: &Path, target: &Path) -> PathBuf {
+    let legacy = dir.join("blobs");
+    if target.exists() || !legacy.is_dir() {
+        return target.to_path_buf();
+    }
+    match std::fs::rename(&legacy, target) {
+        Ok(()) => {
+            tracing::info!(
+                from = %legacy.display(),
+                to = %target.display(),
+                "pipeline blobs: adopted legacy blobs folder into Windows v2 scope"
+            );
+            target.to_path_buf()
+        }
+        Err(error) => {
+            tracing::warn!(
+                from = %legacy.display(),
+                to = %target.display(),
+                %error,
+                "pipeline blobs: could not rename legacy blobs folder; keeping legacy folder intact"
+            );
+            legacy
+        }
+    }
 }
 
 /// Under vkd3d-proton, what it takes a cached blob by, as 16 hex digits:
@@ -204,7 +321,61 @@ const APP_CACHE: &str = "pipeline_library_app_cache";
 /// data and the pipeline's SPIR-V (`vkd3d_serialize_pipeline_state`).
 /// vkd3d-proton reads `VKD3D_CONFIG` once, when the first
 /// device is made, from this process's environment.
+/// Detects Proton 11.0-3's broken vkd3d-proton build on Wine + NVIDIA early
+/// (exit 79) rather than crashing inside `vkCreateComputePipelines`
+/// (Darner cbb97532f1, GPL-3.0-or-later). Set `LARP_ALLOW_PROTON_11_0_3=1`
+/// to bypass when running a patched vkd3d-proton inside Proton 11.0-3.
+fn detect_broken_proton_11_0_3(
+    proton_version: Option<&str>,
+    compat_version_file: Option<&str>,
+) -> bool {
+    let matches_broken = |text: &str| {
+        text.split_whitespace()
+            .any(|tok| tok == "11.0-3" || tok.starts_with("11.0-3-") || tok.contains("proton-11.0-3"))
+    };
+    proton_version.is_some_and(matches_broken) || compat_version_file.is_some_and(matches_broken)
+}
+
+fn check_broken_proton_nvidia() {
+    if !crate::host::on_wine() {
+        return;
+    }
+    if std::env::var_os("LARP_ALLOW_PROTON_11_0_3").is_some_and(|v| v == "1") {
+        return;
+    }
+    let is_nvidia = crate::host::host()
+        .and_then(|h| h.nr_adapter())
+        .is_some_and(|d| d.VendorId == 0x10de);
+    if !is_nvidia {
+        return;
+    }
+    let proton_env = std::env::var("PROTON_VERSION").ok();
+    let compat_ver = std::env::var_os("STEAM_COMPAT_TOOL_PATHS").and_then(|paths| {
+        for p in std::env::split_paths(&paths) {
+            let ver = p.join("version");
+            if let Ok(text) = std::fs::read_to_string(ver) {
+                return Some(text);
+            }
+        }
+        None
+    });
+    if detect_broken_proton_11_0_3(proton_env.as_deref(), compat_ver.as_deref()) {
+        tracing::error!(
+            "Proton 11.0-3's bundled vkd3d-proton crashes NVIDIA drivers inside vkCreateComputePipelines. \
+             Switch to another Proton version (or update vkd3d-proton and set LARP_ALLOW_PROTON_11_0_3=1)."
+        );
+        eprintln!(
+            "error: Proton 11.0-3's bundled vkd3d-proton crashes NVIDIA drivers inside vkCreateComputePipelines. \
+             Switch to another Proton version (or set LARP_ALLOW_PROTON_11_0_3=1 to override)."
+        );
+        std::process::exit(79);
+    }
+}
+
 pub(crate) fn prepare_host() {
+    if crate::host::on_wine() {
+        check_broken_proton_nvidia();
+    }
     if DIR.get().is_none() || !crate::host::on_wine() {
         return;
     }
@@ -235,6 +406,8 @@ static CALLS: Mutex<Vec<DriverCall>> = Mutex::new(Vec::new());
 thread_local! {
     /// The pipeline this thread is making (its shaders), for [`CALLS`].
     static LABEL: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// Whether this thread is currently inside a driver pipeline creation call.
+    static IN_CALL: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Names the pipeline this thread makes next: its shaders.
@@ -247,11 +420,27 @@ pub(super) fn label_now() -> String {
     LABEL.with(|l| l.borrow().clone())
 }
 
+/// The pipeline this thread is currently creating inside the driver, if any.
+/// Safe to invoke from a crash handler: touches only thread-local state with
+/// no locks (Darner d085413cbf, GPL-3.0-or-later).
+pub fn making_on_this_thread() -> Option<String> {
+    IN_CALL.with(|in_call| {
+        if !in_call.get() {
+            return None;
+        }
+        LABEL.with(|label| {
+            let text = label.try_borrow().ok()?;
+            (!text.is_empty()).then(|| text.clone())
+        })
+    })
+}
+
 /// A creation of this thread, listed in [`CALLS`] until dropped.
-struct Call(u32, u64, #[allow(dead_code)] larp_tracy::Zone);
+struct Call(u32, u64, bool, #[allow(dead_code)] larp_tracy::Zone);
 
 fn call(what: &'static str, name: &str) -> Call {
     let (thread, since) = (crate::host::thread_id(), crate::host::now_us());
+    let prev_in_call = IN_CALL.with(|flag| flag.replace(true));
     let label = LABEL.with(|l| l.borrow().clone());
     let zone = larp_tracy::Zone::at(match what {
         "load" => larp_tracy::location!("pipeline: load"),
@@ -262,11 +451,12 @@ fn call(what: &'static str, name: &str) -> Call {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push((thread, what, format!("{name} {label}"), since));
-    Call(thread, since, zone)
+    Call(thread, since, prev_in_call, zone)
 }
 
 impl Drop for Call {
     fn drop(&mut self) {
+        IN_CALL.with(|flag| flag.set(self.2));
         CALLS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -561,19 +751,55 @@ pub(crate) fn preparing() {
     PREPARING.store(true, Release);
 }
 
+/// Opt-in full BLAKE3 payload verification before warming passes over a
+/// pipeline (`LARP_VERIFY_BLOBS=1`; default OFF for fast metadata-only warm
+/// startup). Adapted from GimzzyLarp 390efd3c4e, GPL-3.0-or-later.
+fn parse_verify_blobs(val: Option<&str>) -> bool {
+    val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+fn verify_blobs_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_verify_blobs(std::env::var("LARP_VERIFY_BLOBS").ok().as_deref()))
+}
+
+fn on_disk_for_warm(name: &str) -> bool {
+    if QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| q.contains_key(name)) {
+        return true;
+    }
+    if verify_blobs_enabled() {
+        if let Some(dir) = entries()
+            && let Some(key) = parse_hex(name)
+            && let Some(pack) = super::pso_pack::for_dir(dir)
+            && pack.contains(&key)
+        {
+            if pack.read(&key).is_some() {
+                return true;
+            }
+            COUNTS.damaged.fetch_add(1, Relaxed);
+        }
+        if valid_payload(name) {
+            return true;
+        }
+        invalidate_indexed(name);
+        return false;
+    }
+    on_disk(name)
+}
+
 /// Record the name once for the manifest and check the cache when warming.
 /// A compute pipeline always needs its host object in a run (offline
 /// preparation excepted, [`PREPARING`]) and never uses the manifest.
 fn pass_over_if_on_disk(kind: &str, name: &str) -> bool {
     if kind == "compute" {
-        if PREPARING.load(Acquire) && WARMING.get().0 && on_disk(name) {
+        if PREPARING.load(Acquire) && WARMING.get().0 && on_disk_for_warm(name) {
             WARMING.set((true, true));
             return true;
         }
         return false;
     }
     LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
-    if WARMING.get().0 && on_disk(name) {
+    if WARMING.get().0 && on_disk_for_warm(name) {
         WARMING.set((true, true));
         return true;
     }
@@ -603,6 +829,11 @@ pub(crate) fn on_disk(name: &str) -> bool {
     }
     let Some(dir) = entries() else { return false };
     if let Some(key) = parse_hex(name) {
+        if let Some(pack) = super::pso_pack::for_dir(dir)
+            && pack.contains(&key)
+        {
+            return true;
+        }
         return disk_index(dir).contains(&key);
     }
     std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
@@ -659,7 +890,8 @@ fn read_blob_file(path: &Path) -> Found {
     Found::Blob(payload)
 }
 
-/// The entry named `name`: still in the writer's queue, or on disk.
+/// The entry named `name`: still in the writer's queue, in opt-in `pso.pack`,
+/// or in the loose `blobs/` directory.
 fn read(name: &str) -> Found {
     if let Some(blob) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|q| q.get(name)) {
         return Found::Blob(blob.clone());
@@ -667,7 +899,20 @@ fn read(name: &str) -> Found {
     let Some(dir) = entries() else { return Found::Absent };
     let _zone = larp_tracy::zone!("pipeline blob: read");
     let began = Instant::now();
-    let found = read_blob_file(&path_of(dir, name));
+    let found = if let Some(key) = parse_hex(name)
+        && let Some(pack) = super::pso_pack::for_dir(dir)
+        && pack.contains(&key)
+    {
+        match pack.read(&key) {
+            Some(blob) => Found::Blob(blob),
+            None => match read_blob_file(&path_of(dir, name)) {
+                Found::Blob(blob) => Found::Blob(blob),
+                _ => Found::Damaged,
+            },
+        }
+    } else {
+        read_blob_file(&path_of(dir, name))
+    };
     COUNTS.read.add(began.elapsed());
     found
 }
@@ -878,6 +1123,13 @@ pub(super) fn pipeline(
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
+    let _flight = if super::pso_pack::enabled()
+        && let Some(key) = parse_hex(name)
+    {
+        super::pso_pack::acquire_flight(key)
+    } else {
+        None
+    };
     let began = Instant::now();
     let (found, replace) = match read(name) {
         Found::Blob(blob) => {
@@ -1462,9 +1714,26 @@ fn write(dir: &Path, index: &DiskIndex, name: &str, blob: &[u8], replace: bool) 
     if !crate::cache_space::admit(dir, blob.len().saturating_add(HEADER)) {
         return;
     }
+    let key = parse_hex(name);
+    if let Some(key) = key
+        && let Some(pack) = super::pso_pack::for_dir(dir)
+    {
+        let _zone = larp_tracy::zone!("pipeline blob: write (pack)");
+        let began = Instant::now();
+        match pack.append(&key, blob, replace) {
+            Ok(()) => {
+                COUNTS.write.add(began.elapsed());
+                COUNTS.written.fetch_add(1, Relaxed);
+                COUNTS.written_bytes.fetch_add((HEADER + blob.len()) as u64, Relaxed);
+                return;
+            }
+            Err(error) => {
+                tracing::debug!(%error, name, "pipeline blobs: pso.pack append failed, falling back to loose file");
+            }
+        }
+    }
     let _zone = larp_tracy::zone!("pipeline blob: write");
     let path = path_of(dir, name);
-    let key = parse_hex(name);
     if !replace && std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64) {
         if let Some(key) = key {
             index.insert(key);
@@ -1665,6 +1934,7 @@ pub(crate) fn end() {
             );
         }
     }
+    super::pso_pack::flush_all();
     say("the end");
 }
 
@@ -2284,5 +2554,67 @@ mod tests {
         assert_eq!(left, 42);
         assert!(waited >= Duration::from_millis(50));
         assert!(stalled_ticks >= 1);
+    }
+
+    #[test]
+    fn windows_v2_folder_and_adopt_v1_preserve_legacy_blobs() -> std::io::Result<()> {
+        let a = format_windows_v2_folder("10de2b85-00000000-a1", "32.0.15.7216", "0123456789abcdef", "normal");
+        assert_eq!(a, "blobs-windows-v2-10de2b85-00000000-a1-32.0.15.7216-0123456789abcdef-normal");
+        assert_ne!(a, format_windows_v2_folder("10de2b85-00000000-a1", "32.0.15.7217", "0123456789abcdef", "normal"));
+        assert_ne!(a, format_windows_v2_folder("10de2b85-00000000-a1", "32.0.15.7216", "fedcba9876543210", "normal"));
+        assert_ne!(a, format_windows_v2_folder("10de2b85-00000000-a1", "32.0.15.7216", "0123456789abcdef", "debug"));
+
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-adopt-v1-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(dir.join("blobs").join("aa"))?;
+        std::fs::write(dir.join("blobs").join("aa").join("bb"), b"existing")?;
+        let target = dir.join(&a);
+        // First run adopts legacy `blobs/` into `target` keeping files intact.
+        assert_eq!(adopt_v1(&dir, &target), target);
+        assert!(!dir.join("blobs").exists());
+        assert_eq!(std::fs::read(target.join("aa").join("bb"))?, b"existing");
+
+        // When target already exists, legacy `blobs/` is left completely untouched.
+        std::fs::create_dir_all(dir.join("blobs"))?;
+        std::fs::write(dir.join("blobs").join("keep"), b"keep")?;
+        assert_eq!(adopt_v1(&dir, &target), target);
+        assert_eq!(std::fs::read(dir.join("blobs").join("keep"))?, b"keep");
+
+        // When neither exists, returns target without creating directories.
+        let missing = dir.join("missing");
+        let fresh = dir.join("blobs-windows-v2-fresh");
+        assert_eq!(adopt_v1(&missing, &fresh), fresh);
+        assert!(!fresh.exists());
+        std::fs::remove_dir_all(&dir)
+    }
+
+    #[test]
+    fn making_on_this_thread_tracks_active_call_and_restores_on_drop() {
+        assert_eq!(making_on_this_thread(), None);
+        label("compute abcdef0123456789".to_owned());
+        assert_eq!(making_on_this_thread(), None, "not yet inside driver call");
+        {
+            let _outer = call("make", "0001");
+            assert_eq!(making_on_this_thread().as_deref(), Some("compute abcdef0123456789"));
+            {
+                let _inner = call("load", "0002");
+                assert_eq!(making_on_this_thread().as_deref(), Some("compute abcdef0123456789"));
+            }
+            assert_eq!(making_on_this_thread().as_deref(), Some("compute abcdef0123456789"));
+        }
+        assert_eq!(making_on_this_thread(), None);
+        label(String::new());
+    }
+
+    #[test]
+    fn verify_blobs_parser_defaults_off_and_proton_detector_matches_11_0_3() {
+        assert!(!parse_verify_blobs(None));
+        assert!(!parse_verify_blobs(Some("0")));
+        assert!(parse_verify_blobs(Some("1")));
+        assert!(parse_verify_blobs(Some("true")));
+        assert!(detect_broken_proton_11_0_3(Some("11.0-3"), None));
+        assert!(detect_broken_proton_11_0_3(None, Some("1740000000 proton-11.0-3\n")));
+        assert!(!detect_broken_proton_11_0_3(Some("10.0-1"), None));
+        assert!(!detect_broken_proton_11_0_3(None, Some("1740000000 proton-11.0-4\n")));
     }
 }

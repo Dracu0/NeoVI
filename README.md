@@ -31,7 +31,9 @@ For a per-user Windows installation, download `NeoVI-Setup.exe` and `SHA256SUMS.
 
 For a portable installation, download `neovi-win64.zip` and `SHA256SUMS.txt` from the same release. Compare the listed hash with the output of `Get-FileHash -Algorithm SHA256 .\neovi-win64.zip`, then extract the ZIP to a writable folder outside your game directory.
 
-To keep launcher settings beside the executable, create an empty file named `neovi-portable.txt` next to `neovi-launcher.exe` before first launch. Existing saves and settings stay where they are. (Legacy `%APPDATA%\app.skuza.vodka` installations migrate their paths, settings, and saves/cache locations automatically on first launch.)
+To keep launcher settings beside the executable, create an empty file named `neovi-portable.txt` next to `neovi-launcher.exe` before first launch. Existing saves and settings stay where they are.
+
+If the standard Windows launcher has no NeoVI configuration yet, it imports `%APPDATA%\app.skuza.vodka\launcher-config.json` when that file exists. It keeps the configured game, save and cache locations.
 
 New installations follow the Windows display language. Choose **Settings → Game & Paths → Launcher Language** to switch languages or return to **System Default**. This setting only changes the launcher. The game has its own text and subtitle setting.
 

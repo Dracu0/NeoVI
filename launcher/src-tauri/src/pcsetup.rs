@@ -172,14 +172,32 @@ fn processes() -> Vec<String> {
         .collect()
 }
 
+fn ps_single_quote(text: &str) -> String {
+    // PowerShell reads U+2018, U+2019, U+201A and U+201B as a single quote too.
+    let mut quoted = String::with_capacity(text.len() + 2);
+    quoted.push('\'');
+    for c in text.chars() {
+        quoted.push(c);
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            quoted.push(c);
+        }
+    }
+    quoted.push('\'');
+    quoted
+}
+
+fn elevated_powershell_command(script: &str) -> String {
+    let inner = ps_single_quote(script);
+    format!(
+        "try {{ $p = Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop -ArgumentList '-NoProfile','-NonInteractive','-Command',{inner} }} catch {{ exit 1223 }}; if (-not $p) {{ exit 1223 }}; exit $p.ExitCode"
+    )
+}
+
 /// Runs `script` in an elevated PowerShell (one UAC prompt) and waits for it.
 /// A declined prompt (Start-Process fails, no process) exits 1223
 /// (ERROR_CANCELLED), not `exit $null`, which is 0.
 fn elevated_powershell(script: &str) -> Result<()> {
-    let inner = script.replace('\'', "''");
-    let outer = format!(
-        "try {{ $p = Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop -ArgumentList '-NoProfile','-NonInteractive','-Command','{inner}' }} catch {{ exit 1223 }}; if (-not $p) {{ exit 1223 }}; exit $p.ExitCode"
-    );
+    let outer = elevated_powershell_command(script);
     let status = command("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &outer])
         .status()
@@ -1011,15 +1029,23 @@ pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) ->
     checks
 }
 
+fn pagefile_fix_script(sys_drive: &str) -> String {
+    let trimmed = sys_drive.trim();
+    let drive = extract_drive(trimmed)
+        .filter(|d| matches!(&trimmed[d.len()..], "" | "\\" | "/"))
+        .unwrap_or_else(|| "C:".into());
+    format!(
+        "Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management' -Name PagingFiles -Type MultiString -Value '{drive}\\pagefile.sys 0 0'"
+    )
+}
+
 /// Applies the system fix of check `id` (the preset is the frontend's).
 pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
     let exe = &config.paths.larp_exe;
     match id {
         "pagefile" => {
-            let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
-            elevated_powershell(&format!(
-                "Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management' -Name PagingFiles -Type MultiString -Value '{drive}\\pagefile.sys 0 0'"
-            ))?;
+            let sys_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+            elevated_powershell(&pagefile_fix_script(&sys_drive))?;
             Ok("Pagefile set to System Managed. Restart Windows to apply it.".into())
         }
         "hags" => {
@@ -1608,5 +1634,39 @@ mod tests {
         // Another value that only starts with the name is not it.
         assert_eq!(parse_reg_value("    PagingFilesOld    REG_SZ    x\r\n", "PagingFiles"), None);
         assert_eq!(parse_reg_value("ERROR: The system was unable to find the specified registry key or value.\r\n", "PagingFiles"), None);
+    }
+
+    #[test]
+    fn pagefile_fix_script_sanitizes_system_drive_and_elevated_quotes_unicode() {
+        for (input, expected) in [
+            ("D:", "D:"),
+            (r"d:\", "D:"),
+            (" d:/ ", "D:"),
+            ("'; calc.exe; #", "C:"),
+            ("D:'; calc.exe; #", "C:"),
+            (r"\??\D:", "C:"),
+            ("", "C:"),
+            ("1:", "C:"),
+            (r"\\server\share", "C:"),
+            ("\u{2019}:\\", "C:"),
+        ] {
+            let script = pagefile_fix_script(input);
+            assert!(
+                script.contains(&format!(r"-Value '{expected}\pagefile.sys 0 0'")),
+                "{input:?} -> {script}"
+            );
+            assert!(!script.contains("calc.exe"), "{input:?} -> {script}");
+        }
+
+        let outer = elevated_powershell_command(
+            "Write-Host 'a' \u{2018}b\u{2019} \u{201A}c\u{201B} \u{201C}d\u{201D} $(calc) `id`; & whoami",
+        );
+        assert!(outer.contains("-ArgumentList '-NoProfile','-NonInteractive','-Command','Write-Host ''a''"), "{outer}");
+        assert!(outer.contains("\u{2018}\u{2018}b\u{2019}\u{2019}"), "{outer}");
+        assert!(outer.contains("\u{201A}\u{201A}c\u{201B}\u{201B}"), "{outer}");
+        // Curly double quotes stay literal inside single-quoted PowerShell strings.
+        assert!(outer.contains("\u{201C}d\u{201D}"), "{outer}");
+        assert!(!outer.contains("\u{201C}\u{201C}"), "{outer}");
+        assert!(outer.contains("$(calc) `id`; & whoami' } catch"), "{outer}");
     }
 }

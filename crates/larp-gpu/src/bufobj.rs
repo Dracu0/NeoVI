@@ -915,6 +915,33 @@ pub(crate) fn destination(at: usize, len: usize) {
     leave_over(at, len, Leave::CopyDest);
 }
 
+/// `LARP_BUFOBJ_WRITE_EARLY` (default ON; GimzzyLarp efeb417c18,
+/// GPL-3.0-or-later): a buffer object whose range receives a shader-writable
+/// view leaves the class before `shadow::found`/`shadow::find` runs, so the
+/// lookup returns a writable mirrored copy instead of an upload-only copy.
+#[inline]
+fn write_early_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(
+        &ON,
+        "LARP_BUFOBJ_WRITE_EARLY",
+        "leave buffer objects on shader-writable view lookup",
+    )
+}
+
+/// A shader-writable view (UAV) is about to be resolved over `[at, at + len)`:
+/// any buffer objects of the class sharing a byte with it leave it before the
+/// shadow lookup runs.
+#[inline]
+pub(crate) fn shader_writable(at: usize, len: usize) {
+    if len == 0 || !any() {
+        return;
+    }
+    if write_early_on() {
+        leave_over(at, len, Leave::ShaderWrites);
+    }
+}
+
 /// Write locks opened on objects so far, counted after the object's own
 /// count ([`opened`]).
 static OPENED: AtomicU64 = AtomicU64::new(0);

@@ -5,7 +5,7 @@
 //! the title's (none, or one, two or three: 2x to 4x) and by which
 //! generator are asked for at any time ([`ask`], [`ask_generator`], from the
 //! layer's settings: at the start and from its menu), within what the
-//! generator offers ([`offered`]: DLSS up to three, FSR one); off until
+//! generator offers ([`offered`]: DLSS up to five, FSR one); off until
 //! asked. Unless one is named, DLSS generates where Streamline is loaded
 //! and offers it, else FSR where AMD's runtime does. Either generator works
 //! with either of the layer's upscalers: both answer the title's upscaler
@@ -97,7 +97,7 @@ use crate::host::{Host, HostList, transition};
 use crate::object::This;
 
 /// The most frames generated to one of the title's (a 4x rate).
-const MOST_GENERATED: u32 = 3;
+pub(crate) const MOST_GENERATED: u32 = 5;
 
 /// The state our input copies are in between the lists that use them.
 const INPUT_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -280,7 +280,7 @@ pub(crate) fn asked_xess_multiplier() -> u32 {
         return 0;
     }
     let generated = ASKED.load(Relaxed);
-    if (1..=3).contains(&generated) { generated + 1 } else { 0 }
+    if generated == 0 { 0 } else { generated.min(3) + 1 }
 }
 
 fn unavailable_status(why: &str) -> String {
@@ -475,7 +475,7 @@ fn available_dlss() -> Result<u32, String> {
     }
     // The MFG Unlocker generates up to 4x whatever Streamline reports (#198).
     if crate::streamline::mfg_unlocker_loaded() {
-        return Ok(MOST_GENERATED);
+        return Ok(3);
     }
     // One until Streamline says more ([`DLSS_MOST`]).
     Ok(crate::streamline::dlssg_state().map_or(1, |(_, _, most)| most.clamp(1, MOST_GENERATED)))
@@ -660,9 +660,35 @@ fn copy_slot<T>(pool: &[Arc<T>], fits: impl Fn(&T) -> bool) -> Option<CopySlot> 
 static PENDING: Mutex<Vec<(usize, Option<Inputs>)>> = Mutex::new(Vec::new());
 static PENDING_ANY: AtomicBool = AtomicBool::new(false);
 
-/// The last submitted dispatch, until present. Some(None) is an explicit
-/// miss: a recovery before that same present cannot reuse pre-miss history.
+// The presenter selects exactly one dispatch. NR can peek at that slot
+// and FG or warp can consume it without taking the next frame's guides.
 static SUBMITTED: Mutex<Option<Option<Inputs>>> = Mutex::new(None);
+static QUEUED: Mutex<VecDeque<Option<Inputs>>> = Mutex::new(VecDeque::new());
+
+fn queue_guides<T>(queue: &mut VecDeque<Option<T>>, input: Option<T>, reset: impl Fn(&mut T) -> &mut bool) {
+    // Limit pinned depth/vector copies when presentation stalls. A skipped
+    // frame invalidates temporal history even if it wasn't a camera cut.
+    if queue.len() == 3 {
+        queue.pop_front();
+        if let Some(Some(next)) = queue.front_mut() {
+            *reset(next) = true;
+        }
+    }
+    queue.push_back(input);
+}
+
+pub(crate) fn begin_present() {
+    let next = held(&QUEUED).pop_front();
+    if crate::framewarp::active() {
+        if let Some(Some(i)) = &next {
+            let view = i.camera.as_ref().filter(|_| !i.reset).and_then(|c| View::of(c, i));
+            crate::framewarp::publish_view(view, i.consumed);
+        } else {
+            crate::framewarp::missed_present();
+        }
+    }
+    *held(&SUBMITTED) = next;
+}
 
 fn take_submitted() -> Option<Inputs> {
     let submitted = held(&SUBMITTED).take();
@@ -944,30 +970,12 @@ pub(crate) fn submitted(lists: &[This]) {
     if !PENDING_ANY.load(Relaxed) {
         return;
     }
-    let fw_active = crate::framewarp::active();
-    let mut publish: Option<(Option<View>, crate::framewarp::ConsumedInput)> = None;
-    {
-        let mut pending = held(&PENDING);
-        submit_pending(&mut pending, lists, |mut inputs| {
-            let mut submitted = held(&SUBMITTED);
-            // A dispatch no present took: its reset still counts.
-            carry_reset(submitted.as_mut(), &mut inputs, |i| &mut i.reset);
-            if fw_active {
-                publish = Some(match &inputs {
-                    Some(i) => {
-                        let view = i.camera.as_ref().filter(|_| !i.reset).and_then(|c| View::of(c, i));
-                        (view, i.consumed)
-                    }
-                    None => (None, crate::framewarp::snapshot_consumed()),
-                });
-            }
-            *submitted = Some(inputs);
-        });
-        PENDING_ANY.store(!pending.is_empty(), Relaxed);
-    }
-    if let Some((view, consumed)) = publish {
-        crate::framewarp::publish_view(view, consumed);
-    }
+    let mut pending = held(&PENDING);
+    let mut queue = held(&QUEUED);
+    submit_pending(&mut pending, lists, |input| {
+        queue_guides(&mut queue, input, |i| &mut i.reset);
+    });
+    PENDING_ANY.store(!pending.is_empty(), Relaxed);
 }
 
 fn submit_pending<T>(pending: &mut Vec<(usize, Option<T>)>, lists: &[This], mut submit: impl FnMut(Option<T>)) {
@@ -1787,6 +1795,7 @@ fn forget_inputs() {
         let mut pending = held(&PENDING);
         pending.clear();
         PENDING_ANY.store(false, Relaxed);
+        held(&QUEUED).clear();
         *held(&SUBMITTED) = None;
     }
     let mut pool = held(&COPIES);
@@ -1839,13 +1848,22 @@ fn present_swap_chain(swap_chain: &IDXGISwapChain3) {
 /// Shows one of our pictures without holding [`PRESENTING`] across `Present()`.
 /// Must be called with neither [`SWAP_PRESENT`] nor [`PRESENTING`] held.
 fn show_unlocked(host: &Host, shown: Shown) {
+    show_with_markers(host, shown, None);
+}
+
+fn show_with_markers(host: &Host, shown: Shown, reflex: Option<&mut crate::reflex::SubmissionEnd>) {
     let _present_guard = held(&SWAP_PRESENT);
     let swap_chain = {
         let mut presenting = held(&PRESENTING);
         presenting.as_mut().and_then(|p| p.prepare_show(host, shown))
     };
     if let Some(sc) = swap_chain {
-        present_swap_chain(&sc);
+        if let Some(reflex) = reflex {
+            reflex.mark_submitted();
+            reflex.present(|| present_swap_chain(&sc));
+        } else {
+            present_swap_chain(&sc);
+        }
     }
 }
 
@@ -1934,6 +1952,7 @@ pub(crate) fn present(
     window: [u32; 2],
     format: DXGI_FORMAT,
     plain: bool,
+    reflex: &mut crate::reflex::SubmissionEnd,
 ) -> bool {
     if crate::xefg::presents() {
         // Intel's swap chain generates (`crate::xefg`): one generator at a time.
@@ -2261,7 +2280,7 @@ pub(crate) fn present(
         p.anew = true;
         p.earlier = None;
         drop(presenting);
-        show_unlocked(host, Shown::Kept);
+        show_with_markers(host, Shown::Kept, Some(reflex));
         return true;
     }
     p.failures = 0;
@@ -2274,7 +2293,7 @@ pub(crate) fn present(
     let interval = p.interval;
     let sent_at = Instant::now();
     drop(presenting);
-    show_unlocked(host, Shown::Generated(0));
+    show_with_markers(host, Shown::Generated(0), Some(reflex));
     {
         let mut presenting = held(&PRESENTING);
         if let Some(p) = presenting.as_mut() {
@@ -3038,11 +3057,13 @@ fn streamline_frame(
 
 /// The swap chain's buffers are about to be made again: nothing of ours
 /// waits to be shown, and no list of ours that names a buffer still runs.
-pub(crate) fn before_resize() {
+pub(crate) fn before_resize() -> bool {
+    held(&QUEUED).clear();
+    *held(&SUBMITTED) = None;
     if crate::streamline::active() && SL_EACH.load(Relaxed) != 0 {
         // Off for the resize (DLSS-G presents on a thread of its own while
         // on); the next frame with inputs turns it on again.
-        crate::streamline::resizing();
+        if !crate::streamline::resizing() { return false; }
         SL_PRESENTS.store(0, Relaxed);
         *held(&SL_EARLIER) = None;
     }
@@ -3114,6 +3135,7 @@ pub(crate) fn before_resize() {
         }
         COPIES_ANY.store(!pool.is_empty(), Relaxed);
     }
+    true
 }
 
 /// Whether the steps between shown pictures start when the card has made the
@@ -3347,6 +3369,20 @@ mod tests {
             assert_eq!(constants.prev_clip_to_clip, super::single(&translation(-motion)));
             earlier = Some(current);
         }
+    }
+
+    #[test]
+    fn submitted_guides_are_ordered_and_bounded() {
+        let mut queue = std::collections::VecDeque::new();
+        for i in [Some((1,false)), None, Some((3,false))] {
+            super::queue_guides(&mut queue, i, |i| &mut i.1);
+        }
+        assert_eq!(queue.pop_front(), Some(Some((1,false))));
+        assert_eq!(queue.pop_front(), Some(None));
+        for n in 4..=6 { super::queue_guides(&mut queue, Some((n,false)), |i| &mut i.1); }
+        assert_eq!(queue.len(), 3);
+        assert_eq!(queue.pop_front(), Some(Some((4,true))));
+        assert_eq!(queue.pop_front(), Some(Some((5,false))));
     }
 
     #[test]

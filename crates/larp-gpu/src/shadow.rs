@@ -89,7 +89,7 @@ pub(crate) struct Shadow {
     verified: Mutex<Vec<u64>>,
     /// Clean spans `(from, to) -> (guarded, asked_at, region_epoch)` for O(1)
     /// skip checks without scanning `copied`.
-    clean_spans: Mutex<std::collections::HashMap<(usize, usize), (bool, u64, u64)>>,
+    clean_spans: Mutex<crate::host::FastMap<(usize, usize), (bool, u64, u64)>>,
     /// Whether the memory is write-watched: unknown, yes, no, or guarded view.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
@@ -281,9 +281,26 @@ pub(crate) static MERGE_SETTLES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 
 /// smaller buffers are then found by the card's hashes too, and with that
 /// the first room's walls were drawn in every run.
 const CARD_LEAST: u64 = 1 << 20;
-/// The most bytes of copies in the card's memory (their "before" twins not
-/// counted: a copy shaders write takes its size twice).
+/// Default maximum bytes of copies in the card's memory (compared against
+/// `CARD_BYTES[0]` only — `CARD_BYTES[1]` holds 16 B/64 KiB piece hashes,
+/// not a VRAM twin).
 const CARD_MOST: u64 = 1024 << 20;
+
+/// Scales the `CARD_BYTES[0]` ceiling for the adapter's dedicated memory
+/// (`256 MiB` at `<= 6.5 GiB`, `512 MiB` at `<= 8.5 GiB`, `1024 MiB` otherwise).
+fn card_most_for(physical: u64) -> u64 {
+    if physical != 0 && physical <= (6656 << 20) {
+        256 << 20
+    } else if physical != 0 && physical <= (8704 << 20) {
+        512 << 20
+    } else {
+        CARD_MOST
+    }
+}
+
+fn card_most() -> u64 {
+    card_most_for(host().map_or(0, |h| h.adapter_memory()))
+}
 
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -341,7 +358,7 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
-    let (least, most) = (CARD_LEAST, CARD_MOST);
+    let (least, most) = (CARD_LEAST, card_most());
     if size < least || size >= 1 << 30 {
         return None;
     }
@@ -1396,14 +1413,16 @@ fn shrink_set_if_bloated<T: Eq + std::hash::Hash>(s: &mut std::collections::Hash
     }
 }
 
-fn shrink_map_if_bloated<K: Eq + std::hash::Hash, V>(m: &mut std::collections::HashMap<K, V>) {
+fn shrink_map_if_bloated<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(
+    m: &mut std::collections::HashMap<K, V, S>,
+) {
     let (len, cap) = (m.len(), m.capacity());
     if (len == 0 && cap > 0) || (cap > SHRINK_MIN_CAP && cap > len.saturating_mul(4)) {
         m.shrink_to_fit();
     }
 }
 
-fn clear_clean_spans(spans: &mut std::collections::HashMap<(usize, usize), (bool, u64, u64)>) {
+fn clear_clean_spans(spans: &mut crate::host::FastMap<(usize, usize), (bool, u64, u64)>) {
     spans.clear();
     if spans.capacity() > SHRINK_MIN_CAP {
         spans.shrink_to(SHRINK_MIN_CAP);
@@ -2358,8 +2377,18 @@ pub(crate) fn merged_stats() -> [u64; 3] {
 
 /// The runs of bytes where `now` differs from `was` (of one length), as
 /// (offset, bytes) in order: every differing byte is in a run and no equal
-/// byte is.
+/// byte is. Dispatches to AVX2 (4x`_mm256_cmpeq_epi8` 128 B fast-forward +
+/// edge scan, `Darner 698373f469`) when available.
 fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if now.len().min(was.len()) >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: runtime-checked AVX2 support.
+        return unsafe { changed_runs_avx2(now, was) };
+    }
+    changed_runs_scalar(now, was)
+}
+
+fn changed_runs_scalar(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     let n = now.len().min(was.len());
     let mut runs = Vec::new();
     let mut i = 0;
@@ -2379,6 +2408,95 @@ fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
             i += 1;
         }
         runs.push((first, i - first));
+    }
+    runs
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn changed_runs_avx2(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::{_mm256_and_si256, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8};
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::{_mm256_and_si256, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8};
+
+    let n = now.len().min(was.len());
+    let now_ptr = now.as_ptr();
+    let was_ptr = was.as_ptr();
+    let mut runs = Vec::new();
+    let mut open: Option<usize> = None;
+    let mut i = 0usize;
+
+    while i + 32 <= n {
+        // 128-byte fast-forward while no run is open.
+        while open.is_none() && i + 128 <= n {
+            // SAFETY: `i + 128 <= n` covers all four 32-byte unaligned loads in both slices.
+            let mask = unsafe {
+                let p0 = _mm256_loadu_si256(now_ptr.add(i).cast());
+                let q0 = _mm256_loadu_si256(was_ptr.add(i).cast());
+                let p1 = _mm256_loadu_si256(now_ptr.add(i + 32).cast());
+                let q1 = _mm256_loadu_si256(was_ptr.add(i + 32).cast());
+                let p2 = _mm256_loadu_si256(now_ptr.add(i + 64).cast());
+                let q2 = _mm256_loadu_si256(was_ptr.add(i + 64).cast());
+                let p3 = _mm256_loadu_si256(now_ptr.add(i + 96).cast());
+                let q3 = _mm256_loadu_si256(was_ptr.add(i + 96).cast());
+                let eq = _mm256_and_si256(
+                    _mm256_and_si256(_mm256_cmpeq_epi8(p0, q0), _mm256_cmpeq_epi8(p1, q1)),
+                    _mm256_and_si256(_mm256_cmpeq_epi8(p2, q2), _mm256_cmpeq_epi8(p3, q3)),
+                );
+                _mm256_movemask_epi8(eq)
+            };
+            if mask == -1i32 {
+                i += 128;
+            } else {
+                break;
+            }
+        }
+        if i + 32 > n {
+            break;
+        }
+        // SAFETY: `i + 32 <= n` covers both 32-byte unaligned loads.
+        let eq_mask = unsafe {
+            let p = _mm256_loadu_si256(now_ptr.add(i).cast());
+            let q = _mm256_loadu_si256(was_ptr.add(i).cast());
+            _mm256_movemask_epi8(_mm256_cmpeq_epi8(p, q)) as u32
+        };
+        let diff = !eq_mask;
+        if diff == 0 {
+            if let Some(start) = open.take() {
+                runs.push((start, i - start));
+            }
+        } else if diff == u32::MAX {
+            if open.is_none() {
+                open = Some(i);
+            }
+        } else {
+            let mut edges = diff ^ ((diff << 1) | u32::from(open.is_some()));
+            while edges != 0 {
+                let bit = edges.trailing_zeros() as usize;
+                edges &= edges - 1;
+                let pos = i + bit;
+                if let Some(start) = open.take() {
+                    runs.push((start, pos - start));
+                } else {
+                    open = Some(pos);
+                }
+            }
+        }
+        i += 32;
+    }
+
+    while i < n {
+        let differs = now[i] != was[i];
+        if differs && open.is_none() {
+            open = Some(i);
+        } else if !differs && let Some(start) = open.take() {
+            runs.push((start, i - start));
+        }
+        i += 1;
+    }
+    if let Some(start) = open {
+        runs.push((start, n - start));
     }
     runs
 }
@@ -4519,32 +4637,35 @@ impl Shadow {
     fn update_free(&self, from: usize, to: usize) -> usize {
         let mode = self.watched.load(Ordering::Relaxed);
         if mode != NOT_WATCHED {
-            let cached = {
-                let spans = self.clean_spans.lock().unwrap_or_else(|e| e.into_inner());
-                spans.get(&(from, to)).copied()
-            };
-            if let Some((is_guarded, last_asked, prev_ep)) = cached {
-                let still_clean = if is_guarded && mode == WATCHED_GUARDED {
-                    crate::watch::clean_guarded_or_journal(from, to, last_asked, Some(prev_ep))
-                } else if !is_guarded && mode == 1 {
-                    crate::watch::clean_ahead_or_journal(from, to, last_asked, Some(prev_ep))
+            let still_clean = {
+                let mut spans = self.clean_spans.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(&mut (is_guarded, last_asked, ref mut prev_ep)) = spans.get_mut(&(from, to)) {
+                    let ep = if is_guarded && mode == WATCHED_GUARDED {
+                        crate::watch::clean_guarded_or_journal(from, to, last_asked, Some(*prev_ep))
+                    } else if !is_guarded && mode == 1 {
+                        crate::watch::clean_ahead_or_journal(from, to, last_asked, Some(*prev_ep))
+                    } else {
+                        None
+                    };
+                    if let Some(new_ep) = ep {
+                        *prev_ep = new_ep;
+                        true
+                    } else {
+                        false
+                    }
                 } else {
-                    None
-                };
-                if let Some(new_ep) = still_clean {
-                    if new_ep != prev_ep {
-                        let mut spans = self.clean_spans.lock().unwrap_or_else(|e| e.into_inner());
-                        spans.insert((from, to), (is_guarded, last_asked, new_ep));
-                    }
-                    #[cfg(feature = "diagnostics")]
-                    {
-                        use crate::copystat::{C, add};
-                        let n = (to - from) as u64;
-                        add(C::Checked, n);
-                        add(C::Unchanged, n);
-                    }
-                    return 0;
+                    false
                 }
+            };
+            if still_clean {
+                #[cfg(feature = "diagnostics")]
+                {
+                    use crate::copystat::{C, add};
+                    let n = (to - from) as u64;
+                    add(C::Checked, n);
+                    add(C::Unchanged, n);
+                }
+                return 0;
             }
 
             let skip = cold_skip();
@@ -7281,7 +7402,7 @@ pub(crate) fn place_move(copy: &Arc<Shadow>, bytes: u64, frame: u64) -> bool {
         }
         window_mirror(start, len, true)
     } else {
-        if CARD_BYTES[0].load(Ordering::Relaxed).saturating_add(bytes) > CARD_MOST {
+        if CARD_BYTES[0].load(Ordering::Relaxed).saturating_add(bytes) > card_most() {
             return false;
         }
         mirrored(start, len, true)
@@ -8476,7 +8597,7 @@ mod snapshot_pool_tests {
         shrink_vec_if_bloated(&mut dense);
         assert_eq!(dense.capacity(), 512);
 
-        let mut spans = std::collections::HashMap::<(usize, usize), (bool, u64, u64)>::with_capacity(8192);
+        let mut spans = crate::host::FastMap::<(usize, usize), (bool, u64, u64)>::with_capacity_and_hasher(8192, Default::default());
         spans.insert((0, 64), (false, 1, 2));
         clear_clean_spans(&mut spans);
         assert!(spans.is_empty());
@@ -8784,7 +8905,9 @@ mod wide_pool_tests {
 
 #[cfg(test)]
 mod wide_chunk_tests {
-    use super::{Job, wide};
+    use super::{Job, card_most_for, changed_runs, changed_runs_scalar, wide};
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    use super::changed_runs_avx2;
     use std::sync::{Arc, Mutex};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -9030,5 +9153,64 @@ mod wide_chunk_tests {
             .expect("worker pool hung on follow-up batch after panic");
         handle2.join().expect("follow-up wrapper thread failed");
         assert_eq!(after.load(Ordering::Relaxed), 16);
+    }
+
+    #[test]
+    fn card_most_scales_for_6gb_8gb_and_larger_cards() {
+        assert_eq!(card_most_for(6 << 30), 256 << 20);
+        assert_eq!(card_most_for(6656 << 20), 256 << 20);
+        assert_eq!(card_most_for((6656 << 20) + 1), 512 << 20);
+        assert_eq!(card_most_for(8 << 30), 512 << 20);
+        assert_eq!(card_most_for(8704 << 20), 512 << 20);
+        assert_eq!(card_most_for((8704 << 20) + 1), 1024 << 20);
+        assert_eq!(card_most_for(12 << 30), 1024 << 20);
+        assert_eq!(card_most_for(0), 1024 << 20);
+    }
+
+    #[test]
+    fn changed_runs_avx2_matches_scalar_across_boundaries() {
+        let check = |now: &[u8], was: &[u8]| {
+            let expected = changed_runs_scalar(now, was);
+            assert_eq!(changed_runs(now, was), expected);
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: runtime-checked AVX2 support.
+                assert_eq!(unsafe { changed_runs_avx2(now, was) }, expected);
+            }
+        };
+
+        check(&[], &[]);
+        for len in [0usize, 1, 7, 8, 31, 32, 33, 63, 64, 127, 128, 129, 255, 256, 257, 300] {
+            let base = vec![0x42u8; len];
+            check(&base, &base);
+            let all_diff = vec![0x99u8; len];
+            check(&all_diff, &base);
+            for pos in [0, 31, 32, 63, 64, 127, 128, 129, len.saturating_sub(1)] {
+                if pos < len {
+                    let mut one = base.clone();
+                    one[pos] ^= 1;
+                    check(&one, &base);
+                }
+            }
+        }
+
+        // Runs crossing 32 B and 128 B boundaries, including trailing open run.
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut a = vec![0u8; 640];
+        let mut b = vec![0u8; 640];
+        for i in 0..a.len() {
+            let v = (next() & 0xff) as u8;
+            a[i] = v;
+            b[i] = if (next() % 5) == 0 { v ^ 0xff } else { v };
+        }
+        check(&a, &b);
+        check(&a[1..], &b[1..]);
+        check(&a[..511], &b[..511]);
     }
 }

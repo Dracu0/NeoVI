@@ -46,6 +46,7 @@
 // Not established: how often the console's cap of 0xfffe node tests is reached for this pass's rays (it would
 // show as rays counted there and not here).
 
+#include "ray_safe.hlsli"
 static bool _3734;
 static uint _3772;
 static int _3866;
@@ -350,7 +351,7 @@ void comp_main()
             {
                 RayDesc site1_ray = {site1_origin, site1_tmin, site1_direction, site1_tmax};
                 RayQuery<RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> site1_q;
-                site1_q.TraceRayInline(scene0, 128u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 213u, site1_ray);
+                site1_q.TraceRayInline(scene0, 128u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 213u, ray_safe(site1_ray));
                 while (site1_q.Proceed())
                 {
                 }

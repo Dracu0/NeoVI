@@ -1,6 +1,6 @@
 //! Isolate the two sources of DLSS history rejection when diagnosing shimmer.
-//! Inspired by ZerefDragnee1l's LarpCity #1558. VODKA normally supplies the
-//! title mask to SR and RR, with a luminance fallback only for RR.
+//! Inspired by ZerefDragnee1l's LarpCity #1558. By default, the layer supplies
+//! the title mask to SR and RR, with a luminance fallback only for RR.
 
 use std::ffi::c_void;
 use std::sync::OnceLock;

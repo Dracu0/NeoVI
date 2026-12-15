@@ -1268,7 +1268,7 @@ impl Feed {
         from: usize,
         to: usize,
         made: &mut Option<Made>,
-        later: &mut Vec<(usize, *mut u8, usize)>,
+        later: &mut InPlace,
     ) -> Result<bool, Want> {
         if self.direct == 0 {
             return Ok(false);
@@ -1294,6 +1294,28 @@ impl Feed {
         }
         later.push((from, dst, to - from));
         Ok(true)
+    }
+}
+
+/// Inline storage for direct-write ranges taken under the feed lock (`vodka a99e7d9582`).
+type InPlace = smallvec::SmallVec<[(usize, *mut u8, usize); 4]>;
+
+/// Timer for `HELD_US` that skips `Instant::now()` in non-`diagnostics`
+/// release builds unless `DEBUG` logging is enabled (`larpcity-neo f44b417f47`).
+struct FeedTimer(Option<std::time::Instant>);
+
+impl FeedTimer {
+    #[inline]
+    fn start() -> Self {
+        let on = cfg!(feature = "diagnostics") || tracing::enabled!(tracing::Level::DEBUG);
+        Self(on.then(std::time::Instant::now))
+    }
+
+    #[inline]
+    fn finish(self) {
+        if let Some(at) = self.0 {
+            count(HELD_US, at.elapsed().as_micros() as u64);
+        }
     }
 }
 
@@ -2404,10 +2426,10 @@ pub fn written(address: usize, len: usize, event: Event) {
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
     // `LARP_HEAP_DIRECT`: ranges taken for writing in place, written once the lock is let go.
-    let mut in_place: Vec<(usize, *mut u8, usize)> = Vec::new();
+    let mut in_place: InPlace = smallvec::SmallVec::new();
     loop {
         let mut feed = feed();
-        let held = std::time::Instant::now();
+        let held = FeedTimer::start();
         let Some(heap) = &feed.heap else {
             feed.before_fill = feed.before_fill.wrapping_add(1);
             drop(feed);
@@ -2470,7 +2492,7 @@ pub fn written(address: usize, len: usize, event: Event) {
             Some((direct::take_write_ticket(), direct::writing(in_place.len())))
         };
         drop(feed);
-        count(HELD_US, held.elapsed().as_micros() as u64);
+        held.finish();
         // `LARP_HEAP_DIRECT`: the bytes taken in place, with no feed lock
         // held but serialized against each other in announcement order.
         if let Some((ticket, direct_epoch)) = direct {
@@ -3590,12 +3612,12 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     let mut made = None;
     let (mut guard, held) = loop {
         let mut guard = feed();
-        let held = std::time::Instant::now();
+        let held = FeedTimer::start();
         let Err(want) = guard.flush_pending(&mut made) else {
             break (guard, held);
         };
         drop(guard);
-        count(HELD_US, held.elapsed().as_micros() as u64);
+        held.finish();
         drop(made.take());
         match want.make() {
             Some(upload) => made = Some(upload),
@@ -3603,7 +3625,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
                 no_upload_memory();
                 // Leave the unflushed writes buffered for the next drain.
                 let guard = feed();
-                break (guard, std::time::Instant::now());
+                break (guard, FeedTimer::start());
             }
         }
     };
@@ -3618,7 +3640,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
         (heap.start, heap.shadow.buffer.clone())
     });
     drop(guard);
-    count(HELD_US, held.elapsed().as_micros() as u64);
+    held.finish();
     let Some((heap_start, buffer)) = heap_info else {
         drop(sc);
         drop(made);

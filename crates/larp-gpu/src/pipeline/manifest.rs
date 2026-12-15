@@ -5,7 +5,7 @@
 //! describing its host pipeline (`HostPipeline::new`) to learn that name.
 //!
 //! Ported from LarpCity (`gamingwithhomie69/larpcity` `pipeline/manifest.rs`,
-//! GPL-3.0-or-later) and adapted to VODKA's shader-cache identity and runtime
+//! GPL-3.0-or-later) and adapted to the layer's shader-cache identity and runtime
 //! switches. Per-identity storage adapted from wh0am-i
 //! (skuza-oss/vodka#1314).
 //!
@@ -195,6 +195,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_HEAP_DIRECT",
     "LARP_OBJECT_DIRECT",
     "LARP_BARRIER_MERGE",
+    "LARP_SCOPED_BARRIERS",
     "LARP_TRANSITION_RUNS",
     "LARP_COALESCE_LIST_BARRIERS",
     "LARP_STRIPED_SWEEP",
@@ -203,6 +204,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_COMPACT_TEXTURES",
     "LARP_COMPACT_TIMING",
     "LARP_GPU_DETILE",
+    "LARP_BATCH_DETILE",
     "LARP_DLSS_KEEP_SR",
     "LARP_DLSS_BIAS_MASK",
     "LARP_MMCSS_RELAY",
@@ -211,6 +213,28 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_ALIAS_OWN",
     "LARP_ALIAS_WHOLE",
     "LARP_ALIAS_SHARE_MIN",
+    // Wave 1/2 runtime, scheduler, copy, discovery, and cache-policy knobs.
+    // (`LARP_FRAME_WARP_MAX_DEG` is already matched by `RUNTIME_ONLY_PREFIXES`.)
+    "LARP_VIEW_AGE",
+    "LARP_BUFOBJ_WRITE_EARLY",
+    "LARP_RT_NO_UPDATE",
+    "LARP_RT_COMPACT_PREBUILT",
+    "LARP_TEXEVENT_THREADS",
+    "LARP_DSTORAGE_FILE_READS",
+    "LARP_DISABLE_ECOQOS",
+    "LARP_XMA_SIMD",
+    "LARP_XMA_CARRY",
+    "LARP_SPLIT_UNREAD",
+    "LARP_PROMOTED_STAGE_CACHE",
+    "LARP_AMD_LEAVE_OUT",
+    "LARP_PIECES_COPY_UNORDERED",
+    "LARP_GEOMETRY_WHOLE",
+    "LARP_NEO_PSO_PACK",
+    "LARP_VERIFY_BLOBS",
+    // SDK discovery paths do not change the title's pipeline descriptions.
+    "LARP_DLSS_PATH",
+    "LARP_FSR_PATH",
+    "LARP_XESS_PATH",
     "LARP_LATEWARP_PATH",
     "LARP_STAGING_IDLE_MS",
     "LARP_DSTORAGE_STAGING_MB",
@@ -480,13 +504,13 @@ fn flush_loaded(loaded: &Loaded) -> Option<io::Result<usize>> {
             return None;
         }
         state.dirty = false;
-        scratch.entries.clear();
-        scratch.entries.reserve(state.entries.len());
-        scratch.entries.extend(state.entries.iter().map(|(&k, &v)| (k, v)));
-        scratch.entries.len()
+        let entries = state.entries.iter().map(|(&k, &v)| (k, v));
+        let count = entries.len();
+        snapshot_into(&loaded.identity, entries, &mut scratch.bytes);
+        count
     };
-    let s = &mut *scratch;
-    encode_into(&loaded.identity, &mut s.entries, &mut s.bytes);
+    // Sort and hash after releasing the state lock (skuza-oss/vodka a99e7d9582).
+    finish_snapshot(&mut scratch.bytes);
     let written = write_whole(&loaded.path, &scratch.bytes);
     scratch.entries.clear();
     scratch.bytes.clear();
@@ -538,26 +562,50 @@ fn decode(bytes: &[u8], identity: &[u8; IDENTITY]) -> Option<Entries> {
     Some(entries)
 }
 
-/// The file of `entries` (in sorted order, so that one content is one file).
-fn encode_into(identity: &[u8; IDENTITY], entries: &mut [([u8; 16], [u8; 16])], bytes: &mut Vec<u8>) {
-    entries.sort_unstable();
-    let needed = HEADER + entries.len() * RECORD + blake3::OUT_LEN;
+/// Copy the records directly into the reusable file buffer while holding the
+/// state lock. Reserve the trailing digest space so [`finish_snapshot`] can
+/// sort and hash in place after releasing the lock.
+fn snapshot_into(
+    identity: &[u8; IDENTITY],
+    entries: impl ExactSizeIterator<Item = ([u8; 16], [u8; 16])>,
+    bytes: &mut Vec<u8>,
+) {
+    let end = HEADER + entries.len() * RECORD;
     bytes.clear();
-    bytes.reserve(needed);
-    bytes.extend_from_slice(MAGIC);
-    bytes.extend_from_slice(identity);
-    for &(key, name) in entries.iter() {
-        bytes.extend_from_slice(&key);
-        bytes.extend_from_slice(&name);
+    bytes.resize(end + blake3::OUT_LEN, 0);
+    bytes[..MAGIC.len()].copy_from_slice(MAGIC);
+    bytes[MAGIC.len()..HEADER].copy_from_slice(identity);
+    let (records, _) = bytes[HEADER..end].as_chunks_mut::<RECORD>();
+    for (record, (key, name)) in records.iter_mut().zip(entries) {
+        record[..16].copy_from_slice(&key);
+        record[16..].copy_from_slice(&name);
     }
-    let digest = blake3::hash(bytes);
-    bytes.extend_from_slice(digest.as_bytes());
 }
 
 #[cfg(test)]
-fn encode(identity: &[u8; IDENTITY], mut entries: Vec<([u8; 16], [u8; 16])>) -> Vec<u8> {
+fn snapshot(
+    identity: &[u8; IDENTITY],
+    entries: impl ExactSizeIterator<Item = ([u8; 16], [u8; 16])>,
+) -> Vec<u8> {
     let mut bytes = Vec::new();
-    encode_into(identity, &mut entries, &mut bytes);
+    snapshot_into(identity, entries, &mut bytes);
+    bytes
+}
+
+/// Sort and hash after releasing the state lock. Reading each unique key
+/// as big-endian preserves the v2 byte order without comparing blob names.
+fn finish_snapshot(bytes: &mut [u8]) {
+    let (body, digest) = bytes.split_at_mut(bytes.len() - blake3::OUT_LEN);
+    let (records, tail) = body[HEADER..].as_chunks_mut::<RECORD>();
+    debug_assert!(tail.is_empty());
+    records.sort_unstable_by_key(|record| u128::from_be_bytes(*record.first_chunk().unwrap()));
+    digest.copy_from_slice(blake3::hash(body).as_bytes());
+}
+
+#[cfg(test)]
+fn encode(identity: &[u8; IDENTITY], entries: Vec<([u8; 16], [u8; 16])>) -> Vec<u8> {
+    let mut bytes = snapshot(identity, entries.into_iter());
+    finish_snapshot(&mut bytes);
     bytes
 }
 
@@ -746,8 +794,15 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     crate::shader_cache::hash_amd_settings(&mut hash);
     hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
-    hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
-    for name in larp_shader::SWITCHES {
+    crate::shader_cache::hash_host_switches(&mut hash);
+    if let Some(key) = larp_shader::emit::no_live_quads_key() {
+        hash.update(b"LARP_NO_LIVE_QUADS=");
+        hash.update(key.as_bytes());
+        hash.update(&[0]);
+    }
+    let global: Vec<&str> = crate::shader_cache::global_switches().collect();
+    hash.update(&(global.len() as u64).to_le_bytes());
+    for name in global {
         hash.update(&(name.len() as u64).to_le_bytes());
         hash.update(name.as_bytes());
         match std::env::var_os(name) {
@@ -858,6 +913,22 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_sorts_by_the_full_key_and_preserves_key_name_pairs() {
+        let identity = [7; IDENTITY];
+        let entries = (0..513u32).rev().map(|n| {
+            let key = u128::from(n);
+            (key.to_be_bytes(), (!key).to_be_bytes())
+        });
+        let mut bytes = snapshot(&identity, entries);
+        finish_snapshot(&mut bytes);
+        let decoded = decode(&bytes, &identity).unwrap();
+        assert_eq!(decoded.len(), 513);
+        for key in 0..513u128 {
+            assert_eq!(decoded[&key.to_be_bytes()], (!key).to_be_bytes());
+        }
+    }
+
+    #[test]
     fn a_host_float_mode_changes_the_translation_identity() {
         assert_ne!(translation_settings_for(0), translation_settings_for(1));
         assert_ne!(translation_settings_for(1), translation_settings_for(0b111));
@@ -946,6 +1017,13 @@ mod tests {
             "LARP_RR_FRESH_FRAMES", "LARP_PSO_BIND_TRACE_US", "LARP_PSO_PREBIND",
             "LARP_FRAME_RATE", "LARP_MEM_LOG", "LARP_LOG_FILE", "LARP_D3D12_DRED",
             "LARP_TRANSITION_RUNS", "LARP_COALESCE_LIST_BARRIERS",
+            "LARP_SCOPED_BARRIERS", "LARP_BATCH_DETILE", "VODKA_SCOPED_BARRIERS", "VODKA_BATCH_DETILE",
+            "LARP_VIEW_AGE", "LARP_BUFOBJ_WRITE_EARLY", "LARP_RT_NO_UPDATE",
+            "LARP_RT_COMPACT_PREBUILT", "LARP_TEXEVENT_THREADS", "LARP_DSTORAGE_FILE_READS",
+            "LARP_DISABLE_ECOQOS", "LARP_XMA_SIMD", "LARP_XMA_CARRY", "LARP_SPLIT_UNREAD",
+            "LARP_PROMOTED_STAGE_CACHE", "LARP_AMD_LEAVE_OUT", "LARP_PIECES_COPY_UNORDERED",
+            "LARP_GEOMETRY_WHOLE", "LARP_NEO_PSO_PACK", "LARP_VERIFY_BLOBS",
+            "LARP_DLSS_PATH", "LARP_FSR_PATH", "LARP_XESS_PATH", "LARP_FRAME_WARP_MAX_DEG",
             "LARP_STRIPED_SWEEP", "LARP_UPLOAD_TAILS",
         ] {
             let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
@@ -956,6 +1034,7 @@ mod tests {
             "LARP_MODS_DIR", "LARP_NO_MODS", "LARP_MNK",
             "LARP_CAPTURE_UNKNOWN", "LARP_CAPTURE_WORLD_UNKNOWN", "LARP_CAPTUREX",
             "LARP_REPLAY_UNKNOWN", "LARP_TABLE_REPLAY_UNKNOWN",
+            "LARP_FSR_PATH_EXTRA",
             "LARP_MIXER_CADENCE_UNKNOWN", "LARP_PIPELINE_RECOVERY_UNKNOWN",
             "LARP_FRAME_RATE_UNKNOWN", "LARP_MEM_LOG_UNKNOWN",
             "LARP_MFG_UNLOCKER", "LARP_RT", "LARP_AMD_GLASS_PREPASS", "VKD3D_CONFIG",

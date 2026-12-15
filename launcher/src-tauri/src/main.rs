@@ -549,7 +549,7 @@ fn main() {
                 legacy.to_owned()
             } else {
                 let dir = app.path().app_config_dir()?;
-                migrate_legacy_vodka_config(&dir, exe_dir.as_deref());
+                migrate_legacy_app_config(&dir, exe_dir.as_deref());
                 dir
             };
             let webview_data = base.join("webview");
@@ -642,12 +642,10 @@ fn portable_directory(dir: &Path) -> bool {
         || dir.join("vodka-portable.txt").is_file()
 }
 
-/// One-time migration from an earlier VODKA installation (`app.skuza.vodka`):
-/// preserves game folder, settings, save/cache directories, theme and language
-/// without duplicating multi-gigabyte caches, and repoints a legacy core
-/// executable (`vodka.exe` / `larp.exe`) to `neovi.exe` next to it or beside
-/// the running launcher.
-fn migrate_legacy_vodka_config(base: &Path, exe_dir: Option<&Path>) {
+/// Copy the configuration from `app.skuza.vodka` while preserving configured
+/// paths for the game, saves, and cache. Repoint a legacy core executable to
+/// `neovi.exe` next to it or beside the running launcher when available.
+fn migrate_legacy_app_config(base: &Path, exe_dir: Option<&Path>) {
     let dest = base.join("launcher-config.json");
     if dest.exists() {
         return;
@@ -682,7 +680,7 @@ fn migrate_legacy_vodka_config(base: &Path, exe_dir: Option<&Path>) {
                 changed = true;
             }
         }
-        // Upgrade untouched legacy VODKA default theme presets to NeoVI's flagship palette.
+        // Use the NeoVI preset when the legacy configuration has no custom theme colors.
         if cfg.theme.colors.is_empty() && cfg.theme.preset != "neovi" {
             cfg.theme.preset = "neovi".into();
             changed = true;
@@ -731,7 +729,7 @@ fn migrates_app_skuza_vodka_config_and_repoints_vodka_exe_to_neovi_exe() {
 
     let mut cfg = config::Config::default();
     cfg.paths.game_dir = temp.path().join("game");
-    cfg.paths.larp_exe = temp.path().join("old-vodka").join("vodka.exe");
+    cfg.paths.larp_exe = temp.path().join("old-install").join("vodka.exe");
     cfg.theme.preset = "zinc".into();
     fs::write(
         old_dir.join("launcher-config.json"),
@@ -739,7 +737,7 @@ fn migrates_app_skuza_vodka_config_and_repoints_vodka_exe_to_neovi_exe() {
     )
     .unwrap();
 
-    migrate_legacy_vodka_config(&new_dir, Some(&dist));
+    migrate_legacy_app_config(&new_dir, Some(&dist));
     let migrated: config::Config =
         serde_json::from_slice(&fs::read(new_dir.join("launcher-config.json")).unwrap()).unwrap();
     assert_eq!(migrated.paths.game_dir, cfg.paths.game_dir);

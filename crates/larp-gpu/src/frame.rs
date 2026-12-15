@@ -44,22 +44,27 @@ fn sleep_spin_split(wait: Duration) -> (Duration, Duration) {
     }
 }
 
-/// Hybrid sleep + `SPIN_MARGIN` spin tail wait; returns immediately when
-/// `wait` is zero.
-fn sleep_then_spin(wait: Duration) {
+/// Hybrid sleep + `SPIN_MARGIN` spin tail wait; counts the deadline from
+/// `sampled` so work done after sampling the clock does not extend the wait.
+/// Ported from `tyr0nsur/Darner@698373f469` (GPL-3.0-or-later).
+fn sleep_then_spin(sampled: Instant, wait: Duration) {
     if wait.is_zero() {
         return;
     }
-    let Some(deadline) = Instant::now().checked_add(wait) else {
+    let Some(deadline) = sampled.checked_add(wait) else {
         return;
     };
-    let (coarse, _) = sleep_spin_split(wait);
+    let (coarse, _) = sleep_spin_split(deadline.saturating_duration_since(Instant::now()));
     if !coarse.is_zero() {
         std::thread::sleep(coarse);
     }
     while Instant::now() < deadline {
         std::hint::spin_loop();
     }
+}
+
+fn fps_interval(fps: u32) -> Duration {
+    Duration::from_micros((1_000_000u64 + u64::from(fps) / 2) / u64::from(fps))
 }
 
 struct Clock {
@@ -110,8 +115,7 @@ impl FrameClock {
             self.live = None;
             return;
         };
-        let us = (1_000_000u64 + u64::from(fps) / 2) / u64::from(fps);
-        let interval = Duration::from_micros(us);
+        let interval = fps_interval(fps);
         // The title reads the previous value just before committing the
         // changed settings block. Absorb stale requests for four frames (#219).
         self.live = Some((interval, frame.saturating_add(4)));
@@ -130,12 +134,18 @@ impl FrameClock {
         if let Some((interval, until)) = self.live && frame <= until {
             return interval;
         }
-        // Adapted from @Anon0ne's #1073. Series S can request 60 Hz for a
-        // configured 40 FPS at boot and on later display commits (#1023).
-        match asked_us {
-            16_667 if self.configured_fps == Some(40) => Duration::from_micros(25_000),
-            0 => SIXTIETH,
-            us => Duration::from_micros(u64::from(us)),
+        // Generalize #1073 / jaxe 66e37da734: Series S can request a shorter
+        // interval than the user's configured cap (1..=1000 FPS) at boot and
+        // on later display commits.
+        let asked = if asked_us == 0 {
+            SIXTIETH
+        } else {
+            Duration::from_micros(u64::from(asked_us))
+        };
+        if let Some(fps) = self.configured_fps.filter(|&f| (1..=1000).contains(&f)) {
+            asked.max(fps_interval(fps))
+        } else {
+            asked
         }
     }
 }
@@ -295,15 +305,17 @@ fn last(kind: u32) -> &'static AtomicU64 {
 
 /// The next tick after now and after the last one a wait for `kind` ended
 /// on (an event happens once per tick: a wait woken a little early must not
-/// let the next one end on the same tick), and how long until it.
-fn next_tick(kind: u32) -> (u64, Duration) {
+/// let the next one end on the same tick), how long until it, and the clock
+/// sample `wait` was computed from.
+fn next_tick(kind: u32) -> (u64, Duration, Instant) {
     let mut clock = clock();
     let c = clock.timer.get_or_insert_with(|| Clock {
         start: Instant::now(),
         interval: SIXTIETH,
         first: 0,
     });
-    let elapsed = c.start.elapsed().as_nanos();
+    let sampled = Instant::now();
+    let elapsed = sampled.duration_since(c.start).as_nanos();
     let interval = c.interval.as_nanos().max(1);
     let tick =
         (c.first + (elapsed / interval + 1) as u64).max(last(kind).load(Ordering::Relaxed) + 1);
@@ -311,6 +323,7 @@ fn next_tick(kind: u32) -> (u64, Duration) {
     (
         tick,
         Duration::from_nanos(at.saturating_sub(elapsed) as u64),
+        sampled,
     )
 }
 
@@ -331,7 +344,7 @@ pub(crate) extern "system" fn wait(
     let origin = kind == ORIGIN;
     let interval = clock_interval();
     let even = origin && even_pacing();
-    let (mut tick, mut wait) = next_tick(kind);
+    let (mut tick, mut wait, mut sampled) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
     // A poll: its time is up before the clock's next tick can come.
     let poll = limit < interval;
@@ -342,7 +355,9 @@ pub(crate) extern "system" fn wait(
     });
     if even {
         let begun = *LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
-        wait = even_wait_duration(begun, Instant::now(), interval);
+        let even_sampled = Instant::now();
+        sampled = even_sampled;
+        wait = even_wait_duration(begun, even_sampled, interval);
     } else if limit >= wait
         && tick > last(kind).load(Ordering::Relaxed) + 1
     {
@@ -363,10 +378,10 @@ pub(crate) extern "system" fn wait(
         crate::host::note_hitch_us(crate::host::HITCH_FRAME_WAIT, wait_us);
     }
     let hr = if wait > limit {
-        sleep_then_spin(limit);
+        sleep_then_spin(sampled, limit);
         TIMEOUT
     } else {
-        sleep_then_spin(wait);
+        sleep_then_spin(sampled, wait);
         if even {
             // Keep the begin on the even schedule when on time (minor tail
             // overshoot does not add up); move to now when late.
@@ -470,10 +485,10 @@ mod tests {
         );
 
         let t0 = Instant::now();
-        sleep_then_spin(Duration::ZERO);
+        sleep_then_spin(t0, Duration::ZERO);
         assert!(t0.elapsed() < Duration::from_millis(5));
 
-        sleep_then_spin(Duration::MAX);
+        sleep_then_spin(Instant::now(), Duration::MAX);
     }
 
     #[test]
@@ -483,20 +498,30 @@ mod tests {
         assert_eq!(clock.effective_interval_us(33_333, 100), SIXTIETH);
         clock.apply(Some(30), None, 100);
         assert_eq!(clock.effective_interval_us(16_667, 104), Duration::from_micros(33_333));
-        assert_eq!(clock.effective_interval_us(25_000, 105), Duration::from_millis(25));
+        // Configured 30 FPS clamps a faster 40 FPS request (25 ms) up to 33.333 ms.
+        assert_eq!(clock.effective_interval_us(25_000, 105), Duration::from_micros(33_333));
     }
 
     #[test]
-    fn configured_40_corrects_only_the_reported_interval_at_boot_and_later() {
+    fn configured_fps_clamps_shorter_title_intervals_for_valid_caps() {
         let clock = FrameClock { configured_fps: Some(40), ..Default::default() };
         assert!(clock.timer.is_none());
         assert_eq!(clock.effective_interval_us(16_667, 0), Duration::from_millis(25));
-        assert_eq!(clock.effective_interval_us(0, 1), SIXTIETH);
-        for us in [8_333, 16_666, 20_000, 25_000, 33_333, 50_000] {
+        assert_eq!(clock.effective_interval_us(0, 1), Duration::from_millis(25));
+        for us in [8_333, 16_666, 20_000, 25_000] {
+            assert_eq!(clock.effective_interval_us(us, 100), Duration::from_millis(25));
+        }
+        for us in [33_333, 50_000] {
             assert_eq!(clock.effective_interval_us(us, 100), Duration::from_micros(u64::from(us)));
         }
         assert_eq!(clock.effective_interval_us(16_667, 200), Duration::from_millis(25));
-        for configured_fps in [None, Some(0), Some(20), Some(30), Some(45), Some(60)] {
+        for fps in [30, 40, 60, 120] {
+            let clock = FrameClock { configured_fps: Some(fps), ..Default::default() };
+            let cap = fps_interval(fps);
+            assert_eq!(clock.effective_interval_us(4_000, 0), cap);
+            assert_eq!(clock.effective_interval_us(50_000, 0), Duration::from_millis(50));
+        }
+        for configured_fps in [None, Some(0), Some(1001)] {
             let clock = FrameClock { configured_fps, ..Default::default() };
             assert_eq!(clock.effective_interval_us(16_667, 0), SIXTIETH);
         }

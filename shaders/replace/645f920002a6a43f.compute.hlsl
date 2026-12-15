@@ -56,6 +56,7 @@
 // Not established: the value of the title's cap (a run-time constant) and so how many rays the console writes as
 // capped; what the deferred gather does with a sentinel record.
 
+#include "ray_safe.hlsli"
 static uint _192;
 
 ByteAddressBuffer table_lists : register(t252, space1);
@@ -574,7 +575,7 @@ void comp_main()
                                 {
                                     RayDesc site1_ray = {site1_origin, 0.0f, site1_direction, site1_tmax};
                                     RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> site1_q;
-                                    site1_q.TraceRayInline(scene0, 17u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 192u, site1_ray);
+                                    site1_q.TraceRayInline(scene0, 17u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 192u, ray_safe(site1_ray));
                                     while (site1_q.Proceed())
                                     {
                                     }

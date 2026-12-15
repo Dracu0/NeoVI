@@ -26,6 +26,7 @@
 //   stack are not declared.
 // The rest is the translation as it came: every name is a number of the decompile.
 
+#include "ray_safe.hlsli"
 static bool _16615;
 static uint _16702;
 
@@ -621,7 +622,7 @@ void comp_main()
                         uint rq_count = 0u;
                         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                         RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
-                        rq.TraceRayInline(sceneP, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xA0u, rq_ray);
+                        rq.TraceRayInline(sceneP, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xA0u, ray_safe(rq_ray));
                         while (rq.Proceed())
                         {
                             // The walk's stop: it counts its passes (v26) and ends the lane with nothing committed when
@@ -783,7 +784,7 @@ void comp_main()
                                 uint rq_count = 0u;
                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                 RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
-                                rq.TraceRayInline(sceneQ, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xA0u, rq_ray);
+                                rq.TraceRayInline(sceneQ, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xA0u, ray_safe(rq_ray));
                                 while (rq.Proceed())
                                 {
                                     // The walk's stop: it counts its passes (v26) and ends the lane with nothing committed when
@@ -1208,7 +1209,7 @@ void comp_main()
                                         uint rq_count = 0u;
                                         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                         RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
-                                        rq.TraceRayInline(sceneP, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xA0u, rq_ray);
+                                        rq.TraceRayInline(sceneP, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xA0u, ray_safe(rq_ray));
                                         while (rq.Proceed())
                                         {
                                             // The walk's stop: it counts its passes (v27) and ends the lane with nothing committed when
@@ -1366,7 +1367,7 @@ void comp_main()
                                                 uint rq_count = 0u;
                                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                                 RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
-                                                rq.TraceRayInline(sceneQ, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xA0u, rq_ray);
+                                                rq.TraceRayInline(sceneQ, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xA0u, ray_safe(rq_ray));
                                                 while (rq.Proceed())
                                                 {
                                                     // The walk's stop: it counts its passes (v27) and ends the lane with nothing committed when

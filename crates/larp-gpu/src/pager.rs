@@ -810,35 +810,52 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
     ASKED.store(budget.unwrap_or(0), Relaxed);
 }
 
-/// The target for scaling streaming categories. Use the explicit target when
-/// present. For an adapter under 10 GiB, otherwise use a third of the lesser
-/// of its dedicated memory and the current process budget, rounded to 64 KiB.
-///
-/// `nvidia_wine` (a discrete NVIDIA card under Wine/Proton): the same third
-/// on a card of any size, but at most [`NVIDIA_WINE_MOST`]. There the title's
-/// own budgets stream so much that the NVIDIA kernel driver fails a GPU
-/// mapping (`intermapRegisterDmaMapping: Failed to insert new mapping node`,
-/// then the run dies, sometimes with the PC): on an RTX 3080 12 GB, driver
-/// 620.73, a budget of 5000 MB had three of five runs end so, 3000 MB none.
-fn auto_category_target(asked: u64, process_budget: u64, physical: u64, nvidia_wine: bool) -> u64 {
+/// The target for scaling streaming categories, rounded to 64 KiB:
+/// 1. Explicit `--stream-budget` (`asked != 0`) always wins.
+/// 2. UMA / iGPU (`clancy acf39481fb`): size from `Figures::system / 3`
+///    (process GPU memory budget) rather than a tiny BIOS carve-out.
+/// 3. `nvidia_wine` (discrete NVIDIA under Wine/Proton): a third of the lesser
+///    of dedicated memory and process budget, capped at [`NVIDIA_WINE_MOST`]
+///    (`3000 << 20`, avoiding `intermapRegisterDmaMapping` failures).
+/// 4. Discrete adapter under 10 GiB: `min(budget, dedicated).saturating_sub(4 GiB).max(2400 MiB)`,
+///    capped at `3/4 * min(budget, dedicated)`.
+fn auto_category_target(
+    asked: u64,
+    process_budget: u64,
+    system_budget: u64,
+    physical: u64,
+    uma: bool,
+    nvidia_wine: bool,
+) -> u64 {
     if asked != 0 {
         return asked;
+    }
+    if uma {
+        return (system_budget / 3) & !0xFFFF;
     }
     if physical == 0 {
         return 0;
     }
-    let third = (process_budget.min(physical) / 3) & !0xFFFF;
+    let cap = process_budget.min(physical);
     if nvidia_wine {
+        let third = (cap / 3) & !0xFFFF;
         return third.min(NVIDIA_WINE_MOST);
     }
     if physical >= (10 << 30) {
         return 0;
     }
-    third
+    cap.saturating_sub(4 << 30)
+        .max(2400 << 20)
+        .min((cap / 4) * 3)
+        & !0xFFFF
 }
 
 /// [`auto_category_target`]'s most on a discrete NVIDIA card under Wine.
 const NVIDIA_WINE_MOST: u64 = 3000 << 20;
+
+/// Small categories below 64 MiB stay untouched when scaling pool budgets so
+/// script/metadata pools cannot crash (`+0x3de62ca`).
+const CATEGORY_FLOOR: u64 = 64 << 20;
 
 /// The target the launch asked for (`larp run --stream-budget`) lowers
 /// the category budgets in its ratio to the console pool. Where the
@@ -865,10 +882,11 @@ fn lower_categories() {
     let asked = ASKED.load(Relaxed) & !0xFFFF;
     let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
     let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
-    let process = crate::cardmem::figures().map_or(0, |f| f.budget);
+    let (process, system) = crate::cardmem::figures().map_or((0, 0), |f| (f.budget, f.system));
+    let uma = crate::cardmem::is_uma();
     // Apply PR #746 only to a discrete NVIDIA adapter under Wine.
-    let nvidia_wine = physical != 0 && crate::host::on_wine() && larp_shader::emit::host_nvidia();
-    let asked = auto_category_target(asked, process, physical, nvidia_wine);
+    let nvidia_wine = !uma && physical != 0 && crate::host::on_wine() && larp_shader::emit::host_nvidia();
+    let asked = auto_category_target(asked, process, system, physical, uma, nvidia_wine);
     if asked == 0 {
         return;
     }
@@ -918,7 +936,11 @@ unsafe fn scale_categories(t: &Title, asked: u64) -> Option<[[u64; 2]; CATEGORIE
         // them before a hand-out.
         unsafe {
             c[0] = at.read_volatile();
-            c[1] = ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
+            c[1] = if c[0] < CATEGORY_FLOOR {
+                c[0]
+            } else {
+                ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF
+            };
             at.write_volatile(c[1]);
         }
     }
@@ -2688,7 +2710,7 @@ mod tests {
             let changed = unsafe { scale_categories(&title, 2500 * MIB) }.unwrap();
             assert_eq!(categories, [
                 678232064, 63242240, 65863680, 52690944, 65863680,
-                10485760, 5242880, 10485760, 655360, 0,
+                16 * MIB, 8 * MIB, 16 * MIB, 1 * MIB, 0,
             ]);
             assert_eq!(changed[0], [1029 * MIB, categories[0]]);
             assert_eq!(t.budget(), 3977 * MIB);
@@ -2855,30 +2877,61 @@ mod tests {
     }
 
     #[test]
-    fn auto_category_target_only_lowers_small_cards_without_an_asked_budget() {
+    fn category_scaling_preserves_categories_below_64_mib_floor() {
         const MIB: u64 = 1 << 20;
-        assert_eq!(auto_category_target(2000 * MIB, 8 << 30, 8 << 30, false), 2000 * MIB);
-        assert_eq!(auto_category_target(2000 * MIB, 16 << 30, 16 << 30, false), 2000 * MIB);
-        assert_eq!(auto_category_target(0, 8 << 30, 8 << 30, false), ((8 << 30) / 3) & !0xFFFF);
-        assert_eq!(auto_category_target(0, 6 << 30, 8 << 30, false), 2 << 30);
-        assert_eq!(auto_category_target(0, 8 << 30, 16 << 30, false), 0);
-        assert_eq!(auto_category_target(0, 4 << 30, 16 << 30, false), 0);
-        assert_eq!(auto_category_target(0, 10 << 30, 10 << 30, false), 0);
-        assert_eq!(auto_category_target(0, 16 << 30, 16 << 30, false), 0);
-        assert_eq!(auto_category_target(0, 0, 0, false), 0);
-        assert_eq!(auto_category_target(0, 8 << 30, 0, false), 0);
+        with_map_pool(3977 * MIB, 2, |t, _| {
+            let mut categories = [1029, 64, 63, 32, 16, 8, 4, 2, 1, 0].map(|mb| mb * MIB);
+            let title = Title { categories: (&raw mut categories) as usize, ..*t.0 };
+            // SAFETY: isolated live counters and category array, no workers.
+            let changed = unsafe { scale_categories(&title, 2000 * MIB) }.unwrap();
+            let expected_1029 = ((u128::from(1029 * MIB) * u128::from(2000 * MIB) / u128::from(3977 * MIB)) as u64) & !0xFFFF;
+            let expected_64 = ((u128::from(64 * MIB) * u128::from(2000 * MIB) / u128::from(3977 * MIB)) as u64) & !0xFFFF;
+            assert_eq!(categories[0], expected_1029);
+            assert_eq!(categories[1], expected_64);
+            for (i, &mb) in [63u64, 32, 16, 8, 4, 2, 1, 0].iter().enumerate() {
+                assert_eq!(categories[i + 2], mb * MIB, "category {} below 64 MiB must stay intact", i + 2);
+                assert_eq!(changed[i + 2], [mb * MIB, mb * MIB]);
+            }
+            assert_eq!(t.budget(), 3977 * MIB);
+        });
+    }
+
+    #[test]
+    fn auto_category_target_covers_explicit_uma_nvidia_wine_and_discrete_tiers() {
+        const MIB: u64 = 1 << 20;
+        // 1. Explicit --stream-budget always wins.
+        assert_eq!(auto_category_target(2000 * MIB, 8 << 30, 8 << 30, 8 << 30, false, false), 2000 * MIB);
+        assert_eq!(auto_category_target(2000 * MIB, 16 << 30, 16 << 30, 16 << 30, false, false), 2000 * MIB);
+        assert_eq!(auto_category_target(2000 * MIB, 4 << 30, 12 << 30, 512 * MIB, true, false), 2000 * MIB);
+        // 2. UMA sizes from Figures::system / 3 regardless of tiny carve-out.
+        assert_eq!(auto_category_target(0, 4 << 30, 9 << 30, 512 * MIB, true, false), 3 << 30);
+        assert_eq!(auto_category_target(0, 4 << 30, 16 << 30, 0, true, false), ((16 << 30) / 3) & !0xFFFF);
+        assert_eq!(auto_category_target(0, 0, 0, 512 * MIB, true, false), 0);
+        // 3. Discrete 6 GiB and 8 GiB: (cap - 4 GiB).max(2400 MiB).min(3/4 * cap).
+        assert_eq!(auto_category_target(0, 5226 * MIB, 5226 * MIB, 6 << 30, false, false), 2400 * MIB);
+        assert_eq!(auto_category_target(0, 6 << 30, 6 << 30, 6 << 30, false, false), 2400 * MIB);
+        assert_eq!(auto_category_target(0, 7200 * MIB, 7200 * MIB, 8 << 30, false, false), 3104 * MIB);
+        assert_eq!(auto_category_target(0, 8 << 30, 8 << 30, 8 << 30, false, false), 4 << 30);
+        assert_eq!(auto_category_target(0, 2 << 30, 2 << 30, 4 << 30, false, false), (2 << 30) / 4 * 3);
+        // 4. Discrete >= 10 GiB (including 12 GiB) stays unscaled.
+        assert_eq!(auto_category_target(0, 8 << 30, 8 << 30, 12 << 30, false, false), 0);
+        assert_eq!(auto_category_target(0, 8 << 30, 8 << 30, 16 << 30, false, false), 0);
+        assert_eq!(auto_category_target(0, 4 << 30, 4 << 30, 16 << 30, false, false), 0);
+        assert_eq!(auto_category_target(0, 10 << 30, 10 << 30, 10 << 30, false, false), 0);
+        assert_eq!(auto_category_target(0, 0, 0, 0, false, false), 0);
+        assert_eq!(auto_category_target(0, 8 << 30, 8 << 30, 0, false, false), 0);
     }
 
     #[test]
     fn auto_category_target_on_nvidia_under_wine_is_a_third_at_most_3000_mb() {
         const MIB: u64 = 1 << 20;
         // An asked-for target still stands.
-        assert_eq!(auto_category_target(5000 * MIB, 10 << 30, 12 << 30, true), 5000 * MIB);
+        assert_eq!(auto_category_target(5000 * MIB, 10 << 30, 10 << 30, 12 << 30, false, true), 5000 * MIB);
         // Any card size: a third, at most 3000 MB.
-        assert_eq!(auto_category_target(0, 10302 * MIB, 12 << 30, true), 3000 * MIB);
-        assert_eq!(auto_category_target(0, 22 << 30, 24 << 30, true), 3000 * MIB);
-        assert_eq!(auto_category_target(0, 7 << 30, 8 << 30, true), ((7 << 30) / 3) & !0xFFFF);
-        assert_eq!(auto_category_target(0, 0, 0, true), 0);
+        assert_eq!(auto_category_target(0, 10302 * MIB, 10302 * MIB, 12 << 30, false, true), 3000 * MIB);
+        assert_eq!(auto_category_target(0, 22 << 30, 22 << 30, 24 << 30, false, true), 3000 * MIB);
+        assert_eq!(auto_category_target(0, 7 << 30, 7 << 30, 8 << 30, false, true), ((7 << 30) / 3) & !0xFFFF);
+        assert_eq!(auto_category_target(0, 0, 0, 0, false, true), 0);
     }
 
     static TEST_SERIAL: Mutex<()> = Mutex::new(());

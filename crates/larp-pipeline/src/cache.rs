@@ -16,11 +16,19 @@ impl CacheKey {
 
     /// The same key for callers that consume their conversion in memory.
     pub fn for_version(id: &str, version: u32, input: &[u8]) -> Self {
+        Self::from_parts(id, version, &[input])
+    }
+
+    /// Like [`Self::for_version`], hashing `parts` in order without
+    /// concatenating them into a temporary buffer.
+    pub fn from_parts(id: &str, version: u32, parts: &[&[u8]]) -> Self {
         let mut h = blake3::Hasher::new();
         h.update(id.as_bytes());
         h.update(&[0]);
         h.update(&version.to_le_bytes());
-        h.update(input);
+        for part in parts {
+            h.update(part);
+        }
         CacheKey(h.finalize())
     }
 

@@ -2,7 +2,7 @@
 
 The Linux desktop launcher runs natively with Python and Tk. It starts the Windows runtime with [umu-launcher](https://github.com/Open-Wine-Components/umu-launcher) and Proton, or with a configured Wine prefix. The scripts launch the command-line runtime directly. They do not require WebView2 or the Windows installer. Direct3D 12 runs through [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton). Skip the Windows Agility SDK download on Linux.
 
-You need an x86-64-v3 CPU with AVX2, a current 64-bit Vulkan driver, a supported GPU and your own game files. Check `vulkaninfo --summary` for the hardware GPU before troubleshooting NeoVI. A software renderer is unsuitable. Earlier community testing reported gameplay on NVIDIA with GE-Proton 11-17 (see historical report [skuza-oss/vodka#204](https://github.com/skuza-oss/vodka/pull/204)). Other drivers, GPUs and releases need testing.
+You need an x86-64-v3 CPU with AVX2, a current 64-bit Vulkan driver, a supported GPU and your own game files. Check `vulkaninfo --summary` for the hardware GPU before troubleshooting NeoVI. A software renderer is unsuitable.
 
 ## Optional native launcher preview
 
@@ -28,7 +28,9 @@ cd neovi
 
 The launcher saves choices in `$XDG_CONFIG_HOME/neovi/launcher.json` (usually `~/.config/neovi/launcher.json`). **Inherit** preserves environment variables and in-game settings. Explicit graphics overrides pin the corresponding F10 settings until you switch back to **Inherit**. Use separate prefix directories for each runner. Blank paths use the defaults below. An exported `WINEPREFIX` applies only to the runner selected by `NEOVI_RUNNER` in the shell (Proton by default).
 
-**Compatibility** remains experimental. For example, [#1107](https://github.com/skuza-oss/vodka/issues/1107) reported gameplay on a Radeon RX 6700 XT with GE-Proton 11-17 on v0.7.0, along with facial animation problems and a later crash. The Linux launcher does not include the Windows launcher's updater, mod manager or optional runtime downloads. To update, extract the new package separately, retain your prefix, saves and cache, then repeat the checks.
+**Compatibility** remains experimental. Upstream community reports describe gameplay with GE-Proton 11-17 on NVIDIA and on a Radeon RX 6700 XT. The Radeon report tested upstream v0.7.0 and also describes facial animation problems and a later crash. [NVIDIA test report](https://github.com/skuza-oss/vodka/pull/204), [Radeon test report](https://github.com/skuza-oss/vodka/issues/1107).
+
+The Linux launcher does not include the Windows launcher's updater, mod manager or optional runtime downloads. To update, extract the new package separately, retain your prefix, saves and cache, then repeat the checks.
 
 ## Terminal quick start with Proton
 
@@ -82,7 +84,8 @@ The graphics driver must expose Shader Model 6.6 and enhanced barriers through v
 - To choose a log on Proton or Wine, set `LARP_LOG_FILE` to an absolute file path in an existing writable directory outside the checkout. Each launch overwrites that file. The wrapper skips Linux paths pointing to symlinks or special files. If the file cannot be opened, logging continues on stderr. Review paths before sharing.
 - For missing imports, check the complete archive and the chosen runner's x64 libraries. For shader errors, check the matching `shader-replace/` folder and verified compiler. Use a fresh folder if an existing DLL conflicts. An SDK cabinet warning about extra bytes at the end can occur during extraction. Both hashes must pass.
 - If the log says `Load4` is missing on `RWByteAddressBuffer` while compiling `copies of positions`, check which shader compiler Wine loaded. Run `bash linux/setup.sh --check` from the extracted archive. If the compiler is missing, use `bash linux/setup.sh --install-compiler`, then launch through `linux/run.sh`. It requests the native compiler for that launch only. The expected x64 DLL SHA-256 is `3e56c1a0867aa04cbca948b3664fcac5d51275865cd044a45a3fd6ce636ee914`. With hardware ray tracing enabled and supported, look for `host ray tracing: on` in the startup log. See [the Proton report in #3](https://github.com/skuza-oss/vodka/issues/3).
-- For a vkd3d-proton shader translation failure, try the experimental `LARP_LOOP_SHAPE=1` on a build that includes [#745](https://github.com/skuza-oss/vodka/pull/745). This changes shader translation and may rebuild caches. Unset it to restore the default. Include the runner, GPU, driver and terminal output when reporting a problem.
+- For a vkd3d-proton shader translation failure, try setting `LARP_LOOP_SHAPE=1` before launching NeoVI. This experimental option changes shader translation and may rebuild caches. Unset it to restore the default. [Original shader translation change](https://github.com/skuza-oss/vodka/pull/745).
+- When reporting a NeoVI problem, include the runner, GPU, driver and terminal output. [NeoVI issues](https://github.com/Dracu0/NeoVI/issues).
 
 ## Build from a source checkout
 

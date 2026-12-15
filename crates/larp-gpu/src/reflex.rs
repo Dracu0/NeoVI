@@ -630,11 +630,9 @@ pub(crate) fn submit_begin() {
     mark(api, frame, Kind::SubmitStart);
 }
 
-/// The title presents: the frame its submission ends and its present
-/// begins with, for [`present_end`]; 0 without the mode.
-pub(crate) fn present_begin() -> u64 {
-    let Some(api) = api() else { return 0 };
-    static LAST_PRESENTED: AtomicU64 = AtomicU64::new(0);
+static LAST_PRESENTED: AtomicU64 = AtomicU64::new(0);
+
+fn take_present_frame(api: Backend) -> u64 {
     let (mut frame, ticked) = submitting().current.take().unwrap_or_else(|| (number(), false));
     // Ensure presented Reflex frame IDs stay strictly monotonic even if an
     // earlier ticked ID arrives after a synthetic one.
@@ -647,21 +645,74 @@ pub(crate) fn present_begin() -> u64 {
     if matches!(api, Backend::Streamline) {
         crate::streamline::begin_frame_token(frame);
     }
-    mark(api, frame, Kind::SubmitEnd);
-    mark(api, frame, Kind::PresentStart);
     PRESENTING.store(frame, Relaxed);
     frame
 }
 
-/// The present [`present_begin`] opened has been made.
-pub(crate) fn present_end(frame: u64) {
-    PRESENTING.store(0, Relaxed);
-    if frame != 0 {
-        if let Some(api) = api() {
-            mark(api, frame, Kind::PresentEnd);
-        }
-        crate::streamline::end_frame_token();
+/// Emits `SubmitEnd` for `frame` once the final display command list has been
+/// submitted (`UP-100f`, `larpcity/larp@07e095bbcb` `#6864`).
+pub(crate) fn submit_end(frame: u64) {
+    if frame != 0
+        && let Some(api) = api()
+    {
+        mark(api, frame, Kind::SubmitEnd);
     }
+}
+
+/// Deferred submission-end helper for the final display signal (`#6864`).
+/// The same token covers composition and the first display of this frame.
+pub(crate) struct SubmissionEnd {
+    frame: u64,
+    ended: bool,
+}
+
+impl SubmissionEnd {
+    /// Marks `SubmitEnd` once after the final display list is submitted.
+    pub(crate) fn mark_submitted(&mut self) {
+        if !self.ended && self.frame != 0 {
+            submit_end(self.frame);
+            self.ended = true;
+        }
+    }
+
+    /// Brackets only the swap-chain `Present` call with `PresentStart`/`PresentEnd`.
+    pub(crate) fn present<R>(&mut self, call: impl FnOnce() -> R) -> R {
+        if self.frame == 0 {
+            return call();
+        }
+        let frame = std::mem::take(&mut self.frame);
+        if let Some(api) = api() {
+            mark(api, frame, Kind::PresentStart);
+            let result = call();
+            mark(api, frame, Kind::PresentEnd);
+            PRESENTING.compare_exchange(frame, 0, Relaxed, Relaxed).ok();
+            crate::streamline::end_frame_token();
+            result
+        } else {
+            PRESENTING.compare_exchange(frame, 0, Relaxed, Relaxed).ok();
+            crate::streamline::end_frame_token();
+            call()
+        }
+    }
+}
+
+impl Drop for SubmissionEnd {
+    fn drop(&mut self) {
+        if self.frame != 0 {
+            PRESENTING.compare_exchange(self.frame, 0, Relaxed, Relaxed).ok();
+            crate::streamline::end_frame_token();
+        }
+    }
+}
+
+/// Begins a presentation handle that defers `SubmitEnd` until
+/// [`SubmissionEnd::mark_submitted`] is called after the final display signal.
+pub(crate) fn begin_presentation() -> SubmissionEnd {
+    let Some(api) = api() else {
+        return SubmissionEnd { frame: 0, ended: true };
+    };
+    let frame = take_present_frame(api);
+    SubmissionEnd { frame, ended: false }
 }
 
 /// The log's line of what was counted since the last, while the mode is on.

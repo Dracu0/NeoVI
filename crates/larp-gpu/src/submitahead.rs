@@ -5,7 +5,7 @@
 //! detached.
 //!
 //! Ported from LarpCity PR #5706 (`LARP_SUBMIT_AHEAD`, GPL-3.0-or-later) and
-//! adapted to VODKA's queue (`VecDeque<Held>`, `WAITING_LEN` mirror,
+//! adapted to the layer's queue (`VecDeque<Held>`, `WAITING_LEN` mirror,
 //! `Releaser::Queue` pass accounting).
 //!
 //! What runs where:

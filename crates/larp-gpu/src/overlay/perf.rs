@@ -38,6 +38,37 @@ impl Size {
     }
 }
 
+/// `LARP_PANEL_READINGS=0`: the F3/F9 panel takes no readings of its own (card memory, CPU use,
+/// RAM), a diagnostic switch for testing panel reading cost (Darner #1060).
+/// Ported from `tyr0nsur/Darner@582ef4ce52` (GPL-3.0-or-later).
+pub(crate) fn panel_readings_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| {
+        std::env::var("LARP_PANEL_READINGS").is_ok_and(|v| v.trim() == "0")
+    })
+}
+
+/// The card's memory groups for the performance panel (`Host::video_memory_groups`), queried from
+/// the driver at most once a second. Returns `None` when [`panel_readings_off`] is set.
+/// Ported from `tyr0nsur/Darner@582ef4ce52` (GPL-3.0-or-later).
+pub(crate) fn panel_vram() -> Option<[[u64; 4]; 2]> {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    if panel_readings_off() {
+        return None;
+    }
+    static LAST: Mutex<Option<(Instant, Option<[[u64; 4]; 2]>)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, groups)) = *last
+        && at.elapsed() < Duration::from_secs(1)
+    {
+        return groups;
+    }
+    let groups = crate::host::host().and_then(|h| h.video_memory_groups());
+    *last = Some((Instant::now(), groups));
+    groups
+}
+
 /// Presses of F9 so far (`Size::of(TOGGLES)` cycles Off -> Simple -> Full -> Off);
 /// [`UNREAD`] until the environment was read.
 static TOGGLES: AtomicU32 = AtomicU32::new(UNREAD);
@@ -826,7 +857,7 @@ mod sampler {
             }
             // The processors: this process's share of all of them, and the
             // whole PC's (near 100% the PC is the limit, not the card).
-            if let Some((own, pc, busiest)) = super::cpu_percent() {
+            if !super::panel_readings_off() && let Some((own, pc, busiest)) = super::cpu_percent() {
                 let tone = if pc >= 90.0 { Tone::Fixed } else { Tone::Value };
                 rows.push(line("CPU", format!("{own:.0}%  PC {pc:.0}%"), tone));
                 if let Some(busiest) = busiest {
@@ -842,8 +873,10 @@ mod sampler {
             // (`crate::cardmem`) and the budget, then that memory by the
             // layer's pools ([`memory`]); and the PC's memory shared with
             // the card once it is used.
-            rows.push(line("RAM", format!("{:.1} GB", gb(crate::host::private_resident())), Tone::Value));
-            if let Some(g) = crate::host::host().and_then(|h| h.video_memory_groups()) {
+            if !super::panel_readings_off() {
+                rows.push(line("RAM", format!("{:.1} GB", gb(crate::host::private_resident())), Tone::Value));
+            }
+            if let Some(g) = super::panel_vram() {
                 let target = crate::cardmem::figures().map(|f| f.target());
                 rows.extend(vram_rows(g[0][1], target, g[0][0]));
                 memory(&mut rows, g[0][0], g[0][1]);
@@ -870,18 +903,27 @@ mod sampler {
         }
     }
 
-    /// Formats 1–2 compact Reflex 2 Frame Warp rows guaranteed to fit in [`COLUMNS`] (30).
+    /// Formats 1–3 compact Reflex 2 Frame Warp rows guaranteed to fit in [`COLUMNS`] (30).
+    /// A blocked or failed warp says why; only a mouse being learned says calibrating.
+    /// Ported from `skuza-oss/vodka@58888e2275` (GPL-3.0-or-later).
     fn framewarp_rows(fw: crate::framewarp::OverlayStats) -> Vec<(&'static str, String, Tone)> {
-        let mut out = Vec::with_capacity(2);
-        if fw.missing_dll {
-            out.push(("frame warp", "no latewarp DLL".into(), Tone::Fixed));
+        use crate::framewarp::WarpState;
+        let mut out = Vec::with_capacity(3);
+        let blocked = match fw.state {
+            WarpState::MissingDll => Some(("no latewarp DLL", Tone::Fixed)),
+            WarpState::NgxFailed => Some(("NGX failed", Tone::Fixed)),
+            WarpState::BlockedByFg if !fw.with_fg => Some(("off with FG (env)", Tone::Dim)),
+            WarpState::BlockedByFg => Some(("FG unsupported", Tone::Fixed)),
+            WarpState::FieldRefused => Some(("field refused", Tone::Fixed)),
+            WarpState::Stretched => Some(("off: stretched", Tone::Dim)),
+            WarpState::CalibratingMouse => Some(("calibrating mouse", Tone::Dim)),
+            WarpState::Ready | WarpState::Active => None,
+        };
+        if let Some((text, tone)) = blocked {
+            out.push(("frame warp", text.into(), tone));
             return out;
         }
-        if !fw.trusted {
-            out.push(("frame warp", "calibrating".into(), Tone::Dim));
-            return out;
-        }
-        if fw.backend == 0 && fw.warped_frames == 0 {
+        if fw.state == WarpState::Ready {
             out.push(("frame warp", "Reflex 2 ready".into(), Tone::Dim));
             return out;
         }
@@ -895,7 +937,7 @@ mod sampler {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::framewarp::OverlayStats;
+        use crate::framewarp::{OverlayStats, WarpState};
 
         #[test]
         fn vram_rows_distinguish_target_from_dxgi_budget() {
@@ -941,41 +983,36 @@ mod sampler {
 
         #[test]
         fn framewarp_overlay_rows_fit_columns() {
-            let cases = [
-                OverlayStats {
-                    backend: 0,
-                    missing_dll: true,
-                    trusted: false,
-                    gpu_us: 0,
-                    age_ms: 0.0,
-                    warp_deg: 0.0,
-                    warped_frames: 0,
-                },
-                OverlayStats {
-                    backend: 0,
-                    missing_dll: false,
-                    trusted: false,
-                    gpu_us: 0,
-                    age_ms: 0.0,
-                    warp_deg: 0.0,
-                    warped_frames: 0,
-                },
-                OverlayStats {
-                    backend: 1,
-                    missing_dll: false,
-                    trusted: true,
-                    gpu_us: 120,
-                    age_ms: 21.6,
-                    warp_deg: 1.4,
-                    warped_frames: 100,
-                },
+            let base = OverlayStats {
+                state: WarpState::Ready,
+                with_fg: true,
+                gpu_us: 0,
+                age_ms: 0.0,
+                warp_deg: 0.0,
+            };
+            let mut cases = vec![
+                OverlayStats { state: WarpState::Active, gpu_us: 120, age_ms: 21.6, warp_deg: 1.4, ..base },
+                OverlayStats { state: WarpState::Active, gpu_us: 99_999, age_ms: 100.0, warp_deg: 15.0, ..base },
+                OverlayStats { state: WarpState::Ready, gpu_us: 120, age_ms: 21.6, warp_deg: 1.4, ..base },
+                OverlayStats { with_fg: false, state: WarpState::BlockedByFg, ..base },
             ];
+            cases.extend((0..8).map(|v| OverlayStats { state: WarpState::from_u8(v), ..base }));
             for stats in cases {
-                for (label, value, _) in framewarp_rows(stats) {
+                let rows = framewarp_rows(stats);
+                assert!(!rows.is_empty());
+                for (label, value, _) in &rows {
                     assert!(
                         label.len() + 1 + value.len() <= COLUMNS as usize,
                         "row too wide: '{label}' + '{value}' > {COLUMNS}"
                     );
+                }
+                // Only an uncalibrated mouse may claim calibration.
+                let calibrating = rows.iter().any(|(_, value, _)| value.contains("calibrating"));
+                assert_eq!(calibrating, stats.state == WarpState::CalibratingMouse, "{:?}", stats.state);
+                // Warp metrics only while actively warping; Ready always shows Ready.
+                assert_eq!(rows.len() > 1, stats.state == WarpState::Active, "{:?}", stats.state);
+                if stats.state == WarpState::Ready {
+                    assert_eq!(rows[0].1, "Reflex 2 ready");
                 }
             }
         }

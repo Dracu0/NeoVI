@@ -30,6 +30,7 @@
 //! passes and frames read ([`Pending::lasting`]).
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -433,7 +434,30 @@ unsafe impl Sync for Pending {}
 
 impl Pending {
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Arc<GraphicsState>>) -> Pending {
-        let key = key_of(shaders.iter().map(|s| (s.stage, s.hash.as_str())), graphics.as_deref());
+        let described = graphics.as_deref().map(GraphicsState::describe);
+        let key = key_of_described(
+            shaders.iter().map(|s| (s.stage, s.hash.as_str())),
+            described.as_deref().unwrap_or(""),
+        );
+        Self::with_key(shaders, graphics, key)
+    }
+
+    /// [`Pending::new`] reusing a cached [`Described`] BLAKE3 subtree cache
+    /// (`larpcity/larp 04098d2b23`).
+    pub(crate) fn new_described(
+        shaders: Vec<Arc<Shader>>,
+        graphics: Option<Arc<GraphicsState>>,
+        described: Option<&Described>,
+    ) -> Pending {
+        let named = shaders.iter().map(|s| (s.stage, s.hash.as_str()));
+        let key = match described {
+            Some(described) => described.key(named),
+            None => key_of_described(named, ""),
+        };
+        Self::with_key(shaders, graphics, key)
+    }
+
+    fn with_key(shaders: Vec<Arc<Shader>>, graphics: Option<Arc<GraphicsState>>, key: String) -> Pending {
         let is_compute = matches!(shaders.as_slice(), [only] if only.stage == "compute");
         let tier = if is_compute {
             TIER_NONE
@@ -655,7 +679,10 @@ impl Pending {
         }
         let host = || match &self.base {
             _ if self.shaders.iter().any(|shader| left_out_on_amd(&shader.hash)) => {
-                tracing::info!(pipeline = %self.key, "skipping AMD glass prepass (LARP_AMD_GLASS_PREPASS=1 forces compilation)");
+                if let Some(s) = self.shaders.iter().find(|shader| left_out_on_amd(&shader.hash)) {
+                    let why = amd_leave_out_why(&s.hash.to_ascii_lowercase());
+                    tracing::info!(pipeline = %self.key, shader = %s.hash, "{why}");
+                }
                 None
             }
             None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
@@ -939,13 +966,209 @@ impl Pending {
 /// What identifies a title pipeline across runs: its shaders, by stage and
 /// container hash, and all its graphics state holds.
 pub(crate) fn key_of<'a>(shaders: impl Iterator<Item = (&'a str, &'a str)>, graphics: Option<&GraphicsState>) -> String {
+    let described = graphics.map(GraphicsState::describe);
+    key_of_described(shaders, described.as_deref().unwrap_or(""))
+}
+
+/// [`key_of`] with an already formatted `GraphicsState::describe()` text.
+pub(crate) fn key_of_described<'a>(
+    shaders: impl Iterator<Item = (&'a str, &'a str)>,
+    described: &str,
+) -> String {
     let mut key = blake3::Hasher::new();
     for (stage, hash) in shaders {
         key.update(stage.as_bytes());
         key.update(hash.as_bytes());
     }
-    key.update(graphics.map(GraphicsState::describe).unwrap_or_default().as_bytes());
+    key.update(described.as_bytes());
     key.finalize().to_hex()[..32].to_owned()
+}
+
+/// Minimal pure-Rust BLAKE3 chunk/parent compression so [`Described`] caches
+/// right-subtree chaining values without needing the `blake3/hazmat` feature.
+/// Verified bit-identical to `blake3::hash` in `a_cached_description_keys_as_the_plain_hash_does`.
+mod blake3_tree {
+    pub(super) type Cv = [u32; 8];
+    const IV: Cv = [
+        0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
+        0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
+    ];
+    const CHUNK_START: u32 = 1 << 0;
+    const CHUNK_END: u32 = 1 << 1;
+    const PARENT: u32 = 1 << 2;
+    const ROOT: u32 = 1 << 3;
+
+    #[inline]
+    fn g(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, mx: u32, my: u32) {
+        state[a] = state[a].wrapping_add(state[b]).wrapping_add(mx);
+        state[d] = (state[d] ^ state[a]).rotate_right(16);
+        state[c] = state[c].wrapping_add(state[d]);
+        state[b] = (state[b] ^ state[c]).rotate_right(12);
+        state[a] = state[a].wrapping_add(state[b]).wrapping_add(my);
+        state[d] = (state[d] ^ state[a]).rotate_right(8);
+        state[c] = state[c].wrapping_add(state[d]);
+        state[b] = (state[b] ^ state[c]).rotate_right(7);
+    }
+
+    #[inline]
+    fn round(state: &mut [u32; 16], m: &[u32; 16]) {
+        g(state, 0, 4, 8, 12, m[0], m[1]);
+        g(state, 1, 5, 9, 13, m[2], m[3]);
+        g(state, 2, 6, 10, 14, m[4], m[5]);
+        g(state, 3, 7, 11, 15, m[6], m[7]);
+        g(state, 0, 5, 10, 15, m[8], m[9]);
+        g(state, 1, 6, 11, 12, m[10], m[11]);
+        g(state, 2, 7, 8, 13, m[12], m[13]);
+        g(state, 3, 4, 9, 14, m[14], m[15]);
+    }
+
+    #[inline]
+    fn permute(m: &mut [u32; 16]) {
+        *m = [
+            m[2], m[6], m[3], m[10], m[7], m[0], m[4], m[13],
+            m[1], m[11], m[12], m[5], m[9], m[14], m[15], m[8],
+        ];
+    }
+
+    fn compress(cv: &Cv, block_words: &[u32; 16], counter: u64, block_len: u32, flags: u32) -> [u32; 16] {
+        let mut state = [
+            cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
+            IV[0], IV[1], IV[2], IV[3],
+            counter as u32, (counter >> 32) as u32, block_len, flags,
+        ];
+        let mut m = *block_words;
+        round(&mut state, &m);
+        for _ in 0..6 {
+            permute(&mut m);
+            round(&mut state, &m);
+        }
+        for i in 0..8 {
+            state[i] ^= state[i + 8];
+            state[i + 8] ^= cv[i];
+        }
+        state
+    }
+
+    fn words_from_block(block: &[u8]) -> [u32; 16] {
+        let mut buf = [0u8; 64];
+        buf[..block.len()].copy_from_slice(block);
+        let mut words = [0u32; 16];
+        for (w, c) in words.iter_mut().zip(buf.chunks_exact(4)) {
+            *w = u32::from_le_bytes(c.try_into().unwrap());
+        }
+        words
+    }
+
+    pub(super) fn chunk_cv(bytes: &[u8], chunk_counter: u64) -> Cv {
+        debug_assert!(!bytes.is_empty() && bytes.len() <= blake3::CHUNK_LEN);
+        let mut cv = IV;
+        let blocks: Vec<&[u8]> = bytes.chunks(64).collect();
+        for (i, block) in blocks.iter().enumerate() {
+            let mut flags = 0;
+            if i == 0 {
+                flags |= CHUNK_START;
+            }
+            if i + 1 == blocks.len() {
+                flags |= CHUNK_END;
+            }
+            let out = compress(&cv, &words_from_block(block), chunk_counter, block.len() as u32, flags);
+            cv.copy_from_slice(&out[..8]);
+        }
+        cv
+    }
+
+    pub(super) fn left_subtree_len(len: usize) -> usize {
+        debug_assert!(len > blake3::CHUNK_LEN);
+        let full_chunks = (len - 1) / blake3::CHUNK_LEN;
+        let left_chunks = 1usize << (usize::BITS - 1 - full_chunks.leading_zeros());
+        left_chunks * blake3::CHUNK_LEN
+    }
+
+    pub(super) fn parent_cv(left: &Cv, right: &Cv, root: bool) -> Cv {
+        let mut block = [0u32; 16];
+        block[..8].copy_from_slice(left);
+        block[8..].copy_from_slice(right);
+        let flags = PARENT | if root { ROOT } else { 0 };
+        let out = compress(&IV, &block, 0, 64, flags);
+        out[..8].try_into().unwrap()
+    }
+
+    pub(super) fn subtree_cv(bytes: &[u8], chunk_counter_base: u64) -> Cv {
+        if bytes.len() <= blake3::CHUNK_LEN {
+            return chunk_cv(bytes, chunk_counter_base);
+        }
+        let left = left_subtree_len(bytes.len());
+        let l = subtree_cv(&bytes[..left], chunk_counter_base);
+        let r = subtree_cv(&bytes[left..], chunk_counter_base + (left / blake3::CHUNK_LEN) as u64);
+        parent_cv(&l, &r, false)
+    }
+
+    pub(super) fn cv_hex16(cv: &Cv) -> String {
+        let mut bytes = [0u8; 32];
+        for (chunk, word) in bytes.chunks_exact_mut(4).zip(cv) {
+            chunk.copy_from_slice(&word.to_le_bytes());
+        }
+        blake3::Hash::from_bytes(bytes).to_hex()[..32].to_owned()
+    }
+}
+
+/// A `GraphicsState::describe()` text many pipelines share, with cached BLAKE3
+/// right-subtree chaining values for recurring inputs longer than one chunk
+/// (`larpcity/larp 04098d2b23`, GPL-3.0-or-later). Keys are byte-identical to
+/// [`key_of_described`].
+pub(crate) struct Described {
+    text: String,
+    tails: RefCell<Vec<(usize, Vec<blake3_tree::Cv>)>>,
+}
+
+impl Described {
+    pub(crate) fn new(text: String) -> Described {
+        Described { text, tails: RefCell::new(Vec::new()) }
+    }
+
+    /// [`key_of_described`] of `shaders` and this text.
+    pub(crate) fn key<'a>(&self, shaders: impl Iterator<Item = (&'a str, &'a str)> + Clone) -> String {
+        let text = self.text.as_bytes();
+        let names: usize = shaders.clone().map(|(stage, hash)| stage.len() + hash.len()).sum();
+        if names >= blake3::CHUNK_LEN || names + text.len() <= blake3::CHUNK_LEN {
+            return key_of_described(shaders, &self.text);
+        }
+        let mut tails = self.tails.borrow_mut();
+        let at = tails.iter().position(|(n, _)| *n == names).unwrap_or_else(|| {
+            tails.push((names, right_subtrees(names, text)));
+            tails.len() - 1
+        });
+        let mut first = [0u8; blake3::CHUNK_LEN];
+        let mut pos = 0usize;
+        for (stage, hash) in shaders {
+            let s = stage.as_bytes();
+            first[pos..pos + s.len()].copy_from_slice(s);
+            pos += s.len();
+            let h = hash.as_bytes();
+            first[pos..pos + h.len()].copy_from_slice(h);
+            pos += h.len();
+        }
+        first[pos..].copy_from_slice(&text[..blake3::CHUNK_LEN - names]);
+        let mut left = blake3_tree::chunk_cv(&first, 0);
+        let (root, below) = tails[at].1.split_first().expect("more than one chunk");
+        for right in below.iter().rev() {
+            left = blake3_tree::parent_cv(&left, right, false);
+        }
+        let final_cv = blake3_tree::parent_cv(&left, root, true);
+        blake3_tree::cv_hex16(&final_cv)
+    }
+}
+
+fn right_subtrees(names: usize, text: &[u8]) -> Vec<blake3_tree::Cv> {
+    let mut rights = Vec::new();
+    let mut len = names + text.len();
+    while len > blake3::CHUNK_LEN {
+        let left = blake3_tree::left_subtree_len(len);
+        let cv = blake3_tree::subtree_cv(&text[left - names..len - names], (left / blake3::CHUNK_LEN) as u64);
+        rights.push(cv);
+        len = left;
+    }
+    rights
 }
 
 /// The host pipeline [`Pending::make`] ends with for a pipeline, or `None`
@@ -1825,7 +2048,14 @@ static SHARED: Mutex<Option<HashMap<String, Arc<Pending>>>> = Mutex::new(None);
 /// The one pipeline with `p`'s key.
 pub(crate) fn shared(p: Pending) -> Arc<Pending> {
     let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-    shared.get_or_insert_with(HashMap::new).entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone()
+    let map = shared.get_or_insert_with(HashMap::new);
+    if let Some(existing) = map.get(&p.key) {
+        return Arc::clone(existing);
+    }
+    let key = p.key.clone();
+    let arc = Arc::new(p);
+    map.insert(key, Arc::clone(&arc));
+    arc
 }
 
 /// Hands `p` to the workers unless it is queued or made, or one of its
@@ -2098,6 +2328,16 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
     let listing = Listing::begin(&LISTING);
     set_worker_phase(&HOLD, true);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(move || {
+        // Keep listing below normal priority so it does not compete with title threads
+        // (larpcity-neo 110b2b1a87, GPL-3.0-or-later).
+        #[cfg(windows)]
+        // SAFETY: current thread pseudo-handle is always valid.
+        unsafe {
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+            };
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
         let _listing = listing;
         let began = Instant::now();
         // Before any listed pipeline is queued: those it names with a blob on
@@ -2153,7 +2393,8 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
                 without_shader += 1;
                 return None;
             };
-            let p = Pending::new(shaders, listed.graphics());
+            let (graphics, described) = listed.graphics_described();
+            let p = Pending::new_described(shaders, graphics, described.as_deref());
             if lazy && listed_quad_key(&listed.shaders, &p).as_ref() != p.key() {
                 // A shared container resolved with a different stage.
                 // Let live creation supply this record instead.
@@ -3225,7 +3466,83 @@ impl GlassPolicy {
     }
 }
 
+/// Mesh program at whose `DispatchMesh` AMD's RX 9000 driver loses the device
+/// (page fault, 0x887A0006): skipped by default on RDNA 4 (`0x1002`, `device_id & 0xff00 == 0x7500`).
+/// Ported from larp-amd `a8ec6b5a46` / `5414ec2a3b`, GPL-3.0-or-later.
+const AMD_MESH_RX9000: &str = "06a8af4c912176a2";
+
+/// Opt-in mesh program from a second RX 9070 XT crash record (`larp-amd #68`).
+/// Skipped only when explicitly listed in `LARP_AMD_LEAVE_OUT`.
+const AMD_MESH_ASKED: &str = "4cc64e0e379e2541";
+
+/// Optional fallback hashes kept in `KEEP_INT_CALLS` (`by_hash.rs`): never
+/// skipped by default; skip only if explicitly passed in `LARP_AMD_LEAVE_OUT`.
+#[allow(dead_code)]
+const AMD_OPTIONAL_KEEP_INT_FALLBACKS: [&str; 2] = ["a567b9ef845fb680", "878933b499cfa14d"];
+
+fn amd_rx9000(device_id: u32) -> bool {
+    device_id & 0xff00 == 0x7500
+}
+
+/// Programs left out on AMD by `LARP_AMD_LEAVE_OUT`:
+/// - unset / empty / `default`: `06a8af4c912176a2` on RDNA 4 (`device_id & 0xff00 == 0x7500`)
+/// - `off` / `0` / `none`: none
+/// - comma-separated list of `default`, `on`/`1` (adds `06a8af4c912176a2` on any AMD card),
+///   and 16-hex hashes (e.g. `default,4cc64e0e379e2541`, or optional fallback hashes
+///   `a567b9ef845fb680`, `878933b499cfa14d` only when explicitly requested).
+fn amd_leave_out_list(value: Option<&str>, rx9000: bool) -> Vec<String> {
+    let value = value.map(str::trim).filter(|v| !v.is_empty()).unwrap_or("default");
+    if matches!(value.to_ascii_lowercase().as_str(), "off" | "0" | "none") {
+        return Vec::new();
+    }
+    let mut list = Vec::new();
+    for token in value.split(',').map(|t| t.trim().to_ascii_lowercase()) {
+        let add = match token.as_str() {
+            "default" if rx9000 => AMD_MESH_RX9000.to_owned(),
+            "default" => continue,
+            "on" | "1" => AMD_MESH_RX9000.to_owned(),
+            h if h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()) => token,
+            _ => continue,
+        };
+        if !list.contains(&add) {
+            list.push(add);
+        }
+    }
+    list
+}
+
+fn amd_leave_out() -> &'static [String] {
+    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
+    HASHES.get_or_init(|| {
+        let ids = crate::host::host()
+            .and_then(|h| h.nr_adapter())
+            .map(|d| (d.VendorId, d.DeviceId));
+        match ids {
+            Some((0x1002, device)) => {
+                amd_leave_out_list(std::env::var("LARP_AMD_LEAVE_OUT").ok().as_deref(), amd_rx9000(device))
+            }
+            _ => Vec::new(),
+        }
+    })
+}
+
+fn amd_leave_out_why(hash: &str) -> &'static str {
+    match hash {
+        AMD_MESH_RX9000 => {
+            "AMD RX 9000: driver loses device at this mesh program dispatch (LARP_AMD_LEAVE_OUT=off draws it)"
+        }
+        AMD_MESH_ASKED => "AMD: named in LARP_AMD_LEAVE_OUT (mesh program of a second crash record)",
+        "cad3ecfdcdcf2a7d" => "AMD amdxc64 breakable-glass prepass crash workaround (LARP_AMD_GLASS_PREPASS=1 keeps it)",
+        _ => "AMD: named in LARP_AMD_LEAVE_OUT",
+    }
+}
+
 pub(crate) fn left_out_on_amd(hash: &str) -> bool {
+    if larp_shader::emit::host_is_amd()
+        && amd_leave_out().iter().any(|h| hash.eq_ignore_ascii_case(h))
+    {
+        return true;
+    }
     GLASS.skip(hash, larp_shader::emit::host_is_amd(), || std::env::var("LARP_AMD_GLASS_PREPASS"))
 }
 
@@ -3699,10 +4016,12 @@ fn workers() -> bool {
         crate::drivercache::start();
         let plan = worker_count();
         let prebind_on_worker = prebind::enabled();
+        let cpus = crate::affinity::plan(plan.initial);
         for _ in 0..plan.spawn {
             // Failed spawns must not leave a hole at worker zero, the only
             // worker guaranteed to drain under critical memory pressure.
             let i = started;
+            let cpu = cpus.get(i).copied();
             WORKERS.fetch_add(1, Ordering::Relaxed);
             let spawned = super::worker_builder()
                 .name(format!("larp-pipelines-{i}"))
@@ -3711,6 +4030,7 @@ fn workers() -> bool {
                     // Its blobs wait for room in the writers' queue; a
                     // title thread's do not (`super::blobs::queue`).
                     super::blobs::waits_for_room();
+                    let cpu = cpu.filter(|_| crate::affinity::unrestricted_thread());
                     let mut current_bulk = None;
                     sync_worker_priority(bulk_building(), &mut current_bulk);
                     loop {
@@ -3729,7 +4049,12 @@ fn workers() -> bool {
                             WORKERS.fetch_sub(1, Ordering::Relaxed);
                             return;
                         };
-                        worker_makes(&p, asked, |p| p.make(prebind_on_worker));
+                        worker_makes(&p, asked, |p| {
+                            let _pin = cpu.and_then(|cpu| {
+                                crate::affinity::pin(cpu, startup_active(), p.asked.load(Ordering::Relaxed))
+                            });
+                            p.make(prebind_on_worker);
+                        });
                     }
                 });
             if let Err(e) = spawned {
@@ -4190,6 +4515,7 @@ mod tests {
             compile_started: Default::default(),
             translated: OnceLock::new(),
             unreplaced: OnceLock::new(),
+            unreplaced_quad: OnceLock::new(),
             quad: OnceLock::new(),
         })
     }
@@ -4962,5 +5288,76 @@ mod tests {
         assert!(!headroom_allows_preload(Some((3 * GIB, 8 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
         assert!(!headroom_allows_preload(Some((8 * GIB, 3 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
         assert!(headroom_allows_preload(None, PRELOAD_UNSEEN_FLOOR_BYTES));
+    }
+
+    #[test]
+    fn a_cached_description_keys_as_the_plain_hash_does() {
+        let hash = "0123456789abcdef";
+        let long = "s".repeat(1100);
+        let name_sets: [&[(&str, &str)]; 6] = [
+            &[],
+            &[("compute", hash)],
+            &[("vertex", hash), ("pixel", hash)],
+            &[("mesh", hash), ("amplification", hash), ("pixel", hash)],
+            &[(&long[..1008], hash)],
+            &[(&long, hash)],
+        ];
+        let lengths = [
+            0, 1, 950, 981, 982, 1001, 1023, 1024, 1025, 2000, 2047, 2048, 2049,
+            3071, 3072, 4095, 4096, 4097, 5000, 8192, 9001,
+        ];
+        for len in lengths {
+            let text: String = (0..len).map(|i| char::from(b'!' + (i * 7 % 90) as u8)).collect();
+            let described = Described::new(text.clone());
+            for names in name_sets.iter().chain(&name_sets) {
+                let plain = key_of_described(names.iter().copied(), &text);
+                assert_eq!(described.key(names.iter().copied()), plain, "text of {len} bytes after {names:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn different_hashes_of_the_same_length_share_only_the_right_subtrees() {
+        let text = "s".repeat(4097);
+        let described = Described::new(text.clone());
+        let first = [("compute", "0123456789abcdef")];
+        let second = [("compute", "fedcba9876543210")];
+        let first_plain = key_of_described(first.iter().copied(), &text);
+        let second_plain = key_of_described(second.iter().copied(), &text);
+        assert_ne!(first_plain, second_plain);
+        assert_eq!(described.key(first.iter().copied()), first_plain);
+        assert_eq!(described.key(second.iter().copied()), second_plain);
+        assert_eq!(described.key(first.iter().copied()), first_plain);
+    }
+
+    #[test]
+    fn rx9000_and_amd_leave_out_policy() {
+        assert!(amd_rx9000(0x7550));
+        assert!(amd_rx9000(0x7590));
+        assert!(!amd_rx9000(0x744c));
+        assert!(!amd_rx9000(0x747e));
+        assert_eq!(amd_leave_out_list(None, true), vec![AMD_MESH_RX9000]);
+        assert!(amd_leave_out_list(None, false).is_empty());
+        assert!(amd_leave_out_list(Some("off"), true).is_empty());
+        assert!(amd_leave_out_list(Some("0"), true).is_empty());
+        assert!(amd_leave_out_list(Some("None"), true).is_empty());
+        assert_eq!(amd_leave_out_list(Some("on"), false), vec![AMD_MESH_RX9000]);
+        assert_eq!(amd_leave_out_list(Some("1"), false), vec![AMD_MESH_RX9000]);
+        assert_eq!(
+            amd_leave_out_list(Some("default,4cc64e0e379e2541"), true),
+            vec![AMD_MESH_RX9000, AMD_MESH_ASKED]
+        );
+        assert_eq!(
+            amd_leave_out_list(Some("default,4CC64E0E379E2541"), false),
+            vec![AMD_MESH_ASKED]
+        );
+        assert_eq!(
+            amd_leave_out_list(Some("a567b9ef845fb680,878933b499cfa14d"), true),
+            vec!["a567b9ef845fb680", "878933b499cfa14d"]
+        );
+        assert_eq!(
+            amd_leave_out_list(Some("default,on,06a8af4c912176a2,xyz,1234"), true),
+            vec![AMD_MESH_RX9000]
+        );
     }
 }

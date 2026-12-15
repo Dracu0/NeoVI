@@ -243,7 +243,38 @@ fn one_domain(pin: Option<bool>) -> bool {
 /// span multiple CCDs and `one_domain` is enabled; otherwise all of that class.
 /// `None` where the host does not describe its cores or has several processor
 /// groups.
-fn better() -> Option<u64> {
+fn preload_cores(cores: &[(u8, u64)], caches: &[(u64, u64)]) -> Option<(u64, u64)> {
+    let &[(a, first), (b, second)] = caches else { return None };
+    if a == b || a == 0 || b == 0 || first & second != 0 || first == 0 || second == 0 {
+        return None;
+    }
+    let (large, small) = if a > b { (first, second) } else { (second, first) };
+    let mut seen = 0;
+    let mut large_cpus = 0;
+    let mut small_cpus = 0;
+    for &(_, core) in cores {
+        let in_large = core & large != 0;
+        let in_small = core & small != 0;
+        if core == 0
+            || core & seen != 0
+            || (in_large && core & large != core)
+            || (in_small && core & small != core)
+            || (in_large && in_small)
+        {
+            return None;
+        }
+        seen |= core;
+        let first_sibling = core & core.wrapping_neg();
+        if in_large {
+            large_cpus |= first_sibling;
+        } else if in_small {
+            small_cpus |= first_sibling;
+        }
+    }
+    (seen == (first | second) && large_cpus != 0).then_some((large_cpus, small_cpus))
+}
+
+fn better(system: usize) -> Option<u64> {
     /// A cache's entry: its level at 8, its size at 12, its processors'
     /// mask at 40 and their group at 48.
     const ENTRY: usize = 56;
@@ -256,8 +287,13 @@ fn better() -> Option<u64> {
         .iter()
         .filter(|entry| entry.len() >= ENTRY && entry[8] == 3 && word(entry, 48, 2) == 0)
         .map(|entry| (word(entry, 12, 4), word(entry, 40, 8)))
-        .filter(|cache| cache.1 & fast != 0)
         .collect();
+    if let Some((large, small)) = preload_cores(&cores, &caches)
+        && caches.iter().fold(0, |mask, cache| mask | cache.1) == system as u64
+    {
+        larp_gpu::set_preload_cores(system, large as usize, small as usize);
+    }
+    let caches: Vec<_> = caches.into_iter().filter(|cache| cache.1 & fast != 0).collect();
     let pin = ccd_pin();
     let one = one_domain(pin);
     let dies = largest_cache_domain_masks(&caches, fast).len();
@@ -414,7 +450,7 @@ fn chosen() -> Option<usize> {
         tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
         return None;
     }
-    let Some(better) = better() else {
+    let Some(better) = better(system) else {
         tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
         return None;
     };

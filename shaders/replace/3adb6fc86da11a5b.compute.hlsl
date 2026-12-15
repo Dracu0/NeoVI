@@ -68,6 +68,7 @@
 // - What the table bin's bits (0x1000, 0x800, 0x3c000, 9) and the outputs mean to the code after X.
 // - Which scene the two views are: the views file places them; what the title builds there is not read here.
 
+#include "ray_safe.hlsli"
 static uint _592;
 static bool _13229;
 
@@ -741,7 +742,7 @@ void comp_main()
                                     {
                                         RayDesc _q1_ray = {float3(_1197, _1196, _1194), 0.0f, float3(_463, _474, _479), _q1_tmax};
                                         // site 1
-                                        _q1.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 218u, _q1_ray);
+                                        _q1.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 218u, ray_safe(_q1_ray));
                                     }
                                     // The body's accumulators, their values at E (0x7b0-0x878): v15 nearest bit-9 t, v24 its
                                     // instance, v26 least 0x1000 t, v31 0x800 instance + 1, v32 nearest 0x800 t, v35 nearest
@@ -1295,7 +1296,7 @@ void comp_main()
                                 {
                                     RayDesc _q2_ray = {float3(_660, _663, _666), 0.0f, float3(_463, _474, _479), 10000.0f};
                                     // site 2
-                                    _q2.TraceRayInline(scene1, RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 255u, _q2_ray);
+                                    _q2.TraceRayInline(scene1, RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 255u, ray_safe(_q2_ray));
                                 }
                                 // The body's accumulator v27, the nearest front face's t: 10000.0 at E.
                                 uint _6529 = 1176256512u;
@@ -1487,7 +1488,7 @@ void comp_main()
                                     {
                                         RayDesc _q3_ray = {float3(_660, _663, _666), 0.0f, float3(_463, _474, _479), 10000.0f};
                                         // site 3
-                                        _q3.TraceRayInline(scene1, RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 255u, _q3_ray);
+                                        _q3.TraceRayInline(scene1, RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 255u, ray_safe(_q3_ray));
                                     }
                                     // The body's accumulator v29, the nearest front face's t: 10000.0 at E.
                                     uint _9390 = 1176256512u;

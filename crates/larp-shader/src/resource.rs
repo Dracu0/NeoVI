@@ -422,13 +422,18 @@ pub fn track(
     }
     // Unproven, an offset read stays the first lane's (one uniform entry),
     // which is what the hardware reads outside a waterfall loop.
-    for (block, (accesses, mut reads, loads)) in offset_at {
-        reads.sort_unstable();
-        reads.dedup();
-        if let Ok(proof) = t.waterfall(block, &accesses, &reads) {
-            out.waterfall.compares.extend(proof.compares);
-            out.waterfall.reads.extend(proof.reads);
-            out.waterfall.loads.extend(loads);
+    // On Windows AMD RDNA 1 (`LARP_PS_KEEP_WATERFALL`), pixel shaders keep the
+    // console's bounded waterfall loop instead of collapsing it to a non-uniform
+    // heap handle (larpcity/larp 2de369b2e9 / #5437).
+    if !(stage == HwStage::Ps && crate::emit::ps_keep_waterfall_enabled()) {
+        for (block, (accesses, mut reads, loads)) in offset_at {
+            reads.sort_unstable();
+            reads.dedup();
+            if let Ok(proof) = t.waterfall(block, &accesses, &reads) {
+                out.waterfall.compares.extend(proof.compares);
+                out.waterfall.reads.extend(proof.reads);
+                out.waterfall.loads.extend(loads);
+            }
         }
     }
     out.lane_copied = t.lane_copied.take();

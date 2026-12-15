@@ -255,23 +255,22 @@ fn modifiers_follow_sdwa_and_dpp_and_keep_output_clamp() {
 // hodenbaer's cube-gradient regression from #1498 (8ebc2323).
 #[test]
 fn cube_gradient_sampling_clamps_the_level_only_for_image_sample_d_cl() {
-    // Track the explicit LOD operand of SampleLevel through the generated DXIL.
+    // Track explicit SampleLevel LOD or the SampleGrad minimum LOD.
     // A maximum of the two gradients already exists in both variants.
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Value {
         Other,
         Bits(u64),
         Log,
-        Clamped,
     }
     let mut validator = Validator::default_path().map(|path| Validator::load(Some(&path)).unwrap());
     for (a16, clamp) in [(false, false), (true, false), (false, true), (true, true)] {
         // The last address carries a distinctive 2.5 minimum, in v8 or
-        // the upper half of v4 beside face zero for packed coordinates.
+        // the upper half of v6 beside face zero for packed coordinates.
         let mut body: Vec<_> = (12..16).map(|s| s_mov_b32(s, 128)).collect();
         let minimum = 2.5f32.to_bits();
         if a16 {
-            body.extend([vop1(1, 4, 255), 0x4100_0000]);
+            body.extend([vop1(1, 6, 255), 0x4100_0000]);
         } else {
             body.extend((0..3).map(|i| vop1(1, 5 + i, u16::from(i))));
             body.extend([vop1(1, 8, 255), minimum]);
@@ -313,11 +312,8 @@ fn cube_gradient_sampling_clamps_the_level_only_for_image_sample_d_cl() {
                     Value::Bits(131) if read(5) == Value::Bits(0x4100) => {
                         Value::Bits(minimum.into())
                     }
-                    Value::Bits(35) if read(5) == Value::Log => {
-                        assert_eq!(read(6), Value::Bits(minimum.into()), "a16={a16}");
-                        Value::Clamped
-                    }
-                    Value::Bits(62) => {
+                    Value::Bits(op @ (62 | 63)) => {
+                        assert_eq!(op, if clamp { 63 } else { 62 });
                         level = Some(read(ops.len() - 1));
                         return;
                     }
@@ -328,7 +324,7 @@ fn cube_gradient_sampling_clamps_the_level_only_for_image_sample_d_cl() {
             };
             values.push(value);
         });
-        let expected = if clamp { Value::Clamped } else { Value::Log };
+        let expected = if clamp { Value::Bits(minimum.into()) } else { Value::Log };
         assert_eq!(level, Some(expected), "a16={a16}, clamp={clamp}");
         if let Some(v) = &mut validator {
             v.validate(&mut dxil).expect("cube gradient DXIL");

@@ -83,6 +83,9 @@ pub(crate) struct Shader {
     /// Pure translation without `shader_replace`, made only if D3D12 refuses a
     /// pipeline that used a shader replacement.
     unreplaced: OnceLock<Option<Translated>>,
+    /// Quad-mask variant of [`Self::unreplaced`], made only if D3D12 refuses a
+    /// quad-mask pipeline whose pixel stage was replaced (`larpcity/larp d490b4bc53`).
+    unreplaced_quad: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
 }
@@ -330,6 +333,7 @@ fn shared_shader(stage: &'static str, full: blake3::Hash, bytes: Cow<'_, [u8]>) 
                 translated: OnceLock::new(),
                 compile_started: Default::default(),
                 unreplaced: OnceLock::new(),
+                unreplaced_quad: OnceLock::new(),
                 quad: OnceLock::new(),
             });
             entry.insert(Arc::clone(&shader));
@@ -484,7 +488,13 @@ impl Shader {
         reload: &dyn Fn(&[u8], bool) -> Option<Arc<[u8]>>,
         reload_replace: &dyn Fn(&str, &str) -> Option<Arc<[u8]>>,
     ) -> Option<Arc<[u8]>> {
-        let t = if quad { self.quad_translated()? } else if fallback && self.translated().is_some_and(|t| t.replaced) { self.unreplaced_translated()? } else { self.translated()? };
+        let t = if fallback && self.translated().is_some_and(|t| t.replaced) {
+            self.translate_unreplaced(quad)?
+        } else if quad {
+            self.quad_translated()?
+        } else {
+            self.translated()?
+        };
         if let Some(bytes) = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             return Some(Arc::clone(bytes));
         }
@@ -781,20 +791,37 @@ impl Shader {
     /// replaced shader (e.g. an incompatible third-party shader pack).
     #[inline(always)]
     pub(crate) fn unreplaced_translated(&self) -> Option<&Translated> {
-        if let Some(t) = self.unreplaced.get() {
+        self.translate_unreplaced(false)
+    }
+
+    /// Pure translation without `shader_replace` for either the regular or
+    /// quad-mask variant, cached lazily per shader (`larpcity/larp d490b4bc53`).
+    #[inline(always)]
+    pub(crate) fn translate_unreplaced(&self, quad: bool) -> Option<&Translated> {
+        let cell = if quad { &self.unreplaced_quad } else { &self.unreplaced };
+        if let Some(t) = cell.get() {
             return t.as_ref();
         }
-        self.unreplaced_translated_slow()
+        self.translate_unreplaced_slow(cell, quad)
     }
 
     #[cold]
     #[inline(never)]
-    fn unreplaced_translated_slow(&self) -> Option<&Translated> {
-        timed(&self.unreplaced, || {
+    fn translate_unreplaced_slow<'a>(
+        &self,
+        cell: &'a OnceLock<Option<Translated>>,
+        quad: bool,
+    ) -> Option<&'a Translated> {
+        timed(cell, || {
             let container = self.container_bytes()?;
             let spill_cell = (self.stage == "compute").then_some(&self.builder_spilled);
-            let zone = larp_tracy::zone!("shader translation (unreplaced fallback)", "{} {}", self.stage, self.hash);
-            let done = translate(&container, false, false, spill_cell);
+            let zone = larp_tracy::zone!(
+                "shader translation (unreplaced fallback)",
+                "{} {} quad={quad}",
+                self.stage,
+                self.hash
+            );
+            let done = translate(&container, quad, false, spill_cell);
             drop(zone);
             match done {
                 Ok(mut t) => { t.store_dxil(); Some(t) },
@@ -802,6 +829,7 @@ impl Shader {
                     tracing::warn!(
                         stage = self.stage,
                         hash = %self.hash,
+                        quad,
                         error = %e,
                         "shader: unreplaced fallback does not translate"
                     );
@@ -1009,9 +1037,10 @@ fn depth_first(container: &[u8]) -> bool {
 
 /// The pixel stage of the quad mask variant of a pipeline that has none, for
 /// its first stage `first` (`larp_shader::emit::quad_mask_ps`): it reads
-/// nothing of the title's and stores nothing.
-pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
-    let first_dxil = first.dxil_bytes(false, false)?;
+/// nothing of the title's and stores nothing. When `fallback` is set, builds
+/// its input signature from `first`'s unreplaced translation.
+pub(crate) fn quad_mask_stage(first: &Shader, fallback: bool) -> Option<Arc<Shader>> {
+    let first_dxil = first.dxil_bytes(false, fallback)?;
     let mut host = match larp_shader::emit::quad_mask_ps(&first_dxil) {
         Ok(host) => host,
         Err(e) => {
@@ -1036,7 +1065,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
     Some(Arc::new(Shader {
         stage: "pixel",
         // (not a program's hash: nothing is found by it)
-        hash: format!("{}-quad-mask", first.hash),
+        hash: format!("{}-quad-mask{}", first.hash, if fallback { "-fallback" } else { "" }),
         cull: false,
         container_len: 0,
         container: Mutex::new(None),
@@ -1044,6 +1073,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         translated,
         compile_started: Default::default(),
         unreplaced: OnceLock::new(),
+        unreplaced_quad: OnceLock::new(),
         quad: OnceLock::new(),
     }))
 }
@@ -1662,7 +1692,9 @@ pub(crate) mod host;
 pub(crate) mod samplers;
 mod make;
 mod manifest;
+mod pso_pack;
 
+pub use blobs::making_on_this_thread;
 pub use host::compiler_guard::with_offline_shader;
 
 /// Has the blobs' writer append to the lists of the title's creations
@@ -1976,7 +2008,7 @@ mod shed_tests {
         let _ = translated.set(normal);
         let quad_lock = OnceLock::new();
         let _ = quad_lock.set(quad);
-        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container_len: container.len(), container: Mutex::new((!container.is_empty()).then(|| Arc::new(container.to_vec()))), builder_spilled: OnceLock::new(), translated, compile_started: Default::default(), unreplaced: OnceLock::new(), quad: quad_lock }
+        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container_len: container.len(), container: Mutex::new((!container.is_empty()).then(|| Arc::new(container.to_vec()))), builder_spilled: OnceLock::new(), translated, compile_started: Default::default(), unreplaced: OnceLock::new(), unreplaced_quad: OnceLock::new(), quad: quad_lock }
     }
     fn rebalance(t: &Translated) {
         if let Some(bytes) = t.dxil.lock().unwrap().take() {
@@ -2128,6 +2160,7 @@ mod shed_tests {
             translated: OnceLock::new(),
             compile_started: Default::default(),
             unreplaced: OnceLock::new(),
+            unreplaced_quad: OnceLock::new(),
             quad: OnceLock::new(),
         };
         assert_eq!(untrans.shed_container_if_safe_with(true, &|_| true), None);

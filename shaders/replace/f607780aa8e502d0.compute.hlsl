@@ -40,6 +40,7 @@
 //   positive denominator, a front face, is rejected: cull front faces. Force opaque,
 //   first hit and t min 0 as the near walk.
 
+#include "ray_safe.hlsli"
 static uint _162;
 
 ByteAddressBuffer table_lists : register(t252, space1);
@@ -212,7 +213,7 @@ void comp_main()
         {
             RayDesc _2ident = {float3(_433, _432, _434), 0.0f, float3(_581, _580, _582), _570};
             // Site 1 (console entry 0x438): structure view 0, flags RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, mask 0x40.
-            _619.TraceRayInline(_31, 5u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 64u, _2ident);
+            _619.TraceRayInline(_31, 5u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 64u, ray_safe(_2ident));
             bool _623;
             do
             {
@@ -258,7 +259,7 @@ void comp_main()
             {
                 RayDesc _3ident = {float3(_676, _678, _680), 0.0f, float3(_682, _683, _681), _630};
                 // Site 2 (console entry 0xc30): structure view 1, flags RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES, mask 0x40.
-                _715.TraceRayInline(_32, 37u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 64u, _3ident);
+                _715.TraceRayInline(_32, 37u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 64u, ray_safe(_3ident));
                 bool _719;
                 do
                 {

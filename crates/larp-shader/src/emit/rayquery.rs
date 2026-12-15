@@ -32,6 +32,12 @@ use super::super::sites::{self, Kind, Meaning, RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_
 use super::{Attr, Bin, Cast, Inst, Lower, Reg, Term, V, Why, pred};
 use crate::native::RootType;
 
+/// The farthest an origin's or direction's coordinate may be from 0 for its ray to be traced,
+/// as the structures' own positions and transforms have it (clancy 34c733f0cb, GPL-3.0-or-later).
+const RAY_REACH: f32 = 1e10;
+/// A direction with no coordinate past this from 0 is none.
+const RAY_STILL: f32 = 1e-20;
+
 /// `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` (`0x200`): all BLASes built by
 /// `larp-gpu::rt` contain triangle geometry only (no procedural AABBs), so
 /// setting this static flag lets the GPU driver/RT cores take the hardware
@@ -160,16 +166,33 @@ impl<'a> Lower<'a> {
         // (COMMITTED_TRIANGLE_HIT)
         let one = self.s.m.i32(1);
         let hit = self.s.m.cmp(done, pred::EQ, status, one);
-        // (CommittedRayT)
-        let t = site.needs_t().then(|| self.s.op(done, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]));
-        self.s.m.terminate(done, Term::Br(join));
+        // (CommittedRayT) On Intel Xe2 under Windows (LARP_COMMITTED_GUARD, larpcity-neo 9b96336382),
+        // only read CommittedRayT inside a block guarded by `hit`.
+        let split_t = site.needs_t() && super::committed_guard();
+        let (read_t, t_hit) = if split_t {
+            let r = self.s.m.new_block();
+            self.s.m.terminate(done, Term::CondBr(hit, r, join));
+            (r, self.s.m.bool(true))
+        } else {
+            (done, hit)
+        };
+        let t = site.needs_t().then(|| self.s.op(read_t, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]));
+        self.s.m.terminate(read_t, Term::Br(join));
         self.cur = join;
         let phi = self.s.m.phi(join, i1);
-        self.s.m.set_phi(phi, vec![(hit, done), (fls, c)]);
+        if split_t {
+            self.s.m.set_phi(phi, vec![(t_hit, read_t), (fls, done), (fls, c)]);
+        } else {
+            self.s.m.set_phi(phi, vec![(hit, done), (fls, c)]);
+        }
         let mut values = vec![(phi, fls)];
         if let Some(t) = t {
             let phi_t = self.s.m.phi(join, f32t);
-            self.s.m.set_phi(phi_t, vec![(t, done), (no_t, c)]);
+            if split_t {
+                self.s.m.set_phi(phi_t, vec![(t, read_t), (no_t, done), (no_t, c)]);
+            } else {
+                self.s.m.set_phi(phi_t, vec![(t, done), (no_t, c)]);
+            }
             values.push((phi_t, no_t));
         }
         let out = self.end_guarded(gate, &values);
@@ -213,7 +236,9 @@ impl<'a> Lower<'a> {
         })
     }
 
-    /// Whether the ray is valid: every input ordered, t min <= t max (in `self.cur`).
+    /// Whether the ray is valid: every input ordered, t min <= t max, every origin/direction
+    /// component strictly inside `(-RAY_REACH, RAY_REACH)` (rejecting NaN/Inf), and at least one
+    /// direction component with `|d| > RAY_STILL` (in `self.cur`; clancy 34c733f0cb).
     /// t min <= t max is compared on the endpoints' bits (two's-complement `SLE` with -0
     /// mapped to +0; safe because every caller clamps `tmin` into `[+0.0, +inf]` when
     /// `ORD(tmin, tmax)` holds), so the guard agrees with the range the host traces even
@@ -229,13 +254,28 @@ impl<'a> Lower<'a> {
         let hi = self.s.m.select(c, is_neg_zero, zero, tmax_bits);
         let in_order = self.s.m.cmp(c, pred::SLE, tmin_bits, hi);
         let ordered = self.s.m.cmp(c, pred::ORD, tmin, tmax);
-        let valid = self.s.m.bin(c, Bin::And, ordered, in_order);
-        let o01 = self.s.m.cmp(c, pred::ORD, origin[0], origin[1]);
-        let o2d0 = self.s.m.cmp(c, pred::ORD, origin[2], direction[0]);
-        let d12 = self.s.m.cmp(c, pred::ORD, direction[1], direction[2]);
-        let valid = self.s.m.bin(c, Bin::And, valid, o01);
-        let valid = self.s.m.bin(c, Bin::And, valid, o2d0);
-        self.s.m.bin(c, Bin::And, valid, d12)
+        let mut valid = self.s.m.bin(c, Bin::And, ordered, in_order);
+        let (reach, back) = (self.s.m.f32(RAY_REACH.to_bits()), self.s.m.f32((-RAY_REACH).to_bits()));
+        for &v in origin.iter().chain(&direction) {
+            // (false for NaN and +/-Inf)
+            let under = self.s.m.cmp(c, pred::OLT, v, reach);
+            let over = self.s.m.cmp(c, pred::OGT, v, back);
+            valid = self.s.m.bin(c, Bin::And, valid, under);
+            valid = self.s.m.bin(c, Bin::And, valid, over);
+        }
+        let (still, still_back) = (self.s.m.f32(RAY_STILL.to_bits()), self.s.m.f32((-RAY_STILL).to_bits()));
+        let mut goes = None;
+        for &v in &direction {
+            for (p, by) in [(pred::OGT, still), (pred::OLT, still_back)] {
+                let moves = self.s.m.cmp(c, p, v, by);
+                goes = Some(match goes {
+                    None => moves,
+                    Some(g) => self.s.m.bin(c, Bin::Or, g, moves),
+                });
+            }
+        }
+        let goes = goes.expect("a direction has coordinates");
+        self.s.m.bin(c, Bin::And, valid, goes)
     }
 
     /// The root parameter slot and table dword of the structure view the scalar load at
@@ -457,13 +497,54 @@ impl<'a> Lower<'a> {
         // (COMMITTED_TRIANGLE_HIT)
         let one = self.s.m.i32(1);
         let hit = self.s.m.cmp(d, pred::EQ, status, one);
-        let t = self.s.op(d, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]);
-        let front = self.s.op(d, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq]);
         let needs_bary = site.outputs.iter().any(|o| matches!(o.1, Meaning::BaryI | Meaning::BaryJ));
-        let bary = needs_bary.then(|| self.query_barycentrics(d, rq, true));
-        let (fields, geometry) = self.query_fields(d, rq, true);
         let needs_sample = sites::counted() && s.site < SAMPLE_SITES;
         let (fls, zero, no_t) = (self.s.m.bool(false), self.s.m.i32(0), self.s.m.f32(0));
+        // On Intel Xe2 under Windows (LARP_COMMITTED_GUARD, larpcity-neo 9b96336382),
+        // only read committed fields inside the hit block.
+        let (t, front, bary, fields, geometry) = if super::committed_guard() {
+            let (read, after_hit) = (self.s.m.new_block(), self.s.m.new_block());
+            self.s.m.terminate(d, Term::CondBr(hit, read, after_hit));
+            let t = self.s.op(read, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]);
+            let front = self.s.op(read, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq]);
+            let bary = needs_bary.then(|| self.query_barycentrics(read, rq, true));
+            let (fields, geometry) = self.query_fields(read, rq, true);
+            self.s.m.terminate(read, Term::Br(after_hit));
+            self.cur = after_hit;
+            let phi_t = self.s.m.phi(after_hit, f32t);
+            self.s.m.set_phi(phi_t, vec![(t, read), (no_t, d)]);
+            let phi_front = self.s.m.phi(after_hit, i1);
+            self.s.m.set_phi(phi_front, vec![(front, read), (fls, d)]);
+            let phi_bary = bary.map(|[bi, bj]| {
+                let pi = self.s.m.phi(after_hit, f32t);
+                let pj = self.s.m.phi(after_hit, f32t);
+                self.s.m.set_phi(pi, vec![(bi, read), (no_t, d)]);
+                self.s.m.set_phi(pj, vec![(bj, read), (no_t, d)]);
+                [pi, pj]
+            });
+            let phi_fields: Vec<V> = fields
+                .into_iter()
+                .map(|v| {
+                    let p = self.s.m.phi(after_hit, i32t);
+                    self.s.m.set_phi(p, vec![(v, read), (zero, d)]);
+                    p
+                })
+                .collect();
+            let phi_geom = if needs_sample {
+                let p = self.s.m.phi(after_hit, i32t);
+                self.s.m.set_phi(p, vec![(geometry, read), (zero, d)]);
+                p
+            } else {
+                zero
+            };
+            (phi_t, phi_front, phi_bary, phi_fields, phi_geom)
+        } else {
+            let t = self.s.op(d, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]);
+            let front = self.s.op(d, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq]);
+            let bary = needs_bary.then(|| self.query_barycentrics(d, rq, true));
+            let (fields, geometry) = self.query_fields(d, rq, true);
+            (t, front, bary, fields, geometry)
+        };
         let mut values = vec![(hit, fls), (t, no_t), (front, fls)];
         if needs_sample {
             values.push((geometry, zero));

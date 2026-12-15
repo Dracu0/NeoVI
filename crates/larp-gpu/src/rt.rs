@@ -658,6 +658,16 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
         crate::host::note_buffer(what, &made, size);
         return Some(made);
     }
+    committed(size, state, what)
+}
+
+/// A committed device-local buffer that shaders may write, starting in `state` ([`buffer`]'s
+/// way when no heap piece is had): its memory goes back to the card when it is released.
+///
+/// Adapted from `ka1qux/clancy-larp` `c479420c6e` (GPL-3.0-or-later).
+#[track_caller]
+fn committed(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option<ID3D12Resource> {
+    let host = host()?;
     crate::made::at(what, size);
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
     let desc = D3D12_RESOURCE_DESC {
@@ -948,6 +958,9 @@ struct Structure {
     /// decoded them, which its updates reuse ([`Kept`], LarpCity #6364). A copy keeps its
     /// source's.
     indices: Option<Arc<Kept>>,
+    /// Proactive prebuilt compaction under way ([`Compaction`]): alive while the list its copy
+    /// is recorded on may still run.
+    compacting: Mutex<std::sync::Weak<Compaction>>,
 }
 
 /// A bottom level's packed index buffers decoded at its full build, kept for its updates: an
@@ -1007,6 +1020,27 @@ impl Structure {
         checked_compacted_size(self.size, self.refitted, self.compacted.as_ref(), self.updated.as_ref(), Self::qword)
     }
 
+    fn is_compacting(&self) -> bool {
+        self.compacting.lock().unwrap_or_else(|e| e.into_inner()).strong_count() > 0
+    }
+
+    /// Compacted target size for [`compact_prebuilt`]: only non-updatable prebuilt BLASes in a
+    /// [`Lease`] whose build submission has retired (`BuildsRan`), not already compacting, and
+    /// saving at least 10% (compacted size <= 90% of `self.size`).
+    fn compaction_size(&self) -> Option<u64> {
+        let build_ran = matches!(&self.compacted, Some(CompactedSize::Slot(p)) if p.ran.load(Ordering::Acquire));
+        compaction_eligible(
+            self.top,
+            self.compactable,
+            self.refitted,
+            self.lease.is_some(),
+            self.is_compacting(),
+            build_ran,
+            self.size,
+            self.compacted_size(),
+        )
+    }
+
     /// Its newest update's compacted size, written, is not its full build's.
     #[cfg(feature = "diagnostics")]
     fn resized(&self) -> bool {
@@ -1024,6 +1058,23 @@ fn checked_compacted_size<T>(
 ) -> Option<u64> {
     let current = if refitted { update } else { build };
     current.map(read).filter(|&n| n != 0 && n <= size)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compaction_eligible(
+    top: bool,
+    compactable: bool,
+    refitted: bool,
+    has_lease: bool,
+    is_compacting: bool,
+    build_ran: bool,
+    size: u64,
+    compacted_size: Option<u64>,
+) -> Option<u64> {
+    if top || !compactable || refitted || !has_lease || is_compacting || !build_ran {
+        return None;
+    }
+    compacted_size.filter(|&n| n != 0 && n <= size && n * 10 <= size * 9)
 }
 
 /// Half-open GPU ranges, after slab/arena translation. Refuse overflow
@@ -1044,6 +1095,23 @@ struct PostBuild {
     gpu: u64,
     offset: u64,
     data: *mut u8,
+    /// True once the submission that built this structure has finished ([`BuildsRan`]).
+    /// A GPU-written compacted size can appear earlier while the build's list still runs.
+    ran: std::sync::atomic::AtomicBool,
+}
+
+/// Dropped when the submission containing the builds of these [`PostBuild`] slots has retired
+/// ([`crate::host::retire`]).
+///
+/// Adapted from `ka1qux/clancy-larp` `18ac0d6309` (GPL-3.0-or-later).
+struct BuildsRan(Vec<Arc<PostBuild>>);
+
+impl Drop for BuildsRan {
+    fn drop(&mut self) {
+        for p in &self.0 {
+            p.ran.store(true, Ordering::Release);
+        }
+    }
 }
 
 impl Drop for PostBuild {
@@ -1244,10 +1312,21 @@ impl ListAccess {
         if checked_title_scratch(gpu, range, need).is_some() {
             return Some(gpu);
         }
+        self.release(dest);
+        None
+    }
+
+    /// Gives back one of this list's claims of `dest`: a job that will never
+    /// write it, even on replay (its scratch failed, or [`publish_builds`] found
+    /// another writer had overtaken it). Another claim of the same list on
+    /// `dest` (another job of the batch) stays. Takes `COPY_ACCESS`: never under
+    /// `MAP` or a list call.
+    ///
+    /// Adapted from `skuza-oss/vodka` `24c529afd3` (GPL-3.0-or-later).
+    fn release(&mut self, dest: u64) {
         let i = self.writes.iter().position(|&at| at == dest).expect("claimed job");
         let mut cancelled = Self::new(self.list);
         cancelled.writes.push(self.writes.swap_remove(i));
-        None
     }
 
     fn copy<T>(&mut self, source: u64, versions: &Versions<T>, dest: u64) -> bool {
@@ -1847,7 +1926,7 @@ fn gone(m: &mut Structures, at: u64) -> Option<Displaced> {
 }
 
 fn unshow(at: u64, shown: &mut Vec<Shown>) {
-    if let Some(s) = heap_slots().as_mut() {
+    if let Some(s) = heap_slots_mut().as_mut() {
         if let Some(old) = s.built.remove(&at) {
             shown.push(old);
         }
@@ -2606,15 +2685,59 @@ fn readers(title: u64) -> smallvec::SmallVec<[Arc<Generation>; 4]> {
     let Some(s) = guard.as_ref().and_then(|m| m.get(&title)).filter(|s| s.top) else {
         return smallvec::SmallVec::new();
     };
-    let mut held: smallvec::SmallVec<[Arc<Generation>; 4]> = smallvec::smallvec![s.latest().unwrap().clone()];
+    let slots = heap_slots();
+    let built = slots.as_ref().and_then(|h| h.built.get(&title)).and_then(|shown| shown.generation.as_ref());
+    let mut held = smallvec::SmallVec::new();
+    readers_into(s, built, &mut held);
+    held
+}
+
+/// [`readers`] of the top level `s` with `built` (its last published generation in
+/// [`HEAP_SLOTS`]), appended to `held`: the newest, every other outstanding one, and `built`
+/// if neither is it. The caller holds `MAP` (read) and then `HEAP_SLOTS`, in that order.
+///
+/// Adapted from `skuza-oss/vodka` `24c529afd3` (GPL-3.0-or-later).
+fn readers_into<T, A: smallvec::Array<Item = Arc<Generation<T>>>>(
+    s: &Versions<T>,
+    built: Option<&Arc<Generation<T>>>,
+    held: &mut smallvec::SmallVec<A>,
+) {
+    let start = held.len();
+    held.push(s.latest().unwrap().clone());
     held.extend(s.readers().filter(|g| g.build != s.build).cloned());
-    if let Some(shown) = heap_slots().as_ref().and_then(|h| h.built.get(&title))
-        && let Some(g) = &shown.generation
-        && !held.iter().any(|owner| Arc::ptr_eq(owner, g))
+    if let Some(g) = built
+        && !held[start..].iter().any(|owner| Arc::ptr_eq(owner, g))
     {
         held.push(g.clone());
     }
-    held
+}
+
+/// The distinct title addresses of a dispatch's heap slots: the first 32
+/// inline (a frame's views of top levels are few), the rest in a set.
+#[derive(Default)]
+struct Titles {
+    inline: [u64; 32],
+    len: usize,
+    spill: crate::host::FastSet<u64>,
+}
+
+impl Titles {
+    /// True the first time `title` is inserted.
+    fn insert(&mut self, title: u64) -> bool {
+        if self.inline[..self.len].contains(&title) {
+            return false;
+        }
+        if self.len < self.inline.len() {
+            self.inline[self.len] = title;
+            self.len += 1;
+            return true;
+        }
+        self.spill.insert(title)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = u64> + '_ {
+        self.inline[..self.len].iter().copied().chain(self.spill.iter().copied())
+    }
 }
 
 /// The record at `at` ends, as the title gives the memory there back (counted: a structure
@@ -2943,6 +3066,8 @@ struct Lease {
 
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Lease {}
+// SAFETY: all fields of `Lease` are immutable and D3D12 resources are free-threaded.
+unsafe impl Sync for Lease {}
 
 impl Lease {
     /// A range for a structure of `size` bytes: in the first slab with room, else in a new one;
@@ -3209,7 +3334,15 @@ fn structure_buffer(size: u64, what: &'static str, reserved: bool) -> Option<(ID
                 if reserved {
                     crate::sparse::whole(Class::Structures);
                 }
-                (buffer(size, STATE, what)?, None)
+                // Prebuilt structures' slabs live long and go whole once compacted structures
+                // leave them (`compact_prebuilt`): committed so freed memory returns directly
+                // to the GPU instead of staying pinned inside a shared heap.
+                let b = if !reserved && compact_prebuilt_on() {
+                    committed(size, STATE, what)
+                } else {
+                    buffer(size, STATE, what)
+                };
+                (b?, None)
             }
         };
         // SAFETY: a live buffer.
@@ -3502,6 +3635,18 @@ fn heap_slots() -> std::sync::MutexGuard<'static, Option<Slots>> {
     HEAP_SLOTS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Changes of [`HEAP_SLOTS`]: bumped under its lock by every taker that may
+/// change a slot ([`heap_slots_mut`]), so a snapshot taken under the lock
+/// with the count read beside it stands while the count is unchanged.
+static SLOTS_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// [`heap_slots`] for a change: the lock, with [`SLOTS_EPOCH`] bumped.
+fn heap_slots_mut() -> std::sync::MutexGuard<'static, Option<Slots>> {
+    let guard = heap_slots();
+    SLOTS_EPOCH.fetch_add(1, Ordering::Relaxed);
+    guard
+}
+
 /// Counts: remakes retired (at a build's submission), remakes run (when it finished), slots made
 /// while the host side was not ready, dispatches of programs that read heap structures, those
 /// dispatched while no slot showed a structure.
@@ -3517,7 +3662,7 @@ static H: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// one. What the slot keeps; `None` before [`Ready`] is made (the slot is made null, and made
 /// again at the first bind of a program that reads it).
 pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
-    let mut guard = heap_slots();
+    let mut guard = heap_slots_mut();
     let s = guard.get_or_insert_with(Slots::default);
     let shown = s.built.get(&title).cloned().or_else(|| {
         made().map(|r| Shown {
@@ -3578,7 +3723,7 @@ impl Drop for Remake {
             if !v.publish(g, self.submission) {
                 return;
             }
-            let mut guard = heap_slots();
+            let mut guard = heap_slots_mut();
             let slots = guard.get_or_insert_with(Slots::default);
             let shown = Shown { resource: g.resource.clone(), gpu: g.gpu, generation: Some(g.clone()) };
             for (&h, (title, now)) in &mut slots.by_handle {
@@ -3620,7 +3765,7 @@ fn remove_stale(stale: &[(u64, u64)]) {
         return;
     }
     let mut old = Vec::new();
-    if let Some(s) = heap_slots().as_mut() {
+    if let Some(s) = heap_slots_mut().as_mut() {
         for &(h, title) in stale {
             if s.by_handle.get(&h).is_some_and(|(t, _)| *t == title)
                 && let Some((_, Some(shown))) = s.by_handle.remove(&h)
@@ -3661,13 +3806,92 @@ fn prune_none_handles(ended_title: u64) {
 /// frees the descriptor slot (optional integration hook for `crate::descriptor`).
 #[allow(dead_code)]
 pub(crate) fn unshow_handle(handle: u64) {
-    let old = heap_slots()
+    let old = heap_slots_mut()
         .as_mut()
         .and_then(|s| s.by_handle.remove(&handle))
         .and_then(|(_, shown)| shown);
     if let Some(shown) = old {
         crate::host::retire(shown);
     }
+}
+
+/// What a heap slot shows, as a dispatch keeps it: its generation (which owns the resource),
+/// or the resource alone (the process-lifetime empty top level).
+enum SlotNow {
+    Generation(Arc<Generation>),
+    Resource(ID3D12Resource),
+}
+
+/// A heap slot as [`heap_structures`] reads it once under [`HEAP_SLOTS`].
+struct SlotSeen {
+    handle: u64,
+    title: u64,
+    now: Option<SlotNow>,
+}
+
+/// A dispatch's read of [`HEAP_SLOTS`].
+type SlotsSeen = smallvec::SmallVec<[SlotSeen; 16]>;
+
+/// What every slot of `slots` shows now (the caller holds [`HEAP_SLOTS`]).
+fn read_slots(slots: Option<&Slots>) -> SlotsSeen {
+    slots
+        .map(|s| {
+            s.by_handle
+                .iter()
+                .map(|(&handle, (title, now))| SlotSeen {
+                    handle,
+                    title: *title,
+                    now: now.as_ref().map(|n| match &n.generation {
+                        Some(g) => SlotNow::Generation(g.clone()),
+                        None => SlotNow::Resource(n.resource.clone()),
+                    }),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The slots, read under one lock of [`HEAP_SLOTS`], with [`SLOTS_EPOCH`] then.
+fn slots_snapshot() -> (SlotsSeen, u64) {
+    let guard = heap_slots();
+    let epoch = SLOTS_EPOCH.load(Ordering::Relaxed);
+    (read_slots(guard.as_ref()), epoch)
+}
+
+/// The final pass of [`heap_structures`]: under `MAP` (read) and then [`HEAP_SLOTS`], each once,
+/// `slots` (read at `epoch`) is read again if a slot changed since ([`SLOTS_EPOCH`] moved: a
+/// concurrent [`show`] installed or retargeted one, a remake published), so what the dispatch
+/// keeps and the titles whose readers it keeps are the registry's as this pass sees it; then
+/// every distinct title's readers ([`readers_into`]) are appended to `held`. What the slots
+/// showed before a read again is returned, to be dropped by the caller with no lock held.
+///
+/// Adapted from `skuza-oss/vodka` `24c529afd3` (GPL-3.0-or-later).
+fn slot_owners(
+    slots: &mut SlotsSeen,
+    epoch: u64,
+    held: &mut smallvec::SmallVec<[Arc<Generation>; 16]>,
+) -> SlotsSeen {
+    let guard = map_read();
+    let heap = heap_slots();
+    let retired = if SLOTS_EPOCH.load(Ordering::Relaxed) == epoch {
+        SlotsSeen::new()
+    } else {
+        std::mem::replace(slots, read_slots(heap.as_ref()))
+    };
+    if let Some(m) = guard.as_ref() {
+        let mut titles = Titles::default();
+        for slot in slots.iter() {
+            titles.insert(slot.title);
+        }
+        let built = heap.as_ref().map(|h| &h.built);
+        for title in titles.iter() {
+            if let Some(s) = m.get(&title).filter(|s| s.top) {
+                let g = built.and_then(|b| b.get(&title)).and_then(|shown| shown.generation.as_ref());
+                readers_into(s, g, held);
+            }
+        }
+    }
+    retired
 }
 
 /// At a bind of a program that picks structures from the view heap (`shader_replace`, a
@@ -3682,38 +3906,48 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
     }
     list.note_rt_read();
     H[H_DISPATCHES].fetch_add(1, Ordering::Relaxed);
-    // A slot the title wrote with another view since is let go of here.
-    let entries: Vec<(u64, u64)> = heap_slots()
-        .as_ref()
-        .map(|s| s.by_handle.iter().map(|(&h, &(t, _))| (h, t)).collect())
-        .unwrap_or_default();
-    let stale: Vec<_> = entries
-        .into_iter()
-        .filter(|&(h, t)| crate::descriptor::structure_view_at(h) != Some(t))
-        .collect();
-    remove_stale(&stale);
-    let unmade = heap_slots()
-        .as_ref()
-        .map(|s| s.by_handle.iter().filter(|(_, (_, now))| now.is_none()).map(|(&h, &(t, _))| (h, t)).collect())
-        .unwrap_or_default();
-    refresh_handles(unmade);
-    let slots: Vec<_> = heap_slots().as_ref().map(|s| s.by_handle.values().cloned().collect()).unwrap_or_default();
-    let mut titles = BTreeSet::new();
-    let mut shown = 0usize;
-    for (title, now) in slots {
-        if let Some(now) = now {
-            shown += 1;
-            if let Some(g) = now.generation {
-                keep_generation(list, g);
-            } else {
-                list.keep(&now.resource);
-            }
+    // One lock for the slots: what each shows, and the epoch it was read at.
+    let (mut slots, mut epoch) = slots_snapshot();
+    // A slot the title wrote with another view since is let go of here. The title writes
+    // its descriptor records in its own memory (and copies them whole), so this is asked of
+    // the records on every dispatch: no write of theirs reaches this module.
+    let mut stale: smallvec::SmallVec<[(u64, u64); 4]> = smallvec::SmallVec::new();
+    let mut unmade: Vec<(u64, u64)> = Vec::new();
+    for slot in &slots {
+        if crate::descriptor::structure_view_at(slot.handle) != Some(slot.title) {
+            stale.push((slot.handle, slot.title));
+        } else if slot.now.is_none() {
+            unmade.push((slot.handle, slot.title));
         }
-        if titles.insert(title) {
-            for g in readers(title) {
-                keep_generation(list, g);
-            }
+    }
+    if !stale.is_empty() || !unmade.is_empty() {
+        // The cold path: slots let go of or made again, then read again if
+        // anything changed them since the snapshot.
+        remove_stale(&stale);
+        if !unmade.is_empty() {
+            refresh_handles(unmade);
         }
+        if SLOTS_EPOCH.load(Ordering::Relaxed) != epoch {
+            (slots, epoch) = slots_snapshot();
+        }
+    }
+    // `MAP` once, then `HEAP_SLOTS` once: the slots checked against the epoch
+    // again (on every path), and every distinct title's readers. What they
+    // give is kept, and what a read again replaced dropped, after both are
+    // let go of.
+    let mut held: smallvec::SmallVec<[Arc<Generation>; 16]> = smallvec::SmallVec::new();
+    let retired = slot_owners(&mut slots, epoch, &mut held);
+    drop(retired);
+    let shown = slots.iter().filter(|slot| slot.now.is_some()).count();
+    for slot in slots {
+        match slot.now {
+            Some(SlotNow::Generation(g)) => keep_generation(list, g),
+            Some(SlotNow::Resource(r)) => list.keep(&r),
+            None => {}
+        }
+    }
+    for g in held {
+        keep_generation(list, g);
     }
     if shown == 0 {
         H[H_NONE_SHOWN].fetch_add(1, Ordering::Relaxed);
@@ -3914,7 +4148,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     // the call begins.
     let scratches: Vec<u64> = (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
     let ordered_scratches = ordered_scratch_addresses(&scratches);
-    let amd = larp_shader::emit::host_is_amd();
+    let drop_compaction = updates_drop_compaction();
     let mut jobs: Vec<Job> = Vec::new();
     let mut seen_dests: crate::host::FastSet<u64> = crate::host::FastSet::default();
     for i in 0..count {
@@ -3930,14 +4164,14 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             // input"), not a full build's: the title updates a compacted structure in the range
             // it allocated at the compacted size. An update with no structure to update is made
             // a full build ([`record_jobs`]) and needs a full build's.
-            // In particular a Radeon compaction-flag mismatch promotes the
+            // In particular an AMD/Intel compaction-flag mismatch promotes the
             // refit to a full build. Place an oversized BLAS in a slab now,
             // while it is safe to consult the title's allocation table.
             let standing = if job.flags & PERFORM_UPDATE != 0 {
                 let m = map_read();
                 m.as_ref().and_then(|m| m.get(&dest)).and_then(|s| {
                     let req_flags = if compaction_enabled() { job.flags } else { job.flags & !ALLOW_COMPACTION };
-                    let flags = resolved_build_flags(req_flags, Some(s.update_source()), job.top, job.geom_sig, amd);
+                    let flags = resolved_build_flags(req_flags, Some(s.update_source()), job.top, job.geom_sig, drop_compaction);
                     (flags & PERFORM_UPDATE != 0).then_some(s.size)
                 })
             } else {
@@ -4094,6 +4328,238 @@ fn answer_off(list: usize, count: u64, descs: u64) {
     }
 }
 
+fn is_rdna4() -> bool {
+    host()
+        .and_then(|h| h.nr_adapter())
+        .is_some_and(|d| d.VendorId == 0x1002 && matches!(d.DeviceId, 0x7550 | 0x7590))
+}
+
+/// Opt-in proactive compaction of prebuilt rehydrate BLASes (`LARP_RT_COMPACT_PREBUILT=1|on|true`),
+/// adapted from `ka1qux/clancy-larp` `1e5bc4b656`, `c479420c6e`, `8a597d772a`, `18ac0d6309`, and
+/// `6ff880737c` (GPL-3.0-or-later). Defaults OFF until cross-queue RDNA 4 / NVIDIA timing is
+/// hardware-verified on NeoVI, and is always forced OFF when `LARP_RT_COMPACTION=0`.
+fn compact_prebuilt_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let var = std::env::var("LARP_RT_COMPACT_PREBUILT").ok();
+        let rdna4 = is_rdna4();
+        let on = compact_prebuilt_asked(var.as_deref(), rdna4, compaction_enabled());
+        if on {
+            if rdna4 {
+                tracing::warn!(
+                    "host ray tracing: LARP_RT_COMPACT_PREBUILT=1 forced on RDNA 4 (default off due to async-compute hangs)"
+                );
+            } else {
+                tracing::info!("host ray tracing: LARP_RT_COMPACT_PREBUILT=1, prebuilt BLAS compaction enabled");
+            }
+        }
+        on
+    })
+}
+
+fn compact_prebuilt_asked(asked: Option<&str>, _rdna4: bool, compaction_on: bool) -> bool {
+    if !compaction_on {
+        return false;
+    }
+    match asked.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true") => true,
+        Some("0" | "off" | "false") | None | Some("") => false,
+        Some(other) => {
+            tracing::warn!(
+                value = other,
+                "host ray tracing: invalid LARP_RT_COMPACT_PREBUILT, keeping default (off)"
+            );
+            false
+        }
+    }
+}
+
+/// Prebuilt structures compacted: count, bytes before, bytes after.
+static PREBUILT_COMPACTED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Most prebuilt BLASes compacted ahead of one top-level build so bursts spread across builds.
+const COMPACT_MOST: usize = 64;
+
+/// A prebuilt BLAS compaction whose copy is recorded on a list. Both `old` and `new` stay alive
+/// while the list may run; `Versions::submitted` swaps to `new` only once the copy's submission
+/// retires ([`Landed`]).
+struct Compaction {
+    at: u64,
+    build: u64,
+    allocation: u64,
+    old: Arc<Lease>,
+    new: Arc<Lease>,
+    size: u64,
+}
+
+impl Compaction {
+    fn land(self: &Arc<Self>) {
+        let old_gen = {
+            let mut guard = map();
+            let Some(m) = guard.as_mut() else { return };
+            let Some(v) = m.get_mut(&self.at) else { return };
+            if !v.pending.is_empty() {
+                return;
+            }
+            let matches_standing = v.submitted.as_ref().is_some_and(|s| {
+                s.build == self.build
+                    && s.allocation == self.allocation
+                    && std::ptr::eq(s.compacting.lock().unwrap_or_else(|e| e.into_inner()).as_ptr(), Arc::as_ptr(self))
+            });
+            if !matches_standing {
+                return;
+            }
+            let Some(old) = v.submitted.take() else { return };
+            let next_build = NEXT_BUILD.fetch_add(1, Ordering::Relaxed);
+            let replacement = Arc::new(Generation {
+                allocation: old.allocation,
+                build: next_build,
+                list: 0,
+                data: Structure {
+                    resource: self.new.resource.clone(),
+                    gpu: self.new.gpu,
+                    size: self.size,
+                    lease: Some(self.new.clone()),
+                    span: None,
+                    top: false,
+                    updatable: old.updatable,
+                    build_flags: old.build_flags,
+                    geom_sig: old.geom_sig,
+                    holds: None,
+                    range: old.range.clone(),
+                    ranges: None,
+                    compactable: false,
+                    compacted: None,
+                    refitted: false,
+                    updated: None,
+                    indices: old.indices.clone(),
+                    compacting: Mutex::new(std::sync::Weak::new()),
+                },
+            });
+            let changed = bottom(&old) != bottom(&replacement);
+            v.submitted = Some(replacement);
+            if changed {
+                BOTTOMS.fetch_add(1, Ordering::Release);
+            }
+            old
+        };
+        PREBUILT_COMPACTED[0].fetch_add(1, Ordering::Relaxed);
+        PREBUILT_COMPACTED[1].fetch_add(old_gen.size, Ordering::Relaxed);
+        PREBUILT_COMPACTED[2].fetch_add(self.size, Ordering::Relaxed);
+        crate::host::retire(old_gen);
+    }
+}
+
+/// Dropped when the submission containing the compaction copies finishes ([`crate::host::retire`]).
+struct Landed(Vec<Arc<Compaction>>);
+
+impl Drop for Landed {
+    fn drop(&mut self) {
+        for c in &self.0 {
+            c.land();
+        }
+    }
+}
+
+fn start_compactions(l: &HostList, sized: Vec<(u64, u64)>) -> Vec<Arc<Compaction>> {
+    let mut started = Vec::new();
+    for (at, size) in sized {
+        // Outside `MAP`: `Lease::take` may create a committed slab.
+        let Some(new) = Lease::take(size) else { break };
+        let mut guard = map();
+        let Some(m) = guard.as_mut() else { break };
+        let active = COPY_ACCESS.lock().unwrap_or_else(|e| e.into_inner());
+        if active.get(&at).is_some_and(|a| !a.writers.is_empty()) {
+            continue;
+        }
+        let Some(v) = m.get_mut(&at) else { continue };
+        if !v.pending.is_empty() {
+            continue;
+        }
+        let Some(standing) = v.submitted.as_ref().filter(|s| s.compaction_size() == Some(size)) else {
+            continue;
+        };
+        let Some(old) = standing.lease.clone() else { continue };
+        let c = Arc::new(Compaction {
+            at,
+            build: standing.build,
+            allocation: standing.allocation,
+            old,
+            new: Arc::new(new),
+            size,
+        });
+        *standing.compacting.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&c);
+        started.push(c);
+    }
+    if !started.is_empty() {
+        l.hold(Box::new(started.clone()));
+        let landing = started.clone();
+        l.defer_host(move || crate::host::retire(Landed(landing.clone())));
+    }
+    started
+}
+
+fn compact_prebuilt(l: &HostList) {
+    if !compact_prebuilt_on() {
+        return;
+    }
+    let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return };
+    let wanted: Vec<(u64, u64)> = map_read()
+        .iter()
+        .flat_map(|m| m.iter())
+        .filter(|(_, v)| v.pending.is_empty())
+        .filter_map(|(&at, v)| v.submitted.as_ref()?.compaction_size().map(|n| (at, n)))
+        .take(COMPACT_MOST)
+        .collect();
+    if wanted.is_empty() {
+        return;
+    }
+    let copies: Vec<(u64, u64, ID3D12Resource, ID3D12Resource)> = start_compactions(l, wanted)
+        .iter()
+        .map(|c| (c.new.gpu, c.old.gpu, c.old.resource.clone(), c.new.resource.clone()))
+        .collect();
+    if copies.is_empty() {
+        return;
+    }
+    let mut before: Vec<ID3D12Resource> = Vec::new();
+    let mut after: Vec<ID3D12Resource> = Vec::new();
+    for (_, _, from, to) in &copies {
+        collect_build_resource(&mut before, from);
+        collect_build_resource(&mut before, to);
+        collect_build_resource(&mut after, to);
+    }
+    let ahead: Vec<D3D12_RESOURCE_BARRIER> = before.iter().map(resource_uav_barrier).collect();
+    let behind: Vec<D3D12_RESOURCE_BARRIER> = after.iter().map(resource_uav_barrier).collect();
+    l.note_rt_write();
+    l.flush_pending_barriers();
+    // SAFETY: an open list; `start_compactions` holds both `old` and `new` leases alive on `l`.
+    unsafe {
+        l4.ResourceBarrier(&ahead);
+        for (to, from, _, _) in &copies {
+            l4.CopyRaytracingAccelerationStructure(
+                *to,
+                *from,
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT,
+            );
+        }
+        l4.ResourceBarrier(&behind);
+    }
+    static SAID_MS: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let said = SAID_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(said) >= 15_000
+        && SAID_MS.compare_exchange(said, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+    {
+        let c = |i: usize| PREBUILT_COMPACTED[i].load(Ordering::Relaxed);
+        tracing::info!(
+            compacted = c(0),
+            from_mb = c(1) >> 20,
+            to_mb = c(2) >> 20,
+            "host ray tracing: prebuilt structures compacted since the start"
+        );
+    }
+}
+
 /// In place of the DLL's `RehydrateRaytracingAccelerationStructureBatched2X(list, count, descs,
 /// cpu)`: full builds from the descriptions' inputs. Diagnostics builds also count the opaque
 /// bits of the dehydrated leaves against the geometries' flags ([`leaf_flags`]).
@@ -4123,6 +4589,11 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
         let _ = i;
         if let Some((mut job, job_copies)) = job(dest, d + 8, false) {
             job.flags &= !PERFORM_UPDATE;
+            // Static prebuilt structures opt into compaction when `LARP_RT_COMPACT_PREBUILT=1`
+            // (`compact_prebuilt`), except where `keep_whole` applies.
+            if compact_prebuilt_on() && job.flags & ALLOW_UPDATE == 0 && !ready.rt_host.keep_whole(false) {
+                job.flags |= ALLOW_COMPACTION;
+            }
             size_job(ready, &mut job);
             #[cfg(feature = "diagnostics")]
             leaf_flags(&job, d, cpu as u64, i);
@@ -4248,6 +4719,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             None => (from.updatable, from.compactable, None, None),
         };
         let from_resource = from.resource.clone();
+        // A compaction may replace the prebuilt source's lease before this list runs.
+        let from_lease = from.lease.clone();
         let from_range = from.range.clone();
         let from_indices = from.indices.clone();
         let mut recording = Recordings::default();
@@ -4294,9 +4767,13 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 refitted: from.refitted,
                 updated,
                 indices: from_indices,
+                compacting: Mutex::new(std::sync::Weak::new()),
             });
         }
         l.hold(Box::new(access));
+        if let Some(lease) = from_lease {
+            l.hold(Box::new(lease));
+        }
         let how = if compact.is_some() {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT
         } else {
@@ -4446,7 +4923,7 @@ fn job(dest: u64, inputs: u64, allow_kept: bool) -> Option<(Job, Vec<(Arc<crate:
         }
         return Some((job, vec![(copy, at, len)]));
     }
-    let amd = larp_shader::emit::host_is_amd();
+    let drop_compaction = updates_drop_compaction();
     let req_flags = if compaction_enabled() { flags } else { flags & !ALLOW_COMPACTION };
     let existing = if allow_kept && flags & PERFORM_UPDATE != 0 {
         let mask = !(PERFORM_UPDATE | ALLOW_COMPACTION);
@@ -4455,7 +4932,7 @@ fn job(dest: u64, inputs: u64, allow_kept: bool) -> Option<(Job, Vec<(Arc<crate:
                 !s.top
                     && s.updatable
                     && (s.build_flags & mask) == (flags & mask)
-                    && (!amd || (s.build_flags ^ req_flags) & ALLOW_COMPACTION == 0)
+                    && (drop_compaction || (s.build_flags ^ req_flags) & ALLOW_COMPACTION == 0)
             })
             .and_then(|s| s.indices.clone().map(|k| (s, k)))
     } else {
@@ -4506,7 +4983,7 @@ fn job(dest: u64, inputs: u64, allow_kept: bool) -> Option<(Job, Vec<(Arc<crate:
             job.geometries[g].Anonymous.Triangles.Transform3x4 = 0;
         }
         let still_update =
-            resolved_build_flags(req_flags, Some(prev_gen.update_source()), false, sig, amd) & PERFORM_UPDATE != 0;
+            resolved_build_flags(req_flags, Some(prev_gen.update_source()), false, sig, drop_compaction) & PERFORM_UPDATE != 0;
         if still_update && kept.takes(&job.decodes) {
             job.kept = Some(kept);
         } else {
@@ -4607,6 +5084,7 @@ fn header(at: u64) -> Result<Header, Refusal> {
         return Err(Refusal::Layout);
     }
     let flags = flags & 0x3F;
+    let flags = if no_update() { flags & !PERFORM_UPDATE } else { flags };
     Ok(Header { top: kind == 0, flags, count, descs })
 }
 
@@ -4722,6 +5200,8 @@ enum FastTraceMode {
     Off,
     TlasOnly,
     All,
+    Blas,
+    TlasFast,
     FastBuild,
 }
 
@@ -4729,11 +5209,39 @@ fn fast_trace_mode_for(asked: Option<&str>) -> FastTraceMode {
     match asked.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("0" | "off" | "false") => FastTraceMode::Off,
         Some("tlas") | None | Some("") => FastTraceMode::TlasOnly,
-        Some("all" | "blas") => FastTraceMode::All,
+        Some("all") => FastTraceMode::All,
+        Some("blas") => FastTraceMode::Blas,
+        Some("tlas_fast") => FastTraceMode::TlasFast,
         Some("fast_build" | "build") => FastTraceMode::FastBuild,
         Some(other) => {
             tracing::warn!(value = other, "host ray tracing: invalid LARP_RT_FAST_TRACE, using tlas");
             FastTraceMode::TlasOnly
+        }
+    }
+}
+
+/// Opt-in `LARP_RT_NO_UPDATE=1|on|true`: drop `PERFORM_UPDATE` (0x20) in [`header`] so prebuilds
+/// and builds agree on full rebuilds instead of in-place updates (MrEikka/jaxe `c3a9cd2d86`,
+/// GPL-3.0-or-later). Default off.
+fn no_update() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let var = std::env::var("LARP_RT_NO_UPDATE").ok();
+        let on = no_update_for(var.as_deref());
+        if on {
+            tracing::info!("host ray tracing: LARP_RT_NO_UPDATE=1, every structure update is a full build");
+        }
+        on
+    })
+}
+
+fn no_update_for(asked: Option<&str>) -> bool {
+    match asked.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true") => true,
+        Some("0" | "off" | "false") | None | Some("") => false,
+        Some(other) => {
+            tracing::warn!(value = other, "host ray tracing: invalid LARP_RT_NO_UPDATE, keeping default (off)");
+            false
         }
     }
 }
@@ -4773,6 +5281,11 @@ fn apply_build_flag_overrides(top: bool, flags: u32, mode: FastTraceMode, min_me
         FastTraceMode::TlasOnly => flags,
         FastTraceMode::All if top || flags & ALLOW_UPDATE == 0 => (flags & !fast_build) | fast_trace,
         FastTraceMode::All => flags,
+        FastTraceMode::Blas if top => (flags & !fast_trace) | fast_build,
+        FastTraceMode::Blas if flags & ALLOW_UPDATE == 0 => (flags & !fast_build) | fast_trace,
+        FastTraceMode::Blas => flags,
+        FastTraceMode::TlasFast if top => (flags & !fast_trace) | fast_build,
+        FastTraceMode::TlasFast => flags,
         FastTraceMode::FastBuild => (flags & !fast_trace) | fast_build,
     };
     if min_mem {
@@ -4785,8 +5298,10 @@ fn apply_build_flag_overrides(top: bool, flags: u32, mode: FastTraceMode, min_me
 /// Default promotes TLAS (`top`) only: forcing `PREFER_FAST_TRACE` on static BLASes
 /// inflates their size by ~1.47x on NVIDIA, causing BLAS copies into the title's fixed
 /// pool slots to be refused and leaving holes in RT shadows (issue #66). Set
-/// `LARP_RT_FAST_TRACE=all` to opt back into BLAS promotion, `fast_build` to prefer
-/// fast builds, or `0`/`off` to leave the title's flags intact.
+/// `LARP_RT_FAST_TRACE=all` to opt into BLAS promotion, `blas` for `PREFER_FAST_TRACE` on
+/// never-refitted BLASes and `PREFER_FAST_BUILD` on TLASes, `tlas_fast` for `PREFER_FAST_BUILD`
+/// on TLASes only, `fast_build` to prefer fast builds everywhere, or `0`/`off` to leave the
+/// title's flags intact (MrEikka/jaxe `c3a9cd2d86`, GPL-3.0-or-later).
 fn fast_trace_flags(top: bool, flags: u32) -> u32 {
     static MODE: OnceLock<FastTraceMode> = OnceLock::new();
     let mode = *MODE.get_or_init(|| fast_trace_mode_for(std::env::var("LARP_RT_FAST_TRACE").ok().as_deref()));
@@ -4794,29 +5309,34 @@ fn fast_trace_flags(top: bool, flags: u32) -> u32 {
     apply_build_flag_overrides(top, flags, mode, minimize_memory())
 }
 
+/// Whether in-place updates strip `ALLOW_COMPACTION` (NVIDIA only: NVIDIA can hang
+/// with Xid 109 / CardWait on the flag or its compacted-size query during an update,
+/// while AMD and Intel preserve `ALLOW_COMPACTION`).
+fn updates_drop_compaction() -> bool {
+    larp_shader::emit::host_nvidia()
+}
+
 /// Adapted from iceboerg00/larp-amd 5414ec2 via VGLALALA/vodka-rdna 6b35050
 /// and VGLALALA's VODKA #1160.
 /// DXR forbids adding compaction to a source built without it. Dropping
-/// it on Radeon can lose compacted copies, so rebuild on either mismatch
-/// with the flags already sized in `size_job`.
+/// it on AMD or Intel can lose compacted copies, so strip `ALLOW_COMPACTION`
+/// on NVIDIA only and rebuild on mismatch elsewhere.
 fn resolved_build_flags(
     flags: u32,
     existing: Option<(bool, bool, u32, u64)>,
     top: bool,
     geom_sig: u64,
-    amd: bool,
+    drop_compaction: bool,
 ) -> u32 {
     if flags & PERFORM_UPDATE == 0 {
         return flags;
     }
     if !existing.is_some_and(|s| {
-        update_compatible(s, top, flags, geom_sig) && (!amd || (s.2 ^ flags) & ALLOW_COMPACTION == 0)
+        update_compatible(s, top, flags, geom_sig) && (drop_compaction || (s.2 ^ flags) & ALLOW_COMPACTION == 0)
     }) {
         return flags & !PERFORM_UPDATE;
     }
-    // Preserve the old policy elsewhere. NVIDIA can hang (Xid 109 /
-    // CardWait) on the flag or its compacted-size query during an update.
-    if amd { flags } else { flags & !ALLOW_COMPACTION }
+    if drop_compaction { flags & !ALLOW_COMPACTION } else { flags }
 }
 
 /// An update inherits eligibility for a later COMPACT copy (#66), even if
@@ -4917,19 +5437,21 @@ mod compaction_tests {
         let (compact, full) = (39_168, 62_848);
         let flags = 0x05 | ALLOW_COMPACTION;
         for top in [false, true] {
-            let resolve = |source, amd| resolved_build_flags(flags | PERFORM_UPDATE, source, top, 123, amd);
+            let resolve = |source, drop_compaction| {
+                resolved_build_flags(flags | PERFORM_UPDATE, source, top, 123, drop_compaction)
+            };
             let matching = Some((top, true, flags, 123));
             let mismatch = Some((top, true, flags & !ALLOW_COMPACTION, 123));
             // A matching update still fits the compacted range. NVIDIA's
-            // existing compaction workaround also keeps the refit in place.
-            for refit in [resolve(matching, true), resolve(mismatch, false)] {
+            // compaction workaround also keeps the refit in place.
+            for refit in [resolve(matching, false), resolve(mismatch, true)] {
                 assert_eq!(build_write_size(refit, full, Some(compact), compact), Some(compact));
                 assert_eq!(build_write_size(refit, full, Some(compact + 1), compact), None);
                 assert_eq!(build_write_size(refit, full, None, compact), None);
             }
             // An incompatible or lost source forces a full build. Only a
             // BLAS can move to a slab, and only before placement is fixed.
-            for rebuild in [resolve(mismatch, true), resolve(None, true)] {
+            for rebuild in [resolve(mismatch, false), resolve(None, false)] {
                 let size = build_write_size(rebuild, full, Some(compact), full).unwrap();
                 assert_eq!(size, full);
                 assert_eq!(needs_blas_slab(top, compact, size), !top);
@@ -4940,33 +5462,34 @@ mod compaction_tests {
     }
 
     #[test]
-    fn amd_refits_keep_matching_compaction_flags_for_both_levels() {
+    fn non_nvidia_refits_keep_matching_compaction_flags_for_both_levels() {
         for top in [false, true] {
             let source = (top, true, 0x05 | ALLOW_COMPACTION, 123);
             let flags = source.2 | PERFORM_UPDATE;
-            let resolve = |amd| resolved_build_flags(flags, Some(source), top, 123, amd);
-            assert_eq!(resolve(true), flags);
-            assert_eq!(resolve(false), flags & !ALLOW_COMPACTION);
+            let resolve = |drop_compaction| resolved_build_flags(flags, Some(source), top, 123, drop_compaction);
+            // AMD and Intel (drop_compaction = false) keep ALLOW_COMPACTION; NVIDIA (true) strips it.
+            assert_eq!(resolve(false), flags);
+            assert_eq!(resolve(true), flags & !ALLOW_COMPACTION);
             let sized = host_inputs(top, source.2, 0, &[], 0);
-            let refit = host_inputs(top, resolve(true), 0, &[], 0);
+            let refit = host_inputs(top, resolve(false), 0, &[], 0);
             assert_eq!(refit.Flags.0 as u32, sized.Flags.0 as u32 | PERFORM_UPDATE);
-            // Only the AMD update queries a fresh size. A promoted build
+            // Only the non-NVIDIA update queries a fresh size. A promoted build
             // can share its allocation in the same batch.
             let post = std::cell::OnceCell::new();
-            assert_eq!(compaction_buffer(&post, resolve(false), || panic!()), None);
+            assert_eq!(compaction_buffer(&post, resolve(true), || panic!()), None);
             assert!(post.get().is_none());
-            assert_eq!(compaction_buffer(&post, resolve(true), || Some(42)), Some(&42));
+            assert_eq!(compaction_buffer(&post, resolve(false), || Some(42)), Some(&42));
             assert_eq!(compaction_buffer(&post, source.2, || panic!()), Some(&42));
         }
     }
 
     #[test]
-    fn amd_rebuilds_with_the_sized_flags_when_refits_are_incompatible() {
+    fn non_nvidia_rebuilds_with_the_sized_flags_when_refits_are_incompatible() {
         for top in [false, true] {
             for flags in [0x05, 0x05 | ALLOW_COMPACTION] {
                 let request = flags | PERFORM_UPDATE;
                 let source = (top, true, flags, 123);
-                assert_eq!(resolved_build_flags(request, Some(source), top, 123, true), request);
+                assert_eq!(resolved_build_flags(request, Some(source), top, 123, false), request);
                 for incompatible in [
                     None,
                     Some((top, true, flags ^ ALLOW_COMPACTION, 123)),
@@ -4974,9 +5497,9 @@ mod compaction_tests {
                     Some((!top, true, flags, 123)),
                     Some((top, true, flags, 124)),
                 ] {
-                    assert_eq!(resolved_build_flags(request, incompatible, top, 123, true), flags);
+                    assert_eq!(resolved_build_flags(request, incompatible, top, 123, false), flags);
                 }
-                assert_eq!(resolved_build_flags(flags, None, top, 123, true), flags);
+                assert_eq!(resolved_build_flags(flags, None, top, 123, false), flags);
             }
         }
     }
@@ -5128,7 +5651,29 @@ mod compaction_tests {
         assert_eq!(fast_trace_mode_for(Some(" OFF ")), FastTraceMode::Off);
         assert_eq!(fast_trace_mode_for(Some("TLAS")), FastTraceMode::TlasOnly);
         assert_eq!(fast_trace_mode_for(Some("ALL")), FastTraceMode::All);
+        assert_eq!(fast_trace_mode_for(Some("blas")), FastTraceMode::Blas);
+        assert_eq!(fast_trace_mode_for(Some("TLAS_FAST")), FastTraceMode::TlasFast);
         assert_eq!(fast_trace_mode_for(Some("Fast_Build")), FastTraceMode::FastBuild);
+        assert!(!super::no_update_for(None));
+        assert!(super::no_update_for(Some("1")));
+        assert!(super::no_update_for(Some(" true ")));
+        assert!(!super::no_update_for(Some("off")));
+        assert!(!super::no_update_for(Some("invalid")));
+        assert!(!super::compact_prebuilt_asked(None, false, true));
+        assert!(!super::compact_prebuilt_asked(None, true, true));
+        assert!(!super::compact_prebuilt_asked(Some("1"), false, false));
+        assert!(super::compact_prebuilt_asked(Some("1"), false, true));
+        assert!(super::compact_prebuilt_asked(Some(" on "), true, true));
+        assert!(!super::compact_prebuilt_asked(Some("0"), false, true));
+        assert!(!super::compact_prebuilt_asked(Some("invalid"), false, true));
+        assert_eq!(super::compaction_eligible(false, true, false, true, false, true, 1000, Some(900)), Some(900));
+        assert_eq!(super::compaction_eligible(false, true, false, true, false, true, 1000, Some(901)), None);
+        assert_eq!(super::compaction_eligible(false, true, false, true, false, false, 1000, Some(500)), None);
+        assert_eq!(super::compaction_eligible(false, true, false, true, true, true, 1000, Some(500)), None);
+        assert_eq!(super::compaction_eligible(true, true, false, true, false, true, 1000, Some(500)), None);
+        assert_eq!(super::compaction_eligible(false, false, false, true, false, true, 1000, Some(500)), None);
+        assert_eq!(super::compaction_eligible(false, true, true, true, false, true, 1000, Some(500)), None);
+        assert_eq!(super::compaction_eligible(false, true, false, false, false, true, 1000, Some(500)), None);
         assert!(compaction_enabled_for(None));
         assert!(!compaction_enabled_for(Some("0")));
         assert!(!compaction_enabled_for(Some("OFF")));
@@ -5149,6 +5694,14 @@ mod compaction_tests {
             apply_build_flag_overrides(true, fast_trace | ALLOW_COMPACTION, FastTraceMode::FastBuild, true),
             fast_build | ALLOW_COMPACTION | minimize
         );
+        assert_eq!(apply_build_flag_overrides(true, fast_trace, FastTraceMode::Blas, false), fast_build);
+        assert_eq!(apply_build_flag_overrides(false, fast_build, FastTraceMode::Blas, false), fast_trace);
+        assert_eq!(
+            apply_build_flag_overrides(false, fast_build | ALLOW_UPDATE, FastTraceMode::Blas, false),
+            fast_build | ALLOW_UPDATE
+        );
+        assert_eq!(apply_build_flag_overrides(true, fast_trace, FastTraceMode::TlasFast, false), fast_build);
+        assert_eq!(apply_build_flag_overrides(false, fast_build, FastTraceMode::TlasFast, false), fast_build);
     }
 }
 
@@ -5484,6 +6037,10 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
         for (copy, at, len) in &copies {
             copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
         }
+        // Prebuilt BLASes compacted ahead of the top-level builds here (`LARP_RT_COMPACT_PREBUILT=1`).
+        if !rehydrate && jobs.iter().any(|j| j.top) {
+            compact_prebuilt(l);
+        }
         let passes = record_jobs(ready, l, jobs, rehydrate);
         if passes {
             // Our passes set the compute root signature and pipeline.
@@ -5606,7 +6163,7 @@ enum PostBuildPlan {
 /// Decides whether a build should emit a scalar `keep_whole` answer, allocate a GPU
 /// [`PostBuild`] query slot, or skip post-build reporting. Crucially, GPU queries check
 /// the resolved `flags` (after [`resolved_build_flags`] strips `ALLOW_COMPACTION` on
-/// non-AMD in-place updates) so we never emit an illegal `COMPACTED_SIZE` query on an
+/// NVIDIA in-place updates) so we never emit an illegal `COMPACTED_SIZE` query on an
 /// unflagged update, while `keep_whole` still checks `job_flags` to return a CPU scalar.
 fn plan_post_build(
     keep_whole: bool,
@@ -5659,6 +6216,146 @@ fn plan_kept_lease<K: Copy + Eq + std::hash::Hash>(
         }
     }
     if job_seen.is_empty() { None } else { Some(needed) }
+}
+
+/// A build of [`record_jobs`] whose allocations are made, waiting to be published into
+/// [`MAP`] with the others of its batch ([`publish_builds`]).
+///
+/// Adapted from `skuza-oss/vodka` `24c529afd3` (GPL-3.0-or-later).
+struct AcceptedBuild {
+    k: usize,
+    dest: u64,
+    /// The build of the generation it was sized against (`None`: none stood).
+    previous: Option<u64>,
+    /// The title's scratch; `None`: a rehydrate ring slice, counted at publication.
+    title_scratch: Option<u64>,
+    need: u64,
+    flags: u32,
+    updating: bool,
+    slot_answer: Option<SizeAnswer>,
+    unflagged_post: bool,
+    has_non_owned_post: bool,
+    counter: usize,
+    desc: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC,
+    /// Its record; `compactable`, `compacted` and `updated` are set at publication from
+    /// the standing record then.
+    structure: Structure,
+}
+
+/// Where [`publish_builds`] puts what [`record_jobs`] goes on with.
+struct PublishedInto<'a> {
+    list: u64,
+    writes: &'a mut Vec<(usize, Arc<Range>)>,
+    total_rehydrate_scratch: &'a mut u64,
+    max_rehydrate_scratch: &'a mut u64,
+    build_memory: &'a mut Vec<(Result<u64, ()>, u64, u64)>,
+    build_resources: &'a mut Vec<ID3D12Resource>,
+    post_resources: &'a mut Vec<ID3D12Resource>,
+    post_copy_needed: &'a mut crate::host::FastSet<usize>,
+    recording: &'a mut Recordings,
+    descs: &'a mut Vec<(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<SizeAnswer>, bool)>,
+    #[cfg(feature = "diagnostics")]
+    published: &'a mut Vec<(usize, bool, u64)>,
+}
+
+/// The destinations of one batch: a repeat must see the builds before it
+/// published ([`record_jobs`] publishes the batch so far first).
+#[derive(Default)]
+struct DestBatch {
+    seen: crate::host::FastSet<u64>,
+}
+
+impl DestBatch {
+    /// True if `dest` was in the batch before.
+    fn repeat(&mut self, dest: u64) -> bool {
+        !self.seen.insert(dest)
+    }
+}
+
+/// Whether the record at `dest` is still the generation of build `previous`
+/// (`None`: none). Never erase a newer writer.
+fn still_previous<T>(m: &BTreeMap<u64, Versions<T>>, dest: u64, previous: Option<u64>) -> bool {
+    m.get(&dest).map(|s| s.build) == previous
+}
+
+/// Publishes `accepted` (emptied) into [`MAP`] under one write lock, in job order: each is
+/// revalidated against the generation it was sized against, and a build another writer
+/// overtook is dropped (after the lock is let go of: its lease, post-build slot and range go
+/// back) and its claim of the destination given back to `access` ([`ListAccess::release`]), so
+/// a later cross-list copy from the overtaking writer is not refused for a write that never
+/// happens.
+fn publish_builds(accepted: &mut Vec<AcceptedBuild>, into: &mut PublishedInto<'_>, access: &mut ListAccess) {
+    if accepted.is_empty() {
+        return;
+    }
+    let mut rejected: smallvec::SmallVec<[AcceptedBuild; 2]> = smallvec::SmallVec::new();
+    {
+        let mut guard = map();
+        let m = guard.get_or_insert_with(BTreeMap::new);
+        for mut b in accepted.drain(..) {
+            if !still_previous(m, b.dest, b.previous) {
+                rejected.push(b);
+                continue;
+            }
+            if !b.structure.top
+                && let Some(r) = &b.structure.range
+            {
+                into.writes.push((b.k, r.clone()));
+            }
+            let scratch = match b.title_scratch {
+                Some(at) => Ok(at),
+                None => {
+                    let aligned_need = b.need.max(1).next_multiple_of(256);
+                    *into.total_rehydrate_scratch += aligned_need;
+                    *into.max_rehydrate_scratch = (*into.max_rehydrate_scratch).max(aligned_need);
+                    Err(())
+                }
+            };
+            into.build_memory.push((scratch, b.need, b.structure.size));
+            collect_build_resource(into.build_resources, &b.structure.resource);
+            if let Some(SizeAnswer::Query(p)) = &b.slot_answer {
+                collect_build_resource(into.post_resources, &p.resource);
+                if b.has_non_owned_post {
+                    into.post_copy_needed.insert(p.resource.as_raw() as usize);
+                }
+            }
+            // (an update keeps the full build's qword only in diagnostics builds for `resized()`;
+            // non-diagnostics builds drop it on refits immediately)
+            #[cfg(feature = "diagnostics")]
+            if b.updating && m.get(&b.dest).is_some_and(|s| s.resized()) {
+                C[C_UPDATE_RESIZED].fetch_add(1, Ordering::Relaxed);
+            }
+            let compacted_here = b.slot_answer.as_ref().map(SizeAnswer::compacted_size);
+            let (compacted, updated, prev_compactable) = if b.updating {
+                let prev = m.get(&b.dest);
+                #[cfg(feature = "diagnostics")]
+                let prev_compacted = prev.and_then(|s| s.compacted.clone());
+                #[cfg(not(feature = "diagnostics"))]
+                let prev_compacted = None;
+                (prev_compacted, compacted_here, prev.is_some_and(|s| s.compactable))
+            } else {
+                (compacted_here, None, false)
+            };
+            b.structure.compactable = compactable_after_build(b.flags, b.updating, prev_compactable);
+            b.structure.compacted = compacted;
+            b.structure.updated = updated;
+            into.recording.put(m, b.dest, into.list, b.structure);
+            into.descs.push((b.desc, b.k, b.slot_answer, b.unflagged_post));
+            C[b.counter].fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            {
+                let build_id = into.recording.writes.last().map_or(0, |w| w.1.build);
+                into.published.push((b.k, b.updating, build_id));
+            }
+        }
+    }
+    // `MAP` is let go of: the rejected builds' resources go back, then one
+    // claim each (a repeat of the destination accepted keeps its own).
+    for b in rejected {
+        let dest = b.dest;
+        drop(b);
+        access.release(dest);
+    }
 }
 
 /// [`record`] on the host list `l`; whether a pass of ours ran.
@@ -5984,30 +6681,71 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let mut max_rehydrate_scratch = 0u64;
     // The bottom levels' copies to write (job, range).
     let mut writes: Vec<(usize, Arc<Range>)> = Vec::new();
-    let amd = larp_shader::emit::host_is_amd();
+    let drop_compaction = updates_drop_compaction();
     let mut post_failed = false;
     let mut recording = Recordings::default();
+    // The diagnostics' notes of each published build: (job, updating, build_id).
+    #[cfg(feature = "diagnostics")]
+    let mut published: Vec<(usize, bool, u64)> = Vec::new();
     {
+        // Accepted builds wait here and are published under one `MAP` write
+        // lock per batch ([`publish_builds`]), not one per job.
+        let mut accepted: Vec<AcceptedBuild> = Vec::with_capacity(jobs.len());
+        let mut dests = DestBatch::default();
+        // Every job's standing generation, under one `MAP` read lock.
+        let snapshot: Vec<Option<Arc<Generation>>> = {
+            let guard = map_read();
+            jobs.iter()
+                .map(|j| guard.as_ref().and_then(|m| m.get(&j.dest)).and_then(|v| v.latest().cloned()))
+                .collect()
+        };
+        let mut published_into = PublishedInto {
+            list: l.id(),
+            writes: &mut writes,
+            total_rehydrate_scratch: &mut total_rehydrate_scratch,
+            max_rehydrate_scratch: &mut max_rehydrate_scratch,
+            build_memory: &mut build_memory,
+            build_resources: &mut build_resources,
+            post_resources: &mut post_resources,
+            post_copy_needed: &mut post_copy_needed,
+            recording: &mut recording,
+            descs: &mut descs,
+            #[cfg(feature = "diagnostics")]
+            published: &mut published,
+        };
         let mut table_cursor = 0;
         for (k, job) in jobs.iter_mut().enumerate() {
             // Re-resolve after placement. Do not hold the map across host calls.
-            let previous = current(job.dest);
+            // A destination already in this batch is read again once the
+            // builds before it are published.
+            let previous = if dests.repeat(job.dest) {
+                publish_builds(&mut accepted, &mut published_into, &mut access);
+                current(job.dest)
+            } else {
+                snapshot[k].clone()
+            };
             let (source, was_compactable, old_lease) = previous.as_ref()
                 .map_or((None, false, None), |s| (Some(s.update_source()), s.compactable, s.lease.clone()));
             let geom_sig = job.geom_sig;
             let req_flags = if compaction_enabled() { job.flags } else { job.flags & !ALLOW_COMPACTION };
-            let flags = resolved_build_flags(req_flags, source, job.top, geom_sig, amd);
+            let flags = resolved_build_flags(req_flags, source, job.top, geom_sig, drop_compaction);
             let updating = flags & PERFORM_UPDATE != 0;
+            if updating && job.top {
+                // D3D12 takes no update of a top level where an instance gains or loses its
+                // structure, which the instance pass does as structures come and go.
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| tracing::info!("host ray tracing: the title updates a top level in place"));
+            }
             if job.flags & PERFORM_UPDATE != 0 && !updating {
                 C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
             }
             let need = job.scratch_size(updating);
-            let scratch = match job.scratch {
+            let title_scratch = match job.scratch {
                 Some((gpu, range)) => {
                     let Some(at) = access.recheck_scratch(job.dest, gpu, range, need) else { continue };
-                    Ok(at)
+                    Some(at)
                 }
-                None => Err(()),
+                None => None,
             };
             let instances = next_indexed(&tables, &mut table_cursor, k);
             if job.top {
@@ -6038,8 +6776,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     Some((resource.clone(), job.dest, None, span.clone(), *capacity))
                 }
                 Placement::Slab => {
+                    let is_compacting = previous.as_ref().is_some_and(|s| s.is_compacting());
                     let reuse = old_lease.filter(|l| {
-                        source.is_some_and(|s| s.0 == job.top) && (updating || l.len >= info.ResultDataMaxSizeInBytes)
+                        !is_compacting
+                            && source.is_some_and(|s| s.0 == job.top)
+                            && (updating || l.len >= info.ResultDataMaxSizeInBytes)
                     });
                     if reuse.is_some() {
                         C[C_IN_PLACE].fetch_add(1, Ordering::Relaxed);
@@ -6105,54 +6846,33 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     allocate(len, triangles, false)
                 }
             };
-            // Revalidate the exact generation after all allocations, including
-            // a Radeon refit promoted to a full build. Never erase a newer writer.
-            let mut guard = map();
-            let m = guard.get_or_insert_with(BTreeMap::new);
-            if m.get(&job.dest).map(|s| s.build) != previous.as_ref().map(|s| s.build) {
-                continue;
-            }
-            if !job.top
-                && let Some(r) = &range
-            {
-                writes.push((k, r.clone()));
-            }
-            if scratch.is_err() {
-                let aligned_need = need.max(1).next_multiple_of(256);
-                total_rehydrate_scratch += aligned_need;
-                max_rehydrate_scratch = max_rehydrate_scratch.max(aligned_need);
-            }
-            build_memory.push((scratch, need, size));
-            collect_build_resource(&mut build_resources, &resource);
-            if let Some(SizeAnswer::Query(p)) = &slot_answer {
-                collect_build_resource(&mut post_resources, &p.resource);
-                if job.posts.iter().any(|&dest| !crate::regions::owned(dest as usize, 8)) {
-                    post_copy_needed.insert(p.resource.as_raw() as usize);
-                }
-            }
-            // (an update keeps the full build's qword only in diagnostics builds for `resized()`;
-            // non-diagnostics builds drop it on refits immediately)
-            #[cfg(feature = "diagnostics")]
-            if updating && m.get(&job.dest).is_some_and(|s| s.resized()) {
-                C[C_UPDATE_RESIZED].fetch_add(1, Ordering::Relaxed);
-            }
-            let compacted_here = slot_answer.as_ref().map(SizeAnswer::compacted_size);
-            let (compacted, updated, prev_compactable) = if updating {
-                let prev = m.get(&job.dest);
-                #[cfg(feature = "diagnostics")]
-                let prev_compacted = prev.and_then(|s| s.compacted.clone());
-                #[cfg(not(feature = "diagnostics"))]
-                let prev_compacted = None;
-                (prev_compacted, compacted_here, prev.is_some_and(|s| s.compactable))
-            } else {
-                (compacted_here, None, false)
+            let has_non_owned_post = matches!(&slot_answer, Some(SizeAnswer::Query(_)))
+                && job.posts.iter().any(|&dest| !crate::regions::owned(dest as usize, 8));
+            let counter = match (rehydrate, job.top, updating) {
+                (true, ..) => C_REHYDRATES,
+                (_, true, _) => C_TOPS,
+                (_, _, true) => C_UPDATES,
+                _ => C_BUILDS,
             };
-            let stored_compactable = compactable_after_build(flags, updating, prev_compactable);
-            recording.put(
-                m,
-                job.dest,
-                l.id(),
-                Structure {
+            accepted.push(AcceptedBuild {
+                k,
+                dest: job.dest,
+                previous: previous.as_ref().map(|s| s.build),
+                title_scratch,
+                need,
+                flags,
+                updating,
+                slot_answer,
+                unflagged_post,
+                has_non_owned_post,
+                counter,
+                desc: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                    DestAccelerationStructureData: gpu,
+                    Inputs: inputs,
+                    SourceAccelerationStructureData: if updating { gpu } else { 0 },
+                    ScratchAccelerationStructureData: 0,
+                },
+                structure: Structure {
                     resource,
                     gpu,
                     size,
@@ -6165,76 +6885,59 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     holds,
                     range,
                     ranges,
-                    compactable: stored_compactable,
-                    compacted,
+                    compactable: compactable_after_build(flags, updating, false),
+                    compacted: None,
                     refitted: updating,
-                    updated,
+                    updated: None,
                     indices: job.kept.clone(),
+                    compacting: Mutex::new(std::sync::Weak::new()),
                 },
-            );
-            drop(guard);
-            descs.push((
-                D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
-                    DestAccelerationStructureData: gpu,
-                    Inputs: inputs,
-                    SourceAccelerationStructureData: if updating { gpu } else { 0 },
-                    ScratchAccelerationStructureData: 0,
-                },
-                k,
-                slot_answer,
-                unflagged_post,
-            ));
-            let counter = match (rehydrate, job.top, updating) {
-                (true, ..) => C_REHYDRATES,
-                (_, true, _) => C_TOPS,
-                (_, _, true) => C_UPDATES,
-                _ => C_BUILDS,
-            };
-            C[counter].fetch_add(1, Ordering::Relaxed);
-            #[cfg(feature = "diagnostics")]
-            {
-                let build_id = recording.writes.last().map_or(0, |w| w.1.build);
-                if job.top {
-                    if let Some(t) = instances {
-                        count_instances(&job.described, &t.live.table, &t.live.offsets);
-                    }
-                    let described = Arc::new(std::mem::take(&mut job.described));
-                    with(&TOPS, |m| {
-                        let builds = m.entry(job.dest).or_default();
-                        builds.push_front((build_id, described));
-                        builds.truncate(KEPT_BUILDS);
-                    });
-                } else {
-                    let how = match (rehydrate, updating, job.flags & 0x20 != 0) {
-                        (true, ..) => "rehydrated",
-                        (_, true, _) => "updated",
-                        (_, false, true) => "built (an update without a structure)",
-                        _ => "built",
-                    };
-                    let geometries = job
-                        .geometries
-                        .iter()
-                        .enumerate()
-                        .map(|(g, d)| {
-                            // SAFETY: triangle descriptions (`geometry` makes only those).
-                            let t = unsafe { d.Anonymous.Triangles };
-                            Geometry {
-                                vertex_format: t.VertexFormat.0 as u32,
-                                stride: t.VertexBuffer.StrideInBytes,
-                                vertices: t.VertexCount,
-                                index_format: t.IndexFormat.0 as u32,
-                                indices: t.IndexCount,
-                                transform: t.Transform3x4 != 0,
-                                packed: job.decodes.iter().any(|x| x.0 == g),
-                                quantised: job.positions.iter().any(|x| x.0 == g),
-                                opaque: d.Flags.0 & 1 != 0,
-                                source: job.sources[g],
-                            }
-                        })
-                        .collect();
-                    with(&MADE, |m| m.insert(job.dest, Made { build: build_id, how: how.to_owned(), geometries }));
-                }
+            });
+        }
+        publish_builds(&mut accepted, &mut published_into, &mut access);
+    }
+    #[cfg(feature = "diagnostics")]
+    for (k, updating, build_id) in published {
+        let job = &mut jobs[k];
+        if job.top {
+            if let Some((_, t)) = tables.iter().find(|(i, _)| *i == k) {
+                count_instances(&job.described, &t.live.table, &t.live.offsets);
             }
+            let described = Arc::new(std::mem::take(&mut job.described));
+            with(&TOPS, |m| {
+                let builds = m.entry(job.dest).or_default();
+                builds.push_front((build_id, described));
+                builds.truncate(KEPT_BUILDS);
+            });
+        } else {
+            let how = match (rehydrate, updating, job.flags & 0x20 != 0) {
+                (true, ..) => "rehydrated",
+                (_, true, _) => "updated",
+                (_, false, true) => "built (an update without a structure)",
+                _ => "built",
+            };
+            let geometries = job
+                .geometries
+                .iter()
+                .enumerate()
+                .map(|(g, d)| {
+                    // SAFETY: triangle descriptions (`geometry` makes only those).
+                    let t = unsafe { d.Anonymous.Triangles };
+                    Geometry {
+                        vertex_format: t.VertexFormat.0 as u32,
+                        stride: t.VertexBuffer.StrideInBytes,
+                        vertices: t.VertexCount,
+                        index_format: t.IndexFormat.0 as u32,
+                        indices: t.IndexCount,
+                        transform: t.Transform3x4 != 0,
+                        packed: job.decodes.iter().any(|x| x.0 == g),
+                        quantised: job.positions.iter().any(|x| x.0 == g),
+                        opaque: d.Flags.0 & 1 != 0,
+                        source: job.sources[g],
+                    }
+                })
+                .collect();
+            with(&MADE, |m| m.insert(job.dest, Made { build: build_id, how: how.to_owned(), geometries }));
         }
     }
     // Failed batches can only have dispatched decoders into private buffers.
@@ -6429,6 +7132,18 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     recording.attach(l);
     give_sizes(l, &jobs, &descs);
+    if compact_prebuilt_on() {
+        let ran: Vec<Arc<PostBuild>> = descs
+            .iter()
+            .filter_map(|(_, k, slot, _)| match slot {
+                Some(SizeAnswer::Query(p)) if !jobs[*k].top => Some(p.clone()),
+                _ => None,
+            })
+            .collect();
+        if !ran.is_empty() {
+            l.defer_host(move || crate::host::retire(BuildsRan(ran.clone())));
+        }
+    }
     if !post_copy_needed.is_empty() {
         let restore: Vec<_> = post_resources
             .iter()
@@ -6844,7 +7559,15 @@ fn post_build_slot() -> Option<Arc<PostBuild>> {
             pool.install(resource, gpu, data)
         }
     };
-    Some(Arc::new(PostBuild { slab_id, slot, resource, gpu, offset, data }))
+    Some(Arc::new(PostBuild {
+        slab_id,
+        slot,
+        resource,
+        gpu,
+        offset,
+        data,
+        ran: std::sync::atomic::AtomicBool::new(false),
+    }))
 }
 
 /// After the builds of [`record_jobs`] on `l`, each title ask for a compacted size of a
@@ -7429,28 +8152,32 @@ fn decoded_positions(vertices: u32) -> u64 {
 /// indices (R16_UINT, what the title's prebuilds are told; an index is one of the buffer's
 /// 16-bit values), in triangle order, one pair of triangles a thread: the pair's six indices are
 /// three whole dwords at 12 bytes a pair, so no two threads write one dword (a store to a
-/// `RWByteAddressBuffer` is of dwords). The last pair of an odd count has a second triangle of
+/// `RWStructuredBuffer<uint>` is of dwords). The last pair of an odd count has a second triangle of
 /// 0 0 0, past the build's index count. At `bias` bytes into t0: a 12-byte header (dword 0 bits
 /// 16:0 the block records, dword 1 the triangle dwords), the 16-byte block records, a dword per
 /// triangle (corners in bits 6:0, 13:7, 20:14, block in 31:21), then the 16-bit indices; a
 /// block's base in indices is its record's dword 0 bit 14 << 16 | dword 1 bits 15:0. A triangle
 /// past the triangle dwords is 0 0 0. `swap`: corners 0 and 2 change places (the geometry's
 /// stride bit 15).
+///
+/// Uses `StructuredBuffer<uint>`/`RWStructuredBuffer<uint>` (larpcity/larp `409459ab85` #6041,
+/// larpcity-neo `078269c976`) so Wine's builtin `d3dcompiler_47.dll` compiles all RT helper passes.
 const DECODE: &str = r"
 cbuffer C : register(b0) { uint triangles; uint swap; uint bias; uint vertex_count; uint ib_bytes; };
-ByteAddressBuffer ib : register(t0);
-RWByteAddressBuffer outb : register(u0);
+StructuredBuffer<uint> ib : register(t0);
+RWStructuredBuffer<uint> outb : register(u0);
 uint u16at(uint o) {
     uint a = bias + o;
-    uint w = ib.Load(a & ~3u);
+    uint w = ib[a >> 2u];
     return (w >> ((a & 2u) * 8u)) & 0xFFFFu;
 }
 uint3 corners(uint t, uint first, uint words, uint blocks, uint at) {
     if (t >= triangles || t >= words) return uint3(0u, 0u, 0u);
-    uint tri = ib.Load(bias + first + 4u * t);
+    uint tri = ib[(bias + first + 4u * t) >> 2u];
     uint id = tri >> 21;
     if (id >= blocks) return uint3(0u, 0u, 0u);
-    uint2 rec = ib.Load2(bias + 12u + 16u * id);
+    uint rw = (bias + 12u + 16u * id) >> 2u;
+    uint2 rec = uint2(ib[rw], ib[rw + 1u]);
     uint base = (((rec.x >> 14) & 1u) << 16) | (rec.y & 0xFFFFu);
     uint c0 = tri & 0x7Fu;
     uint c1 = (tri >> 7) & 0x7Fu;
@@ -7470,17 +8197,23 @@ uint3 corners(uint t, uint first, uint words, uint blocks, uint at) {
 void main(uint3 id : SV_DispatchThreadID) {
     uint p = id.x;
     if (2u * p >= triangles) return;
-    uint blocks = ib.Load(bias) & 0x1FFFFu;
-    uint words = ib.Load(bias + 4u);
+    uint bw = bias >> 2u;
+    uint blocks = ib[bw] & 0x1FFFFu;
+    uint words = ib[bw + 1u];
     uint first = 12u + 16u * blocks;
+    uint ow = 3u * p;
     if (vertex_count == 0u || first > ib_bytes || words > ((ib_bytes - first) >> 2)) {
-        outb.Store3(12u * p, uint3(0u, 0u, 0u));
+        outb[ow] = 0u;
+        outb[ow + 1u] = 0u;
+        outb[ow + 2u] = 0u;
         return;
     }
     uint at = first + 4u * words;
     uint3 a = corners(2u * p, first, words, blocks, at);
     uint3 b = corners(2u * p + 1u, first, words, blocks, at);
-    outb.Store3(12u * p, uint3(a.x | (a.y << 16), a.z | (b.x << 16), b.y | (b.z << 16)));
+    outb[ow] = a.x | (a.y << 16);
+    outb[ow + 1u] = a.z | (b.x << 16);
+    outb[ow + 2u] = b.y | (b.z << 16);
 }
 ";
 
@@ -7511,16 +8244,19 @@ fn quantised(header: &[u32; 8], d0: u32, d1: u32) -> [f64; 3] {
 /// 0 (p2, p1, p0), 1 (p1, p2, p0), any other (p0, p1, p2).
 const POSITIONS: &str = r"
 cbuffer C : register(b0) { uint vertices; uint stride; uint bias; uint unused; };
-ByteAddressBuffer vb : register(t0);
-RWByteAddressBuffer outb : register(u0);
+StructuredBuffer<uint> vb : register(t0);
+RWStructuredBuffer<uint> outb : register(u0);
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     uint v = id.x;
     if (v >= vertices) return;
-    uint4 head = vb.Load4(bias);
+    uint hw = bias >> 2u;
+    uint4 head = uint4(vb[hw], vb[hw + 1u], vb[hw + 2u], vb[hw + 3u]);
     float3 offset = asfloat(head.xyz);
-    float3 scale = asfloat(vb.Load3(bias + 16u));
-    uint2 d = vb.Load2(bias + 32u + stride * v);
+    uint sw = (bias + 16u) >> 2u;
+    float3 scale = asfloat(uint3(vb[sw], vb[sw + 1u], vb[sw + 2u]));
+    uint dw = (bias + 32u + stride * v) >> 2u;
+    uint2 d = uint2(vb[dw], vb[dw + 1u]);
     float3 q = float3(float(d.x >> 8), float(((d.y & 0xFFFFu) << 8) | (d.x & 0xFFu)), float(d.y >> 16));
     float3 p = q * scale + offset;
     float3 o = head.w == 0u ? p.zyx : (head.w == 1u ? p.yzx : p);
@@ -7530,7 +8266,10 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (m.x > 0x501502F9u || m.y > 0x501502F9u || m.z > 0x501502F9u) {
         u = uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u);
     }
-    outb.Store3(12u * v, u);
+    uint ow = 3u * v;
+    outb[ow] = u.x;
+    outb[ow + 1u] = u.y;
+    outb[ow + 2u] = u.z;
 }
 ";
 
@@ -7538,31 +8277,45 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// that address replaced by its host structure's, found in the table of (title, host) pairs
 /// sorted by title address, and with the flags byte (+55) cut to the four D3D12 instance flags
 /// (the title's `rt_instance_flags_to_d3d12` can set 0xC0 there, which is no D3D12 flag). An instance whose structure is not there gets mask 0 and no
-/// structure (it stays in its place, so instance indices do not move), and is counted.
+/// structure (it stays in its place, so instance indices do not move), and is counted. An
+/// instance whose transform holds a value that is no number, infinite or past 1e10, or that
+/// flattens it to nothing (singular 3x3 determinant), gets mask 0 and the identity while keeping
+/// its BLAS address intact for valid in-place TLAS updates (ka1qux/clancy-larp fda86e86e3 &
+/// 520ef3955b, GPL-3.0-or-later).
 ///
 /// Beside the table, a dword an entry (t2), the pool
 /// offset of the entry's copy or [`NONE`]; instance i's goes to dword i of the instance array
 /// (u2), [`NONE`] for an instance that names no bottom level or one with no host structure.
 const INSTANCES: &str = r"
 cbuffer C : register(b0) { uint count; uint entries; uint bias; uint unused; };
-ByteAddressBuffer src : register(t0);
-ByteAddressBuffer table : register(t1);
-RWByteAddressBuffer outb : register(u0);
-RWByteAddressBuffer misses : register(u1);
-ByteAddressBuffer copies : register(t2);
-RWByteAddressBuffer arrayb : register(u2);
+StructuredBuffer<uint> src : register(t0);
+StructuredBuffer<uint> table : register(t1);
+RWStructuredBuffer<uint> outb : register(u0);
+RWStructuredBuffer<uint> misses : register(u1);
+StructuredBuffer<uint> copies : register(t2);
+RWStructuredBuffer<uint> arrayb : register(u2);
 bool before(uint2 a, uint2 b) { return a.y < b.y || (a.y == b.y && a.x < b.x); }
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     uint i = id.x;
     if (i >= count) return;
-    uint at = bias + 64u * i;
-    uint4 d0 = src.Load4(at);
-    uint4 d1 = src.Load4(at + 16u);
-    uint4 d2 = src.Load4(at + 32u);
-    uint4 d3 = src.Load4(at + 48u);
+    uint sw = (bias + 64u * i) >> 2u;
+    uint4 d0 = uint4(src[sw], src[sw + 1u], src[sw + 2u], src[sw + 3u]);
+    uint4 d1 = uint4(src[sw + 4u], src[sw + 5u], src[sw + 6u], src[sw + 7u]);
+    uint4 d2 = uint4(src[sw + 8u], src[sw + 9u], src[sw + 10u], src[sw + 11u]);
+    uint4 d3 = uint4(src[sw + 12u], src[sw + 13u], src[sw + 14u], src[sw + 15u]);
     // Of the flags byte only the four D3D12 instance flags: the title's can hold 0xC0.
     d3.y &= 0x0FFFFFFFu;
+    // (0x501502F9: 1e10, as the positions' pass has it)
+    bool bad = any((d0 & 0x7FFFFFFFu) > 0x501502F9u) || any((d1 & 0x7FFFFFFFu) > 0x501502F9u)
+        || any((d2 & 0x7FFFFFFFu) > 0x501502F9u);
+    if (!bad) bad = abs(dot(asfloat(d0.xyz), cross(asfloat(d1.xyz), asfloat(d2.xyz)))) < 1e-20;
+    if (bad) {
+        d0 = asuint(float4(1.0, 0.0, 0.0, 0.0));
+        d1 = asuint(float4(0.0, 1.0, 0.0, 0.0));
+        d2 = asuint(float4(0.0, 0.0, 1.0, 0.0));
+        d3.x &= 0x00FFFFFFu;
+    }
     uint2 blas = d3.zw;
     uint copy = 4294967295u;
     if (blas.x != 0u || blas.y != 0u) {
@@ -7570,30 +8323,33 @@ void main(uint3 id : SV_DispatchThreadID) {
         uint hi = entries;
         while (lo < hi) {
             uint mid = (lo + hi) / 2u;
-            if (before(table.Load2(16u * mid), blas)) lo = mid + 1u; else hi = mid;
+            uint tw = 4u * mid;
+            if (before(uint2(table[tw], table[tw + 1u]), blas)) lo = mid + 1u; else hi = mid;
         }
         bool found = false;
         uint2 found_gpu = uint2(0u, 0u);
         if (lo < entries) {
-            uint4 entry = table.Load4(16u * lo);
+            uint tw = 4u * lo;
+            uint4 entry = uint4(table[tw], table[tw + 1u], table[tw + 2u], table[tw + 3u]);
             found = entry.x == blas.x && entry.y == blas.y;
             found_gpu = entry.zw;
         }
         if (found) {
             d3.zw = found_gpu;
-            copy = copies.Load(4u * lo);
+            copy = copies[lo];
         } else {
             d3.x &= 0x00FFFFFFu;
             d3.zw = uint2(0u, 0u);
             uint was;
-            misses.InterlockedAdd(0, 1u, was);
+            InterlockedAdd(misses[0], 1u, was);
         }
     }
-    outb.Store4(64u * i, d0);
-    outb.Store4(64u * i + 16u, d1);
-    outb.Store4(64u * i + 32u, d2);
-    outb.Store4(64u * i + 48u, d3);
-    arrayb.Store(4u * i, copy);
+    uint ow = 16u * i;
+    outb[ow] = d0.x; outb[ow + 1u] = d0.y; outb[ow + 2u] = d0.z; outb[ow + 3u] = d0.w;
+    outb[ow + 4u] = d1.x; outb[ow + 5u] = d1.y; outb[ow + 6u] = d1.z; outb[ow + 7u] = d1.w;
+    outb[ow + 8u] = d2.x; outb[ow + 9u] = d2.y; outb[ow + 10u] = d2.z; outb[ow + 11u] = d2.w;
+    outb[ow + 12u] = d3.x; outb[ow + 13u] = d3.y; outb[ow + 14u] = d3.z; outb[ow + 15u] = d3.w;
+    arrayb[i] = copy;
 }
 ";
 
@@ -7613,12 +8369,12 @@ cbuffer C : register(b0) {
     uint index_size; uint ibias; uint transform; uint tbias;
     uint threads; uint unused0; uint unused1; uint unused2;
 };
-ByteAddressBuffer vb : register(t0);
-ByteAddressBuffer ib : register(t1);
-ByteAddressBuffer tf : register(t2);
-RWByteAddressBuffer outb : register(u0);
-uint byte_at(uint a) { return (vb.Load(a & ~3u) >> ((a & 3u) * 8u)) & 0xFFu; }
-uint half_at(uint a) { return (vb.Load(a & ~3u) >> ((a & 2u) * 8u)) & 0xFFFFu; }
+StructuredBuffer<uint> vb : register(t0);
+StructuredBuffer<uint> ib : register(t1);
+StructuredBuffer<uint> tf : register(t2);
+RWStructuredBuffer<uint> outb : register(u0);
+uint byte_at(uint a) { return (vb[a >> 2u] >> ((a & 3u) * 8u)) & 0xFFu; }
+uint half_at(uint a) { return (vb[a >> 2u] >> ((a & 2u) * 8u)) & 0xFFFFu; }
 // Three consecutive halfwords always touch exactly two aligned dwords.
 // Keep both addresses in 32-bit byte arithmetic, as in the scalar loads.
 uint3 halves3(uint a, uint lo, uint hi) {
@@ -7632,10 +8388,13 @@ float unorm8(uint b) { return float(b) / 255.0; }
 float snorm8(uint b) { return max(float(asint(b << 24u) >> 24) / 127.0, -1.0); }
 float3 vertex(uint v) {
     uint a = vbias + stride * min(v, vertices - 1u);
-    if (format == 6u) return asfloat(vb.Load3(a));
+    if (format == 6u) {
+        uint w = a >> 2u;
+        return asfloat(uint3(vb[w], vb[w + 1u], vb[w + 2u]));
+    }
     if (format == 10u || format == 13u || format == 11u) {
         uint aligned = a & ~3u;
-        uint3 h = halves3(a, vb.Load(aligned), vb.Load(aligned + 4u));
+        uint3 h = halves3(a, vb[aligned >> 2u], vb[(aligned + 4u) >> 2u]);
         if (format == 10u) return f16tof32(h);
         if (format == 13u) return float3(snorm16(h.x), snorm16(h.y), snorm16(h.z));
         return float3(unorm16(h.x), unorm16(h.y), unorm16(h.z));
@@ -7644,7 +8403,7 @@ float3 vertex(uint v) {
     if (format == 37u) return float3(snorm16(half_at(a)), snorm16(half_at(a + 2u)), 0.0);
     if (format == 35u) return float3(unorm16(half_at(a)), unorm16(half_at(a + 2u)), 0.0);
     if (format == 24u) {
-        uint w = vb.Load(a);
+        uint w = vb[a >> 2u];
         return float3(float(w & 0x3FFu), float((w >> 10) & 0x3FFu), float((w >> 20) & 0x3FFu)) / 1023.0;
     }
     if (format == 28u) return float3(unorm8(byte_at(a)), unorm8(byte_at(a + 1u)), unorm8(byte_at(a + 2u)));
@@ -7658,10 +8417,10 @@ uint3 indices_of(uint k) {
     if (index_size == 2u) {
         uint a = ibias + 2u * k;
         uint aligned = a & ~3u;
-        return halves3(a, ib.Load(aligned), ib.Load(aligned + 4u));
+        return halves3(a, ib[aligned >> 2u], ib[(aligned + 4u) >> 2u]);
     }
     uint start = ibias + 4u * k;
-    return uint3(ib.Load(start), ib.Load(start + 4u), ib.Load(start + 8u));
+    return uint3(ib[start >> 2u], ib[(start + 4u) >> 2u], ib[(start + 8u) >> 2u]);
 }
 float3 placed(float3 p, float4 r0, float4 r1, float4 r2) {
     if (transform == 0u) return p;
@@ -7670,28 +8429,32 @@ float3 placed(float3 p, float4 r0, float4 r1, float4 r2) {
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     if (id.x == 0u) {
-        if (geometry == 0u) outb.Store(0u, geometries);
-        outb.Store(4u + 4u * geometry, first);
-        if (geometry + 1u == geometries) outb.Store(8u + 4u * geometry, first + triangles);
+        if (geometry == 0u) outb[0u] = geometries;
+        outb[1u + geometry] = first;
+        if (geometry + 1u == geometries) outb[2u + geometry] = first + triangles;
     }
     float4 r0 = float4(0.0, 0.0, 0.0, 0.0);
     float4 r1 = float4(0.0, 0.0, 0.0, 0.0);
     float4 r2 = float4(0.0, 0.0, 0.0, 0.0);
     if (transform != 0u && id.x < triangles) {
-        r0 = asfloat(tf.Load4(tbias));
-        r1 = asfloat(tf.Load4(tbias + 16u));
-        r2 = asfloat(tf.Load4(tbias + 32u));
+        uint tw = tbias >> 2u;
+        r0 = asfloat(uint4(tf[tw], tf[tw + 1u], tf[tw + 2u], tf[tw + 3u]));
+        r1 = asfloat(uint4(tf[tw + 4u], tf[tw + 5u], tf[tw + 6u], tf[tw + 7u]));
+        r2 = asfloat(uint4(tf[tw + 8u], tf[tw + 9u], tf[tw + 10u], tf[tw + 11u]));
     }
-    uint area = 4u * (geometries + 2u);
+    uint area = geometries + 2u;
     for (uint t = id.x; t < triangles; t += threads) {
         uint3 idx = indices_of(3u * t);
         float3 p0 = placed(vertex(idx.x), r0, r1, r2);
         float3 p1 = placed(vertex(idx.y), r0, r1, r2);
         float3 p2 = placed(vertex(idx.z), r0, r1, r2);
-        uint at = area + 36u * (first + t);
-        outb.Store3(at, asuint(p0));
-        outb.Store3(at + 12u, asuint(p1));
-        outb.Store3(at + 24u, asuint(p2));
+        uint ow = area + 9u * (first + t);
+        uint3 u0 = asuint(p0);
+        uint3 u1 = asuint(p1);
+        uint3 u2 = asuint(p2);
+        outb[ow] = u0.x; outb[ow + 1u] = u0.y; outb[ow + 2u] = u0.z;
+        outb[ow + 3u] = u1.x; outb[ow + 4u] = u1.y; outb[ow + 5u] = u1.z;
+        outb[ow + 6u] = u2.x; outb[ow + 7u] = u2.y; outb[ow + 8u] = u2.z;
     }
 }
 ";
@@ -7700,11 +8463,18 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// `dest` of u0, the threads stepping by `threads`.
 const COPY: &str = r"
 cbuffer C : register(b0) { uint source; uint dest; uint quads; uint threads; };
-RWByteAddressBuffer pool : register(u0);
+RWStructuredBuffer<uint> pool : register(u0);
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
+    uint sw = source >> 2u;
+    uint dw = dest >> 2u;
     for (uint q = id.x; q < quads; q += threads) {
-        pool.Store4(dest + 16u * q, pool.Load4(source + 16u * q));
+        uint sq = sw + 4u * q;
+        uint dq = dw + 4u * q;
+        pool[dq] = pool[sq];
+        pool[dq + 1u] = pool[sq + 1u];
+        pool[dq + 2u] = pool[sq + 2u];
+        pool[dq + 3u] = pool[sq + 3u];
     }
 }
 ";
@@ -8772,9 +9542,15 @@ fn geom_signature(top: bool, count: u32, geometries: &[D3D12_RAYTRACING_GEOMETRY
 mod meshlet_bounds_tests {
     #[test]
     fn decode_and_positions_shaders_compile() {
-        use super::{D3DCompile, DECODE, ID3DBlob, PCSTR, POSITIONS, s};
+        use super::{COPY, D3DCompile, DECODE, ID3DBlob, INSTANCES, PCSTR, POSITIONS, TRIANGLES, s};
 
-        for (name, src) in [("DECODE", DECODE), ("POSITIONS", POSITIONS)] {
+        for (name, src) in [
+            ("DECODE", DECODE),
+            ("POSITIONS", POSITIONS),
+            ("INSTANCES", INSTANCES),
+            ("TRIANGLES", TRIANGLES),
+            ("COPY", COPY),
+        ] {
             let mut code: Option<ID3DBlob> = None;
             let mut errors: Option<ID3DBlob> = None;
             // SAFETY: static source string and entry/target literals live for the call.
@@ -9152,6 +9928,97 @@ mod meshlet_bounds_tests {
                 assert_eq!(to_u32s(actual), expected, "format {format}, biases {vbias}/{ibias}, indices {index_size}");
             }
         }
+
+        // INSTANCES: bad transforms (NaN, Inf, >1e10, flattened/singular) become identity with
+        // mask 0 while preserving BLAS address lookup and flags masking.
+        use super::{INSTANCES, INSTANCES_ROOT};
+        let instances = pass(&host.device, "test instances", INSTANCES, &INSTANCES_ROOT).expect("INSTANCES PSO");
+        let described = |transform: [f32; 12], blas: [u32; 2]| -> Vec<u8> {
+            let mut b: Vec<u8> = transform.iter().flat_map(|f| f.to_le_bytes()).collect();
+            for d in [0xFF00_1234u32, 0xF300_0056, blas[0], blas[1]] {
+                b.extend_from_slice(&d.to_le_bytes());
+            }
+            b
+        };
+        let mut run_instances = |src: &[u8], table: &[u32], copies: &[u32]| -> (Vec<u32>, u32, u32) {
+            let tbl_bytes: Vec<u8> = table.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let cpy_bytes: Vec<u8> = copies.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let up_src = make_buf(D3D12_HEAP_TYPE_UPLOAD, src.len().max(256) as u64, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let up_tbl = make_buf(D3D12_HEAP_TYPE_UPLOAD, tbl_bytes.len().max(256) as u64, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let up_cpy = make_buf(D3D12_HEAP_TYPE_UPLOAD, cpy_bytes.len().max(256) as u64, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let out_buf = make_buf(D3D12_HEAP_TYPE_DEFAULT, 768, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+            let zero = make_buf(D3D12_HEAP_TYPE_UPLOAD, 768, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let readback = make_buf(D3D12_HEAP_TYPE_READBACK, 768, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+            let fill = |buf: &ID3D12Resource, data: &[u8], cap: usize| unsafe {
+                let mut p = std::ptr::null_mut();
+                buf.Map(0, None, Some(&mut p)).unwrap();
+                std::ptr::write_bytes(p.cast::<u8>(), 0, cap);
+                std::ptr::copy_nonoverlapping(data.as_ptr(), p.cast::<u8>(), data.len());
+                buf.Unmap(0, None);
+            };
+            fill(&up_src, src, src.len().max(256));
+            fill(&up_tbl, &tbl_bytes, tbl_bytes.len().max(256));
+            fill(&up_cpy, &cpy_bytes, cpy_bytes.len().max(256));
+            fill(&zero, &[], 768);
+            let constants = [1u32, (table.len() / 4) as u32, 0, 0];
+            unsafe {
+                alloc.Reset().unwrap();
+                list.Reset(&alloc, Some(&instances.pso)).unwrap();
+                list.CopyBufferRegion(&out_buf, 0, &zero, 0, 768);
+                list.ResourceBarrier(&[crate::host::transition(&out_buf, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                list.SetComputeRootSignature(&instances.root);
+                list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+                list.SetComputeRootShaderResourceView(1, up_src.GetGPUVirtualAddress());
+                list.SetComputeRootShaderResourceView(2, up_tbl.GetGPUVirtualAddress());
+                list.SetComputeRootShaderResourceView(3, up_cpy.GetGPUVirtualAddress());
+                let out_gpu = out_buf.GetGPUVirtualAddress();
+                list.SetComputeRootUnorderedAccessView(4, out_gpu);
+                list.SetComputeRootUnorderedAccessView(5, out_gpu + 256);
+                list.SetComputeRootUnorderedAccessView(6, out_gpu + 512);
+                list.Dispatch(1, 1, 1);
+                list.ResourceBarrier(&[crate::host::transition(&out_buf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.CopyBufferRegion(&readback, 0, &out_buf, 0, 768);
+                list.Close().unwrap();
+                let cmd: ID3D12CommandList = windows::core::Interface::cast(&list).unwrap();
+                queue.ExecuteCommandLists(&[Some(cmd)]);
+                fence_val += 1;
+                queue.Signal(&fence, fence_val).unwrap();
+                while fence.GetCompletedValue() < fence_val {
+                    std::thread::yield_now();
+                }
+                let mut rp = std::ptr::null_mut();
+                readback.Map(0, None, Some(&mut rp)).unwrap();
+                let mut bytes = vec![0u8; 768];
+                std::ptr::copy_nonoverlapping(rp.cast::<u8>(), bytes.as_mut_ptr(), 768);
+                readback.Unmap(0, None);
+                let words = to_u32s(bytes);
+                (words[..16].to_vec(), words[64], words[128])
+            }
+        };
+        let good = [1.5f32, 0.0, 0.25, -4096.0, 0.0, 2.0, 0.0, 12.0, 0.0, 0.0, 0.5, 300.0];
+        let identity = [1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let scaled = |x: f32, y: f32, z: f32| [x, 0.0, 0.0, 5.0, 0.0, y, 0.0, 6.0, 0.0, 0.0, z, 7.0];
+        let table = [0x5566_7788u32, 0x1122_3344, 0x4433_2211, 0x8877_6655];
+        let copies = [0x1234u32];
+        let mut cases = vec![
+            (good, [0x5566_7788, 0x1122_3344], good, 0xFF00_1234u32, [0x4433_2211, 0x8877_6655], 0u32, 0x1234u32),
+            (good, [0xEEFF_0011, 0xAABB_CCDD], good, 0x0000_1234u32, [0, 0], 1u32, u32::MAX),
+            (scaled(1.0, 0.0, 1.0), [0x5566_7788, 0x1122_3344], identity, 0x0000_1234u32, [0x4433_2211, 0x8877_6655], 0u32, 0x1234u32),
+            (scaled(0.0, 0.0, 0.0), [0x5566_7788, 0x1122_3344], identity, 0x0000_1234u32, [0x4433_2211, 0x8877_6655], 0u32, 0x1234u32),
+            (scaled(1.0, 1e-5, -1.0), [0x5566_7788, 0x1122_3344], scaled(1.0, 1e-5, -1.0), 0xFF00_1234u32, [0x4433_2211, 0x8877_6655], 0u32, 0x1234u32),
+        ];
+        for (at, bad) in [(0, f32::NAN), (3, f32::INFINITY), (6, f32::NEG_INFINITY), (11, -2.0e10)] {
+            let mut t = good;
+            t[at] = bad;
+            cases.push((t, [0x5566_7788, 0x1122_3344], identity, 0x0000_1234u32, [0x4433_2211, 0x8877_6655], 0u32, 0x1234u32));
+        }
+        for (given, blas, wanted, word, wanted_gpu, wanted_misses, wanted_copy) in cases {
+            let (out, misses, copy) = run_instances(&described(given, blas), &table, &copies);
+            assert_eq!(out[..12], wanted.map(f32::to_bits), "transform of {given:?}");
+            assert_eq!(out[12..], [word, 0x0300_0056, wanted_gpu[0], wanted_gpu[1]], "fields of {given:?}");
+            assert_eq!(misses, wanted_misses, "misses of {given:?}");
+            assert_eq!(copy, wanted_copy, "copy of {given:?}");
+        }
     }
 }
 #[cfg(test)]
@@ -9163,8 +10030,8 @@ mod triangles_shader_tests {
         let loop_pos = TRIANGLES.find("for (uint t = id.x;").expect("triangle loop present");
         let (before_loop, in_loop) = TRIANGLES.split_at(loop_pos);
         assert!(before_loop.contains("if (transform != 0u && id.x < triangles)"));
-        assert_eq!(before_loop.matches("tf.Load4(").count(), 3);
-        assert_eq!(in_loop.matches("tf.Load4(").count(), 0);
+        assert_eq!(before_loop.matches("tf[tw").count(), 12);
+        assert_eq!(in_loop.matches("tf[").count(), 0);
 
         let mut code: Option<ID3DBlob> = None;
         let mut errors: Option<ID3DBlob> = None;
@@ -9473,5 +10340,64 @@ mod triangles_shader_tests {
         assert_eq!(decoded_positions(1), 16);
         assert_eq!(decoded_positions(4), 48);
         assert_eq!(decoded_positions(5), 64);
+    }
+
+    #[test]
+    fn slot_changes_invalidate_the_snapshot_epoch() {
+        let (_, before) = super::slots_snapshot();
+        drop(super::heap_slots_mut());
+        let (_, after) = super::slots_snapshot();
+        assert!(after > before, "a change bumps the epoch");
+        let _held = super::HEAP_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(super::SLOTS_EPOCH.load(std::sync::atomic::Ordering::Relaxed) >= after);
+    }
+
+    #[test]
+    fn titles_deduplicate_inline_and_past_the_inline_window() {
+        let mut t = super::Titles::default();
+        for i in 0..40u64 {
+            assert!(t.insert(i * 0x100));
+        }
+        for i in 0..40u64 {
+            assert!(!t.insert(i * 0x100), "a repeat of {i}");
+        }
+        let mut all: Vec<_> = t.iter().collect();
+        all.sort_unstable();
+        assert_eq!(all, (0..40u64).map(|i| i * 0x100).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn readers_into_appends_outstanding_and_published_once() {
+        use std::sync::Arc;
+        let mut v: super::Versions<u32> = super::Versions::new();
+        let a = v.record_on(1u32, false, 1);
+        assert!(v.submit(&a, false).is_some());
+        let b = v.record_on(2u32, false, 2);
+        let mut held: smallvec::SmallVec<[Arc<super::Generation<u32>>; 8]> = smallvec::SmallVec::new();
+        super::readers_into(&v, Some(&a), &mut held);
+        assert_eq!(held.len(), 2);
+        assert!(Arc::ptr_eq(&held[0], &b));
+        assert!(Arc::ptr_eq(&held[1], &a));
+        let mut w: super::Versions<u32> = super::Versions::new();
+        let c = w.record_on(3u32, false, 1);
+        let published = Arc::new(super::Generation { allocation: 0, build: 0, list: 0, data: 9u32 });
+        super::readers_into(&w, Some(&published), &mut held);
+        assert_eq!(held.len(), 4);
+        assert!(Arc::ptr_eq(&held[2], &c));
+        assert!(Arc::ptr_eq(&held[3], &published));
+    }
+
+    #[test]
+    fn destination_repeats_are_flagged() {
+        let mut m: std::collections::BTreeMap<u64, super::Versions<u32>> = std::collections::BTreeMap::new();
+        let a = m.entry(0x100).or_insert_with(super::Versions::new).record_on(1, false, 1);
+        assert!(super::still_previous(&m, 0x100, Some(a.build)));
+        assert!(super::still_previous(&m, 0x200, None));
+        m.entry(0x200).or_insert_with(super::Versions::new).record_on(2, false, 2);
+        assert!(!super::still_previous(&m, 0x200, None), "a newer writer stands");
+        let mut dests = super::DestBatch::default();
+        assert!(!dests.repeat(0x100));
+        assert!(!dests.repeat(0x200));
+        assert!(dests.repeat(0x100));
     }
 }

@@ -341,7 +341,7 @@ mod tests {
         probe.extend((&SEEN as *const AtomicU64 as u64).to_le_bytes());
         probe.extend([0x48, 0x89, 0x02]); // mov [rdx], rax
         probe.extend([0x48, 0xB8]); // mov rax, routine
-        probe.extend((routine as usize as u64).to_le_bytes());
+        probe.extend((routine as *const () as usize as u64).to_le_bytes());
         probe.extend([0xFF, 0xE0]); // jmp rax (tail call: preserves entry rsp)
         let probe_at = place(&SEEN as *const AtomicU64 as usize, &probe).expect("probe");
         let ret_at = place(&SEEN as *const AtomicU64 as usize, &[0xC3]).expect("ret");

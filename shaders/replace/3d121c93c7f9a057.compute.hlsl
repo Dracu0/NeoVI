@@ -89,6 +89,7 @@
 //   hit kind and barycentrics [I: the hit's alpha material for the cell].
 // - Site 2: whether a triangle was committed and its t; no structure memory is read.
 
+#include "ray_safe.hlsli"
 static uint _400;
 
 ByteAddressBuffer table_lists : register(t252, space1);
@@ -452,7 +453,7 @@ void comp_main()
                             {
                                 RayDesc _4ident = {float3(_438, _433, _444), 0.0f, float3(_662, _657, _601), _733};
                                 // Site 1 (console entry 0x520): structure view 0, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0x48; its candidate body runs in the Proceed() loop.
-                                _736.TraceRayInline(_48, 2u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 72u, _4ident);
+                                _736.TraceRayInline(_48, 2u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 72u, ray_safe(_4ident));
                             }
                             uint _773;
                             uint _775;
@@ -1415,7 +1416,7 @@ void comp_main()
                         {
                             RayDesc _5ident = {float3(_438, _433, _444), 0.0f, float3(0.0f, 0.0f, 1.0f), _2264};
                             // Site 2 (console entry 0x2058): structure view 0, flags RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask 0x58; its candidate body runs in the Proceed() loop.
-                            _2265.TraceRayInline(_48, 16u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 88u, _5ident);
+                            _2265.TraceRayInline(_48, 16u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 88u, ray_safe(_5ident));
                         }
                         uint _2287;
                         uint _2289;

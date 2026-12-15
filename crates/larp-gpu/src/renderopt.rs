@@ -228,7 +228,7 @@ const MOST_OBJECTS: usize = 16_384;
 const MOST_BYTES: u64 = 64 << 20;
 const SLICE: usize = 256;
 
-struct Reaped {
+pub(crate) struct Reaped {
     resource: ID3D12Resource,
     bytes: u64,
 }
@@ -387,15 +387,17 @@ fn estimated_resource_bytes(desc: &D3D12_RESOURCE_DESC) -> u64 {
     }
 }
 
-fn last_bytes(resource: &ID3D12Resource) -> u64 {
-    // Charge refs == 2 conservatively too: another holder may drop right after
-    // enqueue, leaving the reaper as the sole owner releasing the GPU memory.
-    if crate::host::references(resource) > 2 {
-        return 0;
+impl Reaped {
+    pub(crate) fn new(resource: ID3D12Resource, desc: &D3D12_RESOURCE_DESC) -> Self {
+        // Charge refs == 2 conservatively too: another holder may drop right after
+        // enqueue, leaving the reaper as the sole owner releasing the GPU memory.
+        let bytes = if crate::host::references(&resource) > 2 {
+            0
+        } else {
+            estimated_resource_bytes(desc)
+        };
+        Self { resource, bytes }
     }
-    // SAFETY: a live resource.
-    let desc = unsafe { resource.GetDesc() };
-    estimated_resource_bytes(&desc)
 }
 
 fn reaper() {
@@ -421,7 +423,6 @@ fn reaper() {
         for item in slice.drain(..) {
             drop(item.resource);
         }
-        crate::host::invalidate_target_views();
         {
             let mut backlog = lock(&BACKLOG);
             backlog.objects -= count;
@@ -433,9 +434,8 @@ fn reaper() {
 
 /// Drop fence-complete resources on the worker whenever its backlog has
 /// room. A full backlog or unavailable worker falls back to dropping here.
-pub(crate) fn reap(resources: impl IntoIterator<Item = ID3D12Resource>) {
-    let mut resources = resources.into_iter().peekable();
-    if resources.peek().is_none() {
+pub(crate) fn reap(items: Vec<Reaped>) {
+    if items.is_empty() {
         return;
     }
     static STARTED: OnceLock<bool> = OnceLock::new();
@@ -450,12 +450,6 @@ pub(crate) fn reap(resources: impl IntoIterator<Item = ID3D12Resource>) {
     }) {
         return;
     }
-    let items: Vec<_> = resources
-        .map(|resource| Reaped {
-            bytes: last_bytes(&resource),
-            resource,
-        })
-        .collect();
     let mut overflow = Vec::new();
     let mut backlog = lock(&BACKLOG);
     for item in items {

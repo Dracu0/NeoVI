@@ -128,7 +128,15 @@ static RUNNING: Mutex<Option<String>> = Mutex::new(None);
 /// the newest the runtime offers (the one it picks).
 pub fn version() -> Option<String> {
     let running = RUNNING.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    running.or_else(|| if ready() { ffx::versions(ffx::CREATE_UPSCALE).into_iter().next().map(|v| v.1) } else { None })
+    running.or_else(|| {
+        if !ready() {
+            return None;
+        }
+        static OFFERED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        OFFERED
+            .get_or_init(|| ffx::versions(ffx::CREATE_UPSCALE).into_iter().next().map(|v| v.1))
+            .clone()
+    })
 }
 
 /// The runtime's context. Destroyed when the last share goes: the title's
@@ -251,6 +259,9 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
         );
         (Context { runtime: None }, if result == ffx::OK { ffx::ERROR } else { result })
     };
+    if ffx::device_removed() {
+        return refused("the host device is removed", ffx::ERROR);
+    }
     let Some(api) = ffx::api() else { return refused("no FidelityFX runtime", ffx::ERROR) };
     let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
     let version = title_version(desc);
@@ -400,7 +411,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         ran = true;
         // A refused context can still receive dispatches. Resolve the list
         // first so its miss is attached to the correct deferred recording.
-        let (Some(api), Some(runtime)) = (ffx::api(), ctx.runtime.as_ref()) else {
+        let (Some(api), Some(runtime)) = (ffx::api().filter(|_| !ffx::device_removed()), ctx.runtime.as_ref()) else {
             if let Some(runtime) = &ctx.runtime {
                 runtime.missed();
             }

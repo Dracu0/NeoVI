@@ -237,8 +237,8 @@ fn stats() -> &'static Mutex<Stats> {
     STATS.get_or_init(Mutex::default)
 }
 
-pub(crate) fn adjust_console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
-    adjust(crate::sampler::console(words))
+pub(crate) fn adjust_console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER_DESC {
+    adjust(crate::sampler::for_host(words, aniso_point_mip))
 }
 
 /// The sampler the title made, with the switch's offset on its bias. Off (the

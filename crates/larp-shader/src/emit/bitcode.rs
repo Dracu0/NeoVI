@@ -1661,6 +1661,22 @@ impl Module {
 
     pub fn bin(&mut self, block: usize, op: Bin, a: V, b: V) -> V {
         let ty = self.type_of(a);
+        // Only scalar i32 identities (Darner 698373f469, GPL-3.0-or-later). Do not change
+        // signed zero, NaNs, division, out-of-range shifts or floating point precision.
+        // Keep explicit additions, including row zero + USER_ZERO on NVIDIA.
+        if matches!(self.types[ty.0 as usize], TypeDef::Int(32)) {
+            let (x, y) = (self.int_value(a), self.int_value(b));
+            match (op, x, y) {
+                (Bin::Or | Bin::Xor | Bin::Sub | Bin::Shl | Bin::LShr | Bin::AShr, _, Some(0))
+                | (Bin::Mul, _, Some(1))
+                | (Bin::And, _, Some(-1)) => return a,
+                (Bin::Or | Bin::Xor, Some(0), _)
+                | (Bin::Mul, Some(1), _)
+                | (Bin::And, Some(-1), _) => return b,
+                (Bin::And | Bin::Or, _, _) if a == b => return a,
+                _ => {}
+            }
+        }
         self.push(block, ty, Op::Bin(op, a, b))
     }
     pub fn cast(&mut self, block: usize, op: Cast, v: V, to: Ty) -> V {
@@ -1671,10 +1687,28 @@ impl Module {
         self.push(block, t, Op::Cmp(pred, a, b))
     }
     pub fn select(&mut self, block: usize, c: V, t: V, f: V) -> V {
+        if t == f {
+            return t;
+        }
+        if let Some(value) = self.int_value(c) {
+            return if value & 1 != 0 { t } else { f };
+        }
         let ty = self.type_of(t);
         self.push(block, ty, Op::Select(c, t, f))
     }
     pub fn extract(&mut self, block: usize, agg: V, index: u32) -> V {
+        // Extracting the same component of an immutable SSA result twice
+        // in one block is redundant. Keep reuse local to limit live ranges.
+        if matches!(agg, V::Inst(_)) {
+            for &id in self.blocks[block].body.iter().rev().take(8) {
+                if let Op::Extract(v, lane) = &self.insts[id as usize].op
+                    && *v == agg
+                    && *lane == index
+                {
+                    return V::Inst(id);
+                }
+            }
+        }
         let ty = match &self.types[self.type_of(agg).0 as usize] {
             TypeDef::Struct(_, f) => f[index as usize],
             TypeDef::Array(_, t) => *t,
@@ -3497,5 +3531,34 @@ mod tests {
             &s.m.insts[p_next_id as usize].op,
             Op::Phi(arms) if arms == &vec![(base, cont_blk)]
         ));
+    }
+
+    #[test]
+    fn extract_reuse_stays_in_block_and_lane() {
+        let mut m = Module::default();
+        let a = m.new_block();
+        let b = m.new_block();
+        let ty = m.int(32);
+        let pair = m.array(2, ty);
+        let value = m.push(a, pair, Op::Phi(Vec::new()));
+        let first = m.extract(a, value, 0);
+        assert_eq!(first, m.extract(a, value, 0));
+        assert_ne!(first, m.extract(a, value, 1));
+        assert_ne!(first, m.extract(b, value, 0));
+    }
+
+    #[test]
+    fn identities_are_integer_only_and_selects_preserve_the_chosen_value() {
+        let mut m = Module::default();
+        let block = m.new_block();
+        let (x, zero, ones, one) = (m.i32(17), m.i32(0), m.i32(u32::MAX), m.i32(1));
+        let (yes, no) = (m.bool(true), m.bool(false));
+        assert_eq!(m.bin(block, Bin::And, x, ones), x);
+        assert_eq!(m.bin(block, Bin::Mul, one, x), x);
+        assert_eq!(m.bin(block, Bin::Shl, x, zero), x);
+        assert_eq!(m.select(block, yes, x, zero), x);
+        assert_eq!(m.select(block, no, x, zero), zero);
+        let (a, b) = (m.f32(0x80000000), m.f32(0));
+        assert!(matches!(m.bin(block, Bin::Add, a, b), V::Inst(_)));
     }
 }

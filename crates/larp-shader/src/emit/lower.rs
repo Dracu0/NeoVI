@@ -3259,6 +3259,36 @@ static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU3
 static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static HOST_IS_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Pack only a single instruction's contiguous, read-only scalar SRV dwords
+/// (`LARP_SMEM_PACK=1`, off by default; GimzzyLarp 99e4ec6104).
+fn smem_pack() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_SMEM_PACK").is_some_and(|v| v == "1"))
+}
+
+/// Called only for a known SRV with a `Source::Loaded` table descriptor.
+fn smem_pack_width(stage: HwStage, src: &Source, fixed: Option<i32>, count: u32) -> u32 {
+    let Some(base) = fixed else { return 1 };
+    if !matches!(stage, HwStage::Ms | HwStage::Cs)
+        || !matches!(src, Source::Loaded { .. })
+        || base < 0
+    {
+        return 1;
+    }
+    match count {
+        2 if base & 7 == 0 => 2,
+        4 | 8 | 16 if base & 15 == 0 => 4,
+        _ => 1,
+    }
+}
+
+/// `LARP_SMEM_RANGE=1` (off by default): extend grouping to proven small,
+/// aligned offsets (`Module::small_smem_offset`).
+fn smem_range_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_SMEM_RANGE").is_some_and(|v| v == "1"))
+}
+
 /// Tells the translator whether the host GPU is AMD's (`VendorId == 0x1002`):
 /// the AMD-only forms below are on then. From larpcity/larp's AMD builds.
 pub fn set_host_amd(on: bool) {
@@ -3271,6 +3301,79 @@ pub fn host_is_amd() -> bool {
 }
 
 static HOST_RDNA2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOST_IS_WINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOST_IS_INTEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PS_KEEP_WATERFALL_DEFAULT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Records whether the process runs under Wine/Proton/vkd3d-proton (DISC-9,
+/// larp-amd 434ceb09c6). Set once during host adapter creation before shader
+/// translation begins.
+pub fn set_host_wine(on: bool) {
+    HOST_IS_WINE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`set_host_wine`] said the host runs under Wine/Proton.
+pub fn host_is_wine() -> bool {
+    HOST_IS_WINE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Records whether the host GPU is Intel's (`VendorId == 0x8086`, DISC-9,
+/// larpcity-neo c743742f20 / 9b96336382).
+pub fn set_host_intel(on: bool) {
+    HOST_IS_INTEL.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`set_host_intel`] said the host GPU is Intel's.
+pub fn host_is_intel() -> bool {
+    HOST_IS_INTEL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Sets the host default for [`ps_keep_waterfall_enabled`] (larpcity/larp
+/// 2de369b2e9 / #5437: true on Windows AMD without native `SV_Barycentrics`).
+pub fn set_ps_keep_waterfall_default(on: bool) {
+    PS_KEEP_WATERFALL_DEFAULT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether pixel shaders keep the console's own bounded waterfall loops
+/// instead of collapsing `offset_at` loops into `nonUniform=true` heap
+/// handles (`LARP_PS_KEEP_WATERFALL=0|1`, else [`set_ps_keep_waterfall_default`]).
+pub fn ps_keep_waterfall_enabled() -> bool {
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let override_val = *OVERRIDE.get_or_init(|| {
+        parse_optional_switch(std::env::var("LARP_PS_KEEP_WATERFALL").ok().as_deref())
+    });
+    override_val
+        .unwrap_or_else(|| PS_KEEP_WATERFALL_DEFAULT.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn parse_optional_switch(value: Option<&str>) -> Option<bool> {
+    match value.map(str::trim) {
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") => {
+            Some(true)
+        }
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => {
+            Some(false)
+        }
+        _ => None,
+    }
+}
+
+/// Resolves `LARP_COMMITTED_GUARD` (larpcity-neo 9b96336382): default ON on
+/// native Windows Intel (`is_intel && !on_wine`), OFF elsewhere; explicit
+/// `0`/`1` overrides on any adapter.
+pub fn committed_guard_for(is_intel: bool, on_wine: bool, setting: Option<&str>) -> bool {
+    parse_optional_switch(setting).unwrap_or(is_intel && !on_wine)
+}
+
+/// Whether ray queries guard `CommittedRayT` and committed hit getters behind
+/// the committed-hit check (Intel Xe2 under native Windows).
+pub fn committed_guard() -> bool {
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let override_val = *OVERRIDE
+        .get_or_init(|| parse_optional_switch(std::env::var("LARP_COMMITTED_GUARD").ok().as_deref()));
+    override_val.unwrap_or_else(|| host_is_intel() && !host_is_wine())
+}
 
 /// Tells the translator whether the host GPU is an RX 6000 card (RDNA 2,
 /// [`super::rdna2_device`]): the AMD-only forms not yet run there are off by default then
@@ -5128,12 +5231,15 @@ impl<'a> Lower<'a> {
             let mut i = 0;
             self.mode16 = self.round16[b];
             while i < p.blocks[b].insts.len() {
-                if let Err(e) = self.inst(b, i) {
+                let run = self.float_atomic_run(b, i);
+                if let Err(e) = self.inst(b, i, run) {
                     if self.split_join_needed && matches!(e, Stop::Fail(_)) {
                         return Err(unsupported(0, LANE_MASK));
                     }
                     return Err(e);
                 }
+                // Grouped atomics have no register writes or mode changes.
+                i += run - 1;
                 self.mode16 = round16_after(&p.blocks[b].insts[i], self.mode16);
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
                     self.close_span();
@@ -6113,56 +6219,8 @@ impl<'a> Lower<'a> {
                 )
             }
             None => {
-                // A float minimum or maximum has no atomic operation on
-                // the host: the dword is exchanged for the smaller (larger)
-                // of itself and the value until no other thread got in
-                // between. Each failed pass means another one's succeeded;
-                // the limit only keeps a broken card from hanging.
-                let head = self.cur;
-                let mask = self.s.m.i8(1);
-                let first = self.s.op(
-                    head,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    res,
-                    139,
-                    &[h, byte, iu, mask, align],
-                );
-                let first = self.s.m.extract(head, first, 0);
-                let first = self.as_int(first);
-                let (pass, done) = (self.s.m.new_block(), self.s.m.new_block());
-                self.s.m.terminate(head, Term::Br(pass));
-                self.cur = pass;
-                let seen = self.s.m.phi(pass, i32t);
-                let n = self.s.m.phi(pass, i32t);
-                let (f32t, fv) = (self.s.t.f32, self.as_float(v));
-                let fseen = self.as_float(seen);
-                // `dx.op.binary`: FMax 35, FMin 36.
-                let pick = if op == "fmin" { 36 } else { 35 };
-                let wanted = self
-                    .s
-                    .op(pass, "binary.f32", Attr::ReadNone, f32t, pick, &[fseen, fv]);
-                let wanted = self.as_int(wanted);
-                let found = self.s.op(
-                    pass,
-                    "atomicCompareExchange.i32",
-                    Attr::NoUnwind,
-                    i32t,
-                    79,
-                    &[h, byte, iu, iu, seen, wanted],
-                );
-                let one = self.s.m.i32(1);
-                let n1 = self.s.m.bin(pass, Bin::Add, n, one);
-                let lost = self.s.m.cmp(pass, pred::NE, found, seen);
-                let limit = self.s.m.i32(1 << 16);
-                let more = self.s.m.cmp(pass, pred::IULT, n1, limit);
-                let again = self.s.m.bin(pass, Bin::And, lost, more);
-                self.s.m.terminate(pass, Term::CondBr(again, pass, done));
-                let zero = self.s.m.i32(0);
-                self.s.m.set_phi(seen, vec![(first, head), (found, pass)]);
-                self.s.m.set_phi(n, vec![(zero, head), (n1, pass)]);
-                self.cur = done;
-                found
+                let minimum = self.s.m.bool(op == "fmin");
+                self.float_atomic_cas(h, byte, v, minimum)
             }
         };
         let was = self.end_guarded(at, &[(was, old)])[0];
@@ -6170,6 +6228,170 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(reg), was, None);
         }
         Ok(())
+    }
+
+    /// Small runs of independent, non-returning global float min/max atomics
+    /// can share a directory lookup and CAS body (larpcity/larp 2fac2bf251 /
+    /// #6235). Never cross an instruction, EXEC change or per-instruction fence.
+    fn float_atomic_run(&self, b: usize, i: usize) -> usize {
+        let insts = &self.x.p.blocks[b].insts;
+        if !matches!(insts[i].name(), "global_atomic_fmin" | "global_atomic_fmax")
+            || self.x.native.stage != HwStage::Cs
+            || (crate::spill::is_spilled(self.x.native) && bvh_fences_enabled())
+        {
+            return 1;
+        }
+        let mut n = 0;
+        for inst in insts[i..].iter().take(6) {
+            let Fields::Flat {
+                dst: None,
+                addr: Some(Operand::Vector { .. }),
+                data: Some(Operand::Vector { .. }),
+                saddr: None | Some(Operand::Scalar { code: NULL, .. }),
+                lds: false,
+                cache,
+                ..
+            } = &inst.fields
+            else {
+                break;
+            };
+            let site = (b, i + n);
+            if cache.glc
+                || !inst.writes.is_empty()
+                || !matches!(inst.name(), "global_atomic_fmin" | "global_atomic_fmax")
+                || self.x.st.guards[b][i + n] != self.x.st.guards[b][i]
+                || !self.scalar.get(&site).is_some_and(|a| a.param == MEMORY)
+                || self.made_of.evals.contains(&site)
+                || self.sections.get(&b).is_some_and(|s| s.contains_key(&(i + n)))
+            {
+                break;
+            }
+            n += 1;
+        }
+        if n >= 3 { n } else { 1 }
+    }
+
+    fn float_atomic_batch(&mut self, b: usize, i: usize, n: usize) -> Result<(), Why> {
+        let mut args = Vec::with_capacity(n);
+        for inst in &self.x.p.blocks[b].insts[i..i + n] {
+            let Fields::Flat {
+                addr: Some(addr),
+                data: Some(data),
+                offset,
+                ..
+            } = &inst.fields
+            else {
+                unreachable!()
+            };
+            let base = self.vgprs(inst, addr, 2)?;
+            let (lo, hi) = self.address_plus(base[0], base[1], i32::from(*offset));
+            let value = self.vgprs(inst, data, 1)?[0];
+            args.push([
+                lo,
+                hi,
+                value,
+                self.s.m.bool(inst.name() == "global_atomic_fmin"),
+            ]);
+        }
+        let guard = self.guard(b, i)?;
+        let at = self.begin_guarded(guard);
+        let pre = self.cur;
+        let head = self.s.m.new_block();
+        self.s.m.terminate(pre, Term::Br(head));
+        self.cur = head;
+        let index = self.s.m.phi(head, self.s.t.i32);
+        let mut selected = args[0];
+        for (j, arg) in args.iter().enumerate().skip(1) {
+            let slot = self.s.m.i32(j as u32);
+            let take = self.s.m.cmp(head, pred::EQ, index, slot);
+            for (dst, &src) in selected.iter_mut().zip(arg) {
+                *dst = self.s.m.select(head, take, src, *dst);
+            }
+        }
+        // Recompute the page and fault report on every iteration, even
+        // when neighbouring addresses happen to share the same page.
+        let [lo, hi, value, minimum] = selected;
+        let (h, byte) = self.memory(lo, hi, None);
+        self.float_atomic_cas(h, byte, value, minimum);
+        let tail = self.cur;
+        let zero = self.s.m.i32(0);
+        let one = self.s.m.i32(1);
+        let count = self.s.m.i32(n as u32);
+        let next = self.s.m.bin(tail, Bin::Add, index, one);
+        self.s.m.set_phi(index, vec![(zero, pre), (next, tail)]);
+        let more = self.s.m.cmp(tail, pred::IULT, next, count);
+        self.cur = self.s.m.new_block();
+        self.s.m.terminate(tail, Term::CondBr(more, head, self.cur));
+        self.end_guarded(at, &[]);
+        Ok(())
+    }
+
+    fn float_atomic_cas(&mut self, h: V, byte: V, v: V, minimum: V) -> V {
+        // A float minimum or maximum has no atomic operation on
+        // the host: the dword is exchanged for the smaller (larger)
+        // of itself and the value until no other thread got in
+        // between. Each failed pass means another one's succeeded;
+        // the limit only keeps a broken card from hanging.
+        let i32t = self.s.t.i32;
+        let iu = self.s.m.undef(i32t);
+        let res = self.s.t.res_ret;
+        let align = self.s.m.i32(4);
+        let head = self.cur;
+        let mask = self.s.m.i8(1);
+        let first = self.s.op(
+            head,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            res,
+            139,
+            &[h, byte, iu, mask, align],
+        );
+        let first = self.s.m.extract(head, first, 0);
+        let first = self.as_int(first);
+        let (pass, done) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(head, Term::Br(pass));
+        self.cur = pass;
+        let seen = self.s.m.phi(pass, i32t);
+        let n = self.s.m.phi(pass, i32t);
+        let (f32t, fv) = (self.s.t.f32, self.as_float(v));
+        let fseen = self.as_float(seen);
+        // `dx.op.binary`: FMax 35, FMin 36.
+        let fixed = self.s.m.int_value(minimum);
+        let mut pick = |opcode| {
+            let f = self
+                .s
+                .op(pass, "binary.f32", Attr::ReadNone, f32t, opcode, &[fseen, fv]);
+            self.as_int(f)
+        };
+        let wanted = match fixed {
+            Some(0) => pick(35),
+            Some(_) => pick(36),
+            None => {
+                let min = pick(36);
+                let max = pick(35);
+                self.s.m.select(pass, minimum, min, max)
+            }
+        };
+        let found = self.s.op(
+            pass,
+            "atomicCompareExchange.i32",
+            Attr::NoUnwind,
+            i32t,
+            79,
+            &[h, byte, iu, iu, seen, wanted],
+        );
+        let one = self.s.m.i32(1);
+        let n1 = self.s.m.bin(pass, Bin::Add, n, one);
+        let lost = self.s.m.cmp(pass, pred::NE, found, seen);
+        let limit = self.s.m.i32(1 << 16);
+        let more = self.s.m.cmp(pass, pred::IULT, n1, limit);
+        let again = self.s.m.bin(pass, Bin::And, lost, more);
+        self.s.m.terminate(pass, Term::CondBr(again, pass, done));
+        let zero = self.s.m.i32(0);
+        self.s.m.set_phi(seen, vec![(first, head), (found, pass)]);
+        self.s.m.set_phi(n, vec![(zero, head), (n1, pass)]);
+        self.cur = done;
+        found
     }
 
     /// `s_load_dword*` from title memory by address (`resource::MEMORY`):
@@ -7197,6 +7419,10 @@ impl<'a> Lower<'a> {
     /// to a zero either way); an overflow is infinity to nearest, the largest half toward
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_emulated(&mut self, f: V, rtz: bool) -> V {
+        if !rtz {
+            // Conversion-free nearest-even path (larpcity/larp 4ae1b2727a / #3825).
+            return self.f16_bits_rne(f);
+        }
         let c = self.cur;
         let x = self.as_int(f);
         self.s.m.note_class_input(x);
@@ -7265,6 +7491,50 @@ impl<'a> Lower<'a> {
         let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
         let r = self.s.m.select(c, is_nan, nan, r);
         self.s.m.bin(c, Bin::Or, r, sign)
+    }
+
+    /// [`Self::f16_emulated`] to nearest even without a conversion instruction
+    /// (17 DXIL ops vs 42; larpcity/larp 4ae1b2727a / #3825).
+    fn f16_bits_rne(&mut self, f: V) -> V {
+        let c = self.cur;
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let i32t = self.s.t.i32;
+        let x = self.as_int(f);
+        self.s.m.note_class_input(x);
+        let m = k(self, 0x7FFF_FFFF);
+        let a = self.s.m.bin(c, Bin::And, x, m);
+        let top = k(self, 0x477F_F000);
+        let ac = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[a, top]); // UMin
+        let k23 = k(self, 23);
+        let n = self.s.m.bin(c, Bin::LShr, ac, k23);
+        let lo = k(self, 113);
+        let n = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[n, lo]); // UMax
+        let cb = self.s.m.bin(c, Bin::Shl, n, k23);
+        let k13 = k(self, 13 << 23);
+        let cb = self.s.m.bin(c, Bin::Add, cb, k13);
+        let (af, cf) = (self.as_float(ac), self.as_float(cb));
+        // Must stay an exact, flagless fadd (no fast-math flags or contraction).
+        let s = self.s.m.bin(c, Bin::ExactAdd, af, cf);
+        let s = self.as_int(s);
+        let step = k(self, F16_RNE_STEP);
+        let h = self.s.m.bin(c, Bin::Mul, n, step);
+        let h = self.s.m.bin(c, Bin::Add, h, s);
+        let infinity = k(self, 0x7F80_0000);
+        let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
+        let k13 = k(self, 13);
+        let p = self.s.m.bin(c, Bin::LShr, a, k13);
+        let quiet = k(self, 0x200);
+        let p = self.s.m.bin(c, Bin::Or, p, quiet);
+        let nk = k(self, F16_RNE_K.wrapping_sub(0x38000));
+        let nan = self.s.m.bin(c, Bin::Add, p, nk);
+        let h = self.s.m.select(c, is_nan, nan, h);
+        let k16 = k(self, 16);
+        let t = self.s.m.bin(c, Bin::LShr, x, k16);
+        let sm = k(self, 0x8000);
+        let sign = self.s.m.bin(c, Bin::And, t, sm);
+        let mk = k(self, F16_RNE_K.wrapping_neg());
+        let sign = self.s.m.bin(c, Bin::Add, sign, mk);
+        self.s.m.bin(c, Bin::Add, h, sign)
     }
 
     /// `(a >> off[4:0]) & ((1 << width) - 1)`, sign-extended from the field's
@@ -9917,7 +10187,7 @@ impl<'a> Lower<'a> {
     // ---- instructions ----
     // ---- instructions ----
 
-    fn inst(&mut self, b: usize, i: usize) -> Result<(), Stop> {
+    fn inst(&mut self, b: usize, i: usize, run: usize) -> Result<(), Stop> {
         let inst: &'a Inst = &self.x.p.blocks[b].insts[i];
         let offset = inst.machine.offset;
         self.cur_inst = i;
@@ -10058,6 +10328,7 @@ impl<'a> Lower<'a> {
             Fields::Buffer { .. } => self.buffer(inst, b, i),
             Fields::Exp { .. } => self.export(b, i),
             Fields::Ds { .. } => self.ds(inst, b, i),
+            Fields::Flat { .. } if run > 1 => self.float_atomic_batch(b, i, run),
             Fields::Flat { .. } if name.starts_with("global_") => self.flat(inst, b, i),
             Fields::Flat { .. } => Err("flat memory"),
         };
@@ -11008,13 +11279,82 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
-            let promoted_const = self.promoted_srv_reg(src).is_some() && matches!(addr, V::Const(_));
-            for (k, x) in self
-                .raw_buffer_load_dwords(h, addr, shift, count, promoted_const)
-                .into_iter()
-                .enumerate()
+            let auto_profile = super::by_hash::current_opt_profile()
+                == super::by_hash::OptProfile::Auto;
+            let pack_width = if smem_pack()
+                && !super::by_hash::current_lowering().bounded_scalar_reads
+                && auto_profile
             {
-                self.write(inst, Reg::S(code + k as u8), x, None);
+                let fixed = (extra.is_none()
+                    && matches!(soffset, Operand::Scalar { code: NULL, .. }))
+                .then_some(*offset);
+                smem_pack_width(self.x.native.stage, src, fixed, count)
+            } else {
+                1
+            };
+            let range_pack = smem_range_enabled()
+                && matches!(self.x.native.stage, HwStage::Ms | HwStage::Cs | HwStage::Ps)
+                && matches!(src, Source::Loaded { load, .. } if !self.x.res.waterfall.loads.contains(load))
+                && self.table_place(src).is_some()
+                && !super::by_hash::current_lowering().bounded_scalar_reads
+                && auto_profile
+                && self.s.m.small_smem_offset(addr);
+            if range_pack && let Some(bias) = shift {
+                let width = count.min(4);
+                let base = self.s.m.bin(c, Bin::Add, addr, bias);
+                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+                for k in (0..count).step_by(width as usize) {
+                    let off = self.s.m.i32(4 * k);
+                    let a = self.s.m.bin(c, Bin::Add, base, off);
+                    let mask = self.s.m.i8((1u8 << width) - 1);
+                    let r = self.s.op(
+                        c,
+                        "rawBufferLoad.f32",
+                        Attr::ReadOnly,
+                        self.s.t.res_ret,
+                        139,
+                        &[h, a, u, mask, al],
+                    );
+                    for j in 0..width {
+                        let x = self.s.m.extract(c, r, j);
+                        let x = self.as_int(x);
+                        self.write(inst, Reg::S(code + (k + j) as u8), x, None);
+                    }
+                }
+            } else if pack_width > 1 {
+                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+                for k in (0..count).step_by(pack_width as usize) {
+                    let off = self.s.m.i32(4 * k);
+                    let a = self.s.m.bin(c, Bin::Add, addr, off);
+                    let a = match shift {
+                        Some(shift) => self.shifted(a, shift),
+                        None => a,
+                    };
+                    let mask = self.s.m.i8((1u8 << pack_width) - 1);
+                    let r = self.s.op(
+                        c,
+                        "rawBufferLoad.f32",
+                        Attr::ReadOnly,
+                        self.s.t.res_ret,
+                        139,
+                        &[h, a, u, mask, al],
+                    );
+                    for j in 0..pack_width {
+                        let x = self.s.m.extract(c, r, j);
+                        let x = self.as_int(x);
+                        self.write(inst, Reg::S(code + (k + j) as u8), x, None);
+                    }
+                }
+            } else {
+                let promoted_const =
+                    self.promoted_srv_reg(src).is_some() && matches!(addr, V::Const(_));
+                for (k, x) in self
+                    .raw_buffer_load_dwords(h, addr, shift, count, promoted_const)
+                    .into_iter()
+                    .enumerate()
+                {
+                    self.write(inst, Reg::S(code + k as u8), x, None);
+                }
             }
             return Ok(());
         }
@@ -11869,10 +12209,14 @@ impl<'a> Lower<'a> {
             return Some(false);
         }
         let wave = if self.x.native.wave64 { 64 } else { 32 };
+        // Not on an AMD host: AMD's D3D12 shader compiler (amdxc64.dll) crashes on what the
+        // widening makes of such a program (larp-amd #348, 9c7e942879); keep the handle
+        // non-uniform instead.
         let widenable = matches!(self.x.native.io, StageIo::Cs(cs) if cs.threads.iter().product::<u32>() <= wave)
             && !(self.x.native.wave64 && host_uses_wave32())
             && !LANE_PAIRS.get()
             && !LOCAL_WAVES.get()
+            && !host_is_amd()
             && self.whole_blocks().is_some();
         if !widenable || SPLIT_JOINS.get() {
             return Some(true);
@@ -17248,17 +17592,10 @@ impl<'a> Lower<'a> {
             let spatial = coords - usize::from(kind == 6 || kind == 7);
             // A cube's gradients are the two of its face coordinates.
             let grads = if kind == 5 { 2 } else { spatial };
-            let deriv_regs = if op == 63 {
-                if *a16 {
-                    grads.div_ceil(2)
-                } else {
-                    grads
-                }
-            } else {
-                0
-            };
+            // A16 packs coordinates independently of gradient width. The
+            // supported sample_d and sample_d_cl opcodes have f32 gradients.
+            let deriv_regs = if op == 63 { grads } else { 0 };
             let coord_base = first + 2 * deriv_regs;
-            // With a16, sampling coordinates, gradients, LOD and clamp are f16.
             let to_float = |l: &mut Self, x: V| {
                 if *a16 {
                     let f = l.s.t.f32;
@@ -17592,34 +17929,43 @@ impl<'a> Lower<'a> {
                     for (axis, slot) in len.iter_mut().enumerate() {
                         let mut sum = self.s.m.f32(0);
                         for k in 0..2 {
-                            let x = addr_packed(self, first + axis * deriv_regs, k)?;
-                            let x = to_float(self, x);
+                            let x = addr_u32(self, first + axis * deriv_regs + k)?;
+                            let x = self.as_float(x);
                             let sq = self.s.m.bin(c, Bin::Mul, x, x);
                             sum = self.s.m.bin(c, Bin::Add, sum, sq);
                         }
                         *slot = self.unary(24, sum); // square root
                     }
                     let longer = self.binary(35, len[0], len[1]); // maximum
-                    let d = get_dims0(self, &mut dims0);
-                    let width = self.s.m.extract(c, d, 0);
-                    let width = self.s.m.cast(c, Cast::UiToFp, width, self.s.t.f32);
-                    let texels = self.s.m.bin(c, Bin::Mul, longer, width);
-                    // hodenbaer #1498 (8ebc2323). DXIL Log is base 2 and log2(0) is -infinity.
-                    let lod = self.unary(23, texels);
-                    // SampleLevel has no minimum-LOD argument. Apply the
-                    // image_sample_d_cl floor in mip levels, after log2.
-                    let lod = if has_cl { self.binary(35, lod, clamp) } else { lod };
                     args.extend(&os);
-                    args.push(lod);
-                    Some(("sampleLevel.f32", 62))
+                    if has_cl {
+                        // SampleLevel adds the sampler's bias after its argument and takes no
+                        // least level, so a level clamped here was then biased below it.
+                        // SampleGrad applies the bias, sampler limits, and least level itself
+                        // (GimzzyLarp b64ac7ad60 Pt D, GPL-3.0-or-later).
+                        let face = addr_packed(self, coord_base, 2)?;
+                        let face = to_float(self, face);
+                        args.extend(self.cube_lod_gradients(face, longer));
+                        args.push(clamp);
+                        Some(("sampleGrad.f32", 63))
+                    } else {
+                        let d = get_dims0(self, &mut dims0);
+                        let width = self.s.m.extract(c, d, 0);
+                        let width = self.s.m.cast(c, Cast::UiToFp, width, self.s.t.f32);
+                        let texels = self.s.m.bin(c, Bin::Mul, longer, width);
+                        // hodenbaer #1498 (8ebc2323). DXIL Log is base 2 and log2(0) is -infinity.
+                        let lod = self.unary(23, texels);
+                        args.push(lod);
+                        Some(("sampleLevel.f32", 62))
+                    }
                 }
                 63 => {
                     let mut g = vec![fu; 6];
                     for k in 0..spatial {
-                        let x = addr_packed(self, first, k)?;
-                        g[k] = to_float(self, x);
-                        let y = addr_packed(self, first + deriv_regs, k)?;
-                        g[3 + k] = to_float(self, y);
+                        let x = addr_u32(self, first + k)?;
+                        g[k] = self.as_float(x);
+                        let y = addr_u32(self, first + deriv_regs + k)?;
+                        g[3 + k] = self.as_float(y);
                     }
                     args.extend(&os);
                     args.extend(g);
@@ -17977,6 +18323,28 @@ impl<'a> Lower<'a> {
             }
         }
         saw_int
+    }
+
+    /// Two perpendicular direction derivatives of one length, for a cube sample's
+    /// isotropic footprint (GimzzyLarp b64ac7ad60 Pt D, GPL-3.0-or-later). A face unit
+    /// spans two direction units at |major|=1: leave the major axis fixed and carry the
+    /// derivatives on the other two (YZ on +-X, XZ on +-Y, XY on +-Z).
+    fn cube_lod_gradients(&mut self, face: V, length: V) -> [V; 6] {
+        let c = self.cur;
+        let zero = self.s.m.f32(0);
+        let two = self.s.m.f32(2.0f32.to_bits());
+        let four = self.s.m.f32(4.0f32.to_bits());
+        let d = self.s.m.bin(c, Bin::Mul, length, two);
+        let x = self.s.m.cmp(c, pred::OLT, face, two);
+        let xy = self.s.m.cmp(c, pred::OLT, face, four);
+        [
+            self.s.m.select(c, x, zero, d),
+            self.s.m.select(c, x, d, zero),
+            zero,
+            zero,
+            self.s.m.select(c, xy, zero, d),
+            self.s.m.select(c, xy, d, zero),
+        ]
     }
 
     /// The direction a cube sample's face coordinates stand for: the
@@ -21065,5 +21433,117 @@ mod s_buffer_load_tests {
             loads.iter().all(|l| l.mask != 15),
             "wrapping address must not emit a single mask=15 load: {loads:?}"
         );
+    }
+}
+
+/// [`Lower::f16_bits_rne`]: `n * STEP + bits(s)` is `bits(s) - n * 2^23 + n * 2^10`.
+const F16_RNE_STEP: u32 = 1024u32.wrapping_sub(1 << 23);
+/// [`Lower::f16_bits_rne`]: `bits(C) - (n - 113) * 2^10 - n * (2^23 - 2^10)`.
+const F16_RNE_K: u32 = (13 << 23) + (113 << 10);
+
+#[cfg(test)]
+pub(crate) fn f16_bits_rne_model(x: u32, ftz: bool) -> u32 {
+    let flush = |v: u32| if ftz && v & 0x7F80_0000 == 0 { v & 0x8000_0000 } else { v };
+    let a = x & 0x7FFF_FFFF;
+    let ac = a.min(0x477F_F000);
+    let n = (ac >> 23).max(113);
+    let cb = (n << 23).wrapping_add(13 << 23);
+    let s = flush((f32::from_bits(flush(ac)) + f32::from_bits(cb)).to_bits());
+    let h = n.wrapping_mul(F16_RNE_STEP).wrapping_add(s);
+    let nan = ((a >> 13) | 0x200).wrapping_add(F16_RNE_K.wrapping_sub(0x38000));
+    let h = if a > 0x7F80_0000 { nan } else { h };
+    h.wrapping_add(((x >> 16) & 0x8000).wrapping_add(F16_RNE_K.wrapping_neg()))
+}
+
+#[cfg(test)]
+mod rne_tests {
+    use super::f16_bits_rne_model;
+
+    fn bit_path(x: u32) -> u32 {
+        let sign = (x >> 16) & 0x8000;
+        let a = x & 0x7FFF_FFFF;
+        let rebased = a.wrapping_sub(0x3800_0000);
+        let lsb = (rebased >> 13) & 1;
+        let normal = rebased.wrapping_add(0xFFF).wrapping_add(lsb) >> 13;
+        let normal = if normal >= 0x7C00 { 0x7C00 } else { normal };
+        let normal = if a == 0x7F80_0000 { 0x7C00 } else { normal };
+        let e = a >> 23;
+        let s = 126u32.wrapping_sub(e).min(31);
+        let mant = if e == 0 { 0 } else { (a & 0x7F_FFFF) | 0x80_0000 };
+        let q = mant >> s;
+        let s1 = s.wrapping_sub(1) & 31;
+        let half = (mant >> s1) & 1;
+        let rest = u32::from(mant & ((1u32 << s1).wrapping_sub(1)) != 0);
+        let den = q.wrapping_add(half & (rest | (q & 1)));
+        let r = if a < 0x3880_0000 { den } else { normal };
+        let r = if a > 0x7F80_0000 { ((a >> 13) & 0x3FF) | 0x7E00 } else { r };
+        r | sign
+    }
+
+    #[test]
+    fn rounding_in_the_binade_of_c_gives_the_bit_paths_halves() {
+        let mut checked = 0u64;
+        for hi in 0u32..1 << 16 {
+            for m in 0u32..16 {
+                for d in [-1i32, 0, 1] {
+                    let x = (hi << 16).wrapping_add((m << 12).wrapping_add_signed(d) & 0xFFFF);
+                    let want = bit_path(x);
+                    for ftz in [false, true] {
+                        let got = f16_bits_rne_model(x, ftz);
+                        assert_eq!(got, want, "{x:#010x} (ftz {ftz}): {got:#06x}, want {want:#06x}");
+                    }
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 3 << 20);
+    }
+}
+
+#[cfg(test)]
+mod smem_pack_tests {
+    use super::*;
+
+    const TABLE: Source = Source::Loaded { load: (0, 0), first: 0 };
+
+    #[test]
+    fn only_fixed_aligned_table_reads() {
+        let width = |offset, count| smem_pack_width(HwStage::Ms, &TABLE, offset, count);
+        assert_eq!(width(Some(8), 2), 2);
+        for n in [4, 8, 16] {
+            assert_eq!(width(Some(16), n), 4);
+            assert_eq!(width(Some(8), n), 1);
+        }
+        assert_eq!(width(None, 4), 1);
+        assert_eq!(width(Some(-16), 4), 1);
+        assert_eq!(width(Some(4), 2), 1);
+        assert_eq!(width(Some(0), 1), 1);
+        assert_eq!(width(Some(0), 3), 1);
+        assert_eq!(smem_pack_width(HwStage::Ps, &TABLE, Some(0), 4), 1);
+        let other = Source::Fetched { load: (0, 0), first: 0 };
+        assert_eq!(smem_pack_width(HwStage::Cs, &other, Some(0), 4), 1);
+        assert!(crate::SWITCHES.contains(&"LARP_SMEM_PACK"));
+    }
+
+    #[test]
+    fn group_matches_every_scalar_even_at_heap_wrap() {
+        let shifted = |off: u32, shift| off.checked_add(shift).unwrap_or(off);
+        for (count, width) in [(2, 2), (4, 4), (8, 4), (16, 4)] {
+            for base in [0u32, 8, 16, 48, 352, 0x7fff_fff0, 0x7fff_fff8] {
+                if base % (4 * width) != 0 {
+                    continue;
+                }
+                assert_eq!(smem_pack_width(HwStage::Cs, &TABLE, Some(base as i32), count), width);
+                for shift in [0, 4, 8, 12, 16, 0x8000_0000, 0xffff_ffd0, 0xffff_ffe0, 0xffff_fff0] {
+                    for k in (0..count).step_by(width as usize) {
+                        let off = base + 4 * k;
+                        for lane in 0..width {
+                            let actual = shifted(off, shift).checked_add(4 * lane);
+                            assert_eq!(actual, Some(shifted(off + 4 * lane, shift)));
+                        }
+                    }
+                }
+            }
+        }
     }
 }

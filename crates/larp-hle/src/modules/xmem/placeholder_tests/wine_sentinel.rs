@@ -106,7 +106,7 @@ fn map_and_check_handler(base: usize, pages: &[usize; PAGES]) {
 #[test]
 #[ignore = "native Windows x64 remapping control"]
 fn retained_pages_survive_remapping() {
-    const CHILD: &str = "VODKA_TEST_XMEM_REMAP_CHILD";
+    const CHILD: &str = "NEOVI_TEST_XMEM_REMAP_CHILD";
     const PASS: &str = "XMem remapping control completed";
     let test = concat!(module_path!(), "::retained_pages_survive_remapping")
         .split_once("::")

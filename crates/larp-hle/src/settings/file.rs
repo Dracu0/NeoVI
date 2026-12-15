@@ -29,6 +29,29 @@ fn entry(line: &str) -> Option<(&str, &str)> {
     Some((key.trim(), value.trim()))
 }
 
+/// The file's text: UTF-8, or UTF-16 with its byte order mark (PowerShell 5's `>` and
+/// `Out-File`, Notepad's "Unicode"); anything else as UTF-8 with the bytes that are not
+/// replaced. `false` when something was replaced.
+pub(super) fn decode(bytes: &[u8]) -> (String, bool) {
+    let utf16 = |to_unit: fn([u8; 2]) -> u16| {
+        let units: Vec<u16> = bytes[2..]
+            .chunks(2)
+            .map(|c| to_unit([c[0], *c.get(1).unwrap_or(&0)]))
+            .collect();
+        let exact = bytes.len().is_multiple_of(2)
+            && char::decode_utf16(units.iter().copied()).all(|c| c.is_ok());
+        (String::from_utf16_lossy(&units), exact)
+    };
+    match bytes {
+        [0xFF, 0xFE, ..] => utf16(u16::from_le_bytes),
+        [0xFE, 0xFF, ..] => utf16(u16::from_be_bytes),
+        _ => match std::str::from_utf8(bytes) {
+            Ok(text) => (text.to_owned(), true),
+            Err(_) => (String::from_utf8_lossy(bytes).into_owned(), false),
+        },
+    }
+}
+
 /// The section a page's options are in.
 pub(super) fn section(page: Page) -> &'static str {
     match page {
@@ -184,4 +207,39 @@ pub(super) fn default_text() -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_saved_as_ansi_keeps_its_values_when_the_menu_changes_one() {
+        let (text, exact) = decode(b"; caf\xe9\r\n[picture]\r\nupscaler = fsr\r\nreflex = on\r\n");
+        assert!(!exact);
+        let mut file = File::parse(&text);
+        file.set("reflex", "off", Page::Picture);
+        assert_eq!(file.text(), "; caf\u{FFFD}\r\n[picture]\r\nupscaler = fsr\r\nreflex = off\r\n");
+    }
+
+    #[test]
+    fn a_file_saved_as_utf16_reads_as_its_text() {
+        let text = "[picture]\r\nupscaler = fsr ; caf\u{e9}\r\n";
+        let le: Vec<u8> = [0xFF, 0xFE]
+            .into_iter()
+            .chain(text.encode_utf16().flat_map(u16::to_le_bytes))
+            .collect();
+        let be: Vec<u8> = [0xFE, 0xFF]
+            .into_iter()
+            .chain(text.encode_utf16().flat_map(u16::to_be_bytes))
+            .collect();
+        for bytes in [le, be] {
+            let (read, exact) = decode(&bytes);
+            assert!(exact);
+            let file = File::parse(&read);
+            let entries: Vec<(&str, &str)> = file.entries().map(|e| (e.key, e.value)).collect();
+            assert_eq!(entries, [("upscaler", "fsr")]);
+        }
+        assert_eq!(decode(b"upscaler = fsr\n"), ("upscaler = fsr\n".to_owned(), true));
+    }
 }

@@ -74,7 +74,7 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| {
         let asked = std::env::var("LARP_DEFER_LISTS").ok().map(|v| v.trim().to_ascii_lowercase());
         let auto = asked.as_deref() == Some("auto");
-        // Default ON in VODKA (benchmarked +6.8% city FPS, 100% GPU util); opt out via `LARP_DEFER_LISTS=0`/`off`.
+        // Use `LARP_DEFER_LISTS=0` or `off` to disable deferred recording.
         let enabled = match asked.as_deref() {
             Some("0" | "off" | "false" | "no") => false,
             _ => true,
@@ -2360,7 +2360,7 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
             // SAFETY: made by `allocate_upload`, named once.
             let Upload { block, place, size, .. } = *unsafe { Box::from_raw(w[0] as *mut Upload) };
             // SAFETY: a list of ours, which this thread translates.
-            let back = unsafe { &mut *list.cast_mut().cast::<List>() };
+            let back = unsafe { &*list.cast::<List>() };
             back.uploads.lock().unwrap_or_else(|e| e.into_inner()).push(block);
             if back.host.is_some() && !skip {
                 back.state.lock().unwrap_or_else(|e| e.into_inner()).upload_block(place, size);
@@ -3297,6 +3297,7 @@ mod upload_tests {
             taken: std::sync::atomic::AtomicBool::new(false),
             worked: std::sync::atomic::AtomicBool::new(false),
             syncs: std::sync::atomic::AtomicU32::new(0),
+        recorded: Default::default(),
             thin: thin::Front::default(),
         });
         list.thin.closed = true;
@@ -3367,7 +3368,7 @@ mod upload_tests {
         // SAFETY: recording owns the back list and the only drain has returned.
         let back = unsafe { &*back.cast::<List>() };
         let blocks = super::held(&back.uploads);
-        assert!(blocks.iter().any(|block| {
+        assert!(blocks.blocks.iter().any(|block| {
             let range = block.as_ptr_range();
             range.contains(&place.cast_const()) && range.end as usize - place as usize >= 64
         }));

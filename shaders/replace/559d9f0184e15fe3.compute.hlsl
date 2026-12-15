@@ -13,6 +13,7 @@
 // - group-shared bytes 2036-2051, which only the walk wrote, are set at the start.
 // The rest is the translation as it came: every name is a number of the decompile.
 
+#include "ray_safe.hlsli"
 static int _6435;
 static bool _6441;
 static uint _6466;
@@ -1627,7 +1628,7 @@ void comp_main()
             {
                 uint _1783 = min(asuint(asfloat(_47.Load<uint>((min((((_120 + 1344u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u);
                 uint _1793 = min(asuint(asfloat(_47.Load<uint>((min((((_120 + 224u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u);
-                uint _1812 = asuint(asfloat(heap_srv_raw(_1793).Load<uint>(shifted(_1793, (min((((asuint(asfloat(heap_srv_raw(_1783).Load<uint>((min(((_525 * 48u) + 12u), 2147483584u) >> 2u) * 4 + 0))) >> 16u) * 32u) + 24u), 2147483584u) >> 2u) * 4 + 0))));
+                uint _1812 = asuint(asfloat(heap_srv_raw(_1793).Load<uint>(shifted(_1793, (min((((asuint(asfloat(heap_srv_raw(_1783).Load<uint>(shifted(_1783, (min(((_525 * 48u) + 12u), 2147483584u) >> 2u) * 4 + 0)))) >> 16u) * 32u) + 24u), 2147483584u) >> 2u) * 4 + 0))));
                 float _1818 = 0.0039215688593685626983642578125f * float((_1812 >> 24u) & 255u);
                 _1823 = (0u == (4194304u & _1812)) ? asuint(_1818) : 1028443341u;
             }
@@ -1828,7 +1829,7 @@ void comp_main()
                 {
                     RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                     RayDesc rq_ray = { rq_origin, 0.0f, rq_direction, rq_tmax };
-                    rq.TraceRayInline(scene, RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xC0u, rq_ray);
+                    rq.TraceRayInline(scene, RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xC0u, ray_safe(rq_ray));
                     while (rq.Proceed())
                     {
                     }
@@ -1881,7 +1882,7 @@ void comp_main()
     float _5170 = 1.0f / (((_5161 == 0.0f) || (_611 == 0.0f)) ? 0.0f : _5162);
     uint _tl_5 = _47.Load<uint>((_128 >> 2u) * 4 + 0);
     uint _5177 = min(asuint(asfloat(_tl_5)), 999999u);
-    float _5183 = asfloat(heap_srv_raw(_5177).Load<uint>(shifted(_5177, (min(((((asuint(asfloat(heap_srv_raw(_5138).Load<uint>((min(WaveReadLaneFirst(_5109), 2147483584u) >> 2u) * 4 + 0))) >> 9u) & 511u) * 136u) + 96u), 2147483584u) >> 2u) * 4 + 0)));
+    float _5183 = asfloat(heap_srv_raw(_5177).Load<uint>(shifted(_5177, (min(((((asuint(asfloat(heap_srv_raw(_5138).Load<uint>(shifted(_5138, (min(WaveReadLaneFirst(_5109), 2147483584u) >> 2u) * 4 + 0)))) >> 9u) & 511u) * 136u) + 96u), 2147483584u) >> 2u) * 4 + 0)));
     float _5184 = _5149 * _5160;
     float _5188 = ((_5149 == 0.0f) || (_5160 == 0.0f)) ? 0.0f : _5184;
     float _5189 = _5183 * _5159;

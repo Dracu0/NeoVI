@@ -1411,10 +1411,12 @@ pub(crate) fn left(start: u64, end: u64) {
 
 /// The kept views of placed memory, in [`SHARDS`] maps by the record's
 /// hash. A record's map is locked while its view is made, so it is made
-/// once.
+/// once. Each shard sits on its own 64-byte cache line to avoid false sharing
+/// across concurrent recording threads (larpcity-neo 3189e9d2e1, GPL-3.0-or-later).
 const SHARDS: usize = 64;
 type Map<T> = HashMap<u64, T, BuildHasherDefault<KeyHasher>>;
-static SHARED: [RwLock<Option<Map<Arc<Kept>>>>; SHARDS] = [const { RwLock::new(None) }; SHARDS];
+static SHARED: [Apart<RwLock<Option<Map<Arc<Kept>>>>>; SHARDS] =
+    [const { Apart(RwLock::new(None)) }; SHARDS];
 /// The views of [`SHARED`] with a range: by the record's words, with the
 /// view. A view is put here and taken out with its map locked, where it is
 /// put into and taken out of the map (the map's lock first, then this one;
@@ -2525,17 +2527,69 @@ impl Mine {
     }
 }
 
+/// Entry `e` answers records of `generation` no more, if it did.
+fn stop_answering(e: &Entry, generation: u32) {
+    let key = e.key.load(Acquire);
+    if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
+        moved_now();
+        count(N::Cleared);
+    }
+}
+
 /// The title released a resource whose views were table entries
 /// (`super::forget`): entry `i`'s view of `generation` answers no more.
-/// Called with the view table locked.
-pub(crate) fn forgot(i: u32, generation: u32) {
+/// Called with the view table locked; true when the entry is made, its kept
+/// view then to be let go by [`retire_released`] once `ENDED` and `VIEWS`
+/// are released (clancy 4434c3fca4, GPL-3.0-or-later).
+pub(crate) fn forgot(i: u32, generation: u32) -> bool {
     count(N::Releases);
-    if let Some(e) = entry_made(i) {
-        let key = e.key.load(Acquire);
-        if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
-            moved_now();
-            count(N::Cleared);
+    let Some(e) = entry_made(i) else {
+        return false;
+    };
+    stop_answering(e, generation);
+    true
+}
+
+/// Retires kept views of entries a release ended ([`forgot`]) immediately
+/// rather than waiting for [`sweep`] `IDLE_FRAMES` later. Called with `ENDED`
+/// and `VIEWS` released: [`take_kept`] locks `VIEWS` while holding `e.kept`.
+/// Entries already re-populated for a later generation are left untouched.
+pub(crate) fn retire_released(entries: &[(u32, u32)]) {
+    if entries.is_empty() {
+        return;
+    }
+    let mut ended = Vec::new();
+    forgot_in(&TABLE, &RANGED, entries, &mut ended);
+    retire_all(ended);
+}
+
+fn forgot_in(
+    table: &Table,
+    ranged: &Mutex<Option<Ranged<u32, u32>>>,
+    entries: &[(u32, u32)],
+    ended: &mut Vec<Ended>,
+) {
+    for &(i, generation) in entries {
+        let Some((page, e)) = table.made_with_page(i) else { continue };
+        let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
+        if held.as_ref().is_none_or(|kept| (kept.key >> 32) as u32 & !TEXTURE != generation) {
+            continue;
         }
+        // A key published after the view table's lock was released: clear it too.
+        stop_answering(e, generation);
+        e.used.store(0, Relaxed);
+        // Key cleared first, then pointer: it answers no more, and ends.
+        e.view.store(std::ptr::null_mut(), Release);
+        let Some(kept) = held.take() else { continue };
+        page.live.fetch_sub(1, AcqRel);
+        // Under the entry's lock, matching how a making inserts its range.
+        if kept.range.is_some()
+            && let Some(ranged) = ranged.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+        {
+            ranged.remove(i);
+        }
+        count(N::LetGo);
+        ended.push(Ended::Kept(kept));
     }
 }
 
@@ -3559,6 +3613,29 @@ mod tests {
             .count();
         assert_eq!(checked, n, "every iteration must race after stamp");
         assert_eq!(leaked, 0, "{leaked} of {checked} slots missed invalidation under concurrent record/changed");
+    }
+
+    #[test]
+    fn shared_shards_are_cache_line_aligned() {
+        assert!(std::mem::align_of_val(&SHARED[0]) >= 64);
+        assert!(std::mem::size_of_val(&SHARED[0]) >= 64);
+    }
+
+    #[test]
+    fn forgot_in_retires_matching_generation_and_preserves_newer() {
+        let table = Table([const { OnceLock::new() }; PAGES]);
+        let ranged: Mutex<Option<Ranged<u32, u32>>> = Mutex::new(None);
+        let (page, e) = table.entry_with_page(5).unwrap();
+        // Matching generation: not yet in `kept` (only key cleared).
+        e.key.store(u64::from(3u32) << 32 | 1, Release);
+        e.used.store(9, Relaxed);
+        page.live.store(1, Release);
+        let mut ended = Vec::new();
+        // Mismatched generation leaves entry untouched.
+        forgot_in(&table, &ranged, &[(5, 4)], &mut ended);
+        assert!(ended.is_empty());
+        assert_eq!(e.key.load(Acquire), u64::from(3u32) << 32 | 1);
+        assert_eq!(page.live.load(Acquire), 1);
     }
 
     #[test]

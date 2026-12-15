@@ -399,8 +399,11 @@ fn read_field(input: &mut impl Read, mut field: &mut [u8]) -> io::Result<bool> {
     Ok(true)
 }
 
-/// Stop before the first incomplete or rejected record. Both indexes need
+/// Skip malformed non-empty bodies with a known length boundary so valid
+/// records after them survive; stop on a torn header, length, truncated body,
+/// or a lone empty record (which may be a zero-filled tail). Both indexes need
 /// only one copy of consecutive empty records, but every length counts.
+/// Adapted from GimzzyLarp a176d61f49, GPL-3.0-or-later.
 fn read_records(
     input: impl Read,
     tag: &[u8; 8],
@@ -421,6 +424,7 @@ fn read_records_at(
     let mut whole = tag.len() as u64;
     let mut body = Vec::new();
     let mut previous_empty = false;
+    let mut skipped = 0usize;
     let mut len = [0; 4];
     while read_field(&mut input, &mut len)? {
         let len = u32::from_le_bytes(len) as usize;
@@ -435,10 +439,20 @@ fn read_records_at(
         if body.capacity() == 0 && len <= IO_BUFFER {
             body.try_reserve_exact(len).map_err(io::Error::other)?;
         }
-        if input.by_ref().take(len as u64).read_to_end(&mut body)? != len || !accept(whole + 4, &mut body) {
+        if input.by_ref().take(len as u64).read_to_end(&mut body)? != len {
             break;
         }
+        if !accept(whole + 4, &mut body) {
+            if len == 0 {
+                // Keep stopping at a lone empty pipeline record (zero-filled tail).
+                break;
+            }
+            skipped += 1;
+        }
         whole += 4 + len as u64;
+    }
+    if skipped > 0 {
+        tracing::warn!(skipped, "pipeline catalog: skipped malformed records while preserving later valid entries");
     }
     Ok(whole)
 }
@@ -511,15 +525,67 @@ fn append<'a>(path: &Path, whole: u64, tag: &[u8; 8], bodies: impl Iterator<Item
     append_with_offsets(path, whole, tag, bodies).map(|(end, _)| end)
 }
 
+/// Usually already at the end. Never extend a shortened list with zeroes or
+/// overwrite an unrecognized/grown file. Preserve a partial tail to
+/// `<stem>.incomplete-<nanos>` before truncating to `whole`.
+/// Ported from GimzzyLarp a176d61f49, GPL-3.0-or-later.
+fn position(file: &mut std::fs::File, path: &Path, whole: u64, tag: &[u8; 8]) -> io::Result<()> {
+    let end = file.seek(SeekFrom::End(0))?;
+    if end == whole {
+        return Ok(());
+    }
+    if end < whole {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "catalog shortened during use"));
+    }
+    file.seek(SeekFrom::Start(whole))?;
+    if whole == 0 {
+        let mut bytes = [0; 8];
+        let n = end.min(8) as usize;
+        file.read_exact(&mut bytes[..n])?;
+        if n == tag.len() || !tag.starts_with(&bytes[..n]) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "unknown or unreadable catalog"));
+        }
+    } else if end - whole >= 4 {
+        let mut len = [0; 4];
+        file.read_exact(&mut len)?;
+        if u64::from(u32::from_le_bytes(len)) <= end - whole - 4 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "catalog grew during use"));
+        }
+    }
+    file.seek(SeekFrom::Start(whole))?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let mut attempt = 0u64;
+    let (tail, mut backup) = loop {
+        let ext = if attempt == 0 {
+            format!("incomplete-{now}")
+        } else {
+            format!("incomplete-{now}-{attempt}")
+        };
+        let candidate = path.with_extension(ext);
+        match std::fs::File::create_new(&candidate) {
+            Ok(f) => break (candidate, f),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempt < 1024 => attempt += 1,
+            Err(e) => return Err(e),
+        }
+    };
+    if io::copy(file, &mut backup)? != end - whole {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "catalog changed during recovery"));
+    }
+    backup.sync_all()?;
+    tracing::warn!(?tail, whole, end, "pipeline catalog: saved incomplete tail");
+    file.set_len(whole)?;
+    file.seek(SeekFrom::Start(whole))?;
+    Ok(())
+}
+
 fn append_with_offsets<'a>(
     path: &Path,
     whole: u64,
     tag: &[u8; 8],
     bodies: impl Iterator<Item = &'a [u8]>,
 ) -> std::io::Result<(u64, Vec<(u64, u32)>)> {
-    let mut file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
-    file.set_len(whole)?;
-    file.seek(SeekFrom::End(0))?;
+    let mut file = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path)?;
+    position(&mut file, path, whole, tag)?;
     let mut out = BufWriter::with_capacity(IO_BUFFER, file);
     let mut pos = if whole == 0 {
         out.write_all(tag)?;
@@ -1124,11 +1190,25 @@ pub(super) fn sibling_keys(list: &[Listed], drawn: &KeySet, limit: usize) -> Key
 struct Stream {
     bytes: Box<[u8]>,
     decoded: std::cell::RefCell<Weak<GraphicsState>>,
+    described: std::cell::RefCell<Option<Rc<super::make::Described>>>,
 }
 
 impl Stream {
     fn new(bytes: &[u8]) -> Rc<Self> {
-        Rc::new(Self { bytes: Box::from(bytes), decoded: Default::default() })
+        Rc::new(Self {
+            bytes: Box::from(bytes),
+            decoded: Default::default(),
+            described: Default::default(),
+        })
+    }
+
+    fn described(&self, graphics: &GraphicsState) -> Rc<super::make::Described> {
+        if let Some(d) = self.described.borrow().as_ref() {
+            return Rc::clone(d);
+        }
+        let d = Rc::new(super::make::Described::new(graphics.describe()));
+        *self.described.borrow_mut() = Some(Rc::clone(&d));
+        d
     }
 
     fn decode(bytes: &[u8]) -> Option<GraphicsState> {
@@ -1179,11 +1259,42 @@ impl Listed {
         Some(state)
     }
 
+    /// The graphics state paired with its cached [`super::make::Described`]
+    /// BLAKE3 subtree cache (`larpcity/larp 04098d2b23`).
+    pub(crate) fn graphics_described(&self) -> (Option<Arc<GraphicsState>>, Option<Rc<super::make::Described>>) {
+        let Some(stream) = self.state.as_ref() else {
+            return (None, None);
+        };
+        let state = if let Some(state) = stream.decoded.borrow().upgrade() {
+            state
+        } else {
+            let Some(decoded) = Stream::decode(&stream.bytes) else {
+                return (None, None);
+            };
+            let state = Arc::new(decoded);
+            if Rc::strong_count(stream) > 1 {
+                stream.decoded.replace(Arc::downgrade(&state));
+            }
+            state
+        };
+        let described = stream.described(&state);
+        (Some(state), Some(described))
+    }
+
     /// The key the title pipeline has across runs (`make::key_of`).
     pub(crate) fn key(&self) -> String {
         // Decode by value so key-only scans leave no Arc allocations behind.
-        let graphics = self.state.as_ref().and_then(|stream| Stream::decode(&stream.bytes));
-        record_key(&self.shaders, graphics.as_ref())
+        let named = self.shaders.iter().map(|(stage, hash)| (*stage, hash.as_str()));
+        match self.state.as_ref() {
+            Some(stream) => match { let cached = stream.described.borrow().clone(); cached } {
+                Some(described) => described.key(named),
+                None => match Stream::decode(&stream.bytes) {
+                    Some(graphics) => stream.described(&graphics).key(named),
+                    None => super::make::key_of_described(named, ""),
+                },
+            },
+            None => super::make::key_of_described(named, ""),
+        }
     }
 }
 
@@ -1251,7 +1362,11 @@ fn header(body: &[u8]) -> Option<(Shaders, Option<&[u8]>)> {
         let stage = *STAGES.get(usize::from(at.u8()?))?;
         shaders.push((stage, format!("{:016x}", at.u64()?)));
     }
-    Some((shaders, (at.u8()? != 0).then_some(at.0)))
+    Some((shaders, match at.u8()? {
+        0 if at.0.is_empty() => None,
+        1 => Some(at.0),
+        _ => return None,
+    }))
 }
 
 fn record_key(shaders: &[(&str, String)], graphics: Option<&GraphicsState>) -> String {
@@ -1326,11 +1441,21 @@ fn parse(bytes: &[u8]) -> (Vec<Listed>, u64) {
     }
     let mut at = Reader(&bytes[TAG.len()..]);
     let mut whole = TAG.len();
-    while let Some(record) = at.u32().and_then(|len| Some((len, at.bytes(len as usize)?))).and_then(|(len, body)| {
-        listed(body, &mut streams).map(|l| (len, l))
-    }) {
-        whole += 4 + record.0 as usize;
-        records.push(record.1);
+    let mut skipped = 0usize;
+    while let Some(len) = at.u32() {
+        let Some(body) = at.bytes(len as usize) else { break };
+        whole += 4 + len as usize;
+        match listed(body, &mut streams) {
+            Some(record) => records.push(record),
+            None if len == 0 => {
+                whole -= 4;
+                break;
+            }
+            None => skipped += 1,
+        }
+    }
+    if skipped != 0 || whole != bytes.len() {
+        tracing::warn!(skipped, tail_bytes = bytes.len() - whole, "pipeline catalog: skipped malformed records");
     }
     (records, whole as u64)
 }
@@ -1467,19 +1592,18 @@ mod stream_tests {
     }
 
     #[test]
-    fn incomplete_subobject_stops_the_file_at_the_last_whole_record() {
+    fn incomplete_subobject_is_skipped_when_record_length_is_known() {
         let mask = subobject(9, &42u32.to_le_bytes());
         for len in 1..mask.len() {
             let mut file = TAG.to_vec();
             push(&mut file, 1, Some(&mask));
-            let valid = file.len();
             push(&mut file, 2, Some(&mask[..len]));
             push(&mut file, 3, Some(&mask));
             let (records, whole) = parse(&file);
-            assert_eq!((records.len(), whole), (1, valid as u64));
+            assert_eq!((records.len(), whole), (2, file.len() as u64));
             let (keys, saved) = index_records(file.as_slice(), TAG, indexed_key).unwrap();
             assert_eq!(saved, whole);
-            assert_eq!(keys, KeySet::from([hex16(&records[0].key()).unwrap()]));
+            assert_eq!(keys, records.iter().map(|r| hex16(&r.key()).unwrap()).collect::<KeySet>());
         }
     }
 }
@@ -1549,7 +1673,7 @@ mod tests {
     }
 
     #[test]
-    fn saving_stops_at_the_same_invalid_pipeline_as_replay() {
+    fn saving_and_replay_skip_the_same_invalid_pipeline() {
         let mut bytes = TAG.to_vec();
         for body in [Record::new(false).body(), vec![1, 255], Record::new(true).body()] {
             bytes.extend_from_slice(&(body.len() as u32).to_le_bytes());
@@ -1557,8 +1681,9 @@ mod tests {
         }
         let (records, whole) = parse(&bytes);
         let (keys, saved) = index_records(bytes.as_slice(), TAG, indexed_key).unwrap();
-        assert_eq!(records.len(), 1);
-        assert_eq!(keys, KeySet::from([hex16(&records[0].key()).unwrap()]));
+        assert_eq!(records.len(), 2);
+        assert_eq!(whole, bytes.len() as u64);
+        assert_eq!(keys, records.iter().map(|r| hex16(&r.key()).unwrap()).collect::<KeySet>());
         assert_eq!(saved, whole);
     }
 
@@ -1689,7 +1814,73 @@ mod tests {
         expected.extend_from_slice(&[2, 0, 0, 0, b'o', b'k']);
         assert_eq!(end, expected.len() as u64);
         assert_eq!(std::fs::read(&path)?, expected);
+        // Clean up any `.incomplete-*` backup saved before truncation.
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name.to_string_lossy().contains(".incomplete-") {
+                assert_eq!(std::fs::read(entry.path())?, [20, 0, 0, 0, 1, 2, 3, 4]);
+                std::fs::remove_file(entry.path())?;
+            }
+        }
         std::fs::remove_file(path)?;
         std::fs::remove_dir(dir)
+    }
+
+    #[test]
+    fn valid_records_after_corrupt_body_survive_and_position_protects_files() -> std::io::Result<()> {
+        let rec = |id: u8| {
+            let mut r = Record::new(false);
+            r.count = 1;
+            r.shaders.push(5);
+            r.shaders.extend_from_slice(&u64::from(id).to_le_bytes());
+            r.body()
+        };
+        let mut bad = rec(2);
+        bad[1] = 255; // invalid stage id
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-created-recov-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let path = dir.join(FILE);
+        let b1 = rec(1);
+        let b3 = rec(3);
+        let b4 = rec(4);
+        let size = append(&path, 0, TAG, [b1.as_slice(), bad.as_slice(), b3.as_slice()].into_iter())?;
+        let (keys, whole) = index_file(&path, TAG, indexed_key)?;
+        assert_eq!((keys.len(), whole), (2, size));
+        let (parsed, parsed_whole) = parse(&std::fs::read(&path)?);
+        assert_eq!((parsed.len(), parsed_whole), (2, size));
+        append(&path, whole, TAG, [b4.as_slice()].into_iter())?;
+        let (keys, _) = index_file(&path, TAG, indexed_key)?;
+        assert_eq!(keys.len(), 3);
+
+        // Unrecognized file at whole == 0 is refused and preserved untouched.
+        let other = dir.join("other.bin");
+        std::fs::write(&other, b"other-tag")?;
+        assert!(append(&other, 0, TAG, [b1.as_slice()].into_iter()).is_err());
+        assert_eq!(std::fs::read(&other)?, b"other-tag");
+
+        // Short partial header is backed up before writing.
+        let partial = dir.join("partial.bin");
+        std::fs::write(&partial, &TAG[..4])?;
+        let w = append(&partial, 0, TAG, [b1.as_slice()].into_iter())?;
+        let end = append(&partial, w, TAG, [b3.as_slice()].into_iter())?;
+        // File grew with a complete record beyond `whole`: refuse overwrite.
+        assert!(append(&partial, w, TAG, [b4.as_slice()].into_iter()).is_err());
+        // Shortened file: refuse overwrite.
+        std::fs::OpenOptions::new().write(true).open(&partial)?.set_len(end - 2)?;
+        assert!(append(&partial, end, TAG, [b4.as_slice()].into_iter()).is_err());
+        let saved_tail = std::fs::read(&partial)?[w as usize..].to_vec();
+        append(&partial, w, TAG, [b4.as_slice()].into_iter())?;
+        let mut backups = Vec::new();
+        for entry in std::fs::read_dir(&dir)? {
+            let p = entry?.path();
+            if p.file_name().is_some_and(|n| n.to_string_lossy().contains(".incomplete-")) {
+                backups.push(std::fs::read(&p)?);
+            }
+        }
+        assert!(backups.contains(&TAG[..4].to_vec()));
+        assert!(backups.contains(&saved_tail));
+        std::fs::remove_dir_all(&dir)
     }
 }

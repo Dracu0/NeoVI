@@ -138,7 +138,11 @@ pub use lower::{
     set_host_nvidia, promote_bindings_enabled, root_budget_guard, with_promote_cbvs_disabled,
 };
 pub use lower::{bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_is_amd, set_host_amd};
-pub use lower::{host_is_rdna2, set_host_rdna2};
+pub use lower::{
+    committed_guard, committed_guard_for, host_is_intel, host_is_rdna2, host_is_wine,
+    ps_keep_waterfall_enabled, set_host_intel, set_host_rdna2, set_host_wine,
+    set_ps_keep_waterfall_default,
+};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES,
@@ -314,12 +318,13 @@ fn shader_passes(value: Option<&str>, amd_fast: Option<&str>, amd: bool) -> u32 
             None => v.parse().ok(),
         });
     let all = bitcode::opt::ALL | FAST_MUL_LEGACY | FAST_FP | CLASS_CONE_MUL;
+    let valid = all | bitcode::opt::OPT_IN;
     let default = if amd && lighting_override(amd_fast) != Some(true) {
         all & !(FAST_FP | FAST_MUL_LEGACY | CLASS_CONE_MUL)
     } else {
         all
     };
-    parsed.map_or(default, |n| n & all)
+    parsed.map_or(default, |n| n & valid)
 }
 
 #[cfg(test)]
@@ -796,7 +801,7 @@ fn translate_built(c: &Container, hash: u64, native: &NativeProgram, p: &ir::Pro
         // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
         return structure::without_live_quads(|| translate_structured(c, hash, native, p));
     }
-    if no_live_quads() {
+    if no_live_quads_takes(hash) {
         if kills_go_on_takes(kills_go_on(), lower::host_is_amd(), kills_go_on_default(), hash)
             && !structure::live_quad_sources(p).is_empty()
         {
@@ -821,17 +826,107 @@ fn translate_built(c: &Container, hash: u64, native: &NativeProgram, p: &ir::Pro
     }
 }
 
-/// Whether killed pixels leave at the kill rather than go on with their quad: on AMD hosts,
-/// where the other form lost the device seconds into the world (larp #353, #430; why AMD's
-/// driver faults on it is not known). `LARP_NO_LIVE_QUADS`: `1` on, `0` off.
+/// Pixel discard compatibility (LarpCity #353, #430, larp-amd 434ceb09c6,
+/// larpcity-neo c743742f20 & 0b9d064bac).
+///
+/// `LARP_NO_LIVE_QUADS` accepts `0`/`off`/`none`/`false`/`no`,
+/// `1`/`on`/`all`/`true`/`yes`, or a comma-separated list of 16-hex program
+/// hashes (`0x` prefix allowed). When unset, DISC-9 host defaults apply:
+/// - Native Windows AMD (`is_amd && !on_wine`): ON (with `LARP_KILLS_GO_ON`).
+/// - AMD under Wine/Proton/RADV (`is_amd && on_wine`): OFF.
+/// - Native Windows Intel (`is_intel && !on_wine`): ON.
+/// - All other hosts: OFF.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NoLiveQuads {
+    pub all: bool,
+    pub named: Vec<u64>,
+}
+
+impl NoLiveQuads {
+    pub fn takes(&self, hash: u64) -> bool {
+        self.all || self.named.binary_search(&hash).is_ok()
+    }
+
+    pub fn key(&self) -> Option<String> {
+        if self.all {
+            Some("all".to_owned())
+        } else if self.named.is_empty() {
+            None
+        } else {
+            Some(self.named.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(","))
+        }
+    }
+}
+
+pub fn parse_no_live_quads(setting: &str) -> NoLiveQuads {
+    let s = setting.trim().to_ascii_lowercase();
+    if s.is_empty() || matches!(s.as_str(), "0" | "off" | "none" | "false" | "no") {
+        return NoLiveQuads::default();
+    }
+    if matches!(s.as_str(), "1" | "on" | "all" | "true" | "yes") {
+        return NoLiveQuads { all: true, named: Vec::new() };
+    }
+    let mut named = Vec::new();
+    for entry in s.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+        let digits = entry.strip_prefix("0x").unwrap_or(entry);
+        if digits.len() == 16 && let Ok(h) = u64::from_str_radix(digits, 16) {
+            named.push(h);
+        }
+    }
+    named.sort_unstable();
+    named.dedup();
+    NoLiveQuads { all: false, named }
+}
+
+/// Resolves `LARP_NO_LIVE_QUADS` after adapter discovery (DISC-9): explicit
+/// overrides (including `0`/off and hash lists) always win over host defaults.
+pub fn no_live_quads_for(is_amd: bool, is_intel: bool, on_wine: bool, configured: Option<&NoLiveQuads>) -> NoLiveQuads {
+    if let Some(c) = configured {
+        return c.clone();
+    }
+    let default_on = (is_amd && !on_wine) || (is_intel && !on_wine);
+    NoLiveQuads { all: default_on, named: Vec::new() }
+}
+
+fn no_live_quads_configured() -> Option<&'static NoLiveQuads> {
+    static ASKED: std::sync::OnceLock<Option<NoLiveQuads>> = std::sync::OnceLock::new();
+    ASKED
+        .get_or_init(|| {
+            std::env::var("LARP_NO_LIVE_QUADS")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(|v| parse_no_live_quads(&v))
+        })
+        .as_ref()
+}
+
+/// Effective [`NoLiveQuads`] policy on the current host (evaluated after
+/// [`set_host_amd`], [`set_host_intel`], and [`set_host_wine`]).
+pub fn no_live_quads_policy() -> NoLiveQuads {
+    no_live_quads_for(
+        lower::host_is_amd(),
+        lower::host_is_intel(),
+        lower::host_is_wine(),
+        no_live_quads_configured(),
+    )
+}
+
+/// Whether killed pixels leave at the kill rather than go on with their quad
+/// across all pixel programs (see [`no_live_quads_for`] and [`no_live_quads_takes`]).
 pub fn no_live_quads() -> bool {
-    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    let asked = ASKED.get_or_init(|| match std::env::var("LARP_NO_LIVE_QUADS").ok().as_deref().map(str::trim) {
-        Some("1") => Some(true),
-        Some("0") => Some(false),
-        _ => None,
-    });
-    asked.unwrap_or_else(lower::host_is_amd)
+    no_live_quads_policy().all
+}
+
+/// Whether pixel program `hash` takes early discard under the active policy.
+pub fn no_live_quads_takes(hash: u64) -> bool {
+    no_live_quads_policy().takes(hash)
+}
+
+/// Cache key representation of the effective `LARP_NO_LIVE_QUADS` policy.
+/// Slice F (`UP-082`) should exclude raw `LARP_NO_LIVE_QUADS` from global keys
+/// and use [`no_live_quads_takes`] / [`no_live_quads_key`] per program or host.
+pub fn no_live_quads_key() -> Option<String> {
+    no_live_quads_policy().key()
 }
 
 /// [from larp #3535] `LARP_KILLS_GO_ON`: of the pixel programs [`no_live_quads`] takes, those
@@ -966,10 +1061,10 @@ fn kills_go_on_takes(asked: &KillsGoOn, host: bool, default: bool, hash: u64) ->
 }
 
 /// Whether `LARP_KILLS_GO_ON` unset takes programs on this host ([`kills_go_on_default_for`]).
-/// The host's vendor and family are read at each call (`set_host_amd`, `set_host_rdna2`, when
-/// the host device is made), not kept.
+/// The host's vendor, family, and Wine state are read at each call (`set_host_amd`, `set_host_rdna2`,
+/// `set_host_wine`, when the host device is made), not kept.
 fn kills_go_on_default() -> bool {
-    kills_go_on_default_for(lower::host_is_amd(), lower::host_is_rdna2())
+    kills_go_on_default_for(lower::host_is_amd() && !lower::host_is_wine(), lower::host_is_rdna2())
 }
 
 /// [`kills_go_on_default`] of a host by its vendor and whether it is an RX 6000 card: on for

@@ -401,12 +401,12 @@ pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
 /// Stepped once a frame: up one level after [`RAISE_FRAMES`] frames in a row
 /// with refusals the elastic budget cannot absorb or below the card's
 /// [pressure floor](Figures::pressure_floor). Down one after a calm of
-/// [`LOWER_FRAMES`] frames (no refusals, the pool under nine tenths of its
-/// budget, pressure above the card's floor), the calm
-/// asked for doubling each time a lowering is undone soon after
+/// [`LOWER_FRAMES`] frames (no refusals, pressure above the card's floor), the
+/// calm asked for doubling each time a lowering is undone soon after
 /// ([`BOUNCE_FRAMES`]), up to [`MOST_BOUNCES`] doublings. A card with room
 /// stays at level 0: nothing changes there.
-/// (LarpCity PR #5691.)
+/// (LarpCity PR #5691; UP-043 removes the `pool_milli >= 900` hold so adaptive
+/// thinning recovers once refusals stop and card usage is under target.)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Pressure {
     pub(crate) level: u32,
@@ -473,7 +473,7 @@ impl Pressure {
             return None;
         }
         self.hot = 0;
-        if s.pool_milli >= 900 || self.level == floor {
+        if self.level == floor {
             self.calm = 0;
             return None;
         }
@@ -632,6 +632,44 @@ fn texture_heap_room() -> u64 {
 /// Frames between two [`summary`] lines (about half a minute at 30).
 const SUMMARY_FRAMES: u64 = 900;
 
+/// Process and host RAM figures (in MiB) sampled only for [`summary`]
+/// (`vodka 30e05efba7`).
+#[cfg(windows)]
+fn process_and_host_ram_mb() -> (u64, u64, u64, u64) {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    let mut counters = PROCESS_MEMORY_COUNTERS {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: our own process handle and sized counters struct.
+    let (ram_mb, committed_mb) = if unsafe {
+        K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb)
+    } != 0
+    {
+        ((counters.WorkingSetSize as u64) >> 20, (counters.PagefileUsage as u64) >> 20)
+    } else {
+        (0, 0)
+    };
+    // SAFETY: plain data filled in by `GlobalMemoryStatusEx`.
+    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    status.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: sized `MEMORYSTATUSEX` output pointer.
+    let (pc_ram_free_mb, pc_commit_free_mb) = if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 {
+        (status.ullAvailPhys >> 20, status.ullAvailPageFile >> 20)
+    } else {
+        (0, 0)
+    };
+    (ram_mb, committed_mb, pc_ram_free_mb, pc_commit_free_mb)
+}
+
+#[cfg(not(windows))]
+fn process_and_host_ram_mb() -> (u64, u64, u64, u64) {
+    (0, 0, 0, 0)
+}
+
 /// The card's memory in one line, in every build: the use against the
 /// budget and target, the streamed textures' heaps and what they hold, the
 /// compaction (`crate::mips` `compact`), the pool and the pressure. The
@@ -639,6 +677,7 @@ const SUMMARY_FRAMES: u64 = 900;
 /// (LarpCity PR #5691.)
 fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, interval: BudgetWindow) {
     let mb = |b: u64| b >> 20;
+    let (ram_mb, committed_mb, pc_ram_free_mb, pc_commit_free_mb) = process_and_host_ram_mb();
     let (heaps, taken) = crate::texheap::block_usage()
         .map_or((0, 0), |[_, pooled, all, taken]| (pooled, taken.saturating_sub(all.saturating_sub(pooled))));
     let [moved, moved_bytes, dropped, no_room] = crate::mips::compacted();
@@ -656,6 +695,10 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         card_mb = mb(f.used),
         budget_mb = mb(f.budget),
         target_mb = mb(f.target()),
+        ram_mb,
+        committed_mb,
+        pc_ram_free_mb,
+        pc_commit_free_mb,
         budget_samples = interval.samples,
         over_target_samples = interval.over_target,
         at_budget_samples = interval.at_budget,
@@ -994,9 +1037,15 @@ fn adapter_info(device: &ID3D12Device) -> &'static AdapterInfo {
     ADAPTER.get_or_init(|| query_adapter_info(device))
 }
 
+/// Whether the active host adapter uses unified memory (`D3D12_FEATURE_ARCHITECTURE1.UMA`),
+/// reusing the cached [`adapter_info`] query.
+pub(crate) fn is_uma() -> bool {
+    crate::host::host().is_some_and(|h| adapter_info(&h.device).uma)
+}
+
 /// `LARP_ALIAS_SHARE` policy: defaults to `Need` (with hardened `#6271`
-/// discard-zeroing in `barriers.rs`, `#6272` auto-shares on discrete NVIDIA
-/// `< 16 GiB` when unshared pool exceeds 25% of budget — saving ~2.5 GB VRAM
+/// discard-zeroing in `barriers.rs`, `#6272` / `#6849` auto-shares on discrete NVIDIA
+/// `< 16 GiB` when unshared pool exceeds 20% of budget — saving ~2.5 GB VRAM
 /// at 4K on RTX 3080 12 GB). `need_all` opts native Windows AMD and Intel
 /// 10–15.9 GiB discrete GPUs into placed `may_share_by_need()`; `0`/`off`
 /// disables; `all`/`1`/`on` forces on.
@@ -1246,8 +1295,9 @@ pub(crate) fn tight_budget() -> bool {
 const SHARE_UNDER: u64 = 10 << 30;
 /// Budget threshold under Wine for `LARP_ALIAS_SHARE=need`.
 const SHARE_UNDER_WINE: u64 = 16 << 30;
-/// Percentage of budget past which a placement shares under `LARP_ALIAS_SHARE=need`.
-const SHARE_OVER: u64 = 25;
+/// Percentage of budget past which a placement shares under `LARP_ALIAS_SHARE=need`
+/// (`larpcity/larp 790e494a3c` `#6849`).
+const SHARE_OVER: u64 = 20;
 /// Above this budget, `shares_by_need` stops triggering (`20-24 GiB` cards).
 const SHARE_BY_NEED_UNDER: u64 = 16 << 30;
 
@@ -1496,7 +1546,11 @@ pub(crate) const OWN_HEAP: usize = 5;
 pub(crate) const PLACED: usize = 6;
 pub(crate) const PLACED_SMALL: usize = 7;
 pub(crate) const PLACED_SMALL_SAVED: usize = 8;
-const COUNTS: usize = 9;
+/// Kept textures dropped by the LRU ceiling (not target pressure), and their bytes
+/// (`larpcity/larp 3bd1b4b398` `#6865`).
+pub(crate) const KEPT_DROPPED_CEILING: usize = 9;
+pub(crate) const KEPT_DROPPED_CEILING_BYTES: usize = 10;
+const COUNTS: usize = 11;
 
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -1558,7 +1612,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     format!(
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
          is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
-         it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
+         it ({} MB; {} for the LRU ceiling, {} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
          placed {} on 4 KiB, {} MB less than at 64 KiB{staging_text}",
         mb(f.target()),
         mb(f.budget),
@@ -1569,6 +1623,8 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[LOOKS],
         c[KEPT_DROPPED],
         mb(c[KEPT_DROPPED_BYTES]),
+        c[KEPT_DROPPED_CEILING],
+        mb(c[KEPT_DROPPED_CEILING_BYTES]),
         c[PAST_TARGET],
         c[OWN_HEAP],
         c[PLACED],
@@ -1753,10 +1809,12 @@ mod tests {
         assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES * MOST_PRESSURE), [1, 2, 3, 4]);
         // Held at the most.
         assert!(run(&mut p, PRESSED, 1000).is_empty());
-        // A full pool that takes what it asks for holds the level.
-        assert!(run(&mut p, Sample { pool_milli: 990, ..CALM }, 10_000).is_empty());
+        // Once refusals stop and card usage is under target, even a full pool
+        // recovers instead of holding adaptive thinning forever (UP-043).
+        assert_eq!(run(&mut p, Sample { pool_milli: 990, ..CALM }, LOWER_FRAMES - 1), Vec::<u32>::new());
+        assert_eq!(run(&mut p, Sample { pool_milli: 990, ..CALM }, 1), [3]);
         assert_eq!(run(&mut p, CALM, LOWER_FRAMES - 1), Vec::<u32>::new());
-        assert_eq!(run(&mut p, CALM, 1), [3]);
+        assert_eq!(run(&mut p, CALM, 1), [2]);
         // The card past its target presses as refusals do.
         let mut q = Pressure::default();
         assert_eq!(run(&mut q, OVER_TARGET, RAISE_FRAMES), [1]);
@@ -1925,10 +1983,10 @@ mod tests {
         assert!(!may_share_by_need_for(AliasShareMode::Off, true, false, true, true));
         assert!(!may_share_by_need_for(AliasShareMode::All, true, false, true, true));
 
-        // `need`/`need_all` size threshold (`shares_by_need`): < 16 GiB & > 25% of budget.
+        // `need`/`need_all` size threshold (`shares_by_need`): < 16 GiB & > 20% of budget.
         let b11 = 11 * GIB;
-        assert!(shares_by_need(true, b11, b11 / 4 + (1 << 20)).is_some());
-        assert!(shares_by_need(true, b11, b11 / 4).is_none());
+        assert!(shares_by_need(true, b11, b11 / 5 + (1 << 20)).is_some());
+        assert!(shares_by_need(true, b11, b11 / 5).is_none());
         assert!(shares_by_need(false, b11, b11).is_none());
         assert!(shares_by_need(true, 20 * GIB, 8 * GIB).is_none());
     }

@@ -549,8 +549,8 @@ impl Journal {
     }
 }
 
-// Older packages may install vodka.exe or neovi.exe. With a custom runner name they
-// would leave the configured runtime unchanged and downgrade only the launcher.
+// Packages install the core under a standard name. A custom runner path could
+// keep the current runtime when rolling back the launcher.
 // Read the saved path without Config::load, which may migrate and rewrite it.
 pub(super) fn rollback_root(base: &Path, current: &Path, selected: &Path) -> Result<PathBuf> {
     let core = if selected.as_os_str().is_empty() {

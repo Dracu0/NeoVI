@@ -34,6 +34,7 @@
 //   (4096 passes, which ended the program before its barriers).
 // The rest is the translation as it came: every name is a number of the decompile.
 
+#include "ray_safe.hlsli"
 static bool _10055;
 static uint _10291;
 
@@ -3336,7 +3337,7 @@ void comp_main()
                                 {
                                     RayDesc rq_ray = { rq_origin, 0.0f, rq_direction, rq_tmax };
                                     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                    rq.TraceRayInline(scene, RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, _4196, rq_ray);
+                                    rq.TraceRayInline(scene, RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, _4196, ray_safe(rq_ray));
                                     while (rq.Proceed())
                                     {
                                         // The title's stop (console 0x2584-0x258c, 0x25ac): the count past 0xfffe ends

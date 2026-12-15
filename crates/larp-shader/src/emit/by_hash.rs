@@ -682,10 +682,18 @@ const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs")
 /// move their coordinates up by 1/512 of a texel (larpcity/larp#4426; `lower::point_rounds`).
 const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs");
 
-/// Neo #324/#325 (LiquidChrist): reusing the integer clamps (`dx.op.binary.i32`) of this
-/// compute program faults during AMD / NVIDIA wave64 compute pipeline creation.
+/// Compute programs whose integer clamps (`dx.op.binary.i32`) must not be reused:
+/// reusing them faults during AMD / NVIDIA wave64 compute pipeline creation
+/// (Neo #324/#325, larp-amd a8ec6b5a46/5414ec2a3b, Darner d085413cbf).
+/// Keep `0xc1eee35dbc50a9ef` here (do not skip it).
+const KEEP_INT_CALLS: &[u64] = &[
+    0xc1ee_e35d_bc50_a9ef,
+    0xa567_b9ef_845f_b680,
+    0x8789_33b4_99cf_a14d,
+];
+
 pub(super) fn keep_integer_calls(program: u64) -> bool {
-    program == 0xc1ee_e35d_bc50_a9ef
+    KEEP_INT_CALLS.contains(&program)
         && (super::lower::host_is_amd()
             || (super::lower::host_nvidia() && super::lower::host_max_wave() == 64))
 }
@@ -1241,7 +1249,7 @@ mod loops_open_tests {
 
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 15] = [
+        let tables: [(&str, Vec<u64>); 16] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("PROFILES", PROFILES.iter().map(|e| e.0).collect()),
@@ -1257,6 +1265,7 @@ mod loops_open_tests {
             ("BOUNDED_SCALAR_READS", BOUNDED_SCALAR_READS.to_vec()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
             ("LOOPS_OPEN", LOOPS_OPEN.to_vec()),
+            ("KEEP_INT_CALLS", KEEP_INT_CALLS.to_vec()),
         ];
         for (name, table) in tables {
             let mut seen = std::collections::HashSet::new();
@@ -1302,6 +1311,11 @@ mod tiled_shadow_tests {
             super::rule_of(0x2620_6188_6907_2a85),
             Some(super::Rule::LanePairs),
             "constant-cost RT local shadow classifier paired by default"
+        );
+        assert_eq!(
+            super::rule_of(0x1aa2_47ed_3653_b616),
+            Some(super::Rule::LanePairs),
+            "TV_GenerateTiles paired by default (Darner c956dc345a)"
         );
         // The four other #432 routes, plus the translated fallback for plain Cascades.
         for h in [0xf133e35efed2a48a, 0x20b78ee12ecdb57d, 0xce79e9eba7ae0348,

@@ -269,8 +269,7 @@ fn ok(status: i32, call: &str) -> Result<(), Refused> {
 fn write(api: &Api) -> Result<Done, Refused> {
     let path = std::env::current_exe().map_err(|e| format!("the program's path: {e}"))?;
     let file = path.file_name().and_then(|n| n.to_str()).ok_or("the program's file name is not text")?;
-    let mut full = path.to_str().and_then(text).ok_or("the program's path does not fit an NVAPI string")?;
-    let name = text(file).ok_or("the program's file name does not fit an NVAPI string")?;
+    let mut name = text(file).ok_or("the program's file name does not fit an NVAPI string")?;
 
     let mut handle: Handle = std::ptr::null_mut();
     // SAFETY: an out pointer for the session's handle.
@@ -279,15 +278,15 @@ fn write(api: &Api) -> Result<Done, Refused> {
     // SAFETY: the session.
     ok(unsafe { (api.load_settings)(session.handle) }, "NvAPI_DRS_LoadSettings")?;
 
-    // The profile the driver has for this program, else ours with the
-    // program put into it.
+    // The profile the driver has for this program (looked up by executable file
+    // name), else ours with the program put into it.
     let mut profile: Handle = std::ptr::null_mut();
     let mut application = zeroed::<Application>();
     application.version = crate::reflex::version::<Application>();
     // SAFETY: the session, a terminated string of NVAPI's length, and out
     // pointers for the profile and the application's record.
     let found =
-        unsafe { (api.find_application_by_name)(session.handle, full.as_mut_ptr(), &mut profile, &mut *application) };
+        unsafe { (api.find_application_by_name)(session.handle, name.as_mut_ptr(), &mut profile, &mut *application) };
     let added = found == EXECUTABLE_NOT_FOUND;
     if added {
         let mut ours = text(PROFILE).expect("a short name");

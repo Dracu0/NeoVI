@@ -59,44 +59,71 @@ fn read<T: Copy + Default>(at: u64) -> Option<T> {
 /// The end is taken from the block records (all of them read: #2282); 0
 /// if the header cannot be read. The bytes are read from the system copy
 /// of a piece's address.
-/// Stack buffer size for scanning packed-index block records (256 × 16-byte records).
-const RECORD_CHUNK_BYTES: usize = 4096;
-
-/// Updates `furthest` from a slice of 16-byte packed-index block records.
-fn fold_furthest(furthest: &mut u64, records: &[u8]) {
-    for r in records.chunks_exact(16) {
-        let x = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
-        let y = u32::from_le_bytes([r[4], r[5], r[6], r[7]]);
-        *furthest = (*furthest).max(u64::from(((x << 2) & 0x1_0000) | (y & 0xFFFF)));
-    }
-}
-
-/// [`packed_indices`]'s chunked scan: reads `d0 & 0x1FFFF` 16-byte block records
-/// in [`RECORD_CHUNK_BYTES`] stack chunks, falling back to `furthest = 0x1FFFF`
-/// (via [`packed_indices_len`]) if any chunk fails to read or when there are no
-/// blocks to read (matching `packed_indices_len`'s `blocks > 0 || d1 > 0` rule).
-fn packed_indices_chunked(d0: u32, d1: u32, mut read_chunk: impl FnMut(usize, &mut [u8]) -> bool) -> u64 {
-    let blocks = u64::from(d0 & 0x1FFFF);
-    let mut total = (blocks * 16) as usize;
-    if total == 0 {
+/// [`packed_indices`] for header dwords `d0`, `d1`, its block records read
+/// by `read` into this thread's scratch ([`with_records_scratch`]). Records
+/// that cannot be read, whatever part of them `read` wrote before it failed,
+/// are not used: the furthest placement is then the format's furthest.
+///
+/// Adapted from `skuza-oss/vodka` `24c529afd3` (GPL-3.0-or-later).
+fn packed_len_read(d0: u32, d1: u32, read: impl FnOnce(&mut [u8]) -> bool) -> u64 {
+    let len = (u64::from(d0 & 0x1FFFF) * 16) as usize;
+    if len == 0 {
         return packed_indices_len(d0, d1, &[]);
     }
-    let mut buf = [0u8; RECORD_CHUNK_BYTES];
-    let mut offset = 0usize;
-    let mut furthest = 0u64;
-    while total > 0 {
-        let n = total.min(RECORD_CHUNK_BYTES);
-        let chunk = &mut buf[..n];
-        if !read_chunk(offset, chunk) {
-            return packed_indices_len(d0, d1, &[]);
+    with_records_scratch(len, |records| {
+        let ok = read(records);
+        packed_indices_len(d0, d1, if ok { records } else { &[] })
+    })
+}
+
+/// Retained capacity of [`RECORDS_SCRATCH`] between calls: a geometry with
+/// more block records (up to 2 MiB) borrows a larger buffer once and gives
+/// the excess back, so an outlier does not pin it on every builder thread.
+const RECORDS_SCRATCH_KEEP: usize = 256 << 10;
+
+thread_local! {
+    /// The block records of [`packed_indices`], reused across calls on
+    /// this thread (one per packed-index geometry of every build).
+    static RECORDS_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` over a `len`-byte scratch slice of this thread's
+/// [`RECORDS_SCRATCH`] (a fresh one if it is in use: a nested call), its
+/// capacity trimmed to [`RECORDS_SCRATCH_KEEP`] afterwards. The bytes are
+/// whatever the last call left: the caller overwrites them all or reads none.
+fn with_records_scratch<R>(len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+    RECORDS_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut scratch) => {
+            if scratch.len() < len {
+                scratch.resize(len, 0);
+            }
+            let out = f(&mut scratch[..len]);
+            if scratch.capacity() > RECORDS_SCRATCH_KEEP {
+                scratch.truncate(RECORDS_SCRATCH_KEEP);
+                scratch.shrink_to(RECORDS_SCRATCH_KEEP);
+            }
+            out
         }
-        fold_furthest(&mut furthest, chunk);
-        offset += n;
-        total -= n;
-    }
-    let triangles = 12 + 16 * blocks;
-    let indices = triangles + 4 * u64::from(d1);
-    indices + 2 * furthest + 256 + 4
+        Err(_) => f(&mut vec![0u8; len]),
+    })
+}
+
+/// Reads the block records at `src` into `dst`: in place through the
+/// VEH-guarded copy first (as [`read`]), else through the kernel.
+fn read_records(src: *const u8, dst: &mut [u8]) -> bool {
+    read_records_with(src, dst, crate::safecopy::copy_known, |src, dst| crate::host::read_into(src, dst))
+}
+
+/// [`read_records`] with its two readers: `in_place` first, then `kernel`
+/// over the whole of `dst` (what a failed in-place copy wrote is overwritten
+/// or, if both fail, not used: [`packed_len_read`]).
+fn read_records_with(
+    src: *const u8,
+    dst: &mut [u8],
+    in_place: impl FnOnce(*const u8, *mut u8, usize) -> bool,
+    kernel: impl FnOnce(*const u8, &mut [u8]) -> bool,
+) -> bool {
+    in_place(src, dst.as_mut_ptr(), dst.len()) || kernel(src, dst)
 }
 
 pub(crate) fn packed_indices(ib: u64) -> u64 {
@@ -109,11 +136,7 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
     let Some(base) = ib.checked_add(12) else {
         return packed_indices_len(d0, d1, &[]);
     };
-    packed_indices_chunked(d0, d1, |offset, chunk| {
-        let src = base.wrapping_add(offset as u64) as *const u8;
-        crate::safecopy::copy_known(src, chunk.as_mut_ptr(), chunk.len())
-            || crate::host::read_into(src, chunk)
-    })
+    packed_len_read(d0, d1, |records| read_records(base as *const u8, records))
 }
 
 /// [`packed_indices`]'s arithmetic, for header dwords `d0`, `d1` and the
@@ -127,7 +150,11 @@ fn packed_indices_len(d0: u32, d1: u32, records: &[u8]) -> u64 {
     let triangles = 12 + 16 * blocks;
     let indices = triangles + 4 * u64::from(d1);
     let mut furthest = 0u64;
-    fold_furthest(&mut furthest, records);
+    for r in records.chunks_exact(16) {
+        let x = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
+        let y = u32::from_le_bytes([r[4], r[5], r[6], r[7]]);
+        furthest = furthest.max(u64::from(((x << 2) & 0x1_0000) | (y & 0xFFFF)));
+    }
     if records.is_empty() && (blocks > 0 || d1 > 0) {
         furthest = 0x1FFFF;
     }
@@ -551,48 +578,180 @@ mod tests {
     }
 
     #[test]
-    fn packed_indices_chunked_matches_across_boundaries_and_fallbacks() {
-        use super::{RECORD_CHUNK_BYTES, packed_indices_chunked};
-
-        for blocks in [255u32, 256, 257, 513] {
-            let d1 = blocks * 2;
-            let mut records = Vec::with_capacity(blocks as usize * 16);
-            for i in 0..blocks {
-                let r = match i {
-                    0 => record(0, 0x0010),
-                    254 => record(0, 0x0200),
-                    255 => record(0, 0x0400),
-                    256 => record(1 << 14, 0x0100),
-                    idx if idx + 1 == blocks => record(1 << 14, 0x0800),
-                    _ => record(0, 0),
-                };
-                records.extend_from_slice(&r);
-            }
-            let expected = packed_indices_len(blocks, d1, &records);
-            let actual = packed_indices_chunked(blocks, d1, |offset, chunk| {
-                chunk.copy_from_slice(&records[offset..offset + chunk.len()]);
-                true
+    fn records_scratch_reuses_one_buffer_per_thread() {
+        use super::{RECORDS_SCRATCH, with_records_scratch};
+        std::thread::spawn(|| {
+            let first = with_records_scratch(4096, |r| r.as_ptr() as usize);
+            let second = with_records_scratch(1024, |r| {
+                assert_eq!(r.len(), 1024);
+                r.as_ptr() as usize
             });
-            assert_eq!(actual, expected, "blocks={blocks}");
+            assert_eq!(first, second);
+            RECORDS_SCRATCH.with(|c| assert!(c.borrow().capacity() >= 4096));
+        })
+        .join()
+        .unwrap();
+    }
 
-            let fallback = packed_indices_len(blocks, d1, &[]);
-            let chunks = (blocks as usize * 16).div_ceil(RECORD_CHUNK_BYTES);
-            for fail_chunk in 0..chunks {
-                let fail_offset = fail_chunk * RECORD_CHUNK_BYTES;
-                let got = packed_indices_chunked(blocks, d1, |offset, chunk| {
-                    if offset == fail_offset {
-                        return false;
-                    }
-                    chunk.copy_from_slice(&records[offset..offset + chunk.len()]);
-                    true
-                });
-                assert_eq!(got, fallback, "blocks={blocks} fail_chunk={fail_chunk}");
+    #[test]
+    fn records_scratch_trims_outliers() {
+        use super::{RECORDS_SCRATCH, RECORDS_SCRATCH_KEEP, with_records_scratch};
+        std::thread::spawn(|| {
+            let big = 2 << 20;
+            assert_eq!(with_records_scratch(big, |r| r.len()), big);
+            RECORDS_SCRATCH.with(|c| assert!(c.borrow().capacity() <= RECORDS_SCRATCH_KEEP));
+            assert_eq!(with_records_scratch(16, |r| r.len()), 16);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn records_scratch_nested_call_gets_its_own_buffer() {
+        use super::with_records_scratch;
+        with_records_scratch(64, |outer| {
+            outer.fill(0xAB);
+            with_records_scratch(64, |inner| {
+                assert_ne!(inner.as_ptr(), outer.as_ptr());
+                inner.fill(0);
+            });
+            assert!(outer.iter().all(|&b| b == 0xAB));
+        });
+    }
+
+    #[test]
+    fn packed_records_through_scratch_match_fresh_read() {
+        use super::{packed_len_read, read_records, with_records_scratch};
+        std::thread::spawn(|| {
+            let mut big = Vec::new();
+            for i in 0..300u32 {
+                big.extend_from_slice(&record(0, if i == 299 { 0xFFFF } else { 0 }));
             }
-        }
+            let mut small = Vec::new();
+            for i in 0..8u32 {
+                small.extend_from_slice(&record(0, if i == 3 { 0x40 } else { 0 }));
+            }
+            let len_of = |src: &[u8], blocks: u32| {
+                with_records_scratch(src.len(), |r| {
+                    assert!(read_records(src.as_ptr(), r));
+                    packed_indices_len(blocks, 7, r)
+                })
+            };
+            assert_eq!(len_of(&big, 300), packed_indices_len(300, 7, &big));
+            assert_eq!(len_of(&small, 8), packed_indices_len(8, 7, &small));
+            assert_eq!(packed_len_read(0, 0, |_| panic!("unexpected read")), packed_indices_len(0, 0, &[]));
+            assert_eq!(packed_len_read(0, 5, |_| panic!("unexpected read")), packed_indices_len(0, 5, &[]));
+        })
+        .join()
+        .unwrap();
+    }
 
-        // Empty block lists never invoke read_chunk and match packed_indices_len.
-        assert_eq!(packed_indices_chunked(0, 0, |_, _| panic!("unexpected read")), packed_indices_len(0, 0, &[]));
-        assert_eq!(packed_indices_chunked(0, 5, |_, _| panic!("unexpected read")), packed_indices_len(0, 5, &[]));
+    #[test]
+    fn records_fall_back_to_the_kernel_when_the_in_place_copy_fails() {
+        use super::read_records_with;
+        let mut src = Vec::new();
+        for i in 0..6u32 {
+            src.extend_from_slice(&record(0, if i == 4 { 0x300 } else { 0 }));
+        }
+        let mut dst = vec![0u8; src.len()];
+        let mut kernel_called = false;
+        let ok = read_records_with(
+            src.as_ptr(),
+            &mut dst,
+            |_, dst, len| {
+                // SAFETY: `dst` is `len` writable bytes: a partial, wrong copy.
+                unsafe { std::ptr::write_bytes(dst, 0xEE, len / 2) };
+                false
+            },
+            |src, dst| {
+                kernel_called = true;
+                // SAFETY: `src` is `dst.len()` readable bytes (the test's own).
+                unsafe { std::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), dst.len()) };
+                true
+            },
+        );
+        assert!(ok && kernel_called);
+        assert_eq!(dst, src);
+        let ok = read_records_with(src.as_ptr(), &mut dst, |_, _, _| true, |_, _| panic!("kernel read"));
+        assert!(ok);
+    }
+
+    #[test]
+    fn failed_record_reads_discard_partial_bytes() {
+        use super::{packed_len_read, read_records, read_records_with};
+        std::thread::spawn(|| {
+            let (d0, d1) = (8u32, 5u32);
+            let fallback = packed_indices_len(d0, d1, &[]);
+            let len = packed_len_read(d0, d1, |records| {
+                read_records_with(
+                    std::ptr::null(),
+                    records,
+                    |_, dst, len| {
+                        // SAFETY: `dst` is `len` writable bytes.
+                        unsafe { std::ptr::write_bytes(dst, 0xFF, len) };
+                        false
+                    },
+                    |_, dst| {
+                        dst[..16].copy_from_slice(&record(0, 0xFFFF));
+                        false
+                    },
+                )
+            });
+            assert_eq!(len, fallback);
+            let mut good = Vec::new();
+            for i in 0..8u32 {
+                good.extend_from_slice(&record(0, if i == 2 { 0x10 } else { 0 }));
+            }
+            let read = packed_len_read(d0, d1, |records| read_records(good.as_ptr(), records));
+            assert_eq!(read, packed_indices_len(d0, d1, &good));
+            assert!(read < fallback);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn packed_indices_over_an_unreadable_page_takes_the_format_furthest() {
+        use super::packed_indices;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect,
+        };
+        const PAGE: usize = 4096;
+        // SAFETY: two committed pages of ours; the second made inaccessible.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) }.cast::<u8>();
+        assert!(!base.is_null());
+        let mut old = 0;
+        // SAFETY: the second page of the allocation above.
+        assert_ne!(unsafe { VirtualProtect(base.add(PAGE).cast(), PAGE, PAGE_NOACCESS, &mut old) }, 0);
+        let (blocks, d1) = (8u32, 5u32);
+        let header = |at: *mut u8| {
+            // SAFETY: 12 writable bytes at `at` in the first page.
+            unsafe {
+                std::ptr::copy_nonoverlapping(blocks.to_le_bytes().as_ptr(), at, 4);
+                std::ptr::copy_nonoverlapping(d1.to_le_bytes().as_ptr(), at.add(4), 4);
+            }
+        };
+        let mut records = Vec::new();
+        for i in 0..blocks {
+            records.extend_from_slice(&record(0, if i == 1 { 0x20 } else { 0 }));
+        }
+        // Header readable, records run 64 bytes into the inaccessible page.
+        let cut = PAGE - 12 - (records.len() - 64);
+        // SAFETY: the header and the records' readable part, in the first page.
+        let ib = unsafe { base.add(cut) };
+        header(ib);
+        // SAFETY: as above.
+        unsafe { std::ptr::copy_nonoverlapping(records.as_ptr(), ib.add(12), records.len() - 64) };
+        assert_eq!(packed_indices(ib as u64), packed_indices_len(blocks, d1, &[]));
+        // Wholly readable: the records' own length.
+        // SAFETY: well inside the first page.
+        let ib = unsafe { base.add(256) };
+        header(ib);
+        // SAFETY: as above.
+        unsafe { std::ptr::copy_nonoverlapping(records.as_ptr(), ib.add(12), records.len()) };
+        assert_eq!(packed_indices(ib as u64), packed_indices_len(blocks, d1, &records));
+        // SAFETY: the allocation above, released whole.
+        unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) };
     }
 
     #[test]

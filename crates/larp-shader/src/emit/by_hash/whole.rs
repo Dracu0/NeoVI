@@ -251,7 +251,12 @@
     // the transmission target was black in blocks of 8 x 4 tiles on
     // this program's group grid, one host wave's tiles of one list, differing from frame to
     // frame. Under vkd3d-proton the same form lost none.
-    (0x1aa2_47ed_3653_b616, Rule::LocalWaves),
+    // Its second form, each host wave as a wave of its own (`Rule::LocalWaves`), still lost
+    // tiles on a 32-lane host (Darner issue 664, #988, 051a24d042): the tiles the two tiled
+    // programs never wrote lay on this program's group grid, most at the first tiles of a host
+    // wave's rows (x mod 8 = 0 or 7, y mod 8 = 0 or 4 to 6). As the console runs it, two
+    // console lanes to a host thread, one reservation covers the whole group and none is lost.
+    (0x1aa2_47ed_3653_b616, Rule::LanePairs),
 
     // megafist-dragon, VODKA #468, via recompdev/tequila 94e3ef88; paired-lane route
     // adapted from @frizzynero (nerofrizzy/Whiskey v0.1.1), reversible via LARP_PAIRED_SHADOWS=0.

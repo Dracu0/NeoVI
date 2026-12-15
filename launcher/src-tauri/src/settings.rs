@@ -99,6 +99,43 @@ pub fn read_optional(path: &Path) -> Result<String> {
 }
 
 pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
+    persist_staged(stage_write(path, data)?, path, || Ok(()))
+}
+
+// Adapted from readmet3xt-lab/Beer-by-Foxhound 7cfbd14 (GPL-3.0-or-later).
+// A scanner can briefly hold the destination open after a read. Keep the
+// synced file and recheck any concurrent edits before each replacement.
+pub(crate) fn persist_staged(
+    file: tempfile::NamedTempFile,
+    path: &Path,
+    check: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    retry_persist(file, path, check, |file| file.persist(path), std::thread::sleep)
+}
+
+fn retry_persist(
+    mut file: tempfile::NamedTempFile,
+    path: &Path,
+    mut check: impl FnMut() -> Result<()>,
+    mut persist: impl FnMut(tempfile::NamedTempFile) -> Result<fs::File, tempfile::PersistError>,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> Result<()> {
+    let mut retries = 20;
+    loop {
+        check()?;
+        match persist(file) {
+            Ok(_) => return Ok(()),
+            Err(e) if e.error.kind() == std::io::ErrorKind::PermissionDenied && retries > 0 => {
+                file = e.file;
+                retries -= 1;
+                sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e) => return Err(e.error).with_context(|| format!("Replacing {}", path.display())),
+        }
+    }
+}
+
+pub fn stage_write(path: &Path, data: &[u8]) -> Result<tempfile::NamedTempFile> {
     use std::io::Write;
     let parent = path
         .parent()
@@ -107,9 +144,7 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     file.write_all(data)?;
     file.as_file().sync_all()?;
-    file.persist(path)
-        .with_context(|| format!("Replacing {}", path.display()))?;
-    Ok(())
+    Ok(file)
 }
 
 pub fn path(data_dir: &Path) -> std::path::PathBuf {
@@ -264,6 +299,66 @@ pub fn save(data_dir: &Path, changes: &Values) -> Result<Values> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persist_retries_only_permission_denied_and_keeps_the_staged_file() {
+        use std::io::ErrorKind;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.ini");
+        for (kind, failures, retries) in [
+            (ErrorKind::PermissionDenied, 20, 20),
+            (ErrorKind::PermissionDenied, 21, 20),
+            (ErrorKind::InvalidInput, 1, 0),
+        ] {
+            let (mut checks, mut attempts, mut waits) = (0, 0, 0);
+            let result = retry_persist(
+                stage_write(&path, b"saved").unwrap(),
+                &path,
+                || {
+                    checks += 1;
+                    Ok(())
+                },
+                |file| {
+                    attempts += 1;
+                    if attempts <= failures {
+                        Err(tempfile::PersistError { file, error: kind.into() })
+                    } else {
+                        file.persist(&path)
+                    }
+                },
+                |delay| {
+                    assert_eq!(delay, std::time::Duration::from_millis(25));
+                    waits += 1;
+                },
+            );
+            assert_eq!((checks, attempts, waits), (retries + 1, retries + 1, retries));
+            if failures == retries {
+                result.unwrap();
+                assert_eq!(fs::read(&path).unwrap(), b"saved");
+            } else {
+                assert_eq!(result.unwrap_err().downcast::<std::io::Error>().unwrap().kind(), kind);
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_edit_stops_a_pending_persist_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bindings.ini");
+        fs::write(&path, b"original").unwrap();
+        let result = retry_persist(
+            stage_write(&path, b"staged").unwrap(),
+            &path,
+            || {
+                ensure!(fs::read(&path)? == b"original", "bindings-changed");
+                Ok(())
+            },
+            |file| Err(tempfile::PersistError { file, error: std::io::ErrorKind::PermissionDenied.into() }),
+            |_| fs::write(&path, b"edited").unwrap(),
+        );
+        assert_eq!(result.unwrap_err().to_string(), "bindings-changed");
+        assert_eq!(fs::read(&path).unwrap(), b"edited");
+    }
 
     #[test]
     fn first_person_fov_has_a_distinct_default_and_preserves_camera_mode() {

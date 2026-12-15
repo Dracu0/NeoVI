@@ -57,6 +57,7 @@ jobs:
             if (labels.includes('needs-logs')) return;
             if (context.eventName === 'issue_comment' && context.payload.comment.user.login !== author) return;
             await github.rest.issues.addLabels({ owner, repo, issue_number: issue.number, labels: ['needs-logs'] });
+            // Either marker identifies an earlier reminder from the bot.
             if (comments.some(c => c.user.login === 'github-actions[bot]' && (c.body?.includes('<!-- neovi-needs-logs -->') || c.body?.includes('<!-- vodka-needs-logs -->')))) return;
             await github.rest.issues.createComment({
               owner, repo, issue_number: issue.number,

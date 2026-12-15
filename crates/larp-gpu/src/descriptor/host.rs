@@ -92,14 +92,14 @@ pub(crate) struct HostHeap {
     /// `stage::REGION` never outlive its mapping; larp #5488). Every slot of
     /// the heap lies below that count.
     shifts: Option<(u64, std::sync::Arc<Shifts>)>,
-    /// Title slots holding buffer views. Such a view gets its host slot
-    /// (and its memory a host copy) only when something reads it: a draw
-    /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
-    /// buffers from the whole heap.
-    buffers: Mutex<std::collections::BTreeSet<u32>>,
+    /// Title slots holding buffer views (lock-free atomic bitset, `vodka 24c529afd3`,
+    /// `larpcity/larp#888`, GPL-3.0-or-later). Such a view gets its host slot (and
+    /// its memory a host copy) only when something reads it: a draw through a table,
+    /// or [`HostHeap::buffer_slots`] for shaders that pick buffers from the whole heap.
+    buffers: AtomicSlotSet,
     /// Of those and of the slots that left the set: the ones written since
-    /// [`HostHeap::buffer_changes`] last took them.
-    changed: Mutex<std::collections::HashSet<u32>>,
+    /// [`HostHeap::buffer_changes`] last took them (lock-free 2-level bitset).
+    changed: AtomicChangeSet,
     /// Diagnostics: per slot (the title's, then the dynamic ones), why the
     /// placed texture view it was last made from reads nothing
     /// (`crate::nullviews`; 0: it reads its texture, or is no such view).
@@ -146,14 +146,203 @@ impl Mirrored {
     }
 }
 
+/// Lock-free atomic bitset of title descriptor slots (`HostHeap::buffers`).
+/// Adapted from `vodka 24c529afd3` (GPL-3.0-or-later).
+struct AtomicSlotSet {
+    bits: Box<[std::sync::atomic::AtomicU64]>,
+    len: u32,
+}
+
+impl AtomicSlotSet {
+    fn new(len: u32) -> Self {
+        let words = (len as usize).div_ceil(64);
+        Self {
+            bits: (0..words).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+            len,
+        }
+    }
+
+    #[inline]
+    fn insert(&self, index: u32) -> bool {
+        if index >= self.len {
+            return false;
+        }
+        let mask = 1u64 << (index & 63);
+        (self.bits[(index >> 6) as usize].fetch_or(mask, std::sync::atomic::Ordering::AcqRel) & mask) == 0
+    }
+
+    #[inline]
+    fn remove(&self, index: u32) -> bool {
+        if index >= self.len {
+            return false;
+        }
+        let mask = 1u64 << (index & 63);
+        (self.bits[(index >> 6) as usize].fetch_and(!mask, std::sync::atomic::Ordering::AcqRel) & mask) != 0
+    }
+
+    #[inline]
+    fn contains(&self, index: u32) -> bool {
+        if index >= self.len {
+            return false;
+        }
+        let mask = 1u64 << (index & 63);
+        (self.bits[(index >> 6) as usize].load(std::sync::atomic::Ordering::Acquire) & mask) != 0
+    }
+
+    fn collect_all(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        for (w, word) in self.bits.iter().enumerate() {
+            let mut bits = word.load(std::sync::atomic::Ordering::Acquire);
+            if bits == 0 {
+                continue;
+            }
+            let base = (w as u32) << 6;
+            while bits != 0 {
+                let b = bits.trailing_zeros();
+                bits &= bits - 1;
+                out.push(base + b);
+            }
+        }
+        out
+    }
+
+    #[cfg(any(feature = "diagnostics", test))]
+    fn collect_from(&self, from: u32, most: usize) -> Vec<u32> {
+        if from >= self.len || most == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(most.min(64));
+        let start_word = (from >> 6) as usize;
+        let first_mask = !0u64 << (from & 63);
+        for (offset, word) in self.bits[start_word..].iter().enumerate() {
+            let mut bits = word.load(std::sync::atomic::Ordering::Acquire);
+            if offset == 0 {
+                bits &= first_mask;
+            }
+            if bits == 0 {
+                continue;
+            }
+            let base = ((start_word + offset) as u32) << 6;
+            while bits != 0 {
+                let b = bits.trailing_zeros();
+                bits &= bits - 1;
+                out.push(base + b);
+                if out.len() == most {
+                    return out;
+                }
+            }
+        }
+        out
+    }
+
+    #[cfg(any(feature = "diagnostics", test))]
+    fn count(&self) -> usize {
+        self.bits
+            .iter()
+            .map(|w| w.load(std::sync::atomic::Ordering::Relaxed).count_ones() as usize)
+            .sum()
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.bits.iter().all(|w| w.load(std::sync::atomic::Ordering::Acquire) == 0)
+    }
+}
+
+/// Lock-free 2-level atomic change bitset (`HostHeap::changed`).
+///
+/// Writers set the leaf bit first (`SeqCst`) and then ensure the coarse
+/// summary bit is set (`SeqCst`); drainers check and clear the summary word
+/// (`SeqCst`) and then swap each flagged leaf word (`SeqCst`). By `SeqCst`
+/// total order across both levels, any leaf write whose `summary.load(SeqCst)`
+/// observes 1 either precedes a drainer's `summary.swap(0, SeqCst)` (so that
+/// drainer's subsequent `bits.swap(0, SeqCst)` sees the leaf bit) or leaves
+/// the summary bit set for a later drain; if it observes 0, its own
+/// `summary.fetch_or(smask, SeqCst)` sets it. No change can ever be lost.
+/// Adapted from `vodka 24c529afd3` (GPL-3.0-or-later) with full `SeqCst`
+/// summary visibility.
+struct AtomicChangeSet {
+    bits: Box<[std::sync::atomic::AtomicU64]>,
+    summary: Box<[std::sync::atomic::AtomicU64]>,
+    len: u32,
+}
+
+impl AtomicChangeSet {
+    fn new(len: u32) -> Self {
+        let words = (len as usize).div_ceil(64);
+        let summary_words = words.div_ceil(64);
+        Self {
+            bits: (0..words).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+            summary: (0..summary_words).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+            len,
+        }
+    }
+
+    #[inline]
+    fn insert(&self, index: u32) {
+        use std::sync::atomic::Ordering;
+        if index >= self.len {
+            return;
+        }
+        let word = (index >> 6) as usize;
+        let mask = 1u64 << (index & 63);
+        self.bits[word].fetch_or(mask, Ordering::SeqCst);
+        let sw = word >> 6;
+        let smask = 1u64 << (word & 63);
+        if self.summary[sw].load(Ordering::SeqCst) & smask == 0 {
+            self.summary[sw].fetch_or(smask, Ordering::SeqCst);
+        }
+    }
+
+    #[cfg(any(feature = "diagnostics", test))]
+    #[inline]
+    fn contains(&self, index: u32) -> bool {
+        if index >= self.len {
+            return false;
+        }
+        let mask = 1u64 << (index & 63);
+        (self.bits[(index >> 6) as usize].load(std::sync::atomic::Ordering::Acquire) & mask) != 0
+    }
+
+    fn drain(&self) -> Vec<u32> {
+        use std::sync::atomic::Ordering;
+        let mut out = Vec::new();
+        for (sw, summary_word) in self.summary.iter().enumerate() {
+            if summary_word.load(Ordering::SeqCst) == 0 {
+                continue;
+            }
+            let mut sm = summary_word.swap(0, Ordering::SeqCst);
+            let word_base = sw << 6;
+            while sm != 0 {
+                let bit = sm.trailing_zeros() as usize;
+                sm &= sm - 1;
+                let word_idx = word_base + bit;
+                let mut bits = self.bits[word_idx].swap(0, Ordering::SeqCst);
+                let slot_base = (word_idx as u32) << 6;
+                while bits != 0 {
+                    let b = bits.trailing_zeros();
+                    bits &= bits - 1;
+                    out.push(slot_base + b);
+                }
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.bits.iter().all(|w| w.load(std::sync::atomic::Ordering::Acquire) == 0)
+    }
+}
+
 /// `buffer` names the maker of a live buffer, or is None for a removal.
 /// The heap pass updates this very pick from the view it just made. Skip
 /// only its own insertion: a title write may already have queued the same
 /// slot since the pass took the changes. Adapted from iceboerg00/larp-amd
 /// 9fc9808c (larp-amd-refined d7f9d664, GPL-3.0), scoped to the producer.
-fn queue_buffer_change(changed: &Mutex<std::collections::HashSet<u32>>, index: u32, buffer: Option<By>) {
+fn queue_buffer_change(changed: &AtomicChangeSet, index: u32, buffer: Option<By>) {
     if buffer != Some(By::HeapPass) {
-        changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
+        changed.insert(index);
     }
 }
 
@@ -163,7 +352,7 @@ fn queue_buffer_change(changed: &Mutex<std::collections::HashSet<u32>>, index: u
 fn publish_mirror_key(
     made: &mut crate::renderopt::MadeSlot<'_>,
     ready: &std::sync::atomic::AtomicU64,
-    changed: &Mutex<std::collections::HashSet<u32>>,
+    changed: &AtomicChangeSet,
     index: u32,
     publication: Result<u64, UploadUnavailable>,
 ) {
@@ -180,28 +369,18 @@ fn publish_mirror_key(
     }
 }
 
-/// Maximum idle capacity retained by `HostHeap::changed` after draining.
-const CHANGED_KEEP_CAPACITY: usize = 4_096;
-
-/// Drains `changed` into a `Vec` while retaining the hash table allocation
-/// across frames (capped so a one-off burst does not keep an unbounded table).
-fn drain_buffer_changes(changed: &Mutex<std::collections::HashSet<u32>>) -> Vec<u32> {
-    let mut guard = changed.lock().unwrap_or_else(|e| e.into_inner());
-    let out: Vec<u32> = guard.drain().collect();
-    if guard.capacity() > CHANGED_KEEP_CAPACITY {
-        guard.shrink_to(CHANGED_KEEP_CAPACITY);
-    }
-    out
+/// Drains `changed` lock-free via its 2-level summary bitset.
+fn drain_buffer_changes(changed: &AtomicChangeSet) -> Vec<u32> {
+    changed.drain()
 }
 
-/// Updates `buffers` membership for title slot `index` (serialized by the
-/// caller's `self.made.lock(index)`) and notifies `changed` outside the
-/// `buffers` mutex so the two locks never nest. When `mirror` is active,
-/// both non-buffer-to-non-buffer and buffer-to-buffer steady-state writes
-/// skip locking `buffers`.
+/// Updates lock-free `buffers` membership for title slot `index` (serialized
+/// by the caller's `self.made.lock(index)`) and notifies `changed`. When
+/// `mirror` is active, both non-buffer-to-non-buffer and buffer-to-buffer
+/// steady-state writes skip touching `buffers`.
 fn update_buffer_membership(
-    buffers: &Mutex<std::collections::BTreeSet<u32>>,
-    changed: &Mutex<std::collections::HashSet<u32>>,
+    buffers: &AtomicSlotSet,
+    changed: &AtomicChangeSet,
     mirror: Option<&crate::renderopt::Mirror>,
     index: u32,
     is_buffer: bool,
@@ -209,8 +388,7 @@ fn update_buffer_membership(
 ) {
     if is_buffer {
         if mirror.is_none_or(|m| !m.is_buffer(index)) {
-            let mut guard = buffers.lock().unwrap_or_else(|e| e.into_inner());
-            guard.insert(index);
+            buffers.insert(index);
             if let Some(mirror) = mirror {
                 mirror.set_buffer(index, true);
             }
@@ -221,14 +399,10 @@ fn update_buffer_membership(
     if mirror.is_some_and(|m| !m.is_buffer(index)) {
         return;
     }
-    let was = {
-        let mut guard = buffers.lock().unwrap_or_else(|e| e.into_inner());
-        let removed = guard.remove(&index);
-        if let Some(mirror) = mirror {
-            mirror.set_buffer(index, false);
-        }
-        removed
-    };
+    let was = buffers.remove(index);
+    if let Some(mirror) = mirror {
+        mirror.set_buffer(index, false);
+    }
     if was {
         queue_buffer_change(changed, index, None);
     }
@@ -677,8 +851,8 @@ impl HostHeap {
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
             shifts,
-            buffers: Mutex::default(),
-            changed: Mutex::default(),
+            buffers: AtomicSlotSet::new(if sampler { 0 } else { count }),
+            changed: AtomicChangeSet::new(if sampler { 0 } else { count }),
             #[cfg(feature = "diagnostics")]
             null_why: (0..if sampler { 0 } else { slots_end })
                 .map(|_| std::sync::atomic::AtomicU8::new(0))
@@ -1442,6 +1616,10 @@ impl HostHeap {
         };
         let len = len.min(larp_shader::emit::CONSTANTS_REACH);
         if !self.try_raw_at(self.dynamic_base, &buffer, 0, len) {
+            // Pairs with the Acquire load of start above. No range was published.
+            // (larpcity/larp 93e415bab4 / larpcity-neo 8fcc25a9e3, GPL-3.0-or-later)
+            *tried = true;
+            range[0].store(u64::MAX, Release);
             return None;
         }
         *tried = true;
@@ -1672,22 +1850,20 @@ impl HostHeap {
 
     /// The title slots that hold buffer views.
     pub(crate) fn buffer_slots(&self) -> Vec<u32> {
-        let buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-        buffers.iter().copied().collect()
+        self.buffers.collect_all()
     }
 
     /// Up to `most` of the title slots that hold buffer views, from slot
     /// `from` up, in order.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn buffer_slots_from(&self, from: u32, most: usize) -> Vec<u32> {
-        let buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-        buffers.range(from..).take(most).copied().collect()
+        self.buffers.collect_from(from, most)
     }
 
     /// How many title slots hold buffer views.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn buffer_slot_count(&self) -> usize {
-        self.buffers.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.buffers.count()
     }
 
     /// The title slots whose buffer view was written, or went, since the
@@ -1700,7 +1876,7 @@ impl HostHeap {
     /// [`HostHeap::buffer_changes`] gives.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn buffer_changed(&self, index: u32) -> bool {
-        self.changed.lock().unwrap_or_else(|e| e.into_inner()).contains(&index)
+        self.changed.contains(index)
     }
 
     fn mirrored_buffer(&self, index: u32) -> bool {
@@ -1709,7 +1885,7 @@ impl HostHeap {
         }
         match &self.mirror {
             Some(mirror) => mirror.is_buffer(index),
-            None => self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index),
+            None => self.buffers.contains(index),
         }
     }
 
@@ -1727,9 +1903,9 @@ impl HostHeap {
         if index >= self.count || self.mirror.as_ref().is_some_and(|m| !m.is_buffer(index)) {
             return;
         }
-        if self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index) {
+        if self.buffers.contains(index) {
             FREED_SLOTS[1].fetch_add(1, Relaxed);
-            self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
+            self.changed.insert(index);
         }
     }
 
@@ -1870,7 +2046,11 @@ impl HostHeap {
         let Some(at) = self.try_write_cpu(index) else {
             return Err(UploadUnavailable);
         };
-        let kept = make_shaped(view, at)?;
+        let kept = if !self.sampler && sampler_in_views(view, "a slot held by a list") {
+            None
+        } else {
+            make_shaped(view, at)?
+        };
         let (stand_in, fallback_shape) = if kept.is_none() {
             neutral_for(view, at)
         } else {
@@ -1902,7 +2082,11 @@ impl HostHeap {
         let Some(at) = self.try_write_cpu(index) else {
             return Err(UploadUnavailable);
         };
-        let kept = make_raw_uav(view, at)?;
+        let kept = if !self.sampler && sampler_in_views(view, "a raw UAV slot held by a list") {
+            None
+        } else {
+            make_raw_uav(view, at)?
+        };
         let (stand_in, fallback_shape) = if kept.is_none() {
             neutral_for(view, at)
         } else {
@@ -2021,7 +2205,7 @@ impl HostHeap {
         let _ = self.try_raw_at(index, buffer, offset, len);
     }
 
-    fn try_raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) -> bool {
+    pub(crate) fn try_raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) -> bool {
         let Some(host) = host() else { return false };
         let Some(at) = self.try_write_cpu(index) else { return false };
         let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
@@ -2038,7 +2222,16 @@ impl HostHeap {
                 },
             },
         };
-        crate::byteviews::srv(&host.device, buffer, &desc, 4, at);
+        let Some(buffer) = crate::byteviews::srv(&host.device, buffer, &desc, 4, at) else {
+            REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // `byteviews::srv` already overwrote `at` with a null buffer view;
+            // publish it before releasing whatever resource the slot previously held.
+            self.publish_slot(index);
+            self.set_shift(index, 0);
+            self.set_slot_shape(index, 11);
+            self.keep(index, None);
+            return false;
+        };
         self.publish_slot(index);
         self.set_shift(index, 0);
         self.set_slot_shape(index, 11);
@@ -2324,7 +2517,6 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
     /// nothing: reads give zeros, writes are dropped.
     pub(crate) fn null_raw_uav_at(&self, index: u32) {
-        self.keep(index, None);
         self.set_shift(index, 0);
         self.set_slot_shape(index, 0);
         let Some(host) = host() else { return };
@@ -2351,6 +2543,9 @@ impl HostHeap {
             };
             self.publish_slot(index);
             crate::shows::wrote(self.cpu(index), None, "null");
+            // Last: a submission that starts before the view is written may read what it showed.
+            // (clancy 0c811d1761, GPL-3.0-or-later)
+            self.keep(index, None);
         }
     }
 
@@ -2411,10 +2606,12 @@ impl HostHeap {
             };
             let desc = match &view {
                 // SAFETY: 13 words in D3D12_SAMPLER_DESC layout.
-                View::Sampler(words) => crate::mip_bias::adjust(unsafe {
+                View::Sampler(words) => crate::mip_bias::adjust(crate::sampler::sanitize_desc(unsafe {
                     std::ptr::from_ref(words).cast::<D3D12_SAMPLER_DESC>().read_unaligned()
-                }),
-                View::ConsoleSampler(words) => crate::mip_bias::adjust_console(words),
+                })),
+                View::ConsoleSampler(words) => {
+                    crate::mip_bias::adjust_console(words, crate::sampler::aniso_point_mip(&host.device))
+                }
                 _ => continue,
             };
             let Some(at) = self.try_write_cpu(index) else {
@@ -2549,7 +2746,7 @@ impl HostHeap {
             if made.get() != 0 {
                 #[cfg(feature = "diagnostics")]
                 {
-                    let buffer = self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index);
+                    let buffer = self.buffers.contains(index);
                     let was = made.get();
                     let what = || match view_at(was as u32, (was >> 32) as u32) {
                         _ if was == REMADE_AWAY => "a record that named another texture since".to_string(),
@@ -2787,6 +2984,8 @@ impl HostHeap {
                     (Some(_), None) => {}
                 }
                 event.map(|(kept, _, shape)| (kept, 0, shape))
+            } else if !self.sampler && sampler_in_views(&view, "a title slot mirrored") {
+                None
             } else {
                 match make_shaped(&view, at) {
                     Ok(kept) => kept,
@@ -4158,7 +4357,13 @@ fn buffer_srv_on(
         () if stride > 0 => u64::from(stride),
         () => crate::resource::element(desc.Format.0 as u32).map_or(0, |e| e.0),
     };
-    crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at);
+    if crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at).is_none() {
+        REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let why = if raw { w::RAW_REFUSED } else { w::REFUSED };
+        left_null(why, false, address, len, element, first);
+        null_buffer(why);
+        return None;
+    }
     #[cfg(feature = "diagnostics")]
     made_how(
         false,
@@ -4193,6 +4398,9 @@ fn buffer_uav_inner(
     force_raw: bool,
 ) -> MakeResult<MadeView> {
     use buffer_null as w;
+    // Transition upload-only buffer objects to mirrored before lookup so the
+    // UAV resolves against a writable copy (UP-008 / GimzzyLarp efeb417c18).
+    crate::bufobj::shader_writable(address as usize, usize::try_from(len).unwrap_or(usize::MAX));
     let Some(shadow) = crate::shadow::try_found(address, len)? else {
         null_buffer(w::NO_COPY);
         return Ok(None);
@@ -4639,6 +4847,23 @@ pub(super) fn make_resolved(
     Ok(Some((kept, shift, resolved)))
 }
 
+/// Guards view heaps against stray sampler records left in reused frame-allocator
+/// memory: a `CreateSampler` into a CBV/SRV/UAV heap corrupts AMD's driver-side
+/// descriptor pointers (an access violation in amdxc64 or a device removal).
+/// A null view goes there instead. From MrEikka/jaxe v2026.12.06.14 via larp-amd
+/// 2d92bfdad2 (GPL-3.0-or-later).
+fn sampler_in_views(view: &View, place: &'static str) -> bool {
+    if !matches!(view, View::Sampler(_) | View::ConsoleSampler(_)) {
+        return false;
+    }
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seen = SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if seen <= 16 || seen.is_power_of_two() {
+        tracing::warn!(seen, place, "a sampler's record in a heap of views: a null view there instead");
+    }
+    true
+}
+
 fn make_inner(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> MakeResult<MadeView> {
     let Some(host) = host() else { return Ok(None) };
     let device = &host.device;
@@ -4790,17 +5015,17 @@ fn make_inner(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> MakeResult<MadeVi
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.
-            let desc = crate::mip_bias::adjust(unsafe {
+            let desc = crate::mip_bias::adjust(crate::sampler::sanitize_desc(unsafe {
                 std::ptr::from_ref(words)
                     .cast::<D3D12_SAMPLER_DESC>()
                     .read_unaligned()
-            });
+            }));
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0, 0, None))
         }
         View::ConsoleSampler(words) => {
-            let desc = crate::mip_bias::adjust_console(words);
+            let desc = crate::mip_bias::adjust_console(words, crate::sampler::aniso_point_mip(device));
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0, 0, None))
@@ -4903,6 +5128,148 @@ fn make_event_found(
     crate::shows::wrote(at, Some(texture), "as a view of a placed texture");
     let shape = srv_desc_shape(Some(&desc), Some(texture));
     Some((Some(texture.clone()), hosted, shape))
+}
+
+/// `LARP_VIEW_AGE` modes (`larpcity/larp 11994edccd`, `#5655`, GPL-3.0-or-later):
+/// - `VIEW_AGE_UNWATCHED` (native Windows default): views are not pre-created or held.
+/// - `VIEW_AGE_COUNTED` (`LARP_VIEW_AGE=0`/`off`/`false`/`no`): count young views only.
+/// - `VIEW_AGE_HELD` (Wine default, or `LARP_VIEW_AGE=1`/`on`/`true`/`yes`): pre-create
+///   in a non-shader-visible scratch heap and hold slots until prior submissions finish.
+#[allow(dead_code)]
+pub(crate) const VIEW_AGE_UNWATCHED: u8 = 0;
+#[allow(dead_code)]
+pub(crate) const VIEW_AGE_COUNTED: u8 = 1;
+#[allow(dead_code)]
+pub(crate) const VIEW_AGE_HELD: u8 = 2;
+
+/// Parses `LARP_VIEW_AGE` for platform flag `wine` (Wine defaults to held,
+/// native Windows defaults to unwatched).
+#[allow(dead_code)]
+pub(crate) fn view_age_mode_of(value: Option<&std::ffi::OsStr>, wine: bool) -> u8 {
+    let default = if wine { VIEW_AGE_HELD } else { VIEW_AGE_UNWATCHED };
+    let Some(raw) = value.and_then(|v| v.to_str()).map(str::trim).filter(|v| !v.is_empty()) else {
+        return default;
+    };
+    if raw == "0"
+        || raw.eq_ignore_ascii_case("off")
+        || raw.eq_ignore_ascii_case("false")
+        || raw.eq_ignore_ascii_case("no")
+    {
+        VIEW_AGE_COUNTED
+    } else if raw == "1"
+        || raw.eq_ignore_ascii_case("on")
+        || raw.eq_ignore_ascii_case("true")
+        || raw.eq_ignore_ascii_case("yes")
+    {
+        VIEW_AGE_HELD
+    } else {
+        tracing::warn!(value = raw, "LARP_VIEW_AGE: unknown value, keeping platform default");
+        default
+    }
+}
+
+/// Resolved process-wide `LARP_VIEW_AGE` mode.
+#[allow(dead_code)]
+pub(crate) fn view_age_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = view_age_mode_of(std::env::var_os("LARP_VIEW_AGE").as_deref(), crate::host::on_wine());
+        if mode != VIEW_AGE_UNWATCHED {
+            tracing::info!(mode, "LARP_VIEW_AGE: texture view age tracking active");
+        }
+        mode
+    })
+}
+
+/// True when `LARP_VIEW_AGE` holds slots until pre-created views are old enough.
+#[allow(dead_code)]
+pub(crate) fn view_age_held() -> bool {
+    view_age_mode() == VIEW_AGE_HELD
+}
+
+/// True when `LARP_VIEW_AGE` watches view ages (either counting or holding).
+#[allow(dead_code)]
+pub(crate) fn view_age_watched() -> bool {
+    view_age_mode() != VIEW_AGE_UNWATCHED
+}
+
+/// Whether a slot showing a view with note `stamp` (or `no_view = true` when no
+/// host view can be made for its words) must wait before replacing what it shows,
+/// given `finished = crate::host::finished()`.
+/// A view with no note (`stamp == None && !no_view`) waits because the slot write
+/// itself would create a view visible to older in-flight submissions.
+#[allow(dead_code)]
+pub(crate) fn view_age_hold_before_replace(stamp: Option<u64>, no_view: bool, finished: u64) -> bool {
+    if no_view {
+        return false;
+    }
+    match stamp {
+        Some(made_at) => finished < made_at,
+        None => true,
+    }
+}
+
+/// Outcome of [`preview_srv`].
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PreviewResult {
+    /// Host SRV was created in the scratch heap while `started` submissions had started.
+    Made(u64),
+    /// View words do not fit or cannot produce an SRV for this texture.
+    NoView,
+    /// Host device or scratch heap was temporarily unavailable; leave unnoted to retry.
+    Unavailable,
+}
+
+/// Views made ahead by [`preview_srv`].
+#[allow(dead_code)]
+pub(crate) static PREVIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Pre-creates the host SRV described by `words` for `texture` in a 1-slot
+/// non-shader-visible scratch heap so drivers that deduplicate views by
+/// description (vkd3d-proton) already hold it before any shader-visible slot
+/// points to it (`larpcity/larp 11994edccd`, `#5655`, GPL-3.0-or-later).
+///
+/// Exported for `crate::texevents` (`UP-103` Wave 2 wiring).
+#[allow(dead_code)]
+pub(crate) fn preview_srv(texture: &ID3D12Resource, words: &[u32; 10]) -> PreviewResult {
+    struct Scratch(ID3D12DescriptorHeap);
+    // SAFETY: D3D12 descriptor heaps are free-threaded; the one slot is serialized by the mutex.
+    unsafe impl Send for Scratch {}
+    static SCRATCH: Mutex<Option<Scratch>> = Mutex::new(None);
+    let Some(host) = host() else { return PreviewResult::Unavailable };
+    let mut desc = srv_desc(words);
+    // SAFETY: `texture` is a live COM resource owned by the caller.
+    let shape = unsafe { texture.GetDesc() };
+    if !fits(&shape, Some(&mut desc.Format), false, &[])
+        || !in_texture_desc(&shape, &view_words(&desc), 4, false)
+    {
+        return PreviewResult::NoView;
+    }
+    let mut scratch = SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+    if scratch.is_none() {
+        // SAFETY: a plain CPU-only descriptor heap of one view, never shader visible.
+        let heap: windows::core::Result<ID3D12DescriptorHeap> = unsafe {
+            host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            })
+        };
+        let Ok(heap) = heap else { return PreviewResult::Unavailable };
+        *scratch = Some(Scratch(heap));
+    }
+    let Some(Scratch(heap)) = scratch.as_ref() else {
+        return PreviewResult::Unavailable;
+    };
+    // SAFETY: live texture and the scratch heap's one slot, held under `SCRATCH`.
+    unsafe {
+        host.device.CreateShaderResourceView(texture, Some(&desc), heap.GetCPUDescriptorHandleForHeapStart());
+    }
+    let started = crate::host::started();
+    PREVIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    PreviewResult::Made(started)
 }
 
 /// A shader view of a texture the title placed in memory itself, as a view
@@ -5557,7 +5924,6 @@ pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
 
     #[test]
     fn view_heap_refuses_missing_cpu_copy_sources_but_samplers_need_none() {
@@ -5639,7 +6005,7 @@ mod tests {
 
         let keys = crate::renderopt::Made::new(2);
         let ready = AtomicU64::new(0);
-        let changed = Mutex::default();
+        let changed = AtomicChangeSet::new(64);
         let key = 1u64 << 32 | 7;
         let index = 1;
         let publish = |result| {
@@ -5675,22 +6041,22 @@ mod tests {
 
     #[test]
     fn heap_pass_skips_only_its_own_live_buffer_notification() {
-        let changed = Mutex::default();
+        let changed = AtomicChangeSet::new(64);
         queue_buffer_change(&changed, 1, Some(By::HeapPass));
         queue_buffer_change(&changed, 2, Some(By::Draw));
         queue_buffer_change(&changed, 3, Some(By::Write));
         queue_buffer_change(&changed, 4, Some(By::Drain));
         queue_buffer_change(&changed, 5, None); // Buffer removed.
         queue_buffer_change(&changed, 6, Some(By::HeapPass));
-        assert_eq!(changed.into_inner().unwrap(), HashSet::from([2, 3, 4, 5]));
+        assert_eq!(drain_buffer_changes(&changed), [2, 3, 4, 5]);
     }
 
     #[test]
     fn heap_pass_preserves_concurrent_title_writes_after_taking_changes() {
-        let changed = Mutex::default();
+        let changed = AtomicChangeSet::new(64);
         queue_buffer_change(&changed, 1, Some(By::Write));
-        let taken = std::mem::take(&mut *changed.lock().unwrap());
-        assert_eq!(taken, HashSet::from([1]));
+        let taken = drain_buffer_changes(&changed);
+        assert_eq!(taken, [1]);
 
         let written = std::sync::Barrier::new(2);
         std::thread::scope(|scope| {
@@ -5705,7 +6071,7 @@ mod tests {
                 queue_buffer_change(&changed, index, Some(By::HeapPass));
             }
         });
-        assert_eq!(changed.into_inner().unwrap(), HashSet::from([1, 2, 3]));
+        assert_eq!(drain_buffer_changes(&changed), [1, 2, 3]);
     }
 
     #[test]
@@ -5877,77 +6243,174 @@ mod tests {
     }
 
     #[test]
-    fn drain_buffer_changes_retains_capacity_and_caps_spikes() {
-        let changed = Mutex::new(HashSet::new());
-        for i in 0..32u32 {
-            changed.lock().unwrap().insert(i);
+    fn drain_buffer_changes_drains_and_clears_summary_bits() {
+        let changed = AtomicChangeSet::new(10_000);
+        for i in [0u32, 31, 63, 64, 4095, 4096, 9999] {
+            changed.insert(i);
+            assert!(changed.contains(i));
         }
+        assert!(!changed.contains(1));
+        assert!(!changed.contains(10_000));
         let drained = drain_buffer_changes(&changed);
-        assert_eq!(drained.len(), 32);
-        assert!(changed.lock().unwrap().is_empty());
-        assert!(changed.lock().unwrap().capacity() >= 32);
-
-        let mut spike = HashSet::with_capacity(65_536);
-        spike.insert(1);
-        let spiked = Mutex::new(spike);
-        assert_eq!(drain_buffer_changes(&spiked), [1]);
-        assert!(spiked.lock().unwrap().capacity() <= CHANGED_KEEP_CAPACITY * 2);
+        assert_eq!(drained, [0, 31, 63, 64, 4095, 4096, 9999]);
+        assert!(!changed.contains(4096));
+        assert!(changed.is_empty());
+        assert!(drain_buffer_changes(&changed).is_empty());
     }
 
     #[test]
     fn mirror_tracks_rewrites_and_reuse_without_losing_adjacent_slots() {
-        let buffers = Mutex::new(std::collections::BTreeSet::new());
-        let changed = Mutex::new(HashSet::new());
+        let buffers = AtomicSlotSet::new(64);
+        let changed = AtomicChangeSet::new(64);
         let mirror = crate::renderopt::Mirror::allocate(0, 64);
         let write = |slot, buffer, by| {
             update_buffer_membership(&buffers, &changed, Some(&mirror), slot, buffer, by);
         };
         write(7, true, Some(By::Write));
         write(8, true, Some(By::Write));
-        assert_eq!(changed.lock().unwrap().len(), 2);
-        changed.lock().unwrap().clear();
+        assert_eq!(drain_buffer_changes(&changed), [7, 8]);
         write(7, true, Some(By::HeapPass));
-        assert!(changed.lock().unwrap().is_empty());
+        assert!(changed.is_empty());
         write(7, true, Some(By::Write));
         assert_eq!(drain_buffer_changes(&changed), [7]);
         write(7, false, None);
         assert!(!mirror.is_buffer(7) && mirror.is_buffer(8));
         assert_eq!(drain_buffer_changes(&changed), [7]);
         write(7, false, None);
-        assert!(changed.lock().unwrap().is_empty());
+        assert!(changed.is_empty());
         write(7, true, Some(By::Write));
         assert!(mirror.is_buffer(7) && mirror.is_buffer(8));
-        assert_eq!(*buffers.lock().unwrap(), std::collections::BTreeSet::from([7, 8]));
+        assert_eq!(buffers.collect_all(), [7, 8]);
         assert_eq!(drain_buffer_changes(&changed), [7]);
     }
 
     #[test]
     fn update_buffer_membership_tracks_transitions_and_heap_pass_without_nesting() {
-        let buffers = Mutex::new(std::collections::BTreeSet::new());
-        let changed = Mutex::new(HashSet::new());
+        let buffers = AtomicSlotSet::new(64);
+        let changed = AtomicChangeSet::new(64);
         // Non-buffer write on empty slot: no change queued.
         update_buffer_membership(&buffers, &changed, None, 7, false, Some(By::Write));
-        assert!(buffers.lock().unwrap().is_empty());
-        assert!(changed.lock().unwrap().is_empty());
+        assert!(buffers.is_empty());
+        assert!(changed.is_empty());
 
         // Buffer write inserts and queues.
         update_buffer_membership(&buffers, &changed, None, 7, true, Some(By::Write));
-        assert!(buffers.lock().unwrap().contains(&7));
-        assert_eq!(changed.lock().unwrap().drain().collect::<Vec<_>>(), [7]);
+        assert!(buffers.contains(7));
+        assert_eq!(drain_buffer_changes(&changed), [7]);
 
         // HeapPass live buffer refresh keeps membership without re-queueing.
         update_buffer_membership(&buffers, &changed, None, 7, true, Some(By::HeapPass));
-        assert!(buffers.lock().unwrap().contains(&7));
-        assert!(changed.lock().unwrap().is_empty());
+        assert!(buffers.contains(7));
+        assert!(changed.is_empty());
 
         // Removal removes from buffers and queues change even when `by` is None.
         update_buffer_membership(&buffers, &changed, None, 7, false, None);
-        assert!(!buffers.lock().unwrap().contains(&7));
-        assert_eq!(changed.lock().unwrap().drain().collect::<Vec<_>>(), [7]);
+        assert!(!buffers.contains(7));
+        assert_eq!(drain_buffer_changes(&changed), [7]);
 
         // Second removal is a no-op.
         update_buffer_membership(&buffers, &changed, None, 7, false, None);
-        assert!(changed.lock().unwrap().is_empty());
+        assert!(changed.is_empty());
+    }
+
+    #[test]
+    fn lock_free_buffer_and_changed_bitsets_are_lossless_under_multithreaded_updates() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        const SLOTS: u32 = 10_000;
+        const THREADS: u32 = 8;
+        const PER_THREAD: u32 = 1_024;
+        let buffers = AtomicSlotSet::new(SLOTS);
+        let changed = AtomicChangeSet::new(SLOTS);
+        let writers_done = AtomicBool::new(false);
+
+        let start = std::sync::Barrier::new(THREADS as usize);
+        let drained_total = std::thread::scope(|scope| {
+            let drain_handle = scope.spawn(|| {
+                let mut seen = vec![false; SLOTS as usize];
+                while !writers_done.load(Ordering::Acquire) {
+                    for idx in drain_buffer_changes(&changed) {
+                        seen[idx as usize] = true;
+                    }
+                    std::thread::yield_now();
+                }
+                for idx in drain_buffer_changes(&changed) {
+                    seen[idx as usize] = true;
+                }
+                seen
+            });
+
+            let mut handles = Vec::new();
+            for tid in 0..THREADS {
+                let buffers = &buffers;
+                let changed = &changed;
+                let start = &start;
+                handles.push(scope.spawn(move || {
+                    start.wait();
+                    for k in 0..PER_THREAD {
+                        let slot = (k * THREADS + tid) % SLOTS;
+                        update_buffer_membership(buffers, changed, None, slot, true, Some(By::Write));
+                        if k % 4 == 0 {
+                            update_buffer_membership(buffers, changed, None, slot, false, None);
+                        }
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+            writers_done.store(true, Ordering::Release);
+            drain_handle.join().unwrap()
+        });
+
+        let mut expected_live = Vec::new();
+        for tid in 0..THREADS {
+            for k in 0..PER_THREAD {
+                let slot = (k * THREADS + tid) % SLOTS;
+                assert!(drained_total[slot as usize], "lost change notification for slot {slot}");
+                if k % 4 != 0 {
+                    expected_live.push(slot);
+                }
+            }
+        }
+        expected_live.sort_unstable();
+        expected_live.dedup();
+        assert_eq!(buffers.collect_all(), expected_live);
+        assert_eq!(buffers.count(), expected_live.len());
+        assert_eq!(
+            buffers.collect_from(4096, 16),
+            expected_live.iter().copied().filter(|&s| s >= 4096).take(16).collect::<Vec<_>>()
+        );
+        assert!(changed.is_empty());
+        assert!(drain_buffer_changes(&changed).is_empty());
+    }
+
+    #[test]
+    fn sampler_in_views_blocks_only_sampler_records() {
+        assert!(sampler_in_views(&View::Sampler([0; 13]), "test"));
+        assert!(sampler_in_views(&View::ConsoleSampler([0; 27]), "test"));
+        assert!(!sampler_in_views(&View::Constant(0x1000, 256), "test"));
+    }
+
+    #[test]
+    fn view_age_mode_and_hold_rules() {
+        use std::ffi::OsStr;
+        let mode = |v: Option<&str>, wine| view_age_mode_of(v.map(OsStr::new), wine);
+        assert_eq!(mode(None, true), VIEW_AGE_HELD);
+        assert_eq!(mode(None, false), VIEW_AGE_UNWATCHED);
+        assert_eq!(mode(Some("0"), true), VIEW_AGE_COUNTED);
+        assert_eq!(mode(Some("0 "), true), VIEW_AGE_COUNTED);
+        assert_eq!(mode(Some("OFF"), true), VIEW_AGE_COUNTED);
+        assert_eq!(mode(Some("1"), false), VIEW_AGE_HELD);
+        assert_eq!(mode(Some(" on"), false), VIEW_AGE_HELD);
+        assert_eq!(mode(Some(""), true), VIEW_AGE_HELD);
+        assert_eq!(mode(Some("maybe"), false), VIEW_AGE_UNWATCHED);
+
+        assert!(view_age_hold_before_replace(None, false, u64::MAX));
+        assert!(!view_age_hold_before_replace(None, true, 0));
+        assert!(view_age_hold_before_replace(Some(5), false, 4));
+        assert!(!view_age_hold_before_replace(Some(5), false, 5));
+        assert!(!view_age_hold_before_replace(Some(0), false, 0));
     }
 
     #[test]

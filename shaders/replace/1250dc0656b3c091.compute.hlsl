@@ -111,6 +111,7 @@
 //   after a far site reads past the record R[contribution + geometry] (the readers' [I]).
 // The rest is the translation as it came: every name is a number of the decompile.
 
+#include "ray_safe.hlsli"
 static uint _1127;
 static bool _176155;
 
@@ -631,7 +632,6 @@ bool site13_commits(float cand_t, uint cand_instance_id, uint cand_contribution,
 }
 
 // Sites 0, 3, 9, 12, 15, 18, 21, 24, 27, 30, 33.
-[noinline]
 bool trace_near_0(float ox, float oy, float oz, float tmin, float dx, float dy, float dz, float tmax,
     out float t, out float u, out float v, out bool front, out uint count,
     out uint contribution, out uint geometry, out uint primitive,
@@ -642,7 +642,7 @@ bool trace_near_0(float ox, float oy, float oz, float tmin, float dx, float dy, 
     front = false;
     count = contribution = geometry = primitive = 0u;
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-    rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xE5u, rq_ray);
+    rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xE5u, ray_safe(rq_ray));
     while (rq.Proceed())
     {
         // Bound candidate passes as in the original walk.
@@ -676,7 +676,6 @@ bool trace_near_0(float ox, float oy, float oz, float tmin, float dx, float dy, 
 }
 
 // Sites 1, 4.
-[noinline]
 bool trace_near_1(float ox, float oy, float oz, float tmin, float dx, float dy, float dz, float tmax,
     out float t, out float u, out float v, out bool front, out uint count,
     out uint contribution, out uint geometry, out uint primitive,
@@ -687,7 +686,7 @@ bool trace_near_1(float ox, float oy, float oz, float tmin, float dx, float dy, 
     front = false;
     count = contribution = geometry = primitive = 0u;
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-    rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xE5u, rq_ray);
+    rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xE5u, ray_safe(rq_ray));
     while (rq.Proceed())
     {
         // Bound candidate passes as in the original walk.
@@ -721,7 +720,6 @@ bool trace_near_1(float ox, float oy, float oz, float tmin, float dx, float dy, 
 }
 
 // Sites 2, 5, 11, 14, 17, 20, 23, 26, 29, 32, 35.
-[noinline]
 bool trace_far_0(float ox, float oy, float oz, float tmin, float dx, float dy, float dz, float tmax,
     out float t, out float u, out float v, out bool front, out uint count,
     out uint contribution, out uint geometry, out uint primitive,
@@ -732,7 +730,7 @@ bool trace_far_0(float ox, float oy, float oz, float tmin, float dx, float dy, f
     front = false;
     count = contribution = geometry = primitive = 0u;
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-    rq.TraceRayInline(scene1, flags, 0xA0u, rq_ray);
+    rq.TraceRayInline(scene1, flags, 0xA0u, ray_safe(rq_ray));
     while (rq.Proceed())
     {
         // Bound candidate passes as in the original walk.
@@ -766,7 +764,6 @@ bool trace_far_0(float ox, float oy, float oz, float tmin, float dx, float dy, f
 }
 
 // Sites 6.
-[noinline]
 bool trace_near_6(float ox, float oy, float oz, float tmin, float dx, float dy, float dz, float tmax,
     out float t, out float u, out float v, out bool front, out uint count,
     out uint contribution, out uint geometry, out uint primitive,
@@ -777,7 +774,7 @@ bool trace_near_6(float ox, float oy, float oz, float tmin, float dx, float dy, 
     front = false;
     count = contribution = geometry = primitive = 0u;
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-    rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xE5u, rq_ray);
+    rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xE5u, ray_safe(rq_ray));
     while (rq.Proceed())
     {
         // Bound candidate passes as in the original walk.
@@ -811,7 +808,6 @@ bool trace_near_6(float ox, float oy, float oz, float tmin, float dx, float dy, 
 }
 
 // Sites 7, 10.
-[noinline]
 bool trace_near_7(float ox, float oy, float oz, float tmin, float dx, float dy, float dz, float tmax,
     out float t, out float u, out float v, out bool front, out uint count,
     out uint contribution, out uint geometry, out uint primitive,
@@ -822,7 +818,7 @@ bool trace_near_7(float ox, float oy, float oz, float tmin, float dx, float dy, 
     front = false;
     count = contribution = geometry = primitive = 0u;
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-    rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xE5u, rq_ray);
+    rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xE5u, ray_safe(rq_ray));
     while (rq.Proceed())
     {
         // Bound candidate passes as in the original walk.
@@ -856,7 +852,6 @@ bool trace_near_7(float ox, float oy, float oz, float tmin, float dx, float dy, 
 }
 
 // Sites 8.
-[noinline]
 bool trace_far_6(float ox, float oy, float oz, float tmin, float dx, float dy, float dz, float tmax,
     out float t, out float u, out float v, out bool front, out uint count,
     out uint contribution, out uint geometry, out uint primitive,
@@ -867,7 +862,7 @@ bool trace_far_6(float ox, float oy, float oz, float tmin, float dx, float dy, f
     front = false;
     count = contribution = geometry = primitive = 0u;
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-    rq.TraceRayInline(scene1, flags, 0xA0u, rq_ray);
+    rq.TraceRayInline(scene1, flags, 0xA0u, ray_safe(rq_ray));
     while (rq.Proceed())
     {
         // Bound candidate passes as in the original walk.
@@ -901,7 +896,6 @@ bool trace_far_6(float ox, float oy, float oz, float tmin, float dx, float dy, f
 }
 
 // Sites 13, 16, 19, 22, 25, 28, 31, 34.
-[noinline]
 bool trace_near_13(float ox, float oy, float oz, float tmin, float dx, float dy, float dz, float tmax,
     out float t, out float u, out float v, out bool front, out uint count,
     out uint contribution, out uint geometry, out uint primitive,
@@ -912,7 +906,7 @@ bool trace_near_13(float ox, float oy, float oz, float tmin, float dx, float dy,
     front = false;
     count = contribution = geometry = primitive = 0u;
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-    rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xE5u, rq_ray);
+    rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xE5u, ray_safe(rq_ray));
     while (rq.Proceed())
     {
         // Bound candidate passes as in the original walk.

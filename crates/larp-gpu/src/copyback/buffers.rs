@@ -73,6 +73,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::host::HostList;
 use crate::resource::HostTexture;
+use super::{Back, UNSENT};
 
 macro_rules! once {
     ($($arg:tt)*) => {{
@@ -207,9 +208,17 @@ struct ItemBlock {
     rows: u32,
 }
 
+// A list can keep an old host texture after the title releases its object.
+// Pair each buffer with the exact texture used for its footprint so a reused
+// title address cannot send an old write to a new buffer.
+struct Registered {
+    kept: Arc<Kept>,
+    source: Arc<HostTexture>,
+}
+
 #[derive(Default)]
 struct Kepts {
-    by_resource: HashMap<usize, Arc<Kept>>,
+    by_resource: HashMap<usize, Registered>,
     /// By the buffer's mapped address: what the check finds a reader's
     /// pointer in.
     #[cfg(feature = "diagnostics")]
@@ -293,9 +302,9 @@ fn add(i: usize, n: u64) {
 /// depth or multisampled, at a handle, or has no host copy or buffer.
 pub fn texture_buffer(resource: usize, case: Case) -> Result<usize, &'static str> {
     add(ASKED + case as usize, 1);
-    if let Some(k) = kept().by_resource.get(&resource) {
+    if let Some(reg) = kept().by_resource.get(&resource) {
         add(AGAIN, 1);
-        return Ok(k.data);
+        return Ok(reg.kept.data);
     }
     let made = make_kept(resource, case);
     if made.is_err() {
@@ -395,13 +404,17 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
     {
         let mut kepts = kept_mut();
         if let Some(other) = kepts.by_resource.get(&resource) {
-            // Asked for on two threads at once: the first made stands.
-            let data = other.data;
+            // Concurrent requests may share a buffer only for the same texture.
+            let same = Arc::ptr_eq(&other.source, &copy);
+            let data = other.kept.data;
             drop(kepts);
             release(Block { buffer: k.buffer.clone(), data: k.data, size: k.size });
+            if !same {
+                return Err("the host texture changed during readback setup");
+            }
             return Ok(data);
         }
-        kepts.by_resource.insert(resource, k.clone());
+        kepts.by_resource.insert(resource, Registered { kept: k.clone(), source: copy.clone() });
         #[cfg(feature = "diagnostics")]
         kepts.by_data.insert(data, k.clone());
         if before.is_some() {
@@ -442,9 +455,10 @@ pub(crate) fn forget(resource: usize) {
     }
     let k = {
         let mut kepts = kept_mut();
-        let Some(k) = kepts.by_resource.remove(&resource) else {
+        let Some(reg) = kepts.by_resource.remove(&resource) else {
             return;
         };
+        let k = reg.kept;
         #[cfg(feature = "diagnostics")]
         {
             kepts.by_data.remove(&k.data);
@@ -474,19 +488,23 @@ fn copies_written<T>(writes: &[usize], buffered: &HashMap<usize, T>, owed: bool)
 /// The buffers to copy behind a submission of `runs`: of each texture the
 /// runs' lists moved into a write state, and each asked for since the last
 /// submission with a host copy already made.
-pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> {
-    let mut work: Vec<(Arc<Kept>, Arc<HostTexture>)> = Vec::new();
+pub(super) fn written(runs: &[&HostList]) -> Vec<Back> {
+    let mut work = Vec::new();
     let any_first = {
         let kepts = kept();
         if kepts.by_resource.is_empty() {
             return work;
         }
         for run in runs {
-            run.visit_wrote(|resource, copy| {
-                if let Some(k) = kepts.by_resource.get(&resource)
-                    && !work.iter().any(|(w, _)| Arc::ptr_eq(w, k))
-                {
-                    work.push((k.clone(), copy.clone()));
+            run.visit_wrote_for_copyback(|resource, copy| {
+                let Some(reg) = kepts.by_resource.get(&resource) else {
+                    return;
+                };
+                if !Arc::ptr_eq(&reg.source, copy) {
+                    return;
+                }
+                if !work.iter().any(|Back(w, _, _)| Arc::ptr_eq(w, &reg.kept)) {
+                    work.push(Back(reg.kept.clone(), copy.clone(), UNSENT));
                 }
             });
         }
@@ -494,9 +512,9 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> 
     };
     if any_first {
         let mut first = std::mem::take(&mut kept_mut().first);
-        first.retain(|(f, _)| !work.iter().any(|(w, _)| Arc::ptr_eq(w, f)));
+        first.retain(|(f, _)| !work.iter().any(|Back(w, _, _)| Arc::ptr_eq(w, f)));
         add(FIRST_COPIES, first.len() as u64);
-        work.extend(first);
+        work.extend(first.into_iter().map(|(k, copy)| Back(k, copy, UNSENT)));
     }
     work
 }
@@ -504,8 +522,8 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> 
 /// Records the copies of `work` ([`written`]) into `list`: each host
 /// texture's subresource 0 into its buffer. The textures are in the copy
 /// source state (`super::behind`'s barriers).
-pub(super) fn record(list: &ID3D12GraphicsCommandList, work: &[(Arc<Kept>, Arc<HostTexture>)]) {
-    for (k, copy) in work {
+pub(super) fn record(list: &ID3D12GraphicsCommandList, work: &[Back]) {
+    for Back(k, copy, _) in work {
         // SAFETY: an open list; the buffer and the texture are live (the
         // map and the work hold them; a released buffer is retired past
         // this submission).
@@ -526,8 +544,9 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, work: &[(Arc<Kept>, Arc<H
 }
 
 /// The copies of `work` were recorded behind a submission sent in `frame`.
-pub(super) fn sent(work: &[(Arc<Kept>, Arc<HostTexture>)], frame: u64) {
-    for (k, _) in work {
+pub(super) fn sent(work: &mut [Back], frame: u64) {
+    for Back(k, _, sent) in work {
+        *sent = frame;
         add(COPIES_BY + k.case as usize, 1);
         add(COPY_BYTES_BY + k.case as usize, k.size);
         k.in_air.lock().unwrap_or_else(|e| e.into_inner()).push_back(frame);
@@ -536,11 +555,13 @@ pub(super) fn sent(work: &[(Arc<Kept>, Arc<HostTexture>)], frame: u64) {
 
 /// The copies of `work` were not recorded (no list behind): each is owed
 /// behind the next submission, while its texture lives.
-pub(super) fn not_recorded(work: &[(Arc<Kept>, Arc<HostTexture>)]) {
+pub(super) fn not_recorded(work: &[Back]) {
     add(NOT_RECORDED, work.len() as u64);
     let mut kepts = kept_mut();
-    for (k, copy) in work {
-        if kepts.by_resource.values().any(|live| Arc::ptr_eq(live, k)) && !kepts.first.iter().any(|(f, _)| Arc::ptr_eq(f, k)) {
+    for Back(k, copy, _) in work {
+        if kepts.by_resource.values().any(|live| Arc::ptr_eq(&live.kept, k) && Arc::ptr_eq(&live.source, copy))
+            && !kepts.first.iter().any(|(f, _)| Arc::ptr_eq(f, k))
+        {
             kepts.first.push((k.clone(), copy.clone()));
         }
     }
@@ -706,11 +727,11 @@ pub(super) fn report(frames: f64) {
     let (now, now_bytes, by_case) = {
         let kepts = kept();
         let mut by_case = [0u64; CASES];
-        for k in kepts.by_resource.values() {
-            by_case[k.case as usize] += 1;
+        for reg in kepts.by_resource.values() {
+            by_case[reg.kept.case as usize] += 1;
         }
         by_case[Case::Item as usize] = kepts.items.len() as u64;
-        let bytes = kepts.by_resource.values().map(|k| k.size).sum::<u64>()
+        let bytes = kepts.by_resource.values().map(|reg| reg.kept.size).sum::<u64>()
             + kepts.items.values().map(|b| b.block.size).sum::<u64>();
         (by_case.iter().sum::<u64>(), bytes, by_case)
     };

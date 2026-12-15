@@ -203,6 +203,7 @@
 // - As f22a's: the resources' register numbers, the record bits' meaning, which scenes T5 +0x60 and +0xc0 are, and
 //   whether the order-dependent accumulator values (ties, v19's bit 31) differ visibly under a host traversal.
 
+#include "ray_safe.hlsli"
 static uint _583;
 
 ByteAddressBuffer table_lists : register(t252, space1);
@@ -809,7 +810,7 @@ void comp_main()
                                 {
                                     RayDesc _6ident = {float3(_1108, _1109, _1101), 0.0f, float3(_457, _468, _473), _1113};
                                     // Site 1 (console entry 0x8d0): structure view 0, flags RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask 0xda; its candidate body runs in the Proceed() loop.
-                                    _1116.TraceRayInline(_36, 16u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 218u, _6ident);
+                                    _1116.TraceRayInline(_36, 16u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 218u, ray_safe(_6ident));
                                 }
                                 uint _1153;
                                 uint _1155;
@@ -1379,7 +1380,7 @@ void comp_main()
                             {
                                 RayDesc _7ident = {float3(_651, _654, _657), 0.0f, float3(_457, _468, _473), 10000.0f};
                                 // Site 2 (console entry 0x1818): structure view 1, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0xff; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
-                                _1416.TraceRayInline(_37, 2u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 255u, _7ident);
+                                _1416.TraceRayInline(_37, 2u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 255u, ray_safe(_7ident));
                             }
                             uint _1451;
                             _1451 = 1176256512u;
@@ -1555,7 +1556,7 @@ void comp_main()
                                 {
                                     RayDesc _8ident = {float3(_651, _654, _657), 0.0f, float3(_457, _468, _473), 10000.0f};
                                     // Site 3 (console entry 0x2200): structure view 1, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0xff; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
-                                    _1606.TraceRayInline(_37, 2u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 255u, _8ident);
+                                    _1606.TraceRayInline(_37, 2u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 255u, ray_safe(_8ident));
                                 }
                                 uint _1640;
                                 _1640 = 1176256512u;

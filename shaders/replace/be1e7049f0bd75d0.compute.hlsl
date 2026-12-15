@@ -55,6 +55,7 @@
 // Not established: the value of the title's cap, and so whether any ray of this pass reached it; what the
 // program that reads the records does with the cap's geometry 0x3ff.
 
+#include "ray_safe.hlsli"
 static uint _203;
 
 ByteAddressBuffer table_lists : register(t252, space1);
@@ -600,7 +601,7 @@ void comp_main()
                                 bool _5158 = false;
                                 if (ray_valid(_ray1))
                                 {
-                                    _q1.TraceRayInline(_scene0, 17u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 192u, _ray1);
+                                    _q1.TraceRayInline(_scene0, 17u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 192u, ray_safe(_ray1));
                                     while (_q1.Proceed())
                                     {
                                     }

@@ -114,9 +114,8 @@ pub(crate) fn run_nvprofile_elevated(_exe: &Path, _root: &Path) -> bool {
     false
 }
 
-/// Warns in the launcher console before Play / Prepare Shaders when foreign
-/// files (such as Victory/ReVictory, LarpCity, or legacy VODKA shader packs) are mixed into
-/// NeoVI's `shader-replace/` folder.
+/// Warns in the launcher console before Play or Prepare Shaders when
+/// `shader-replace/` contains files from another shader pack.
 fn warn_foreign_shaders(config: &Config, root: &Path, output: &mut Output) {
     let Some(dir) = crate::pcsetup::resolve_shader_replace_dir(config, root) else {
         return;

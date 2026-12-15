@@ -21,6 +21,10 @@ use windows::Win32::Graphics::Direct3D12::{D3D12_CPU_DESCRIPTOR_HANDLE, ID3D12Re
 #[cfg(feature = "diagnostics")]
 pub(crate) use on::{WHAT, gone, heap, line, listed, stale_any};
 
+#[cfg(not(feature = "diagnostics"))]
+#[inline]
+pub(crate) fn stale_any() -> bool { false }
+
 /// The descriptor at `at` was written by `by`: a view of `object`, or one
 /// of no host object (a null view, a constant view, a structure's).
 #[inline]

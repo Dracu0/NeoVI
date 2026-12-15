@@ -20,9 +20,22 @@ use windows::core::{Interface, PCSTR};
 
 use super::{Shader, Translated};
 use crate::host::host;
+use fixed_list::FixedList;
 
 #[path = "compiler_guard.rs"]
 pub(crate) mod compiler_guard;
+mod fixed_list;
+
+/// Gate for `UP-099c` (`fixed_list` root-SRV binding for `t252`).
+/// Remains `false` until `crate::draw` also binds `Arg::Srv` for `plan.fixed_list`.
+static FIXED_LIST_DRAW_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Called once `draw.rs` handles `plan.fixed_list.is_some()` by binding `Arg::Srv`
+/// instead of `Arg::Table` for `SLOT_TABLES`.
+#[allow(dead_code)]
+pub(crate) fn enable_fixed_list() {
+    FIXED_LIST_DRAW_READY.store(true, std::sync::atomic::Ordering::Release);
+}
 
 /// A stream's graphics state, owned (the title's stream lives only for the
 /// creation call). Subobjects the stream leaves out keep D3D12's defaults.
@@ -649,6 +662,10 @@ pub(crate) fn table_srv_range_flags(
 pub(crate) struct Plan {
     /// It reads its view tables through lists (`t<SLOT_TABLES>`).
     pub(crate) lists: bool,
+    /// Only a statically bounded, single-list compute stage can use a root SRV
+    /// (`fixed_list.rs`, GimzzyLarp `b64ac7ad60`).
+    #[allow(dead_code)]
+    pub(crate) fixed_list: Option<FixedList>,
     /// It reads title memory by address (`t<SLOT_MEMORY>`); it traces a
     /// host structure (a structure view's root SRV).
     pub(crate) memory: bool,
@@ -701,28 +718,40 @@ impl Plan {
         use larp_shader::RootType;
         use larp_shader::emit::{SLOT_MEMORY, SLOT_TABLES, USER_VIEW_BIAS, sites};
         let host = &t.host;
+        // Single pass over `user_data` collecting `biased`, `structure_user`,
+        // and `RootType::Table` slots in a `[u64; 4]` bitset (Darner 698373f469).
         let mut biased = [0u64; 4];
-        for u in host.user_data.iter().filter(|u| u.root == RootType::Other(USER_VIEW_BIAS)) {
-            biased[usize::from(u.slot / 64)] |= 1 << (u.slot % 64);
-        }
         let mut structure_user = [None; sites::RTAS_VIEWS as usize];
-        for (k, user) in structure_user.iter_mut().enumerate() {
-            *user = host
-                .user_data
-                .iter()
-                .find(|u| u.root == RootType::Other(sites::USER_RTAS + k as u32))
-                .map(|u| (u.slot, u.dword));
+        let mut slot_bits = [0u64; 4];
+        for u in &host.user_data {
+            match u.root {
+                RootType::Table => {
+                    slot_bits[usize::from(u.slot / 64)] |= 1 << (u.slot % 64);
+                }
+                RootType::Other(kind) => {
+                    if kind == USER_VIEW_BIAS {
+                        biased[usize::from(u.slot / 64)] |= 1 << (u.slot % 64);
+                    } else if let Some(k) = kind.checked_sub(sites::USER_RTAS)
+                        && let Some(entry) = structure_user.get_mut(k as usize)
+                    {
+                        entry.get_or_insert((u.slot, u.dword));
+                    }
+                }
+                _ => {}
+            }
         }
         let table_used: Vec<_> = t.used.iter().filter(|u| u.root == RootType::Table).copied().collect();
-        let mut slots: Vec<u8> = host
-            .user_data
-            .iter()
-            .filter(|u| u.root == RootType::Table)
-            .map(|u| u.slot)
-            .chain(table_used.iter().map(|u| u.slot))
-            .collect();
-        slots.sort_unstable();
-        slots.dedup();
+        for u in &table_used {
+            slot_bits[usize::from(u.slot / 64)] |= 1 << (u.slot % 64);
+        }
+        let mut slots = Vec::new();
+        for (word_idx, mut bits) in slot_bits.into_iter().enumerate() {
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                slots.push((word_idx * 64 + bit) as u8);
+                bits &= bits - 1;
+            }
+        }
         let tables = slots
             .into_iter()
             .map(|slot| {
@@ -775,6 +804,7 @@ impl Plan {
             .collect();
         Plan {
             lists: host.root_srvs.contains(&SLOT_TABLES),
+            fixed_list: None,
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
             biased,
@@ -794,15 +824,19 @@ impl Stage {
     pub(crate) fn translated(&self) -> &Translated {
         if self.lean {
             self.shader.unpromoted_translated(self.quad)
+        } else if self.fallback && self.shader.translated().is_some_and(|t| t.replaced) {
+            self.shader.translate_unreplaced(self.quad)
         } else if self.quad {
             self.shader.quad_translated()
-        } else if self.fallback {
-            self.shader.unreplaced_translated()
         } else {
             self.shader.translated()
         }
         .expect("host pipelines are made from translated shaders")
     }
+}
+
+fn should_retry_without_replacement(device_healthy: bool, can_fallback: bool) -> bool {
+    device_healthy && can_fallback
 }
 
 /// Allocated once per host PSO only when tracing is enabled. First use is
@@ -970,18 +1004,20 @@ impl HostPipeline {
                 tracing::info!(?shaders, "v0.7.3 NVIDIA sun-tile guard active: using unpromoted bindings");
             });
         }
-        Self::build(shaders, g, quad, false, lean)
+        Self::build(shaders, g, quad, false, lean, true)
     }
 
     /// With `fallback`, replaced stages run their translation instead; with
     /// `lean`, every stage including a quad mask variant runs its translation with
-    /// nothing promoted.
+    /// nothing promoted; with `allow_fixed`, eligible single-table compute stages
+    /// may bind `t252` as a root SRV once `draw.rs` enables it (`fixed_list.rs`).
     fn build(
         shaders: &[Arc<Shader>],
         g: Option<&GraphicsState>,
         quad: bool,
         fallback: bool,
         lean: bool,
+        allow_fixed: bool,
     ) -> Option<HostPipeline> {
         let _zone = larp_tracy::zone!("host pipeline", "{shaders:?}");
         // For the report when the host device is removed: what this thread
@@ -1008,7 +1044,7 @@ impl HostPipeline {
         }
         // The variant's pixel stage where the pipeline has none.
         let quad_stage = match (quad, find("pixel"), mesh.or(find("vertex"))) {
-            (true, None, Some(first)) => Some(super::quad_mask_stage(first)?),
+            (true, None, Some(first)) => Some(super::quad_mask_stage(first, fallback)?),
             _ => None,
         };
         // Each stage, and whether it runs its program's quad mask variant.
@@ -1031,17 +1067,17 @@ impl HostPipeline {
         fn translation(s: &Shader, quad: bool, fallback: bool, lean: bool) -> Option<&Translated> {
             if lean {
                 s.unpromoted_translated(quad)
+            } else if fallback && s.translated().is_some_and(|t| t.replaced) {
+                s.translate_unreplaced(quad)
             } else if quad {
                 s.quad_translated()
-            } else if fallback && s.translated().is_some_and(|t| t.replaced) {
-                s.unreplaced_translated()
             } else {
                 s.translated()
             }
         }
         let can_fallback = !fallback
             && !lean
-            && stages.iter().any(|&(s, _, q)| !q && s.translated().is_some_and(|t| t.replaced));
+            && stages.iter().any(|&(s, _, _)| s.translated().is_some_and(|t| t.replaced));
         for &(s, _, quad) in &stages {
             translation(s, quad, fallback, lean)?;
         }
@@ -1128,7 +1164,7 @@ impl HostPipeline {
             let translated = translation(shader, quad, fallback, lean)?;
             let t = &translated.host;
             let stage_fallback =
-                fallback && !quad && !lean && shader.translated().is_some_and(|t| t.replaced);
+                fallback && !lean && shader.translated().is_some_and(|t| t.replaced);
             let mut stage = Stage {
                 shader: shader.clone(),
                 user_data: None,
@@ -1152,6 +1188,21 @@ impl HostPipeline {
                 lean,
                 plan: translated.plan(),
             };
+            // From Legend (github.com/fixafail/Legend, GPL-3.0-or-later) via
+            // GimzzyLarp b64ac7ad60: bind proven single-table compute `t252`
+            // as a root SRV on native Windows NVIDIA once `draw.rs` opts in.
+            if allow_fixed
+                && FIXED_LIST_DRAW_READY.load(std::sync::atomic::Ordering::Acquire)
+                && compute.is_some()
+                && larp_shader::emit::host_nvidia()
+                && !crate::host::on_wine()
+            {
+                if let Some(fixed) = FixedList::prove(shader, translated, &stage.plan.tables) {
+                    let mut plan = Plan::of(translated);
+                    plan.fixed_list = Some(fixed);
+                    stage.plan = Arc::new(plan);
+                }
+            }
             let dwords = t.user_data_dwords();
             if dwords > 0 {
                 stage.user_data = Some((params.len() as u32, dwords));
@@ -1200,7 +1251,9 @@ impl HostPipeline {
                             || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
                             || crate::rt::is_positions_slot(slot))
                     } else {
-                        kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == larp_shader::emit::SLOT_TABLES
+                        kind == D3D12_ROOT_PARAMETER_TYPE_SRV
+                            && slot == larp_shader::emit::SLOT_TABLES
+                            && stage.plan.fixed_list.is_none()
                     };
                     if tabled {
                         // Descriptors for both `SLOT_TABLES` and root UAV
@@ -1541,20 +1594,24 @@ impl HostPipeline {
                      is made from the translations without them (said once)"
                 );
             }
-            return Self::build(shaders, g, quad, fallback, true);
+            return Self::build(shaders, g, quad, fallback, true, allow_fixed);
         }
         if root_dwords > larp_shader::emit::ROOT_SIGNATURE_DWORDS {
             return refuse("root signature still exceeds 64 DWORDs", shaders);
         }
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, flags) {
             Ok(root) => root,
-            Err(e) if can_fallback => {
+            Err(e) if bound.iter().any(|s| s.plan.fixed_list.is_some()) => {
+                tracing::warn!(error = %e, ?shaders, "fixed list signature refused, retrying bounded table");
+                return Self::build(shaders, g, quad, fallback, lean, false);
+            }
+            Err(e) if should_retry_without_replacement(unsafe { host.device.GetDeviceRemovedReason() }.is_ok(), can_fallback) => {
                 tracing::warn!(
                     error = %e,
                     ?shaders,
-                    "host root signature: refused with a shader replacement, retrying with the translation"
+                    "host root signature: refused with a shader replacement on healthy device, retrying with the translation"
                 );
-                return Self::build(shaders, g, quad, true, lean);
+                return Self::build(shaders, g, quad, true, lean, allow_fixed);
             }
             Err(e) if retry_lean(can_reduce, &e) => {
                 tracing::warn!(
@@ -1565,7 +1622,7 @@ impl HostPipeline {
                     samplers = samplers.len(),
                     "host root signature: retrying invalid layout without promotions"
                 );
-                return Self::build(shaders, g, quad, fallback, true);
+                return Self::build(shaders, g, quad, fallback, true, allow_fixed);
             }
             Err(e) => {
                 tracing::warn!(
@@ -1587,12 +1644,14 @@ impl HostPipeline {
                 return None;
             }
             host.log_messages();
-            if can_fallback {
-                tracing::warn!(%error, ?shaders, kind, "host pipeline: retrying without shader replacements");
-                Self::build(shaders, g, quad, true, lean)
+            // SAFETY: plain COM query on our live host device.
+            let healthy = unsafe { host.device.GetDeviceRemovedReason() }.is_ok();
+            if should_retry_without_replacement(healthy, can_fallback) {
+                tracing::warn!(%error, ?shaders, kind, "host pipeline: refused on healthy device, retrying without shader replacements");
+                Self::build(shaders, g, quad, true, lean, allow_fixed)
             } else if retry_lean(can_reduce, &error) {
                 tracing::warn!(%error, ?shaders, kind, root_dwords, quad, "host pipeline: retrying without promotions");
-                Self::build(shaders, g, quad, fallback, true)
+                Self::build(shaders, g, quad, fallback, true, allow_fixed)
             } else {
                 tracing::warn!(%error, ?shaders, kind, "host pipeline: refused");
                 None
@@ -1640,6 +1699,10 @@ impl HostPipeline {
             );
             let pso = match made {
                 Ok(pso) => pso,
+                Err(e) if bound[0].plan.fixed_list.is_some() => {
+                    tracing::warn!(error = %e, ?shaders, "fixed list pipeline refused, retrying bounded table");
+                    return Self::build(shaders, g, quad, fallback, lean, false);
+                }
                 Err(e) => return rejected("compute", e),
             };
             tracing::trace!(?shaders, "host pipeline: made");
@@ -2374,8 +2437,16 @@ mod tests {
             compile_started: Default::default(),
             translated: OnceLock::new(),
             unreplaced: OnceLock::new(),
+            unreplaced_quad: OnceLock::new(),
             quad: OnceLock::new(),
         })
+    }
+
+    #[test]
+    fn replacement_fallback_predicate_requires_healthy_device_and_replacement() {
+        assert!(!should_retry_without_replacement(false, true));
+        assert!(!should_retry_without_replacement(true, false));
+        assert!(should_retry_without_replacement(true, true));
     }
 
     #[test]

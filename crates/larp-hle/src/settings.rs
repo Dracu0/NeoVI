@@ -73,6 +73,11 @@ impl Opt {
     /// When a change takes effect in this run. One of the layer's own
     /// options does not go through the title's settings manager.
     fn when(&self, live: bool) -> When {
+        reset_or_start(self.when_made(live), frame_reset_can_freeze())
+    }
+
+    /// [`Self::when`] before the host's driver is looked at.
+    fn when_made(&self, live: bool) -> When {
         match self.def.when {
             When::Now | When::Reset if !live && self.def.target.in_block() => {
                 When::Start("no hook of the condition of the settings manager's update")
@@ -114,6 +119,30 @@ impl Opt {
     }
 }
 
+/// Why a change by the title's frame reset waits where the reset can lock up
+/// the PC (NVIDIA Linux driver under Wine; Darner 9da45216c5, GPL-3.0-or-later).
+const RESET_CAN_FREEZE: &str = "a change during play can freeze the PC with this driver";
+
+static FRAME_RESET_CAN_FREEZE: AtomicBool = AtomicBool::new(false);
+
+/// Records whether the title's frame reset can freeze this PC (NVIDIA under
+/// Wine). Intended to be called from `larp-gpu::host` once the adapter and
+/// Wine environment are known.
+pub fn set_frame_reset_can_freeze(can_freeze: bool) {
+    FRAME_RESET_CAN_FREEZE.store(can_freeze, Ordering::Relaxed);
+}
+
+pub fn frame_reset_can_freeze() -> bool {
+    FRAME_RESET_CAN_FREEZE.load(Ordering::Relaxed)
+}
+
+fn reset_or_start(when: When, can_freeze: bool) -> When {
+    match when {
+        When::Reset if can_freeze => When::Start(RESET_CAN_FREEZE),
+        w => w,
+    }
+}
+
 struct State {
     path: PathBuf,
     file: file::File,
@@ -134,6 +163,21 @@ static QUEUED: AtomicBool = AtomicBool::new(false);
 
 // Whole degrees, with zero reserved for the game's own camera. The camera
 // reads this on its hot path, including during an uncommitted F10 preview.
+static RAIN_FIX: AtomicU8 = AtomicU8::new(0);
+static RAIN_HOOK: AtomicBool = AtomicBool::new(false);
+
+pub fn rain_fix() -> Option<bool> {
+    match RAIN_FIX.load(Ordering::Relaxed) {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
+pub fn set_rain_hook_available() {
+    RAIN_HOOK.store(true, Ordering::Relaxed);
+}
+
 static FIRST_PERSON_FOV: AtomicU8 = AtomicU8::new(0);
 
 /// Horizontal first-person FOV at 16:9, or None to leave the game in control.
@@ -227,6 +271,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         },
         // One of the option's own values, by its text.
         Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::FrameWarpReach => larp_gpu::framewarp::parse_reach_env(&text).map(f64::from),
         Target::FrameWarp => larp_gpu::framewarp::Mode::parse(&text).map(|m| f64::from(m as u8)),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
         // to each frame, 3 two, 4 three.
@@ -235,6 +280,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "1" | "2" => Some(1.0),
             "3" => Some(2.0),
             "4" => Some(3.0),
+            "5" => Some(4.0),
+            "6" => Some(5.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // One of the title's sizes, by its text (`2560x1440`).
@@ -261,7 +308,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             }
             _ => None,
         },
-        Target::FirstPersonFov | Target::NeuralRendering | Target::NeuralRenderingScale => None,
+        Target::RainFix | Target::FirstPersonFov | Target::NeuralRendering | Target::NeuralRenderingScale => None,
         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
         Target::PanelScale => parse_panel_scale_env(&text),
@@ -285,6 +332,7 @@ fn ours(target: Target, value: Option<f64>) {
             Some(2.0) => Mode::Boost,
             _ => Mode::On,
         }),
+        Target::FrameWarpReach => larp_gpu::framewarp::set_reach(value.map(|v| v as f32)),
         Target::FrameWarp => larp_gpu::framewarp::set_mode(larp_gpu::framewarp::Mode::from_u8(
             value.unwrap_or(0.0) as u8,
         )),
@@ -297,6 +345,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Sharpener => larp_gpu::sharpen::ask_mode(value.unwrap_or(0.0) as u32),
         Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v != 0.0)),
         Target::NeuralRendering => larp_gpu::dlss::nr::ask(value.map(|v| v != 0.0)),
+        Target::RainFix => RAIN_FIX.store(value.map_or(0, |v| if v == 0.0 { 1 } else { 2 }), Ordering::Relaxed),
         Target::NeuralRenderingScale => larp_gpu::dlss::nr::ask_scale(value),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
@@ -329,7 +378,9 @@ fn ours(target: Target, value: Option<f64>) {
 fn ours_status(target: Target) -> String {
     match target {
         Target::Reflex => larp_gpu::reflex::status(),
-        Target::FrameWarp => larp_gpu::framewarp::status(),
+        Target::RainFix if !RAIN_HOOK.load(Ordering::Relaxed) => "Weather hook unavailable for this build".into(),
+        Target::RainFix => String::new(),
+        Target::FrameWarp | Target::FrameWarpReach => larp_gpu::framewarp::status(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening | Target::Sharpener => larp_gpu::sharpen::status(),
@@ -352,12 +403,23 @@ fn ours_status(target: Target) -> String {
 }
 
 fn read_settings(path: &Path) -> std::io::Result<Option<String>> {
-    match std::fs::read_to_string(path) {
-        Ok(text) if text.contains('\0') => Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "settings.ini contains NUL bytes (expected UTF-8)",
-        )),
-        Ok(text) => Ok(Some(text)),
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let (text, exact) = file::decode(&bytes);
+            if !exact {
+                tracing::warn!(
+                    "settings: {} is not UTF-8 or UTF-16; read with its other characters replaced",
+                    path.display()
+                );
+            }
+            if text.contains('\0') {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "settings.ini contains NUL bytes (expected UTF-8 or UTF-16)",
+                ));
+            }
+            Ok(Some(text))
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
@@ -365,6 +427,17 @@ fn read_settings(path: &Path) -> std::io::Result<Option<String>> {
 
 /// Flush a private sibling file, then check that the source has not changed
 /// while writing. Never truncate a different writer's pending .ini.new file.
+fn editable_settings(path: &Path) -> std::io::Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) if text.contains('\0') => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData, "settings.ini contains NUL bytes",
+        )),
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 fn save(path: &Path, previous: Option<&str>, text: &str) -> std::io::Result<()> {
     use std::io::Write as _;
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -375,7 +448,7 @@ fn save(path: &Path, previous: Option<&str>, text: &str) -> std::io::Result<()> 
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
         drop(file);
-        if read_settings(path)?.as_deref() != previous {
+        if editable_settings(path)?.as_deref() != previous {
             return Err(std::io::Error::other("settings.ini changed while saving"));
         }
         std::fs::rename(&new, path)
@@ -394,7 +467,7 @@ fn save_choice(
     def: &Setting,
     value: &str,
 ) -> std::io::Result<()> {
-    let previous = read_settings(path)?;
+    let previous = editable_settings(path)?;
     let mut pending = match &previous {
         Some(text) => file::File::parse(text),
         None => file::File::parse(&file.text()),
@@ -765,6 +838,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             Target::UpscalerScale
             | Target::Reflex
             | Target::FrameWarp
+            | Target::FrameWarpReach
             | Target::Upscaler
             | Target::Sharpening
             | Target::Sharpener
@@ -775,6 +849,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::FirstPerson
+            | Target::RainFix
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)
             | Target::DisplayMode
@@ -805,6 +880,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             Target::UpscalerScale
             | Target::Reflex
             | Target::FrameWarp
+            | Target::FrameWarpReach
             | Target::Upscaler
             | Target::Sharpening
             | Target::Sharpener
@@ -815,6 +891,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::FirstPerson
+            | Target::RainFix
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)
             | Target::DisplayMode
@@ -1632,5 +1709,45 @@ mod tests {
             assert_eq!(def.choices[pick].value, scale);
         }
         assert_eq!(parse(def, "0.75").unwrap(), Some(1), "a number names its choice too");
+    }
+
+    #[test]
+    fn a_frame_reset_that_can_freeze_the_pc_waits_for_the_next_start() {
+        let resets: Vec<_> = SETTINGS
+            .iter()
+            .filter(|s| s.when == When::Reset)
+            .map(|s| s.key)
+            .collect();
+        assert!(resets.contains(&"upscaler") && resets.contains(&"scaling_mode"), "{resets:?}");
+        for s in SETTINGS {
+            let waits = reset_or_start(s.when, true);
+            assert_ne!(waits, When::Reset, "{}", s.key);
+            if s.when != When::Reset {
+                assert_eq!(waits, s.when, "{}", s.key);
+            }
+            assert_eq!(reset_or_start(s.when, false), s.when, "{}", s.key);
+        }
+    }
+
+    #[test]
+    fn read_settings_decodes_utf16_and_ansi_and_rejects_nul_bytes() {
+        let dir = std::env::temp_dir().join(format!("larp-settings-enc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.ini");
+        let text = "[picture]\r\nupscaler = fsr ; caf\u{e9}\r\n";
+        let le: Vec<u8> = [0xFF, 0xFE]
+            .into_iter()
+            .chain(text.encode_utf16().flat_map(u16::to_le_bytes))
+            .collect();
+        std::fs::write(&path, &le).unwrap();
+        assert_eq!(read_settings(&path).unwrap().as_deref(), Some(text));
+
+        std::fs::write(&path, b"; caf\xe9\r\n[picture]\r\nupscaler = fsr\r\n").unwrap();
+        assert!(read_settings(&path).unwrap().unwrap().contains("caf\u{FFFD}"));
+
+        std::fs::write(&path, b"bad\0binary").unwrap();
+        assert!(read_settings(&path).is_err());
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

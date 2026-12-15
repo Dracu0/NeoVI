@@ -6,8 +6,11 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::settings;
+
+const CHANGED: &str = "bindings.ini changed on disk while saving; reload and try again.";
 
 pub const ACTION_KEYS: &[&str] = &[
     "MoveUp",
@@ -680,27 +683,67 @@ pub fn load(path: &Path) -> Result<BindingsPayload> {
     }
 }
 
+fn read_optional_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("Reading {}", path.display())),
+    }
+}
+
+fn digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
 pub fn save(path: &Path, bindings: Bindings) -> Result<BindingsPayload> {
     let mut clean = validate_and_normalize(bindings)?;
     // Preserve sections and unknown assignments from disk without exposing
     // arbitrary INI lines as writable fields in the frontend payload.
     let mut extras = String::new();
-    let original = settings::read_optional(path)?;
-    if !original.is_empty() {
-        let on_disk = parse_with_extras(&original, |line| {
-            extras.push_str(line);
-            extras.push('\n');
-        })?;
-        // The user may have edited the switch while the Keybinds tab was open.
-        clean.enabled = on_disk.enabled;
+    let original = read_optional_bytes(path)?;
+    let expected = original.as_deref().map(digest);
+    if let Some(bytes) = &original {
+        let text = std::str::from_utf8(bytes)
+            .with_context(|| format!("Reading {}", path.display()))?;
+        if !text.is_empty() {
+            let on_disk = parse_with_extras(text, |line| {
+                extras.push_str(line);
+                extras.push('\n');
+            })?;
+            // The user may have edited the switch while the Keybinds tab was open.
+            clean.enabled = on_disk.enabled;
+        }
     }
-    write_bindings(path, clean, &extras)
+    write_bindings(path, clean, &extras, expected.as_deref())
 }
 
-fn write_bindings(path: &Path, clean: Bindings, extras: &str) -> Result<BindingsPayload> {
+fn write_bindings(
+    path: &Path,
+    clean: Bindings,
+    extras: &str,
+    expected: Option<&str>,
+) -> Result<BindingsPayload> {
     let mut ini = format_ini(&clean);
     ini.push_str(extras);
-    settings::atomic_write(path, ini.as_bytes())?;
+    let staged = settings::stage_write(path, ini.as_bytes())?;
+    if let Some(expected) = expected {
+        // Adapted from readmet3xt-lab/Beer-by-Foxhound 7cfbd14 (GPL-3.0-or-later).
+        // F10 writes from another process, outside the launcher's settings lock.
+        // Recheck the on-disk digest before each persist attempt (including retries).
+        settings::persist_staged(staged, path, || {
+            ensure!(
+                read_optional_bytes(path)?.as_deref().map(digest).as_deref() == Some(expected),
+                CHANGED
+            );
+            Ok(())
+        })?;
+    } else if let Err(error) = staged.persist_noclobber(path) {
+        ensure!(
+            error.error.kind() != std::io::ErrorKind::AlreadyExists && !path.is_file(),
+            CHANGED
+        );
+        return Err(error).with_context(|| format!("Creating {}", path.display()));
+    }
     Ok(BindingsPayload {
         path: path.to_owned(),
         exists: true,
@@ -726,10 +769,16 @@ fn scan_enabled(text: &str) -> Option<bool> {
 /// NeoVI's mouse and keyboard back on for TrueKeys / input-mod users.
 pub fn reset(path: &Path) -> Result<BindingsPayload> {
     let mut defaults = Bindings::default();
-    if let Some(enabled) = scan_enabled(&settings::read_optional(path)?) {
-        defaults.enabled = enabled;
+    let original = read_optional_bytes(path)?;
+    let expected = original.as_deref().map(digest);
+    if let Some(bytes) = &original {
+        let text = std::str::from_utf8(bytes)
+            .with_context(|| format!("Reading {}", path.display()))?;
+        if let Some(enabled) = scan_enabled(text) {
+            defaults.enabled = enabled;
+        }
     }
-    write_bindings(path, defaults, "")
+    write_bindings(path, defaults, "", expected.as_deref())
 }
 
 #[cfg(test)]
@@ -996,5 +1045,23 @@ mod tests {
         assert_eq!(parsed.keys["Focus"], vec!["Mouse4"]);
         // Single-key actions: the last row wins, `none` included.
         assert!(parse("Headlights = H\nHeadlights = none\n").unwrap().keys["Headlights"].is_empty());
+    }
+
+    #[test]
+    fn write_bindings_rejects_concurrent_edits_and_existing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bindings.ini");
+        fs::write(&path, "A = X\n").unwrap();
+        let stale = digest(b"A = Z\n");
+        assert_eq!(
+            write_bindings(&path, Bindings::default(), "", Some(&stale)).unwrap_err().to_string(),
+            CHANGED
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "A = X\n");
+        assert_eq!(
+            write_bindings(&path, Bindings::default(), "", None).unwrap_err().to_string(),
+            CHANGED
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "A = X\n");
     }
 }

@@ -272,13 +272,83 @@ pub(crate) fn whole(class: Class) {
     WHOLE[class as usize].fetch_add(1, Ordering::Relaxed);
 }
 
+/// Dedicated VRAM threshold for committing streamed geometry buffers whole:
+/// 14 GiB (upstream larp #5499 / larpcity-neo 7c9e240b68). Includes 16 GB cards
+/// whose driver reserves a few dozen MiB and keeps 8-12 GB cards tile-mapped.
+const GEOMETRY_WHOLE_VRAM: u64 = 14 << 30;
+
+/// Physical system RAM threshold for committing streamed geometry buffers
+/// whole: 20 GiB (upstream larp #6792 / 1de4ab8782). Under WDDM a committed
+/// `D3D12_HEAP_TYPE_DEFAULT` buffer is charged 1:1 to Windows commit even while
+/// resident in VRAM, so 16 GB systems (or unknown RAM = 0) stay tile-mapped.
+const GEOMETRY_WHOLE_RAM: u64 = 20 << 30;
+
+/// Bytes of physical system memory reported by Windows (0 if unavailable).
+#[cfg(windows)]
+fn ram_bytes() -> u64 {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: zeroed MEMORYSTATUSEX with dwLength initialized as required.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 { m.ullTotalPhys } else { 0 }
+}
+
+#[cfg(not(windows))]
+fn ram_bytes() -> u64 {
+    0
+}
+
+fn geometry_whole_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_GEOMETRY_WHOLE")
+            .ok()
+            .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+/// Whether a host with `dedicated_vram` bytes of dedicated VRAM,
+/// `physical_ram` bytes of physical RAM, and optional `(budget, used)` local
+/// VRAM budget info commits streamed geometry buffers whole instead of
+/// tile-mapping them.
+#[inline]
+fn geometry_whole_fits(dedicated_vram: u64, physical_ram: u64, budget: Option<(u64, u64)>) -> bool {
+    if dedicated_vram < GEOMETRY_WHOLE_VRAM || physical_ram < GEOMETRY_WHOLE_RAM {
+        return false;
+    }
+    match budget {
+        Some((limit, used)) => limit >= GEOMETRY_WHOLE_VRAM && used < limit,
+        None => false,
+    }
+}
+
 impl Sparse {
     /// A reserved buffer of `size` bytes (on `chunk`, whole tiles) starting in `state`, with
     /// unordered access, nothing mapped. `None` below the tiled resources tier its class needs
-    /// ([`Class::tier`]) or where it cannot be made (said once): the caller makes the buffer
-    /// whole.
+    /// ([`Class::tier`]), for streamed geometry on hosts with at least 14 GiB dedicated VRAM,
+    /// 20 GiB physical RAM, and VRAM budget headroom (unless `LARP_GEOMETRY_WHOLE=0`), or where
+    /// it cannot be made (said once): the caller makes the buffer whole.
     pub(crate) fn new(size: u64, chunk: u64, state: D3D12_RESOURCE_STATES, class: Class) -> Option<Arc<Sparse>> {
         let host = crate::host::host()?;
+        let (vram, ram, budget) = if class == Class::Geometry && geometry_whole_enabled() {
+            let mem = host.video_memory().map(|[b, u, _, _]| (b, u));
+            (host.adapter_memory(), ram_bytes(), mem)
+        } else {
+            (0, 0, None)
+        };
+        if class == Class::Geometry && geometry_whole_enabled() && geometry_whole_fits(vram, ram, budget) {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::info!(
+                    vram_mb = vram >> 20,
+                    ram_mb = ram >> 20,
+                    budget_mb = budget.map_or(0, |(b, _)| b >> 20),
+                    "streamed geometry: buffers committed whole, not tile-mapped \
+                     (dedicated VRAM >= 14 GiB, physical RAM >= 20 GiB, budget OK)"
+                );
+            });
+            return None;
+        }
         if tier(&host.device) < class.tier() || chunk == 0 || !chunk.is_multiple_of(TILE) {
             return None;
         }
@@ -307,6 +377,21 @@ impl Sparse {
             });
             return None;
         };
+        // Said only once a reserved buffer exists, so it never contradicts a
+        // whole buffer made for another reason (tier, `LARP_WINE_NO_SPARSE`,
+        // `LARP_RT_WHOLE`, `LARP_GEOMETRY_WHOLE=0`, a failed creation).
+        if class == Class::Geometry && geometry_whole_enabled() && vram >= GEOMETRY_WHOLE_VRAM {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::info!(
+                    vram_mb = vram >> 20,
+                    ram_mb = ram >> 20,
+                    budget_mb = budget.map_or(0, |(b, _)| b >> 20),
+                    "streamed geometry: buffers tile-mapped, not committed whole \
+                     (dedicated VRAM >= 14 GiB but RAM < 20 GiB or budget check failed)"
+                );
+            });
+        }
         let id = {
             let mut r = registry();
             let id = r.next;
@@ -758,7 +843,34 @@ pub(crate) mod idle_test {
 
 #[cfg(test)]
 mod tests {
-    use super::{TileRun, coalesce_runs};
+    use super::{TileRun, coalesce_runs, geometry_whole_fits};
+
+    #[test]
+    fn geometry_whole_requires_vram_ram_and_budget() {
+        const RAM_32GB: u64 = 32 << 30;
+        const BUDGET_OK: Option<(u64, u64)> = Some((15 << 30, 6 << 30));
+
+        // VRAM threshold: 8-12 GiB stay tiled, >= 14 GiB (incl. 16 GB w/ reserve) commits whole.
+        assert!(!geometry_whole_fits(0, RAM_32GB, BUDGET_OK));
+        assert!(!geometry_whole_fits(12 << 30, RAM_32GB, BUDGET_OK));
+        assert!(!geometry_whole_fits((14 << 30) - 1, RAM_32GB, BUDGET_OK));
+        assert!(geometry_whole_fits(14 << 30, RAM_32GB, BUDGET_OK));
+        assert!(geometry_whole_fits(16_064 << 20, RAM_32GB, BUDGET_OK));
+
+        // RAM threshold: 16 GiB systems (and unknown 0) stay tiled; >= 20 GiB commits whole.
+        for vram in [16_338u64 << 20, 24 << 30] {
+            assert!(!geometry_whole_fits(vram, 0, BUDGET_OK));
+            assert!(!geometry_whole_fits(vram, 16 << 30, BUDGET_OK));
+            assert!(!geometry_whole_fits(vram, (20 << 30) - 1, BUDGET_OK));
+            assert!(geometry_whole_fits(vram, 20 << 30, BUDGET_OK));
+            assert!(geometry_whole_fits(vram, 23_800 << 20, BUDGET_OK));
+        }
+
+        // Budget check: missing budget, tight budget, or used >= budget stays tiled.
+        assert!(!geometry_whole_fits(16 << 30, RAM_32GB, None));
+        assert!(!geometry_whole_fits(16 << 30, RAM_32GB, Some((10 << 30, 4 << 30))));
+        assert!(!geometry_whole_fits(16 << 30, RAM_32GB, Some((15 << 30, 15 << 30))));
+    }
 
     #[test]
     fn push_idle_sorted_preserves_monotonic_order() {

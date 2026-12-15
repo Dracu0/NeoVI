@@ -276,10 +276,32 @@ pub(crate) fn rewind(placed: Placed) {
     drop(placed);
 }
 
-/// Owned-copy slab placement defaults on (VGLALALA, vodka#1634).
+/// Owned-copy slab placement defaults on for NVIDIA/Intel and off on AMD
+/// (`jaxe 82b5623879`: RX 7600/7900/9070 post-world-load GPU freezes). Explicit
+/// `LARP_COPY_SLAB=1` / `=0` always overrides the default.
+fn copy_slab_enabled_for(value: Option<&std::ffi::OsStr>, amd: bool) -> bool {
+    match value.and_then(|v| v.to_str()).map(str::trim) {
+        Some(v)
+            if v == "0"
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("no") =>
+        {
+            false
+        }
+        Some(v) if !v.is_empty() => true,
+        _ => !amd,
+    }
+}
+
 fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    crate::perf_flags::env_bool(&ON, "LARP_COPY_SLAB", "owned-copy slab heaps")
+    *ON.get_or_init(|| {
+        let amd = larp_shader::emit::host_is_amd();
+        let on = copy_slab_enabled_for(std::env::var_os("LARP_COPY_SLAB").as_deref(), amd);
+        tracing::info!(on, amd, "perf: owned-copy slab heaps (LARP_COPY_SLAB)");
+        on
+    })
 }
 
 /// A fresh range for an owned copy, or None to commit on its own.
@@ -390,6 +412,28 @@ fn make(shared: bool) -> Option<ID3D12Heap> {
         "host copies: a heap made for buffer copies"
     );
     Some(heap)
+}
+
+#[cfg(test)]
+mod copy_slab_flag_tests {
+    use super::copy_slab_enabled_for;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn copy_slab_defaults_off_on_amd_and_honors_overrides() {
+        assert!(copy_slab_enabled_for(None, false));
+        assert!(!copy_slab_enabled_for(None, true));
+        assert!(copy_slab_enabled_for(Some(OsStr::new("")), false));
+        assert!(!copy_slab_enabled_for(Some(OsStr::new("  ")), true));
+        for on in ["1", "on", "ON", "true", "yes", " 1 "] {
+            assert!(copy_slab_enabled_for(Some(OsStr::new(on)), true), "{on:?}");
+            assert!(copy_slab_enabled_for(Some(OsStr::new(on)), false), "{on:?}");
+        }
+        for off in ["0", "off", "OFF", "false", "no", " 0 "] {
+            assert!(!copy_slab_enabled_for(Some(OsStr::new(off)), true), "{off:?}");
+            assert!(!copy_slab_enabled_for(Some(OsStr::new(off)), false), "{off:?}");
+        }
+    }
 }
 
 #[cfg(test)]

@@ -44,7 +44,8 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use windows::core::Interface;
@@ -248,12 +249,20 @@ pub fn live() -> bool {
     NOT_USED.get().is_none() && RESET_REQUEST.load(Relaxed) != 0 && RENDER_THREAD.load(Relaxed)
 }
 
+fn unavailable(asked: u32, why: &str, missing: &[OnceLock<String>]) -> String {
+    let detail = asked.checked_sub(1).and_then(|i| missing.get(i as usize)).and_then(OnceLock::get);
+    match detail {
+        Some(error) => format!("Not there: {why}. {}: {error}.", name(asked)),
+        None => format!("Not there: {why}."),
+    }
+}
+
 /// For the settings menu: how the upscaler stands against what was asked
 /// for: which answers (and FSR's version), why one asked is not there, or
 /// when what is asked is taken; empty with nothing to say.
 pub fn status() -> String {
     if let Some(why) = NOT_USED.get() {
-        return format!("Not there: {why}.");
+        return unavailable(ASKED_UPSCALER.load(Relaxed), why, &MISSING);
     }
     let mut said = Vec::new();
     let asked = ASKED_UPSCALER.load(Relaxed);
@@ -288,6 +297,32 @@ fn taken() -> u64 {
     }
 }
 
+/// Whether the title's render-phase detour is installed (`pipeline/make.rs`)
+/// and whether render phases have finished building (`UP-100b`, Darner #1024).
+static PHASES_HOOKED: AtomicBool = AtomicBool::new(false);
+static PHASES_DONE: AtomicBool = AtomicBool::new(false);
+
+/// Records whether the title's render-phase build detour is installed.
+pub fn set_render_phases_hooked(hooked: bool) {
+    PHASES_HOOKED.store(hooked, Relaxed);
+}
+
+/// Records whether the title's render phases have finished building.
+pub fn set_render_phases_done(done: bool) {
+    PHASES_DONE.store(done, Relaxed);
+}
+
+/// Whether the title's render phases are built (or unhooked): before then,
+/// raising `g_frame_reset_request` runs callbacks against null phase pointers.
+/// Ported from `tyr0nsur/Darner@8741ec2435` (GPL-3.0-or-later).
+pub fn render_phases_ready() -> bool {
+    !PHASES_HOOKED.load(Relaxed) || PHASES_DONE.load(Relaxed)
+}
+
+fn should_raise_reset_request(request: usize, taken: u64, asked: u64, phases_ready: bool) -> bool {
+    phases_ready && request != 0 && taken != NOT_TAKEN && taken != asked
+}
+
 /// The title's render thread begins a frame: while what is asked is not
 /// what the title was answered with, its request for the frame reset is
 /// raised, here and on this thread so that the frame's end finds it at its
@@ -296,7 +331,7 @@ fn taken() -> u64 {
 pub fn render_frame_begins() {
     let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
-    if request != 0 && taken != NOT_TAKEN && taken != asked_for() {
+    if should_raise_reset_request(request, taken, asked_for(), render_phases_ready()) {
         // SAFETY: the title's global in its mapped image, a byte its own
         // code sets to 1 (`frame_reset_request`) and reads on its update
         // and render threads.
@@ -455,8 +490,10 @@ const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
 /// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: the transformer model's default
-/// for DLAA, Quality and Balanced.
+/// for DLAA, Quality and Balanced (and default on Turing/Ampere).
 const PRESET_K: u32 = 11;
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: transformer preset for Ada/Blackwell.
+const PRESET_M: u32 = 13;
 
 /// `NVSDK_NGX_SUCCEED`.
 pub(crate) fn succeeded(result: u32) -> bool {
@@ -809,25 +846,61 @@ fn push_unique_dir(dirs: &mut Vec<String>, candidate: &str) {
     }
 }
 
-/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else K.
+/// Default DLSS preset for an adapter description: keeps Preset K on RTX 20/30
+/// (Turing/Ampere) and unrecognized GPUs, and selects Preset M on Ada/Blackwell.
+fn default_preset_for_gpu(name: &str) -> u32 {
+    let upper = name.to_ascii_uppercase();
+    let words: Vec<&str> = upper.trim_end_matches('\0').split_ascii_whitespace().collect();
+    let Some(rtx_idx) = words.iter().position(|&w| w == "RTX") else {
+        return PRESET_K;
+    };
+    let rest = &words[rtx_idx + 1..];
+    if rest.contains(&"BLACKWELL") || rest.contains(&"ADA") {
+        return PRESET_M;
+    }
+    if let Some(model) = rest.first() {
+        let digits = model
+            .strip_suffix("TI")
+            .or_else(|| model.strip_suffix('D'))
+            .unwrap_or(model);
+        return match digits.as_bytes() {
+            [b'4' | b'5', b'0', b'1'..=b'9', b'0'..=b'9'] => PRESET_M,
+            _ => PRESET_K,
+        };
+    }
+    PRESET_K
+}
+
+/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else the
+/// GPU architecture default (K on RTX 20/30, M on Ada/Blackwell).
 /// Read once, at NGX's start: a value it does not know is said once.
 fn preset() -> u32 {
+    let default = crate::host::host()
+        .and_then(|h| h.nr_adapter())
+        .map_or(PRESET_K, |d| default_preset_for_gpu(&String::from_utf16_lossy(&d.Description)));
     let value = std::env::var("LARP_DLSS_PRESET").ok();
-    parse_preset(value.as_deref()).unwrap_or_else(|v| {
+    parse_preset_with_default(value.as_deref(), default).unwrap_or_else(|v| {
         tracing::warn!(
-            "LARP_DLSS_PRESET=\"{v}\" is no preset NGX has (A to O, or 0 to 15): preset K is asked"
+            fallback = preset_name(default),
+            "LARP_DLSS_PRESET=\"{v}\" is no preset NGX has (A to O, or 0 to 15): preset {} is asked",
+            preset_name(default)
         );
-        PRESET_K
+        default
     })
 }
 
 /// `LARP_DLSS_PRESET`'s value as NGX's preset number: `A`..`O` are 1..15,
 /// and a number is taken as it is if NGX has it (0, its default, to 15).
 /// Unset or blank is K; anything else is the trimmed value, refused.
+#[cfg_attr(not(test), allow(dead_code))]
 fn parse_preset(value: Option<&str>) -> Result<u32, &str> {
+    parse_preset_with_default(value, PRESET_K)
+}
+
+fn parse_preset_with_default(value: Option<&str>, default: u32) -> Result<u32, &str> {
     let v = value.unwrap_or("").trim();
     if v.is_empty() {
-        return Ok(PRESET_K);
+        return Ok(default);
     }
     match v.parse::<u32>() {
         Ok(n @ 0..=15) => Ok(n),
@@ -1562,15 +1635,96 @@ fn feature_request(
     }
 }
 
+/// What a feature slot waits for before making a replacement for one that no
+/// longer fits (`REMAKE_SETTLE_MS` + max-2 live survivor cap).
+/// Ported from `tyr0nsur/Darner@323933de41` and `9bf84ebe27` (GPL-3.0-or-later).
+struct Remake<T> {
+    /// The feature given up: replaced only once released (or timed out once).
+    old: Option<Weak<T>>,
+    /// A feature that outlived [`REMAKE_MAX_WAIT`] and was replaced anyway:
+    /// while it is alive no further feature is made, so at most two exist.
+    survivor: Option<Weak<T>>,
+    /// What the title asked last, and since when.
+    asked: Option<(FeatureRequest, Instant)>,
+    /// When the old feature was given up.
+    gave_up: Option<Instant>,
+    /// When the wait was last logged.
+    said: Option<Instant>,
+}
+
+impl<T> Default for Remake<T> {
+    fn default() -> Self {
+        Self {
+            old: None,
+            survivor: None,
+            asked: None,
+            gave_up: None,
+            said: None,
+        }
+    }
+}
+
+/// Default settle time before replacing a DLSS feature that no longer fits.
+const REMAKE_SETTLE_MS: u64 = 1000;
+
+/// `LARP_DLSS_REMAKE_SETTLE_MS`: how long the title must ask the same sizes
+/// before a feature that no longer fits is replaced (default 1000; `0` makes
+/// the new one at once once the old one is released). Read once.
+fn remake_settle() -> Duration {
+    static MS: OnceLock<u64> = OnceLock::new();
+    let ms = *MS.get_or_init(|| {
+        std::env::var("LARP_DLSS_REMAKE_SETTLE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(REMAKE_SETTLE_MS)
+    });
+    Duration::from_millis(ms)
+}
+
+/// The longest a replacement waits for the old feature's last share to go.
+const REMAKE_MAX_WAIT: Duration = Duration::from_secs(3);
+
+/// What to do with a feature that no longer fits, when one was made before.
+#[derive(Debug, PartialEq, Eq)]
+enum RemakeStep {
+    /// Make the new feature now.
+    Make,
+    /// The title is still changing what it asks.
+    Settling,
+    /// The old feature (or an earlier timeout survivor) is still held in flight.
+    Releasing,
+}
+
+/// Pure remake decision: `stable` is how long the same request has been asked,
+/// `old_alive` whether the feature given up still has a share, `survivor_alive`
+/// whether an earlier timeout survivor still has a share, and `waited` how long
+/// since the old feature was given up.
+fn remake_step(
+    stable: Duration,
+    settle: Duration,
+    old_alive: bool,
+    survivor_alive: bool,
+    waited: Duration,
+) -> RemakeStep {
+    if stable < settle {
+        RemakeStep::Settling
+    } else if old_alive && (survivor_alive || waited < REMAKE_MAX_WAIT) {
+        RemakeStep::Releasing
+    } else {
+        RemakeStep::Make
+    }
+}
+
 struct FeatureSlot<T = Feature> {
     feature: Option<Arc<T>>,
     /// A refused creation is only retried with a different request.
     refused: Option<FeatureRequest>,
+    remake: Remake<T>,
 }
 
 impl<T> Default for FeatureSlot<T> {
     fn default() -> Self {
-        Self { feature: None, refused: None }
+        Self { feature: None, refused: None, remake: Remake::default() }
     }
 }
 
@@ -1596,7 +1750,9 @@ fn ensure_feature(
     request: FeatureRequest,
 ) -> (Option<Arc<Feature>>, bool) {
     let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
     if slot.matches(render, request) {
+        slot.remake.asked = None;
         return (slot.feature.clone(), false);
     }
     // A refused request can coexist with a different, prewarmed SR
@@ -1604,15 +1760,72 @@ fn ensure_feature(
     if slot.refused == Some(request) {
         return (None, false);
     }
+    // Settle rapid size/mode changes and release the old feature before making
+    // a new one so VRAM does not pile up with multiple live DLSS features.
+    let since = match slot.remake.asked {
+        Some((a, t)) if a == request => t,
+        _ => {
+            slot.remake.asked = Some((request, now));
+            now
+        }
+    };
+    let mut old = slot.feature.take();
+    if let Some(o) = &old {
+        slot.remake.old = Some(Arc::downgrade(o));
+        slot.remake.gave_up = Some(now);
+    }
+    let step = if old.is_some() || slot.remake.old.is_some() {
+        // With `old` in hand the slot's own share is one.
+        let alive = match &old {
+            Some(o) => Arc::strong_count(o) > 1,
+            None => slot.remake.old.as_ref().is_some_and(|w| w.strong_count() > 0),
+        };
+        let waited = slot.remake.gave_up.map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
+        let survivor_alive = slot.remake.survivor.as_ref().is_some_and(|w| w.strong_count() > 0);
+        if !survivor_alive {
+            slot.remake.survivor = None;
+        }
+        let step = remake_step(now.saturating_duration_since(since), remake_settle(), alive, survivor_alive, waited);
+        if step == RemakeStep::Make && alive {
+            slot.remake.survivor = slot.remake.old.clone();
+            tracing::info!(
+                waited_ms = waited.as_millis() as u64,
+                "DLSS: the old feature outlived the wait; the new one is made and the old one is watched, no further feature is made until one retires"
+            );
+        }
+        step
+    } else {
+        RemakeStep::Make
+    };
+    if step != RemakeStep::Make {
+        if slot.remake.said.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(5)) {
+            slot.remake.said = Some(now);
+            let held = step == RemakeStep::Releasing && slot.remake.survivor.is_some();
+            tracing::info!(
+                held_back = held,
+                render = format_args!("{}x{}", request.render[0], request.render[1]),
+                output = format_args!("{}x{}", request.output[0], request.output[1]),
+                waiting_for = if step == RemakeStep::Settling { "the title to settle" } else { "the old feature's release" },
+                "DLSS: a new feature waits (the old one is given up first, so at most two are alive)"
+            );
+        }
+        // Drop the last share outside the slot lock (may take the NGX lock).
+        drop(slot);
+        drop(old);
+        return (None, false);
+    }
+    slot.remake.old = None;
+    slot.remake.gave_up = None;
+    slot.remake.asked = None;
+    // Drop the old feature before making the new one (lock order: slot -> NGX).
+    drop(old.take());
     let feature = {
         let _held = lock();
         make_feature(ngx, ctx, raw, request).map(Arc::new)
     };
     slot.refused = feature.is_none().then_some(request);
-    let old = std::mem::replace(&mut slot.feature, feature.clone());
-    // Dropping the last share calls NGX and takes its lock.
+    slot.feature.clone_from(&feature);
     drop(slot);
-    drop(old);
     (feature, true)
 }
 
@@ -3121,7 +3334,7 @@ mod tests {
             let other = super::FeatureRequest { quality: 0, ..sr };
             let refused = Some(other);
             assert!(super::standby_request(rr, false, refused) == Some(sr));
-            let mut slot = super::FeatureSlot { feature: None, refused };
+            let mut slot = super::FeatureSlot { feature: None, refused, ..Default::default() };
             slot.install_standby(&None);
             assert!(slot.feature.is_none() && slot.refused == refused);
             slot.install_standby(&Some(std::sync::Arc::new(sr)));
@@ -3223,5 +3436,125 @@ mod tests {
         push_unique_dir(&mut dirs, "   ");
         push_unique_dir(&mut dirs, r"C:\Larp\bin\streamline");
         assert_eq!(dirs, vec![r"C:\Larp\bin\dlss", r"C:\Larp\bin\streamline"]);
+    }
+
+    #[test]
+    fn unavailable_reports_only_the_selected_runtime_error() {
+        use super::{DEFAULT, OnceLock, unavailable};
+        let errors = ["ngx", "ffx", "intel"].map(|s| OnceLock::from(s.to_owned()));
+        for (backend, detail) in [(DLSS, "DLSS: ngx"), (FSR, "FSR: ffx"), (XESS, "XeSS: intel")] {
+            assert_eq!(unavailable(backend, "none", &errors), format!("Not there: none. {detail}."));
+        }
+        for backend in [DEFAULT, OWN, 4] {
+            assert_eq!(unavailable(backend, "none", &errors), "Not there: none.");
+        }
+        assert_eq!(unavailable(DLSS, "no hooks", &[OnceLock::new()]), "Not there: no hooks.");
+    }
+
+    #[test]
+    fn reset_request_waits_for_render_phases() {
+        use super::{NOT_TAKEN, should_raise_reset_request};
+        assert!(!should_raise_reset_request(0x1000, 1, 2, false));
+        assert!(!should_raise_reset_request(0, 1, 2, true));
+        assert!(!should_raise_reset_request(0x1000, NOT_TAKEN, 2, true));
+        assert!(!should_raise_reset_request(0x1000, 2, 2, true));
+        assert!(should_raise_reset_request(0x1000, 1, 2, true));
+    }
+
+    #[test]
+    fn default_preset_keeps_k_on_turing_ampere_and_allows_m_on_ada_blackwell() {
+        for name in [
+            "NVIDIA GeForce RTX 2070 SUPER",
+            "GeForce RTX 3080 Ti",
+            "NVIDIA RTX A4500",
+            "Unknown GPU",
+        ] {
+            assert_eq!(super::default_preset_for_gpu(name), super::PRESET_K, "{name}");
+        }
+        for name in [
+            "NVIDIA GeForce RTX 4090",
+            "GeForce RTX 5080",
+            "NVIDIA RTX 4000 Ada Generation",
+            "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+        ] {
+            assert_eq!(super::default_preset_for_gpu(name), super::PRESET_M, "{name}");
+        }
+        assert_eq!(super::parse_preset_with_default(None, super::PRESET_M), Ok(super::PRESET_M));
+        assert_eq!(super::parse_preset_with_default(Some("K"), super::PRESET_M), Ok(super::PRESET_K));
+        assert_eq!(super::parse_preset_with_default(Some("M"), super::PRESET_K), Ok(super::PRESET_M));
+    }
+
+    #[test]
+    fn a_remake_waits_for_the_title_to_settle_then_for_the_release() {
+        let ms = std::time::Duration::from_millis;
+        assert_eq!(super::remake_step(ms(0), ms(1000), false, false, ms(0)), super::RemakeStep::Settling);
+        assert_eq!(super::remake_step(ms(999), ms(1000), true, false, ms(999)), super::RemakeStep::Settling);
+        assert_eq!(super::remake_step(ms(1000), ms(1000), true, false, ms(1000)), super::RemakeStep::Releasing);
+        assert_eq!(super::remake_step(ms(1000), ms(1000), false, false, ms(1000)), super::RemakeStep::Make);
+        assert_eq!(super::remake_step(ms(0), ms(0), true, false, super::REMAKE_MAX_WAIT), super::RemakeStep::Make);
+    }
+
+    #[test]
+    fn a_zero_settle_makes_at_once_when_nothing_holds_the_old_feature() {
+        let ms = std::time::Duration::from_millis;
+        assert_eq!(super::remake_step(ms(0), ms(0), false, false, ms(0)), super::RemakeStep::Make);
+        assert_eq!(super::remake_step(ms(0), ms(0), true, false, ms(10)), super::RemakeStep::Releasing);
+    }
+
+    #[test]
+    fn a_survivor_of_the_timeout_holds_back_the_next_creation() {
+        let ms = std::time::Duration::from_millis;
+        assert_eq!(super::remake_step(ms(1000), ms(1000), true, true, super::REMAKE_MAX_WAIT), super::RemakeStep::Releasing);
+        assert_eq!(super::remake_step(ms(1000), ms(1000), false, true, ms(0)), super::RemakeStep::Make);
+    }
+
+    #[test]
+    fn repeated_timeouts_never_leave_more_than_two_features_alive() {
+        use std::sync::{Arc, Weak};
+        use std::time::Duration;
+        let settle = Duration::from_millis(1000);
+        let tick = Duration::from_millis(250);
+        let mut lists: Vec<Arc<u32>> = Vec::new();
+        let mut current: Option<Arc<u32>> = Some(Arc::new(0));
+        lists.push(current.clone().unwrap());
+        let (mut old, mut survivor): (Option<Weak<u32>>, Option<Weak<u32>>) = (None, None);
+        let mut all: Vec<Weak<u32>> = vec![Arc::downgrade(current.as_ref().unwrap())];
+        let mut gave_up = Duration::ZERO;
+        let mut now = Duration::ZERO;
+        let mut peak = 0;
+        for change in 1..=3u32 {
+            if let Some(c) = current.take() {
+                old = Some(Arc::downgrade(&c));
+                gave_up = now;
+            }
+            let since = now;
+            let mut made = false;
+            for _ in 0..(12_000 / 250) {
+                now += tick;
+                if made {
+                    break;
+                }
+                let alive = old.as_ref().is_some_and(|w| w.strong_count() > 0);
+                let sv = survivor.as_ref().is_some_and(|w| w.strong_count() > 0);
+                if super::remake_step(now - since, settle, alive, sv, now - gave_up) == super::RemakeStep::Make {
+                    if alive {
+                        survivor = old.clone();
+                    }
+                    let f = Arc::new(change);
+                    all.push(Arc::downgrade(&f));
+                    lists.push(f.clone());
+                    current = Some(f);
+                    made = true;
+                }
+                peak = peak.max(all.iter().filter(|w| w.strong_count() > 0).count());
+            }
+            peak = peak.max(all.iter().filter(|w| w.strong_count() > 0).count());
+            assert_eq!(made, change == 1, "change {change}");
+        }
+        assert!(peak <= 2, "peak {peak}");
+        lists.remove(0);
+        let alive = old.as_ref().is_some_and(|w| w.strong_count() > 0);
+        let sv = survivor.as_ref().is_some_and(|w| w.strong_count() > 0);
+        assert_eq!(super::remake_step(settle, settle, alive, sv, super::REMAKE_MAX_WAIT), super::RemakeStep::Make);
     }
 }

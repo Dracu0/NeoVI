@@ -654,7 +654,7 @@ impl AliasPolicy {
             // Explicitly empty disables just this rule, leaving the older safeguards intact.
             own: own.map_or_else(|| vec![DXGI_FORMAT_R11G11B10_FLOAT.0], formats),
             whole: whole.map_or_else(Vec::new, formats),
-            // VODKA already gives each member its own memory on roomy cards.
+            // The layer already gives each member its own memory on roomy cards.
             // Do not raise the global overlap threshold on tight budgets.
             min: min.and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(0.0).clamp(0.0, 1.0),
             automatic: own.is_none(),
@@ -1256,31 +1256,323 @@ struct Packed {
     address: usize,
 }
 
-/// The offsets of `ones` in `heaps_n` heaps, and each heap's members (from,
-/// to, member): largest first, each at the lowest offset (0, or the end of
-/// one placed) where everything placed that it would overlap shares a page
-/// with it (`shares`). Those of no bytes are left at 0, in no heap.
-fn pack(ones: &[Packed], shares: &[Vec<bool>], heaps_n: usize) -> (Vec<u64>, Vec<Vec<(u64, u64, usize)>>) {
-    let mut order: Vec<usize> = (0..ones.len()).filter(|&i| ones[i].size > 0).collect();
-    order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].size), ones[i].address));
-    let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
-    let mut ends: Vec<Vec<u64>> = vec![vec![0]; heaps_n];
-    let mut offsets = vec![0u64; ones.len()];
-    for &i in &order {
-        let one = &ones[i];
-        let there = &mut placed[one.heap];
-        let at = ends[one.heap]
-            .iter()
-            .map(|&end| end.next_multiple_of(one.alignment))
-            .find(|&at| there.iter().all(|&(from, to, j)| to <= at || from >= at + one.size || shares[i][j]))
-            .unwrap_or(0);
-        offsets[i] = at;
-        there.push((at, at + one.size, i));
-        let end = at + one.size;
-        let ends = &mut ends[one.heap];
-        if let Err(spot) = ends.binary_search(&end) {
-            ends.insert(spot, end);
+/// Compact bitmatrix of pairwise conflicts (`u != v && !shares[u][v]`) plus
+/// per-member size/alignment metadata for one heap (`larpcity-neo 076fa5ee95`).
+struct ConflictGraph {
+    members: Vec<usize>,
+    sizes: Vec<u64>,
+    aligns: Vec<u64>,
+    addrs: Vec<usize>,
+    wcd: Vec<u64>,
+    words: usize,
+    bits: Vec<u64>,
+    max_align: u64,
+}
+
+impl ConflictGraph {
+    fn build(ones: &[Packed], shares: &[Vec<bool>], members: Vec<usize>) -> Self {
+        let m = members.len();
+        let words = m.div_ceil(64);
+        let sizes: Vec<u64> = members.iter().map(|&i| ones[i].size).collect();
+        let aligns: Vec<u64> = members.iter().map(|&i| ones[i].alignment.max(1)).collect();
+        let addrs: Vec<usize> = members.iter().map(|&i| ones[i].address).collect();
+        let max_align = aligns.iter().copied().max().unwrap_or(PAGE as u64).max(1);
+        let mut bits = vec![0u64; m * words];
+        let mut wcd = vec![0u64; m];
+        for u in 0..m {
+            let gi = members[u];
+            let row = u * words;
+            for v in (u + 1)..m {
+                let gj = members[v];
+                if !shares[gi][gj] {
+                    bits[row + (v >> 6)] |= 1u64 << (v & 63);
+                    bits[v * words + (u >> 6)] |= 1u64 << (u & 63);
+                    wcd[u] = wcd[u].saturating_add(sizes[v]);
+                    wcd[v] = wcd[v].saturating_add(sizes[u]);
+                }
+            }
         }
+        Self { members, sizes, aligns, addrs, wcd, words, bits, max_align }
+    }
+
+    #[inline]
+    fn conflicts(&self, u: usize, v: usize) -> bool {
+        ((self.bits[u * self.words + (v >> 6)] >> (v & 63)) & 1) != 0
+    }
+}
+
+fn rounded_heap_bytes(top: u64, max_align: u64) -> u64 {
+    top.max(PAGE as u64)
+        .next_multiple_of(PAGE as u64)
+        .next_multiple_of(max_align.max(1))
+}
+
+struct PackCandidate {
+    offsets: Vec<u64>,
+    placed: Vec<(u64, u64, usize)>,
+    order: Vec<usize>,
+    top: u64,
+    rounded: u64,
+}
+
+/// O(n^2) single-sweep interval placer: maintains placed intervals sorted by
+/// start offset so First-Fit breaks on the first disjoint interval past `at + sz`
+/// and Best-Fit picks the tightest aligned gap between conflicting intervals.
+fn place_order_sweep(g: &ConflictGraph, order: &[usize], best_fit: bool) -> Option<PackCandidate> {
+    let m = g.members.len();
+    let mut placed: Vec<(u64, u64, usize)> = Vec::with_capacity(m);
+    let mut offsets = vec![0u64; m];
+    let mut top = 0u64;
+    for &u in order {
+        let sz = g.sizes[u];
+        let al = g.aligns[u];
+        let at = if !best_fit {
+            let mut at = 0u64;
+            for &(from, to, v) in &placed {
+                if !g.conflicts(u, v) || to <= at {
+                    continue;
+                }
+                let end = at.checked_add(sz)?;
+                if from >= end {
+                    break;
+                }
+                at = to.next_multiple_of(al);
+            }
+            at
+        } else {
+            let mut cur = 0u64;
+            let mut best: Option<(u64, u64)> = None;
+            for &(from, to, v) in &placed {
+                if !g.conflicts(u, v) || to <= cur {
+                    continue;
+                }
+                let aligned = cur.next_multiple_of(al);
+                if let Some(end) = aligned.checked_add(sz)
+                    && from >= end
+                {
+                    let gap = from - aligned;
+                    if best.is_none_or(|(bg, ba)| gap < bg || (gap == bg && aligned < ba)) {
+                        best = Some((gap, aligned));
+                    }
+                }
+                cur = cur.max(to);
+            }
+            best.map_or_else(|| cur.next_multiple_of(al), |(_, a)| a)
+        };
+        let end = at.checked_add(sz)?;
+        offsets[u] = at;
+        top = top.max(end);
+        let spot = placed.partition_point(|&(from, _, _)| from <= at);
+        placed.insert(spot, (at, end, u));
+    }
+    let rounded = rounded_heap_bytes(top, g.max_align);
+    Some(PackCandidate { offsets, placed, order: order.to_vec(), top, rounded })
+}
+
+fn greedy_heavy_clique(g: &ConflictGraph) -> (Vec<usize>, u64) {
+    let m = g.members.len();
+    if m == 0 {
+        return (Vec::new(), 0);
+    }
+    let Some(seed) = (0..m).max_by_key(|&u| {
+        (g.sizes[u].saturating_add(g.wcd[u]), g.sizes[u], std::cmp::Reverse(g.addrs[u]))
+    }) else {
+        return (Vec::new(), 0);
+    };
+    let mut clique = vec![seed];
+    let mut in_clique = vec![false; m];
+    in_clique[seed] = true;
+    let mut weight = g.sizes[seed];
+    while let Some(next) = (0..m)
+        .filter(|&u| !in_clique[u] && clique.iter().all(|&c| g.conflicts(u, c)))
+        .max_by_key(|&u| (g.sizes[u], g.wcd[u], std::cmp::Reverse(g.addrs[u])))
+    {
+        in_clique[next] = true;
+        clique.push(next);
+        weight = weight.saturating_add(g.sizes[next]);
+    }
+    (clique, rounded_heap_bytes(weight, g.max_align))
+}
+
+fn dsatur_order(g: &ConflictGraph) -> Vec<usize> {
+    let m = g.members.len();
+    let mut used = vec![false; m];
+    let mut sat_bytes = vec![0u64; m];
+    let mut sat_deg = vec![0u32; m];
+    let mut order = Vec::with_capacity(m);
+    for _ in 0..m {
+        let Some(u) = (0..m)
+            .filter(|&i| !used[i])
+            .max_by_key(|&i| {
+                (sat_bytes[i], sat_deg[i], g.wcd[i], g.sizes[i], std::cmp::Reverse(g.addrs[i]))
+            })
+        else {
+            break;
+        };
+        used[u] = true;
+        order.push(u);
+        let sz = g.sizes[u];
+        for v in 0..m {
+            if !used[v] && g.conflicts(u, v) {
+                sat_bytes[v] = sat_bytes[v].saturating_add(sz);
+                sat_deg[v] += 1;
+            }
+        }
+    }
+    order
+}
+
+/// Deterministic Reverse-size First-Fit baseline for a single heap.
+fn pack_baseline_heap(g: &ConflictGraph) -> PackCandidate {
+    let mut order: Vec<usize> = (0..g.members.len()).collect();
+    order.sort_by_key(|&u| (std::cmp::Reverse(g.sizes[u]), g.addrs[u]));
+    place_order_sweep(g, &order, false).expect("baseline placement fits in u64")
+}
+
+/// Deterministic conflict-graph portfolio (`larpcity-neo 076fa5ee95`): tries
+/// Reverse-size FF/BF, Alignment-First, Weighted Conflict Degree, Size+WCD,
+/// Greedy Heavy Weighted Clique core (+ early exit), byte-weighted DSATUR, and
+/// bounded promotion, monotonically keeping the baseline unless rounded heap
+/// bytes strictly shrink.
+fn pack_heap(g: &ConflictGraph) -> PackCandidate {
+    let m = g.members.len();
+    let mut best = pack_baseline_heap(g);
+    if m <= 1 {
+        return best;
+    }
+    let consider = |best: &mut PackCandidate, order: &[usize]| -> bool {
+        let mut improved = false;
+        for best_fit in [false, true] {
+            if let Some(cand) = place_order_sweep(g, order, best_fit)
+                && cand.rounded < best.rounded
+            {
+                *best = cand;
+                improved = true;
+            }
+        }
+        improved
+    };
+
+    // Reverse-size Best-Fit.
+    let rev_size = best.order.clone();
+    if let Some(cand) = place_order_sweep(g, &rev_size, true)
+        && cand.rounded < best.rounded
+    {
+        best = cand;
+    }
+
+    // Greedy Heavy Weighted Clique lower bound + early exit.
+    let (clique, clique_lower) = greedy_heavy_clique(g);
+    if best.rounded <= clique_lower {
+        return best;
+    }
+
+    // Alignment-First.
+    let mut align_first: Vec<usize> = (0..m).collect();
+    align_first.sort_by_key(|&u| (std::cmp::Reverse(g.aligns[u]), std::cmp::Reverse(g.sizes[u]), g.addrs[u]));
+    let _ = consider(&mut best, &align_first);
+    if best.rounded <= clique_lower {
+        return best;
+    }
+
+    // Weighted Conflict Degree (WCD).
+    let mut by_wcd: Vec<usize> = (0..m).collect();
+    by_wcd.sort_by_key(|&u| (std::cmp::Reverse(g.wcd[u]), std::cmp::Reverse(g.sizes[u]), g.addrs[u]));
+    let _ = consider(&mut best, &by_wcd);
+    if best.rounded <= clique_lower {
+        return best;
+    }
+
+    // Size + WCD.
+    let mut size_wcd: Vec<usize> = (0..m).collect();
+    size_wcd.sort_by_key(|&u| (std::cmp::Reverse(g.sizes[u]), std::cmp::Reverse(g.wcd[u]), g.addrs[u]));
+    let _ = consider(&mut best, &size_wcd);
+    if best.rounded <= clique_lower {
+        return best;
+    }
+
+    // Clique core first, remaining by WCD then size.
+    let mut in_clique = vec![false; m];
+    for &c in &clique {
+        in_clique[c] = true;
+    }
+    let mut clique_order = clique;
+    clique_order.sort_by_key(|&u| (std::cmp::Reverse(g.sizes[u]), std::cmp::Reverse(g.wcd[u]), g.addrs[u]));
+    clique_order.extend(by_wcd.iter().copied().filter(|&u| !in_clique[u]));
+    let _ = consider(&mut best, &clique_order);
+    if best.rounded <= clique_lower {
+        return best;
+    }
+
+    // Byte-weighted DSATUR.
+    let dsatur = dsatur_order(g);
+    let _ = consider(&mut best, &dsatur);
+    if best.rounded <= clique_lower {
+        return best;
+    }
+
+    // Bounded promotion of top-reaching culprits in the winning order.
+    const PROMOTE_LIMIT: usize = 8;
+    let base_order = best.order.clone();
+    let base_top = best.top;
+    let mut culprits: Vec<usize> = best
+        .placed
+        .iter()
+        .filter(|&&(_, to, _)| to == base_top)
+        .map(|&(_, _, u)| u)
+        .collect();
+    culprits.sort_by_key(|&u| (std::cmp::Reverse(g.sizes[u]), g.addrs[u]));
+    culprits.truncate(PROMOTE_LIMIT);
+    for culprit in culprits {
+        let Some(pos) = base_order.iter().position(|&u| u == culprit) else { continue };
+        if pos == 0 {
+            continue;
+        }
+        let mut to_front = base_order.clone();
+        to_front.remove(pos);
+        to_front.insert(0, culprit);
+        let _ = consider(&mut best, &to_front);
+        if best.rounded <= clique_lower {
+            break;
+        }
+        if let Some(first_conflict) = base_order[..pos].iter().position(|&v| g.conflicts(culprit, v))
+            && first_conflict > 0
+        {
+            let mut before_conflict = base_order.clone();
+            before_conflict.remove(pos);
+            before_conflict.insert(first_conflict, culprit);
+            let _ = consider(&mut best, &before_conflict);
+            if best.rounded <= clique_lower {
+                break;
+            }
+        }
+    }
+    best
+}
+
+/// The offsets of `ones` in `heaps_n` heaps, and each heap's members (from,
+/// to, member): each heap runs the deterministic conflict-graph portfolio
+/// ([`pack_heap`]), monotonically keeping the Reverse-size First-Fit baseline
+/// unless rounded heap bytes strictly shrink. Those of no bytes are left at 0,
+/// in no heap.
+fn pack(ones: &[Packed], shares: &[Vec<bool>], heaps_n: usize) -> (Vec<u64>, Vec<Vec<(u64, u64, usize)>>) {
+    let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
+    let mut offsets = vec![0u64; ones.len()];
+    for h in 0..heaps_n {
+        let members: Vec<usize> = (0..ones.len()).filter(|&i| ones[i].heap == h && ones[i].size > 0).collect();
+        if members.is_empty() {
+            continue;
+        }
+        let g = ConflictGraph::build(ones, shares, members);
+        let best = pack_heap(&g);
+        for (u, &gi) in g.members.iter().enumerate() {
+            offsets[gi] = best.offsets[u];
+        }
+        placed[h] = best
+            .placed
+            .into_iter()
+            .map(|(from, to, u)| (from, to, g.members[u]))
+            .collect();
     }
     (offsets, placed)
 }
@@ -1995,5 +2287,91 @@ mod tiled_layout_tests {
         assert_eq!(reserved_desc(&texture).Alignment, 0);
         let buffer = buffer_desc(1 << 16);
         assert_eq!(reserved_desc(&buffer).Layout, buffer.Layout);
+    }
+
+    fn verify_pack_sound(ones: &[Packed], shares: &[Vec<bool>], offsets: &[u64], placed: &[Vec<(u64, u64, usize)>]) {
+        for (i, one) in ones.iter().enumerate() {
+            if one.size == 0 {
+                assert_eq!(offsets[i], 0);
+                continue;
+            }
+            assert_eq!(offsets[i] % one.alignment.max(1), 0, "member {i} unaligned");
+        }
+        for heap in placed {
+            for a in 0..heap.len() {
+                let (af, at, ai) = heap[a];
+                for b in (a + 1)..heap.len() {
+                    let (bf, bt, bi) = heap[b];
+                    if af < bt && bf < at {
+                        assert!(shares[ai][bi], "members {ai} and {bi} overlap without sharing");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn five_member_diamond_shrinks_from_36_mib_to_30_mib() {
+        const MIB: u64 = 1 << 20;
+        let align = PAGE as u64;
+        let ones = [
+            Packed { size: 12 * MIB, alignment: align, heap: 0, address: 0 },
+            Packed { size: 12 * MIB, alignment: align, heap: 0, address: 1 },
+            Packed { size: 12 * MIB, alignment: align, heap: 0, address: 2 },
+            Packed { size: 12 * MIB, alignment: align, heap: 0, address: 3 },
+            Packed { size: 6 * MIB, alignment: align, heap: 0, address: 4 },
+        ];
+        // Sharing 5-cycle: 0-1-2-4-3-0.
+        let mut shares = vec![vec![false; 5]; 5];
+        for (a, b) in [(0, 1), (1, 2), (2, 4), (4, 3), (3, 0)] {
+            shares[a][b] = true;
+            shares[b][a] = true;
+        }
+        let g = ConflictGraph::build(&ones, &shares, vec![0, 1, 2, 3, 4]);
+        let baseline = pack_baseline_heap(&g);
+        assert_eq!(baseline.rounded, 36 * MIB);
+
+        let (offsets, placed) = pack(&ones, &shares, 1);
+        verify_pack_sound(&ones, &shares, &offsets, &placed);
+        let top = placed[0].iter().map(|p| p.1).max().unwrap();
+        assert_eq!(rounded_heap_bytes(top, align), 30 * MIB);
+    }
+
+    #[test]
+    fn portfolio_is_monotonic_and_sound_including_multi_word_bitmatrix() {
+        let p = PAGE as u64;
+        let mut seed = 0xd1b5_4a32_d192_ed03u64;
+        let mut rnd = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for case in 0..40 {
+            let n = if case == 0 { 80 } else { 4 + rnd(36) as usize };
+            let ones: Vec<Packed> = (0..n)
+                .map(|i| Packed {
+                    size: (1 + rnd(16)) * p,
+                    alignment: p << rnd(3),
+                    heap: 0,
+                    address: i,
+                })
+                .collect();
+            let mut shares = vec![vec![false; n]; n];
+            for i in 0..n {
+                for j in (i + 1)..n {
+                    let s = rnd(100) < 35;
+                    shares[i][j] = s;
+                    shares[j][i] = s;
+                }
+            }
+            let g = ConflictGraph::build(&ones, &shares, (0..n).collect());
+            let baseline = pack_baseline_heap(&g);
+            let (offsets, placed) = pack(&ones, &shares, 1);
+            verify_pack_sound(&ones, &shares, &offsets, &placed);
+            let top = placed[0].iter().map(|x| x.1).max().unwrap_or(0);
+            let got = rounded_heap_bytes(top, g.max_align);
+            assert!(got <= baseline.rounded, "case {case}: {got} > baseline {}", baseline.rounded);
+        }
     }
 }

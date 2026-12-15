@@ -1666,6 +1666,34 @@ fn made_ahead(hosted: &Arc<Hosted>) {
     }
 }
 
+/// Atomic count of workers currently inside `make_early`, incremented with
+/// `AcqRel` before sampling `early_undrained()` so concurrent workers cannot
+/// overshoot [`EARLY_MOST`] (`vodka 24c529afd3`).
+static EARLY_MAKING: AtomicU64 = AtomicU64::new(0);
+
+struct EarlyMakingGuard(&'static AtomicU64);
+
+impl Drop for EarlyMakingGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn try_reserve_early(
+    making: &'static AtomicU64,
+    undrained: impl FnOnce() -> u64,
+    most: u64,
+) -> Option<EarlyMakingGuard> {
+    let prior = making.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    let guard = EarlyMakingGuard(making);
+    if prior.saturating_add(undrained()) < most {
+        Some(guard)
+    } else {
+        drop(guard);
+        None
+    }
+}
+
 fn make_early(hosted: Arc<Hosted>) {
     use crate::texevents::MadeEarly;
     let cancelled = take_ahead_cancelled(&hosted);
@@ -1674,11 +1702,11 @@ fn make_early(hosted: Arc<Hosted>) {
         hosted.early_dealt_with();
         return;
     }
-    if crate::texevents::early_undrained().0 >= EARLY_MOST {
+    let Some(_slot) = try_reserve_early(&EARLY_MAKING, || crate::texevents::early_undrained().0, EARLY_MOST) else {
         add(EARLY_HELD_BACK, 1);
         hosted.not_given_early();
         return;
-    }
+    };
     let made = hosted.make_early();
     add(
         match made {
@@ -2481,6 +2509,13 @@ struct Store {
     limit: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DropReason {
+    OverTarget,
+    Ceiling,
+    Sparse,
+}
+
 impl Store {
     /// The texture of `name` for a change of a handle of description `key`
     /// (texinfo `texinfo`, for the premise), now one of its users, with its
@@ -2596,14 +2631,14 @@ impl Store {
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         let mut free = heaps.saturating_sub(taken) + going;
         while free < asked {
-            let Some(bytes) = self.drop_oldest(frame) else { break };
+            let Some(bytes) = self.drop_oldest(frame, DropReason::OverTarget) else { break };
             free += bytes;
         }
     }
 
     fn trim_to_limit(&mut self, frame: u64) {
         while self.limit == 0 || self.kept_bytes > self.limit {
-            if self.drop_oldest(frame).is_none() {
+            if self.drop_oldest(frame, DropReason::Ceiling).is_none() {
                 break;
             }
         }
@@ -2624,36 +2659,74 @@ impl Store {
         let mut dropped = 0;
         for since in picked {
             if let Some(name) = self.kept.remove(&since) {
-                self.drop_named(frame, name);
+                self.drop_named(frame, name, DropReason::Sparse);
                 dropped += 1;
             }
         }
         dropped
     }
 
-    fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
+    fn drop_oldest(&mut self, frame: u64, reason: DropReason) -> Option<u64> {
         let (_, name) = self.kept.pop_first()?;
-        self.drop_named(frame, name)
+        self.drop_named(frame, name, reason)
+    }
+
+    /// Coalesces consecutive dropped-byte entries sharing `(started, frame)`
+    /// (`vodka a99e7d9582`).
+    fn note_drop(&mut self, frame: u64, bytes: u64) {
+        self.note_drop_at(crate::host::started(), frame, bytes);
+    }
+
+    fn note_drop_at(&mut self, started: u64, frame: u64, bytes: u64) {
+        if let Some(last) = self.going.back_mut()
+            && last.0 == started
+            && last.1 == frame
+        {
+            last.2 = last.2.saturating_add(bytes);
+        } else {
+            self.going.push_back((started, frame, bytes));
+        }
     }
 
     /// Kept texture `name`, out of [`Store::kept`] already, leaves the store
     /// (counted): its bytes.
-    /// (LarpCity PR #5691: heap compaction.)
-    fn drop_named(&mut self, frame: u64, name: Name) -> Option<u64> {
+    /// (LarpCity PR #5691: heap compaction; `larpcity/larp 3bd1b4b398` `#6865`
+    /// splits over-target vs LRU-ceiling drop counters.)
+    fn drop_named(&mut self, frame: u64, name: Name, reason: DropReason) -> Option<u64> {
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
-        self.going.push_back((crate::host::started(), frame, s.bytes));
+        self.note_drop(frame, s.bytes);
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
-        crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
-        crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
+        match reason {
+            DropReason::OverTarget => {
+                add(DROPPED_OVER_TARGET, 1);
+                add(DROPPED_OVER_TARGET_BYTES, s.bytes);
+                crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
+                crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
+            }
+            DropReason::Ceiling => {
+                add(DROPPED_CEILING, 1);
+                add(DROPPED_CEILING_BYTES, s.bytes);
+                crate::cardmem::add(crate::cardmem::KEPT_DROPPED_CEILING, 1);
+                crate::cardmem::add(crate::cardmem::KEPT_DROPPED_CEILING_BYTES, s.bytes);
+            }
+            DropReason::Sparse => {}
+        }
         Some(s.bytes)
     }
 }
 
 /// An explicit launch limit takes precedence over the target-based ceiling.
+/// When `target < 6 GiB`, scale down to `(target / 48).clamp(64 MiB, 128 MiB)`.
 fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
-    cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, 512 << 20))
+    cap.unwrap_or_else(|| {
+        if target < (6 << 30) {
+            (target / 48).clamp(64 << 20, 128 << 20)
+        } else {
+            (target / 24).clamp(128 << 20, 512 << 20)
+        }
+    })
 }
 
 /// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
@@ -3268,23 +3341,37 @@ fn send_loaded_detile(handle: u64, job: LoadedDetile) -> Result<(), LoadedDetile
 
 fn run_loaded_detile(handle: u64, job: LoadedDetile) {
     let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if with_mips_read(|m| m.is_some_and(|m| record_ref(m, handle).is_ok())) {
+        if with_mips_read(|m| {
+            m.is_some_and(|m| {
+                record_ref(m, handle).is_ok_and(|r| {
+                    r.loaded
+                        .as_ref()
+                        .is_some_and(|l| l.landing.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &job.landing)))
+                })
+            })
+        }) {
             let (upload, readback) = loaded_detile(job.texture, &job.shape, &job.hosted, &job.snapshot.0);
-            publish_loaded_detile(handle, &job.hosted, upload, readback);
+            publish_loaded_detile(handle, &job.hosted, &job.landing, upload, readback);
         }
     }));
     if finished.is_err() {
         tracing::warn!(handle, "mips: loaded texture detiling panicked");
-        publish_loaded_detile(handle, &job.hosted, None, Readback::Unavailable);
+        publish_loaded_detile(handle, &job.hosted, &job.landing, None, Readback::Unavailable);
     }
     job.landing.finish();
 }
 
-fn publish_loaded_detile(handle: u64, hosted: &Arc<Hosted>, upload: Option<Op>, readback: Readback<Hosted, Unsent>) {
+fn publish_loaded_detile(
+    handle: u64,
+    hosted: &Arc<Hosted>,
+    landing: &Arc<Landing>,
+    upload: Option<Op>,
+    readback: Readback<Hosted, Unsent>,
+) {
     with_mips(|m| {
         if let Ok(r) = record(m, handle)
             && let Some(loading) = r.loaded.as_mut()
-            && loading.landing.is_some()
+            && loading.landing.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, landing))
         {
             let has_upload = upload.is_some() && !matches!(readback, Readback::Unavailable);
             loading.readback = readback;
@@ -3647,7 +3734,7 @@ fn read_level(handle: u64, level: u32, detail: bool) -> Result<CpuImage, String>
                 // SAFETY: cloned `buffer` and `pin` keep the mapping and arena
                 // cut alive even if the handle is sent or released; `at` names
                 // an immutable upload cut.
-                let bytes = unsafe { tight(base, &at, plan.rows, plan.row_bytes) };
+                let bytes = unsafe { tight_upload(base, &at, plan.rows, plan.row_bytes) };
                 drop((buffer, pin));
                 add(IMAGES_UPLOAD, 1);
                 return Ok(plan.image(bytes));
@@ -3839,6 +3926,95 @@ unsafe fn tight(base: *const u8, parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRI
             out.extend_from_slice(from);
         }
     }
+    out
+}
+
+/// Copies upload (write-combined) subresource rows into a packed buffer using
+/// runtime-detected AVX2 `MOVNTDQA` (`_mm256_stream_load_si256`) when
+/// `row_bytes >= 32` and base/offset/pitch are 32-byte aligned, with scalar
+/// fallback for unaligned rows or remainders (`clancy c7548042bc`,
+/// `GimzzyLarp d66e3179d4` `#6555`).
+///
+/// # Safety
+/// `base` holds every footprint in `parts`.
+unsafe fn tight_upload(
+    base: *const u8,
+    parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+    rows: u32,
+    row_bytes: u32,
+) -> Vec<u8> {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: runtime-checked AVX2 support; caller guarantees `base` holds every footprint.
+        return unsafe { tight_upload_avx2(base, parts, rows, row_bytes) };
+    }
+    // SAFETY: caller's contract matches `tight`.
+    unsafe { tight(base, parts, rows, row_bytes) }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn tight_upload_avx2(
+    base: *const u8,
+    parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+    rows: u32,
+    row_bytes: u32,
+) -> Vec<u8> {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::{__m256i, _mm_mfence, _mm256_storeu_si256, _mm256_stream_load_si256};
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::{__m256i, _mm_mfence, _mm256_storeu_si256, _mm256_stream_load_si256};
+
+    let (rows, row_bytes) = (rows as usize, row_bytes as usize);
+    let total: usize = parts.iter().map(|(_, f)| f.Footprint.Depth as usize * rows * row_bytes).sum();
+    if total == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::<u8>::with_capacity(total);
+    let mut dst = out.as_mut_ptr();
+    let mut mfenced = false;
+    let base_aligned = (base as usize) & 31 == 0;
+    let chunks = row_bytes / 32;
+    let rem = row_bytes % 32;
+    let aligned_bytes = chunks * 32;
+    for (_, f) in parts {
+        let pitch = f.Footprint.RowPitch as usize;
+        let offset = f.Offset as usize;
+        let stream_ok = base_aligned && (offset & 31 == 0) && (pitch & 31 == 0) && row_bytes >= 32;
+        if stream_ok && !mfenced {
+            // SAFETY: orders prior WC writes ahead of streaming loads.
+            _mm_mfence();
+            mfenced = true;
+        }
+        let total_rows = f.Footprint.Depth as usize * rows;
+        for row in 0..total_rows {
+            // SAFETY: caller guarantees `base` holds every footprint row.
+            let src = unsafe { base.add(offset + row * pitch) };
+            if stream_ok {
+                for c in 0..chunks {
+                    let off = c * 32;
+                    // SAFETY: `stream_ok` guarantees 32-byte alignment of `src.add(off)`;
+                    // `_mm256_storeu_si256` allows unaligned `dst`.
+                    unsafe {
+                        let v = _mm256_stream_load_si256(src.add(off).cast::<__m256i>());
+                        _mm256_storeu_si256(dst.add(off).cast::<__m256i>(), v);
+                    }
+                }
+                if rem != 0 {
+                    // SAFETY: remainder stays inside `row_bytes` in both buffers.
+                    unsafe { std::ptr::copy_nonoverlapping(src.add(aligned_bytes), dst.add(aligned_bytes), rem) };
+                }
+            } else {
+                // SAFETY: non-overlapping slice copy within caller's footprint bounds.
+                unsafe { std::ptr::copy_nonoverlapping(src, dst, row_bytes) };
+            }
+            // SAFETY: `dst` stays inside `out`'s `total`-byte allocation.
+            dst = unsafe { dst.add(row_bytes) };
+        }
+    }
+    debug_assert_eq!(unsafe { dst.offset_from(out.as_ptr()) } as usize, total);
+    // SAFETY: loop wrote exactly `total` contiguous initialized bytes.
+    unsafe { out.set_len(total) };
     out
 }
 
@@ -4055,7 +4231,11 @@ const EARLY_PANICKED: usize = 51;
 const DEFERRED: usize = 52;
 const FALLBACK: usize = 53;
 const LANDING_US: usize = 54;
-const COUNTS: usize = 55;
+const DROPPED_OVER_TARGET: usize = 55;
+const DROPPED_OVER_TARGET_BYTES: usize = 56;
+const DROPPED_CEILING: usize = 57;
+const DROPPED_CEILING_BYTES: usize = 58;
+const COUNTS: usize = 59;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -4172,7 +4352,7 @@ pub(crate) fn line(frames: f64) {
             tracing::debug!(
                 "kept mip textures per frame: changes answered from a shown texture {:.2}, from a kept one {:.2}, not \
                  found {:.2}; reads not made {:.2}, {:.2} MB; textures kept {:.2}, dropped for the limit {:.2} ({:.2} \
-                 MB), kept ones replaced by a new texture of their name {:.2}, new textures of a name shown elsewhere \
+                 MB; over target {:.2} / {:.2} MB, LRU ceiling {:.2} / {:.2} MB), kept ones replaced by a new texture of their name {:.2}, new textures of a name shown elsewhere \
                  (not indexed) {:.2}; the check: pieces compared {:.1}, different {:.2} (expected 0), with nothing to \
                  compare {:.1}; now {kept} kept textures, {:.1} MB, {} shown; the card: {card}",
                 c[FROM_SHOWN],
@@ -4183,6 +4363,10 @@ pub(crate) fn line(frames: f64) {
                 c[KEPT_ENTERED],
                 c[DROPPED],
                 mb(DROPPED_BYTES),
+                c[DROPPED_OVER_TARGET],
+                mb(DROPPED_OVER_TARGET_BYTES),
+                c[DROPPED_CEILING],
+                mb(DROPPED_CEILING_BYTES),
                 c[SUPERSEDED],
                 c[NOT_INDEXED],
                 c[CHECK_COMPARED],
@@ -4491,7 +4675,10 @@ mod row_tests {
 
 #[cfg(test)]
 mod kept_limit_tests {
-    use super::{AtomicU64, CompactionMode, Mips, Relaxed, RwLock, compaction_mode, compaction_pressure, kept_limit, try_trim};
+    use super::{
+        AtomicU64, CompactionMode, Mips, Relaxed, RwLock, Store, compaction_mode,
+        compaction_pressure, kept_limit, tight, tight_upload, try_reserve_early, try_trim,
+    };
     use crate::cardmem::{Figures, compaction_threshold_for};
 
     #[test]
@@ -4565,11 +4752,76 @@ mod kept_limit_tests {
 
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
-        assert_eq!(kept_limit(0, None), 128 << 20);
+        assert_eq!(kept_limit(0, None), 64 << 20);
+        assert_eq!(kept_limit(4800 << 20, None), 100 << 20);
+        assert_eq!(kept_limit(6 << 30, None), 256 << 20);
         assert_eq!(kept_limit(7680 << 20, None), 320 << 20);
         assert_eq!(kept_limit(u64::MAX, None), 512 << 20);
         assert_eq!(kept_limit(7680 << 20, Some(0)), 0);
         assert_eq!(kept_limit(7680 << 20, Some(1024 << 20)), 1024 << 20);
+    }
+
+    #[test]
+    fn store_note_drop_coalesces_consecutive_same_started_and_frame() {
+        let mut store = Store::default();
+        store.note_drop_at(10, 100, 1 << 20);
+        store.note_drop_at(10, 100, 2 << 20);
+        store.note_drop_at(10, 101, 4 << 20);
+        store.note_drop_at(11, 101, 8 << 20);
+        let entries: Vec<_> = store.going.iter().copied().collect();
+        assert_eq!(entries, vec![(10, 100, 3 << 20), (10, 101, 4 << 20), (11, 101, 8 << 20)]);
+    }
+
+    #[test]
+    fn early_reservation_prevents_overshoot_across_making_and_undrained() {
+        static MAKING: AtomicU64 = AtomicU64::new(0);
+        let g1 = try_reserve_early(&MAKING, || 2, 4).expect("slot 1");
+        let g2 = try_reserve_early(&MAKING, || 2, 4).expect("slot 2");
+        assert!(try_reserve_early(&MAKING, || 2, 4).is_none());
+        drop(g1);
+        assert_eq!(MAKING.load(Relaxed), 1);
+        let g3 = try_reserve_early(&MAKING, || 2, 4).expect("slot 3");
+        drop((g2, g3));
+        assert_eq!(MAKING.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn tight_upload_matches_scalar_tight_for_aligned_remainder_and_unaligned_rows() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_SUBRESOURCE_FOOTPRINT,
+        };
+        #[repr(align(32))]
+        struct Aligned([u8; 4096]);
+        let mut buf = Aligned([0u8; 4096]);
+        for (i, b) in buf.0.iter_mut().enumerate() {
+            *b = ((i * 73 + 19) & 0xff) as u8;
+        }
+        let fp = |offset: u64, pitch: u32, depth: u32| {
+            (
+                0u32,
+                D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: offset,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT { RowPitch: pitch, Depth: depth, ..Default::default() },
+                },
+            )
+        };
+        let cases = [
+            // (base_off, parts, rows, row_bytes)
+            (0usize, vec![fp(0, 64, 2)], 3u32, 64u32),
+            (0usize, vec![fp(0, 64, 1), fp(256, 96, 2)], 2u32, 53u32),
+            (0usize, vec![fp(32, 64, 1)], 4u32, 17u32),
+            (0usize, vec![fp(16, 64, 1)], 2u32, 48u32),
+            (0usize, vec![fp(0, 48, 1)], 3u32, 36u32),
+            (1usize, vec![fp(0, 64, 1)], 3u32, 64u32),
+            (0usize, vec![fp(0, 64, 0)], 0u32, 64u32),
+        ];
+        for (base_off, parts, rows, row_bytes) in cases {
+            // SAFETY: all offsets and row extents fit inside `buf.0`.
+            let base = unsafe { buf.0.as_ptr().add(base_off) };
+            let expected = unsafe { tight(base, &parts, rows, row_bytes) };
+            let got = unsafe { tight_upload(base, &parts, rows, row_bytes) };
+            assert_eq!(got, expected, "base_off={base_off} rows={rows} row_bytes={row_bytes}");
+        }
     }
 }
 

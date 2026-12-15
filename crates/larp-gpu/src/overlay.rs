@@ -543,6 +543,86 @@ pub(crate) struct Picture {
     pub(crate) pixels: Vec<[u8; 3]>,
 }
 
+/// Precomputed glyph coverage relative to a rounded top-left origin.
+struct Cover {
+    w: usize,
+    h: usize,
+    data: Vec<f32>,
+}
+
+fn compute_glyph_cover(c: char, k: f32) -> Cover {
+    let glyph = font::glyph(c);
+    // Sampling uses the rounded origin; rounding the far edge separately can
+    // lose the final partial column or row.
+    let w = (glyph[0].len() as f32 * k).ceil() as usize;
+    let h = (GLYPH_H as f32 * k).ceil() as usize;
+    let mut data = Vec::with_capacity(w * h);
+    for dy in 0..h {
+        let (v0, v1) = (dy as f32 / k, (dy + 1) as f32 / k);
+        for dx in 0..w {
+            let (u0, u1) = (dx as f32 / k, (dx + 1) as f32 / k);
+            let mut cover = 0.0f32;
+            for gy in (v0 as usize)..glyph.len().min(v1.ceil() as usize) {
+                let tall = v1.min(gy as f32 + 1.0) - v0.max(gy as f32);
+                for gx in (u0 as usize)..glyph[gy].len().min(u1.ceil() as usize) {
+                    if glyph[gy][gx] {
+                        cover += tall * (u1.min(gx as f32 + 1.0) - u0.max(gx as f32));
+                    }
+                }
+            }
+            data.push((cover / ((u1 - u0) * (v1 - v0))).clamp(0.0, 1.0));
+        }
+    }
+    Cover { w, h, data }
+}
+
+/// Returns cached glyph coverage for ASCII glyphs keyed by `(c, k.to_bits())`.
+fn glyph_cover(c: char, k: f32) -> std::sync::Arc<Cover> {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    if !c.is_ascii() {
+        return Arc::new(compute_glyph_cover(c, k));
+    }
+    static CACHE: OnceLock<Mutex<HashMap<(char, u32), Arc<Cover>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (c, k.to_bits());
+    {
+        let map = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = map.get(&key) {
+            return Arc::clone(hit);
+        }
+    }
+    let built = Arc::new(compute_glyph_cover(c, k));
+    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= 1024 {
+        map.clear();
+    }
+    map.insert(key, Arc::clone(&built));
+    built
+}
+
+/// Emits a one-time warning when RivaTuner Statistics Server's hook DLL is
+/// loaded in this process (known to cause hook conflicts / present issues).
+pub(crate) fn warn_if_rtss_loaded() {
+    #[cfg(windows)]
+    {
+        static CHECKED: std::sync::Once = std::sync::Once::new();
+        CHECKED.call_once(|| {
+            const DLL: &[u16] = &[
+                b'R' as u16, b'T' as u16, b'S' as u16, b'S' as u16,
+                b'H' as u16, b'o' as u16, b'o' as u16, b'k' as u16,
+                b's' as u16, b'6' as u16, b'4' as u16, b'.' as u16,
+                b'd' as u16, b'l' as u16, b'l' as u16, 0,
+            ];
+            // SAFETY: null-terminated static UTF-16 module name.
+            let module = unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(DLL.as_ptr()) };
+            if !module.is_null() {
+                tracing::warn!("overlay: RTSSHooks64.dll (RivaTuner Statistics Server) is loaded; disable RTSS hooking if presentation flickers or crashes");
+            }
+        });
+    }
+}
+
 /// Draws `panel` as `look` has it. An edge is its place before scaling
 /// times the look's scale, rounded to a pixel. A glyph's pixels are laid
 /// over the picture by how much of each of the picture's they cover, so
@@ -668,38 +748,28 @@ fn raster(panel: &Panel, look: Look) -> Picture {
             if c == ' ' {
                 continue;
             }
-            let glyph = font::glyph(c);
             let left = look.margin + column * CELL_W + big;
             // The picture's pixels for one of the glyph's.
             let k = look.scale * big as f32;
             let (x0, y0) = (px(left), px(top));
-            // Sampling below uses the rounded origin. Rounding the far
-            // edge separately can lose the final partial column or row.
-            let x1 = (x0 + (glyph[0].len() as f32 * k).ceil() as u32).min(width);
-            let y1 = (y0 + (GLYPH_H as f32 * k).ceil() as u32).min(height);
+            let cover = glyph_cover(c, k);
+            // Sampling uses the rounded origin; rounding the far edge separately
+            // can lose the final partial column or row.
+            let x1 = (x0 + cover.w as u32).min(width);
+            let y1 = (y0 + cover.h as u32).min(height);
             for y in y0..y1 {
-                let (v0, v1) = ((y - y0) as f32 / k, (y + 1 - y0) as f32 / k);
+                let row = (y - y0) as usize * cover.w;
                 for x in x0..x1 {
-                    let (u0, u1) = ((x - x0) as f32 / k, (x + 1 - x0) as f32 / k);
-                    let mut cover = 0.0f32;
-                    for gy in (v0 as usize)..glyph.len().min(v1.ceil() as usize) {
-                        let tall = v1.min(gy as f32 + 1.0) - v0.max(gy as f32);
-                        for gx in (u0 as usize)..glyph[gy].len().min(u1.ceil() as usize) {
-                            if glyph[gy][gx] {
-                                cover += tall * (u1.min(gx as f32 + 1.0) - u0.max(gx as f32));
-                            }
-                        }
-                    }
-                    let cover = (cover / ((u1 - u0) * (v1 - v0))).clamp(0.0, 1.0);
-                    if cover > 0.0 {
+                    let c = cover.data[row + (x - x0) as usize];
+                    if c > 0.0 {
                         let at = (y * width + x) as usize;
-                        if cover >= 1.0 {
+                        if c >= 1.0 {
                             pixels[at] = colour;
                         } else {
                             let under = pixels[at];
                             pixels[at] = std::array::from_fn(|n| {
                                 let under_lin = lin[usize::from(under[n])];
-                                linear_to_srgb_u8(under_lin + (fg_lin[n] - under_lin) * cover)
+                                linear_to_srgb_u8(under_lin + (fg_lin[n] - under_lin) * c)
                             });
                         }
                     }

@@ -71,11 +71,16 @@ impl<T> WorkQueue<T> {
     }
 }
 
-/// Scales pool worker count conservatively by logical CPUs (`parallelism / 4`),
-/// clamped to `1..=max_workers.max(1)` (`1` for `< 8` CPUs, `2` for `8..11`,
-/// `3` for `12..15`, and `4` for `>= 16` when `max_workers >= 4`).
+/// Scales streaming pool worker count conservatively by logical CPUs
+/// (`vodka 3ab56a90fc`): capped at `2` workers on `<= 16T` (`1` for `< 8`),
+/// and `(parallelism / 6).clamp(3, 4)` above `16T`, bounded by `max_workers`.
 pub(crate) fn pool_workers(parallelism: usize, max_workers: usize) -> usize {
-    (parallelism / 4).clamp(1, max_workers.max(1))
+    let scaled = if parallelism <= 16 {
+        (parallelism / 4).clamp(1, 2)
+    } else {
+        (parallelism / 6).clamp(3, 4)
+    };
+    scaled.min(max_workers.max(1))
 }
 
 /// Logical CPU count reported by the runtime (falls back to 1).
@@ -153,12 +158,16 @@ mod tests {
             (7, 4, 1),
             (8, 4, 2),
             (11, 4, 2),
-            (12, 4, 3),
-            (15, 4, 3),
-            (16, 4, 4),
+            (12, 4, 2),
+            (15, 4, 2),
+            (16, 4, 2),
+            (17, 4, 3),
+            (18, 4, 3),
+            (23, 4, 3),
+            (24, 4, 4),
             (32, 4, 4),
             (32, 3, 3),
-            (16, 3, 3),
+            (16, 3, 2),
             (8, 3, 2),
             (0, 3, 1),
             (16, 0, 1),

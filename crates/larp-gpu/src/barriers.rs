@@ -109,6 +109,7 @@ pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
 // D3D12_BARRIER_ACCESS bits.
 pub(crate) const ACCESS_COMMON: u32 = 0;
+const ACCESS_CONSTANT_BUFFER: u32 = 0x2;
 const ACCESS_RENDER_TARGET: u32 = 0x8;
 pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
 const ACCESS_DEPTH_STENCIL_WRITE: u32 = 0x20;
@@ -480,10 +481,14 @@ pub(crate) fn bracketed_legacy_state(
 }
 
 /// Adapted from @frizzynero's Whiskey v0.1.2. Runtime recording only.
-/// Keep the experiment outside the pipeline manifest's LARP_/VKD3D_ inputs.
+/// Enable with LARP_SCOPED_BARRIERS=1. The pipeline manifest treats this as runtime-only.
 pub(crate) fn scoped_barriers() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VODKA_SCOPED_BARRIERS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        std::env::var_os("LARP_SCOPED_BARRIERS")
+            .or_else(|| std::env::var_os("VODKA_SCOPED_BARRIERS"))
+            .is_some_and(|v| v == "1")
+    })
 }
 
 /// Append only the required layout transitions. In particular, layouts()
@@ -497,7 +502,7 @@ pub(crate) fn append_bracket(
 ) {
     #[cfg(feature = "diagnostics")]
     let start = there.len();
-    for (sub, layout) in texture.layouts() {
+    for (sub, layout) in texture.layout_snapshot() {
         if let Some([to, from]) = bracket_range(texture.texture.as_raw(), sub, layout, access) {
             there.push(to);
             back.push(from);
@@ -605,6 +610,14 @@ pub(crate) fn read_first(texture: &ID3D12Resource, last: u32, depth: bool) -> Op
         _ => return None,
     };
     Some(around(texture, [0, 0, 0, 0, 0, 0], layout, ACCESS_COPY_SOURCE))
+}
+
+/// Records texture barriers onto a command list already known to be
+/// `ID3D12GraphicsCommandList7`, skipping the COM `QueryInterface`.
+pub(crate) fn record_known(list: &ID3D12GraphicsCommandList7, barriers: &[Texture]) {
+    if !barriers.is_empty() {
+        record(list, &[], barriers);
+    }
 }
 
 /// One `Barrier` call of the texture barriers `barriers` into `list`, a
@@ -1284,7 +1297,16 @@ impl Read {
     }
 
     fn push_texture(&mut self, at: usize, resource: *mut core::ffi::c_void, r: &TextureRecord, depth_unordered: bool, pooled: bool) {
-        let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
+        let [mut before, mut after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
+        // D3D12 Debug Layer error 1417: widen SYNC_NONE with ACCESS_NO_ACCESS to
+        // SYNC_ALL on multi-list ExecuteCommandLists scopes, while keeping
+        // SyncBefore = SYNC_NONE on LAYOUT_UNDEFINED or depth_unordered (error 1334).
+        if before.2 == SYNC_NONE && before.1 == ACCESS_NO_ACCESS && !depth_unordered && before.0 != LAYOUT_UNDEFINED {
+            before.2 = SYNC_ALL;
+        }
+        if after.2 == SYNC_NONE && after.1 == ACCESS_NO_ACCESS && after.0 != LAYOUT_UNDEFINED {
+            after.2 = SYNC_ALL;
+        }
         #[cfg(feature = "diagnostics")]
         if r.sub[1] != 0 || r.sub[0] != ALL_SUBRESOURCES {
             self.ranged_named.push(r.resource);
@@ -1549,6 +1571,186 @@ fn record_buffers(list: &HostList, barriers: &[Buffer]) {
     // SAFETY: Buffer matches D3D12_BUFFER_BARRIER. Callers hold the
     // resources and the slice through this call on an open list.
     unsafe { list.list7.Barrier(&[group]) };
+}
+
+fn card_copy_barriers_before(
+    compute: bool,
+    src: Option<*mut core::ffi::c_void>,
+    dst: *mut core::ffi::c_void,
+    dst_was_readable: bool,
+) -> ([Buffer; 2], usize) {
+    let shader_sync = if compute { SYNC_COMPUTE_SHADING } else { SYNC_ALL_SHADING };
+    // Graphics root/table descriptors use DATA_STATIC_WHILE_SET_AT_EXECUTE, which
+    // requires SYNC_DRAW on direct lists in addition to shader/compute stages.
+    let dst_read_sync = if compute { SYNC_COMPUTE_SHADING } else { SYNC_DRAW | SYNC_ALL_SHADING };
+    // Scope source waits strictly to GPU buffer writers (UAV shaders, ClearUAV,
+    // prior copies) — never SYNC_ALL / ACCESS_COMMON, which drains graphics
+    // RTV/DSV/OM/RT stages and flushes all caches on every snapshot copy.
+    let writer_sync = shader_sync | SYNC_CLEAR_UAV | SYNC_COPY;
+    let writer_access = ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST;
+    let mut barriers = [Buffer {
+        sync: [0, 0],
+        access: [0, 0],
+        resource: std::ptr::null_mut(),
+        offset: 0,
+        size: u64::MAX,
+    }; 2];
+    let mut count = 0;
+    if dst_was_readable {
+        barriers[count] = Buffer {
+            sync: [dst_read_sync, SYNC_COPY],
+            access: [ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE, ACCESS_COPY_DEST],
+            resource: dst,
+            offset: 0,
+            size: u64::MAX,
+        };
+        count += 1;
+    }
+    if let Some(src) = src {
+        barriers[count] = Buffer {
+            sync: [writer_sync, SYNC_COPY],
+            access: [writer_access, ACCESS_COPY_SOURCE],
+            resource: src,
+            offset: 0,
+            size: u64::MAX,
+        };
+        count += 1;
+    }
+    (barriers, count)
+}
+
+fn card_copy_barriers_after(
+    compute: bool,
+    src: Option<*mut core::ffi::c_void>,
+    dst: *mut core::ffi::c_void,
+) -> ([Buffer; 2], usize) {
+    let shader_sync = if compute { SYNC_COMPUTE_SHADING } else { SYNC_ALL_SHADING };
+    let dst_read_sync = if compute { SYNC_COMPUTE_SHADING } else { SYNC_DRAW | SYNC_ALL_SHADING };
+    // CopyBufferRegion only reads `src`; only subsequent GPU buffer writes need
+    // WAR ordering after `SYNC_COPY`, never a full-GPU SYNC_ALL / ACCESS_COMMON stall.
+    let writer_sync = shader_sync | SYNC_CLEAR_UAV | SYNC_COPY;
+    let writer_access = ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST;
+    let mut barriers = [Buffer {
+        sync: [SYNC_COPY, dst_read_sync],
+        access: [ACCESS_COPY_DEST, ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE],
+        resource: dst,
+        offset: 0,
+        size: u64::MAX,
+    }; 2];
+    let mut count = 1;
+    if let Some(src) = src {
+        barriers[count] = Buffer {
+            sync: [SYNC_COPY, writer_sync],
+            access: [ACCESS_COPY_SOURCE, writer_access],
+            resource: src,
+            offset: 0,
+            size: u64::MAX,
+        };
+        count += 1;
+    }
+    (barriers, count)
+}
+
+/// Scoped enhanced buffer barriers before copying a GPU shadow into the list's
+/// private `card_constants` slab (`HostList::card_constants_at` /
+/// `HostList::card_srv_padded`).
+pub(crate) fn card_copy_before(
+    list: &HostList,
+    src: Option<&ID3D12Resource>,
+    dst: &ID3D12Resource,
+    dst_was_readable: bool,
+) {
+    let (barriers, count) = card_copy_barriers_before(
+        list.compute,
+        src.map(Interface::as_raw),
+        dst.as_raw(),
+        dst_was_readable,
+    );
+    if count > 0 {
+        record_buffers(list, &barriers[..count]);
+    }
+}
+
+/// Scoped enhanced buffer barriers after copying into the list's private
+/// `card_constants` slab: makes the slab readable as a CBV/SRV and releases
+/// the shadow source from `SYNC_COPY` before subsequent GPU buffer writes.
+pub(crate) fn card_copy_after(
+    list: &HostList,
+    src: Option<&ID3D12Resource>,
+    dst: &ID3D12Resource,
+) {
+    let (barriers, count) = card_copy_barriers_after(
+        list.compute,
+        src.map(Interface::as_raw),
+        dst.as_raw(),
+    );
+    record_buffers(list, &barriers[..count]);
+}
+
+/// Intel auto-exposure pass ordering (adapted from larpcity-neo 40c084f648,
+/// GPL-3.0-or-later): the meter reads the exposure buffer and the sum also
+/// follows unordered writes that clear the two histograms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExposureMode {
+    None,
+    Histogram,
+    Full,
+}
+
+const METER_WAIT: Global = Global {
+    sync: [SYNC_ALL, SYNC_COMPUTE_SHADING],
+    access: [ACCESS_COMMON, ACCESS_COMMON],
+};
+const HISTOGRAM_WAIT: Global = Global {
+    sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+    access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+};
+
+fn exposure_mode(intel: bool, wine: bool, setting: &str) -> ExposureMode {
+    match setting.trim() {
+        "0" => ExposureMode::None,
+        "1" => ExposureMode::Full,
+        _ if !intel => ExposureMode::None,
+        _ if wine => ExposureMode::Histogram,
+        _ => ExposureMode::Full,
+    }
+}
+
+fn exposure_barriers(mode: ExposureMode, hash: &str) -> ([Global; 2], usize) {
+    if mode == ExposureMode::None || hash.len() != 16 {
+        return ([METER_WAIT; 2], 0);
+    }
+    let sums = hash.eq_ignore_ascii_case("214cae4f6e1ef745");
+    let meter = mode == ExposureMode::Full && (sums || hash.eq_ignore_ascii_case("e622b718b6d9b057"));
+    let mut out = [METER_WAIT; 2];
+    let mut n = 0;
+    if meter {
+        out[n] = METER_WAIT;
+        n += 1;
+    }
+    if sums {
+        out[n] = HISTOGRAM_WAIT;
+        n += 1;
+    }
+    (out, n)
+}
+
+/// Records Intel-only ordering barriers before the auto-exposure compute
+/// passes (`214cae4f6e1ef745` and `e622b718b6d9b057`). Overridable via
+/// `LARP_EXPOSURE_WAIT=0|1`.
+#[allow(dead_code)]
+pub(crate) fn exposure_wait(host_list: &HostList, hash: &str) {
+    static SETTING: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let setting = SETTING.get_or_init(|| std::env::var("LARP_EXPOSURE_WAIT").unwrap_or_default());
+    let intel = larp_shader::emit::host_is_intel();
+    if !intel && setting.is_empty() {
+        return;
+    }
+    let (barriers, n) = exposure_barriers(exposure_mode(intel, crate::host::on_wine(), setting), hash);
+    if n > 0 {
+        host_list.note_gpu_barrier_work();
+        record(&host_list.list7, &barriers[..n], &[]);
+    }
 }
 
 /// Only the copy side is known. Keep ALL/COMMON on the other side so
@@ -4063,5 +4265,68 @@ mod copy_source_layout_tests {
         assert_eq!(taken(layout, 1, TARGET | UNORDERED, R11G11B10, 1), Some(Taken::Cleared));
         assert!(!clearable_with(4, RGBA8_TYPELESS, 1, |_| true));
         assert_eq!(taken(layout, 1, UNORDERED, RGBA8_TYPELESS, 1), Some(Taken::Copied));
+    }
+
+    #[test]
+    fn card_copy_barriers_are_scoped_without_sync_all() {
+        let src = 0x1000usize as *mut core::ffi::c_void;
+        let dst = 0x2000usize as *mut core::ffi::c_void;
+        let readable = ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE;
+        let writer_access = ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST;
+
+        for (compute, expected_shader_sync, expected_dst_read_sync) in [
+            (false, SYNC_ALL_SHADING, SYNC_DRAW | SYNC_ALL_SHADING),
+            (true, SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING),
+        ] {
+            let expected_writer_sync = expected_shader_sync | SYNC_CLEAR_UAV | SYNC_COPY;
+            assert_eq!(expected_writer_sync & SYNC_ALL, 0);
+            assert_eq!(expected_dst_read_sync & SYNC_ALL, 0);
+
+            let (before, n) = card_copy_barriers_before(compute, Some(src), dst, false);
+            assert_eq!(n, 1);
+            assert_eq!(before[0].sync, [expected_writer_sync, SYNC_COPY]);
+            assert_eq!(before[0].access, [writer_access, ACCESS_COPY_SOURCE]);
+
+            let (before, n) = card_copy_barriers_before(compute, Some(src), dst, true);
+            assert_eq!(n, 2);
+            assert_eq!(before[0].sync, [expected_dst_read_sync, SYNC_COPY]);
+            assert_eq!(before[0].access, [readable, ACCESS_COPY_DEST]);
+            assert_eq!(before[1].sync, [expected_writer_sync, SYNC_COPY]);
+            assert_eq!(before[1].access, [writer_access, ACCESS_COPY_SOURCE]);
+
+            let (after, n) = card_copy_barriers_after(compute, Some(src), dst);
+            assert_eq!(n, 2);
+            assert_eq!(after[0].sync, [SYNC_COPY, expected_dst_read_sync]);
+            assert_eq!(after[0].access, [ACCESS_COPY_DEST, readable]);
+            assert_eq!(after[1].sync, [SYNC_COPY, expected_writer_sync]);
+            assert_eq!(after[1].access, [ACCESS_COPY_SOURCE, writer_access]);
+        }
+    }
+
+    #[test]
+    fn exposure_wait_tracks_intel_platform_and_hash() {
+        for intel in [false, true] {
+            for wine in [false, true] {
+                let expected = if !intel {
+                    ExposureMode::None
+                } else if wine {
+                    ExposureMode::Histogram
+                } else {
+                    ExposureMode::Full
+                };
+                assert_eq!(exposure_mode(intel, wine, ""), expected);
+                assert_eq!(exposure_mode(intel, wine, " 0"), ExposureMode::None);
+                assert_eq!(exposure_mode(intel, wine, "1\t"), ExposureMode::Full);
+            }
+        }
+        assert_eq!(exposure_barriers(ExposureMode::None, "214cae4f6e1ef745").1, 0);
+        let (h, n) = exposure_barriers(ExposureMode::Histogram, "214cae4f6e1ef745");
+        assert_eq!((n, h[0]), (1, HISTOGRAM_WAIT));
+        assert_eq!(exposure_barriers(ExposureMode::Histogram, "e622b718b6d9b057").1, 0);
+        let (f, n) = exposure_barriers(ExposureMode::Full, "214CAE4F6E1EF745");
+        assert_eq!((n, f[0], f[1]), (2, METER_WAIT, HISTOGRAM_WAIT));
+        let (m, n) = exposure_barriers(ExposureMode::Full, "e622b718b6d9b057");
+        assert_eq!((n, m[0]), (1, METER_WAIT));
+        assert_eq!(exposure_barriers(ExposureMode::Full, "d511f57ab09c0a90").1, 0);
     }
 }

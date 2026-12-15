@@ -72,7 +72,7 @@ matches_hash() {
     [[ ${digest%% *} == "$2" ]]
 }
 
-# HadesX23 (NeoVI #1103) recommends GE-Proton 11-16 or newer. Compare
+# HadesX23 (upstream PR #1103) recommends GE-Proton 11-16 or newer. Compare
 # versions across all Steam installs before choosing a fallback.
 find_proton() {
     local steam candidate name major minor best_major=-1 best_minor=-1

@@ -77,6 +77,7 @@
 //   after a far site reads past the record R[contribution + geometry] (the readers' [I]).
 // The rest is the translation as it came: every name is a number of the decompile.
 
+#include "ray_safe.hlsli"
 static uint _189;
 static bool _24534;
 
@@ -2333,7 +2334,7 @@ void comp_main()
                             {
                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                 RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
-                                rq.TraceRayInline(scene0, _3729, 0xA0u, rq_ray);
+                                rq.TraceRayInline(scene0, _3729, 0xA0u, ray_safe(rq_ray));
                                 while (rq.Proceed())
                                 {
                                     // the walk's stop (console 0x2b1c): the lane leaves where 65535u > its count of passes fails
@@ -6464,7 +6465,7 @@ void comp_main()
                             {
                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                 RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
-                                rq.TraceRayInline(scene0, _15329, 0xA0u, rq_ray);
+                                rq.TraceRayInline(scene0, _15329, 0xA0u, ray_safe(rq_ray));
                                 while (rq.Proceed())
                                 {
                                     // the walk's stop (console 0x8034): the lane leaves where 65535u > its count of passes fails

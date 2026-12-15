@@ -20,7 +20,7 @@
 // - Contact-shadow depth march (0x3100..0x4688: Mode 0 12-step and Mode 1 4-step + wave exchange + 8-step)
 //   unified into two [loop] marches (steps 0..3 pre-barrier, steps 4..11 post-barrier).
 // - Interface: user data b0 space0 (8 dwords), t252/t253 space1, immediate samplers s0..s4 space0,
-//   [numthreads(256, 1, 1)], no [WaveSize].
+//   [numthreads(256, 1, 1)], [WaveSize(32)].
 // jstBRA (larpcity/larp #5603, 9e7b1c3c48) and ly05010419 (VODKA #939). The tile list is R32_UINT, so
 // its word is read as uint and bit 14 is set with InterlockedOr (the typed-UAV fix of v0.2.2), and the
 // console-wave exchange marks are atomic ORs.
@@ -311,6 +311,7 @@ float eval_contact_step(
     }
 }
 
+[WaveSize(32)]
 [numthreads(256, 1, 1)]
 void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
 {

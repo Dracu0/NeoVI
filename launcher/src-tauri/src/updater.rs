@@ -467,8 +467,8 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
     let first = iter.next()?.as_os_str().to_str()?;
     let second = iter.next();
     match (first, second) {
-        // Keep legacy vodka*.exe names recognized so unpack() can detect and reject
-        // mixed pre-NeoVI archives during rollback (and still extract them if present).
+        // Recognize legacy executable entries so rollback can reject archives
+        // that contain a legacy core executable.
         (
             "neovi.exe" | "vodka.exe" | "larp.exe" | "neovi-launcher.exe"
             | "vodka-launcher.exe" | "LICENSE" | "README.md" | "CHANGELOG.md",

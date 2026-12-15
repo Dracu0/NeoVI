@@ -466,10 +466,31 @@ fn title_wc_heap_use() -> Option<[u64; 3]> {
 const EVERY: Duration = Duration::from_secs(30);
 /// How often the line is written when `LARP_MEM_LOG=1` is set in release builds.
 const EVERY_MEM_LOG: Duration = Duration::from_secs(10);
+/// How often the line is written automatically at `INFO` while VRAM stays over
+/// budget without `LARP_MEM_LOG=1` (`Darner 7316251ca3`).
+const EVERY_OVER: Duration = Duration::from_secs(300);
 
 fn mem_log_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARP_MEM_LOG").as_deref() == Ok("1"))
+}
+
+/// Returns `Some(as_info)` when `second()` should emit the pool summary now.
+fn should_log_summary(force_info: bool, debug: bool, over: bool, passed: bool, now: u64, last: u64) -> Option<bool> {
+    if !force_info && !debug && !over {
+        return None;
+    }
+    let every = if force_info {
+        EVERY_MEM_LOG
+    } else if debug {
+        EVERY
+    } else {
+        EVERY_OVER
+    };
+    if !passed && now < last.saturating_add(every.as_millis() as u64) {
+        return None;
+    }
+    Some(force_info || over)
 }
 
 /// When the line was last written, in milliseconds from [`START`]; whether
@@ -479,24 +500,26 @@ static WRITTEN: AtomicU64 = AtomicU64::new(0);
 static OVER: AtomicBool = AtomicBool::new(false);
 
 /// Once a second (the frame line's): writes the account's line every
-/// [`EVERY`], and at once when the card's use first passes its budget.
+/// [`EVERY`] (at `DEBUG`), every [`EVERY_MEM_LOG`] when `LARP_MEM_LOG=1`
+/// (at `INFO`), and automatically at `INFO` whenever `used > budget`
+/// (immediately on crossing, then every [`EVERY_OVER`]).
 pub(crate) fn second() {
     let force_info = mem_log_enabled();
-    if !force_info && !tracing::enabled!(tracing::Level::DEBUG) {
-        return;
-    }
-    let start = *START.get_or_init(Instant::now);
-    let now = start.elapsed().as_millis() as u64;
+    let debug = tracing::enabled!(tracing::Level::DEBUG);
     let groups = crate::host::host().and_then(|h| h.video_memory_groups());
     let over = groups.is_some_and(|[own, _]| own[1] > own[0]);
     let was_over = OVER.swap(over, Ordering::Relaxed);
     let passed = over && !was_over;
-    let every = if force_info { EVERY_MEM_LOG } else { EVERY };
-    if !passed && now < WRITTEN.load(Ordering::Relaxed) + every.as_millis() as u64 {
+    if !force_info && !debug && !over {
         return;
     }
+    let start = *START.get_or_init(Instant::now);
+    let now = start.elapsed().as_millis() as u64;
+    let Some(as_info) = should_log_summary(force_info, debug, over, passed, now, WRITTEN.load(Ordering::Relaxed)) else {
+        return;
+    };
     WRITTEN.store(now, Ordering::Relaxed);
-    line(groups, passed, force_info);
+    line(groups, passed, as_info);
 }
 
 /// The account's line. The kept mip textures' bytes in it are read under
@@ -576,6 +599,24 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, as_info: bool) {
         tracing::info!("{msg}");
     } else {
         tracing::debug!("{msg}");
+    }
+}
+
+#[cfg(test)]
+mod summary_log_tests {
+    use super::should_log_summary;
+
+    #[test]
+    fn logs_info_on_budget_crossing_and_every_five_minutes_without_mem_log() {
+        assert_eq!(should_log_summary(false, false, false, false, 60_000, 0), None);
+        assert_eq!(should_log_summary(false, false, true, true, 12_000, 0), Some(true));
+        assert_eq!(should_log_summary(false, false, true, false, 12_000 + 299_999, 12_000), None);
+        assert_eq!(should_log_summary(false, false, true, false, 12_000 + 300_000, 12_000), Some(true));
+        assert_eq!(should_log_summary(false, true, false, false, 15_000, 0), None);
+        assert_eq!(should_log_summary(false, true, false, false, 30_000, 0), Some(false));
+        assert_eq!(should_log_summary(false, true, true, false, 30_000, 0), Some(true));
+        assert_eq!(should_log_summary(true, false, false, false, 10_000, 0), Some(true));
+        assert_eq!(should_log_summary(true, false, false, false, 9_999, 0), None);
     }
 }
 

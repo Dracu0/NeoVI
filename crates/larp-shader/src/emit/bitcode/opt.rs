@@ -64,6 +64,7 @@ use crate::emit::shader::{
 
 mod amd_branches;
 mod guarded;
+mod guarded_facts;
 use amd_branches::AmdBranches;
 
 /// Dead-code elimination.
@@ -95,6 +96,17 @@ pub const WIDE: u32 = 4096;
 /// Reuse raw SRV loads across blocks dominated by the original load, while
 /// every path preserves its memory.
 pub const DOM_LOADS: u32 = 8192;
+/// Opt-in standalone loop-invariant code motion (`LARP_SHADER_OPT` bit 15;
+/// avoids `INT_RANGE = 128`, `FAST_MUL_LEGACY = 256`, `FAST_FP = 512`, `CLASS_CONE_MUL = 16384`).
+pub const LICM: u32 = 32768;
+/// Opt-in invariant DXIL heap handle hoisting (`LARP_SHADER_OPT` bit 16;
+/// reallocated from upstream 128 because NeoVI uses `INT_RANGE = 128`).
+pub const HOIST: u32 = 65536;
+/// Opt-in monotone guarded-demand simplification (`opt::guarded_facts`,
+/// `LARP_SHADER_OPT` bit 17; avoids `FAST_FP = 512`).
+pub const GUARDED_FACTS: u32 = 131072;
+/// Experimental opt-in passes (excluded from [`MODULE`] and [`ALL`] defaults).
+pub const OPT_IN: u32 = LICM | HOIST | GUARDED_FACTS;
 /// The passes over the module.
 pub const MODULE: u32 =
     DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | INT_RANGE | IDIOMS | GUARDS | WIDE | DOM_LOADS;
@@ -2376,13 +2388,21 @@ impl Module {
                     }
                     changed |= self.coalesce_raw_loads(cfg.wide_shifted_loads);
                 }
-                if passes & REUSE != 0 {
-                    if cfg.licm != LicmMode::None {
-                        changed |= self.hoist_loop_invariant(cfg.licm);
+                if passes & REUSE != 0 || passes & (LICM | HOIST) != 0 {
+                    if cfg.licm != LicmMode::None || passes & LICM != 0 {
+                        let mode = if passes & LICM != 0 {
+                            LicmMode::Full
+                        } else {
+                            cfg.licm
+                        };
+                        changed |= self.hoist_loop_invariant(mode);
                     }
-                    if cfg.hoist_heap_handles {
+                    if cfg.hoist_heap_handles || passes & HOIST != 0 {
                         changed |= self.hoist_heap_handles();
                     }
+                }
+                if passes & GUARDED_FACTS != 0 {
+                    changed |= self.simplify_guarded_uses();
                 }
                 if passes & FOLD != 0 {
                     changed |= self.fold_uniform_wave_reads();
@@ -4392,9 +4412,12 @@ impl Module {
                     }
                 }
             }
-            let uniform_x = self
-                .unary_arg(v, "dx.op.waveReadLaneFirst.f32", 118)
-                .or_else(|| {
+            let uniform_x = if self.keep_first_lane {
+                None
+            } else {
+                self.unary_arg(v, "dx.op.waveReadLaneFirst.f32", 118)
+            }
+            .or_else(|| {
                     let &[opcode, x, _] = self
                         .call_args(v, "dx.op.quadReadLaneAt.i32")
                         .or_else(|| self.call_args(v, "dx.op.quadReadLaneAt.f32"))?
@@ -4417,6 +4440,10 @@ impl Module {
             {
                 return Some(x);
             }
+        }
+        if self.keep_first_lane {
+            // (an AMD host's pixel program: the reads are the workaround, `set_keep_first_lane`)
+            return None;
         }
         let x = self
             .unary_arg(v, "dx.op.waveReadLaneFirst.i32", 118)
@@ -6383,6 +6410,104 @@ impl Module {
 
     fn is_deriv_call(&self, i: u32) -> bool {
         Self::is_deriv_op(&self.insts[i as usize], &self.funcs, &self.consts)
+    }
+
+    /// True if `name(args)` is a pure per-lane DXIL op that never touches
+    /// resources, inputs, memory, or neighbor quad lanes, and never traps on
+    /// any bit pattern (larpcity/larp 6827bce9a3).
+    pub(super) fn is_speculatable_pure_call(&self, name: &str, args: &[V]) -> bool {
+        let base = name.split('.').next().unwrap_or(name);
+        let const_opcode = || match args.first() {
+            Some(&V::Const(c)) => match self.consts.get(c as usize) {
+                Some((_, Const::Int(op))) => Some(*op),
+                _ => None,
+            },
+            _ => None,
+        };
+        match base {
+            // Allow only pure per-lane math opcodes (6..=30); screen
+            // derivatives (`DerivCoarseX/Y` = 83..=84, `DerivFineX/Y` = 85..=86)
+            // read neighbor quad lanes and must not unwrap guarded operands.
+            "unary" => matches!(const_opcode(), Some(6..=30)),
+            // Allow only verified non-trapping `dx.op.binary` opcodes:
+            // `FMax` (35), `FMin` (36), `IMax` (37), `IMin` (38), `UMax` (39), `UMin` (40).
+            "binary" => matches!(const_opcode(), Some(35..=40)),
+            "unaryBits"
+            | "tertiary"
+            | "quaternary"
+            | "isSpecialFloat"
+            | "legacyF16ToF32"
+            | "legacyF32ToF16"
+            | "bitcastI16toF16"
+            | "bitcastF16toI16"
+            | "makeDouble"
+            | "splitDouble"
+            | "dot2AddHalf"
+            | "dot2"
+            | "dot3"
+            | "dot4" => true,
+            _ => false,
+        }
+    }
+
+    /// Upper bound and guaranteed trailing zero bits of a byte offset
+    /// before the ordinary folding pass. Unknown is conservative. This
+    /// proof is local to smem, has a fixed depth and never follows phis
+    /// (GimzzyLarp 99e4ec6104, GPL-3.0-or-later).
+    fn smem_range(&self, v: V, depth: u32) -> (u32, u32) {
+        const UNKNOWN: (u32, u32) = (u32::MAX, 0);
+        let literal = |v| match self.int_k(v) {
+            Some((32, n)) => Some(n as u32),
+            _ => None,
+        };
+        if let Some(n) = literal(v) {
+            return (n, n.trailing_zeros());
+        }
+        let V::Inst(i) = v else { return UNKNOWN };
+        let inst = &self.insts[i as usize];
+        if depth == 0 || self.int_bits(inst.ty) != Some(32) {
+            return UNKNOWN;
+        }
+        let sub = |x| self.smem_range(x, depth - 1);
+        match inst.op {
+            Op::Bin(op @ (Bin::Add | Bin::Mul | Bin::And), a, b) => {
+                let (x, tx) = sub(a);
+                let (y, ty) = sub(b);
+                match op {
+                    Bin::Add => (x.saturating_add(y), tx.min(ty)),
+                    Bin::Mul => (x.saturating_mul(y), (tx + ty).min(32)),
+                    _ => (x.min(y), tx.max(ty)),
+                }
+            }
+            Op::Bin(op @ (Bin::LShr | Bin::Shl), a, b) => {
+                // s_lshr_b32 and s_lshl_b32 mask even a literal count.
+                let amount = literal(b).or_else(|| {
+                    let V::Inst(i) = b else { return None };
+                    let Op::Bin(Bin::And, x, y) = self.insts[i as usize].op else { return None };
+                    Some(literal(x)? & literal(y)?)
+                });
+                let Some(k @ 0..=31) = amount else { return UNKNOWN };
+                let (x, tx) = sub(a);
+                if op == Bin::LShr {
+                    (x >> k, tx.saturating_sub(k))
+                } else {
+                    (x.saturating_mul(1u32 << k), (tx + k).min(32))
+                }
+            }
+            Op::Select(_, a, b) => {
+                let (x, tx) = sub(a);
+                let (y, ty) = sub(b);
+                (x.max(y), tx.min(ty))
+            }
+            _ => UNKNOWN,
+        }
+    }
+
+    /// Dword aligned, below 1 GiB. Even another 60 bytes (x16) and
+    /// CONSTANTS_REACH fit in u32. Preserve Shader::op's 2 GiB clamp.
+    pub(crate) fn small_smem_offset(&self, addr: V) -> bool {
+        let (max, zeros) = self.smem_range(addr, 6);
+        max < (1 << 30) && zeros >= 2
     }
 
     /// What kind of instruction `i` is for merging.
@@ -20791,5 +20916,40 @@ mod pr3145_tests {
         });
         crate::emit::lower::TEST_HOST_WAVE32.set(before);
         result.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod smem_range_tests {
+    use super::*;
+
+    #[test]
+    fn shifted_index_times_stride_is_bounded() {
+        assert!(crate::SWITCHES.contains(&"LARP_SMEM_RANGE"));
+        let mut m = Module::default();
+        let b = m.new_block();
+        let t = m.int(32);
+        let src = m.global("input", t, 3);
+        let x = m.load(b, src);
+        let (sixteen, mask, stride, off) = (m.i32(16), m.i32(31), m.i32(1580), m.i32(956));
+        let k = m.bin(b, Bin::And, sixteen, mask);
+        let index = m.bin(b, Bin::LShr, x, k);
+        let row = m.bin(b, Bin::Mul, index, stride);
+        let at = m.bin(b, Bin::Add, off, row);
+        assert!(m.small_smem_offset(at));
+        assert_eq!(m.smem_range(at, 6), (65535 * 1580 + 956, 2));
+        let odd = m.i32(2);
+        let misaligned = m.bin(b, Bin::Add, row, odd);
+        assert!(!m.small_smem_offset(misaligned));
+        let big = m.i32(1 << 30);
+        assert!(!m.small_smem_offset(big));
+        let wrapped = m.bin(b, Bin::Mul, x, stride);
+        assert!(!m.small_smem_offset(wrapped));
+        let signed = m.bin(b, Bin::AShr, x, sixteen);
+        let negative = m.bin(b, Bin::Mul, signed, stride);
+        assert!(!m.small_smem_offset(negative));
+        let variable = m.bin(b, Bin::LShr, x, x);
+        let variable = m.bin(b, Bin::Mul, variable, stride);
+        assert!(!m.small_smem_offset(variable));
     }
 }

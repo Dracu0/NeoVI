@@ -69,6 +69,17 @@ pub(crate) struct Heap {
     /// 3); slots written before wait in `pending`.
     host: std::sync::OnceLock<Arc<host::HostHeap>>,
     pending: std::sync::Mutex<Vec<u32>>,
+    /// Monotonic identity for this heap; `0` is reserved for unset
+    /// (larpcity-neo 097e0f9a7f, GPL-3.0-or-later).
+    key: usize,
+}
+
+/// Monotonic key assigned to each guest descriptor `Heap` independently of its
+/// allocation address (`0` = unset).
+static NEXT_HEAP_KEY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+
+fn next_heap_key() -> usize {
+    NEXT_HEAP_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 pub(crate) fn heap<'a>(this: This) -> &'a Heap {
@@ -80,6 +91,14 @@ impl Heap {
     /// Whether this is a sampler heap.
     pub(crate) fn samplers(&self) -> bool {
         self.desc.kind == SAMPLERS
+    }
+
+    /// Monotonic identity of this heap, independent of its address (`0` = unset).
+    /// Cache and release dynamic slots by this key so late retirement never
+    /// hits a new heap allocated at the same address (larpcity-neo 097e0f9a7f).
+    #[allow(dead_code)]
+    pub(crate) fn key(&self) -> usize {
+        self.key
     }
 
     /// The host heap, made on first use from what the title wrote so far.
@@ -151,13 +170,23 @@ const SHADER_VISIBLE: u32 = 1;
 pub(crate) fn test_view_heap() -> Box<Heap> {
     Box::new(Heap { object: Object::new(&FUNCTIONS),
         desc: HeapDesc { kind: VIEWS_KIND, count: 32, flags: SHADER_VISIBLE, nodes: 0 },
-        start: 0, memory: None, host: Default::default(), pending: Default::default() })
+        start: 0, memory: None, host: Default::default(), pending: Default::default(),
+        key: next_heap_key() })
 }
 
-/// Shader-visible heaps by address range, for mirroring descriptor writes:
-/// start, end, heap. Changed when a heap is made or dropped, and held by
-/// [`release_dynamic`] over its use of one.
-static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
+/// A shader-visible heap's address range, pointer, and monotonic identity.
+#[derive(Clone, Copy)]
+struct HeapRange {
+    start: u64,
+    end: u64,
+    heap: usize,
+    key: usize,
+}
+
+/// Shader-visible heaps by address range, for mirroring descriptor writes.
+/// Changed when a heap is made or dropped, and held by [`release_dynamic`]
+/// over its use of one.
+static SHADER_HEAPS: std::sync::RwLock<Vec<HeapRange>> = std::sync::RwLock::new(Vec::new());
 
 /// A reset can run while the title destroys a descriptor heap. Pin just
 /// the host heap for the scan, without reading through a title pointer or
@@ -199,11 +228,11 @@ pub(crate) fn unmake_reset_views(keys: &std::collections::HashSet<u64>) -> u32 {
 /// list may find a heap dropped since, where the lock had the drop wait for
 /// it: only for a descriptor the title writes into a heap it is releasing,
 /// whose callers used the heap past the lock as well.
-static SHADER_HEAPS_READ: std::sync::atomic::AtomicPtr<Vec<(u64, u64, usize)>> =
+static SHADER_HEAPS_READ: std::sync::atomic::AtomicPtr<Vec<HeapRange>> =
     std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
 /// Changes [`SHADER_HEAPS`] by `f` and publishes it.
-fn shader_heaps_change(f: impl FnOnce(&mut Vec<(u64, u64, usize)>)) {
+fn shader_heaps_change(f: impl FnOnce(&mut Vec<HeapRange>)) {
     let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
     f(&mut heaps);
     let read = Box::leak(Box::new(heaps.clone()));
@@ -214,9 +243,9 @@ fn shader_heaps_change(f: impl FnOnce(&mut Vec<(u64, u64, usize)>)) {
 fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
     // SAFETY: null, or a list published for the run.
     let heaps = unsafe { SHADER_HEAPS_READ.load(std::sync::atomic::Ordering::Acquire).as_ref() }?;
-    let &(_, _, at) = heaps
+    let &HeapRange { heap: at, .. } = heaps
         .iter()
-        .find(|&&(start, end, _)| (start..end).contains(&handle))?;
+        .find(|r| (r.start..r.end).contains(&handle))?;
     // SAFETY: a heap is in the list until it is dropped, and the title
     // writes no descriptor into a heap it is releasing ([`SHADER_HEAPS_READ`]).
     let heap = unsafe { &*(at as *const Heap) };
@@ -384,13 +413,16 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
     }
 }
 
-/// Gives back dynamic slots of the host heap behind the title heap at
-/// `heap`, if that heap still exists.
-pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
+/// Gives back dynamic slots of the host heap behind the title heap with
+/// identity `key` ([`Heap::key`]), if that heap still exists.
+pub(crate) fn release_dynamic(key: usize, first: u32, n: u32) {
+    if key == 0 {
+        return;
+    }
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    if heaps.iter().any(|&(_, _, h)| h == heap)
+    if let Some(entry) = heaps.iter().find(|r| r.key == key)
         // SAFETY: registered heaps are live (removed when dropped).
-        && let Some(host) = unsafe { &*(heap as *const Heap) }.host.get()
+        && let Some(host) = unsafe { &*(entry.heap as *const Heap) }.host.get()
     {
         host.release(first, n);
     }
@@ -398,13 +430,16 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
 
 impl Drop for Heap {
     fn drop(&mut self) {
-        let at = std::ptr::from_ref::<Heap>(self) as usize;
-        shader_heaps_change(|heaps| heaps.retain(|&(_, _, h)| h != at));
+        let key = self.key;
+        shader_heaps_change(|heaps| heaps.retain(|r| r.key != key));
         // Both caches are keyed by the HostHeap's address, which a later
         // Box<Heap> may reuse. Drop them before this heap's fields go.
-        if let Some(host) = self.host.get() {
-            crate::draw::forget_heap(host);
-            crate::memory::forget_heap(host);
+        if let Some(host) = self.host.take() {
+            crate::draw::forget_heap(&host);
+            crate::memory::forget_heap(&host);
+            // The host heap and what its slots show go once the submissions running
+            // have finished: one may still have it bound (clancy 0c811d1761, GPL-3.0-or-later).
+            crate::host::retire(host);
         }
     }
 }
@@ -1065,7 +1100,7 @@ impl Views {
             ended.pop_front();
         }
         ended.push_back((ENDED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1, i));
-        stage::forgot(i, generation);
+        let _ = stage::forgot(i, generation);
     }
 }
 
@@ -1467,6 +1502,15 @@ fn wait_for_writer(stripe: &std::sync::atomic::AtomicU64, observed: u64) {
 
 /// The first `N` words of the record at `handle` (3: tag, index,
 /// generation; 8: a view's whole record), never parts of two writes
+/// Spin iterations before yielding or parking in `WaitOnAddress` under burst
+/// descriptor write contention (`vodka 4d323f030a`, GPL-3.0-or-later): keeps
+/// fast cache-miss retries without burning SMT sibling cores when a writer is
+/// preempted.
+const READ_RECORD_YIELD: u32 = 64;
+const READ_RECORD_SPINS: u32 = 128;
+
+/// The first `N` words of the record at `handle` (3: tag, index,
+/// generation; 8: a view's whole record), never parts of two writes
 /// ([`Stripe`]).
 #[inline]
 pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
@@ -1474,7 +1518,7 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     let stripe = stripe(handle);
     #[cfg(feature = "diagnostics")]
     let mut again = false;
-    let mut spins = 0;
+    let mut spins = 0u32;
     loop {
         let before = stripe.load(Ordering::Acquire);
         if before & STRIPE_WRITERS == 0 {
@@ -1494,7 +1538,7 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
                 }
                 return words;
             }
-        } else if spins >= 32 {
+        } else if spins >= READ_RECORD_SPINS {
             wait_for_writer(stripe, before);
             spins = 0;
         }
@@ -1503,7 +1547,11 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
         {
             again = true;
         }
-        std::hint::spin_loop();
+        if spins == READ_RECORD_YIELD {
+            std::thread::yield_now();
+        } else {
+            std::hint::spin_loop();
+        }
     }
 }
 
@@ -1683,6 +1731,7 @@ pub(crate) fn forget(resource: usize) {
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
+    let mut staged = Vec::new();
     // Under the views' lock, after the generation is changed: a record read
     // after a count names no view this release ended at or before it.
     {
@@ -1706,10 +1755,16 @@ pub(crate) fn forget(resource: usize) {
             ended.push_back((ENDED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1, i));
             // Under the lock: a staged view made of the entry after this asks
             // for its generation and finds the new one.
-            stage::forgot(i, generation);
+            if stage::forgot(i, generation) {
+                staged.push((i, generation));
+            }
         }
     }
     views.shrink_idle();
+    drop(views);
+    // Their kept views go now, with ENDED and VIEWS released (a making holds
+    // an entry's lock and then takes VIEWS). (clancy 4434c3fca4, GPL-3.0-or-later)
+    stage::retire_released(&staged);
 }
 
 /// The view the record words `i` and `generation` name: the one they hold
@@ -2186,6 +2241,7 @@ pub(crate) extern "system" fn create_heap(
         }
     };
     let visible = desc.flags & SHADER_VISIBLE != 0 && matches!(desc.kind, VIEWS_KIND | SAMPLERS);
+    let key = next_heap_key();
     let heap = Box::new(Heap {
         object: Object::new(&FUNCTIONS),
         desc,
@@ -2193,10 +2249,11 @@ pub(crate) extern "system" fn create_heap(
         memory,
         host: std::sync::OnceLock::new(),
         pending: Default::default(),
+        key,
     });
     if visible {
         let at = std::ptr::from_ref::<Heap>(&heap) as usize;
-        shader_heaps_change(|heaps| heaps.push((start, start + size, at)));
+        shader_heaps_change(|heaps| heaps.push(HeapRange { start, end: start + size, heap: at, key }));
     }
     object::hand_out(DESCRIPTOR_HEAP, heap, iid, &HEAP_IIDS, out)
 }
@@ -2404,5 +2461,22 @@ mod placed_view_tests {
         assert!(views.list.capacity() < 8_192);
         assert!(views.free.capacity() < 8_192);
         assert!(views.ownerless.capacity() < 8_192);
+    }
+
+    #[test]
+    fn heap_key_is_nonzero_unique_and_release_ignores_zero() {
+        let first = test_view_heap();
+        let second = test_view_heap();
+        assert_ne!(first.key(), 0);
+        assert_ne!(second.key(), 0);
+        assert_ne!(first.key(), second.key());
+        // Zero is reserved for draw states without a bound heap.
+        release_dynamic(0, 0, 1);
+    }
+
+    #[test]
+    fn read_record_spin_constants_match_yield_budget() {
+        assert_eq!(READ_RECORD_YIELD, 64);
+        assert_eq!(READ_RECORD_SPINS, 128);
     }
 }

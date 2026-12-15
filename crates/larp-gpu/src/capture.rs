@@ -42,7 +42,7 @@ static NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64
 fn on_demand(frame: u64) -> bool {
     static FRAMES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let frames = *FRAMES.get_or_init(|| {
-        std::env::var("LARP_CAPTURE_FRAMES").ok().and_then(|n| n.parse().ok()).filter(|&n| n != 0).unwrap_or(1)
+        std::env::var("LARP_CAPTURE_FRAMES").ok().and_then(|n| n.trim().parse().ok()).filter(|&n| n != 0).unwrap_or(1)
     });
     let now = NOW.load(std::sync::atomic::Ordering::Relaxed);
     now != u64::MAX && frame >= now && frame - now < frames
@@ -468,16 +468,95 @@ fn read_back_of(
     }
 }
 
-/// Saves a frame read back by [`read_back`] (8-bit color only).
+/// Linear light for each 10-bit PQ code, 1.0 = `white` nits.
+/// Ported from `tyr0nsur/Darner@347123d90e` (GPL-3.0-or-later).
+fn pq_table(white: f32) -> Vec<f32> {
+    let white = if white.is_finite() && white > 1.0 { white } else { 150.0 };
+    let (m1, m2) = (2610.0 / 16384.0, 2523.0 / 4096.0 * 128.0);
+    let (c1, c2, c3) = (3424.0 / 4096.0, 2413.0 / 4096.0 * 32.0, 2392.0 / 4096.0 * 32.0);
+    (0..1024)
+        .map(|code| {
+            let e = (code as f64 / 1023.0).powf(1.0 / m2);
+            let nits = 10_000.0 * ((e - c1).max(0.0) / (c2 - c3 * e)).powf(1.0 / m1);
+            (nits / f64::from(white)) as f32
+        })
+        .collect()
+}
+
+/// BT.2020 linear light (1.0 = paper white) to 8-bit sRGB: BT.709
+/// primaries, highlights above 0.8 rolled off towards 1, sRGB encoding.
+/// Ported from `tyr0nsur/Darner@347123d90e` (GPL-3.0-or-later).
+fn hdr10_to_srgb([r, g, b]: [f32; 3]) -> [u8; 3] {
+    let rgb = [
+        1.6605 * r - 0.5876 * g - 0.0728 * b,
+        -0.1246 * r + 1.1329 * g - 0.0083 * b,
+        -0.0182 * r - 0.1006 * g + 1.1187 * b,
+    ];
+    rgb.map(|c| {
+        let c = c.max(0.0);
+        let c = if c > 0.8 { 0.8 + 0.2 * (1.0 - (-(c - 0.8) / 0.2).exp()) } else { c };
+        let s = if c <= 0.003_130_8 { 12.92 * c } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
+        (s.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+    })
+}
+
+/// Decodes 10-bit PQ BT.2020 scanlines sampled at `step` into PNG filter-0 RGB rows.
+fn filtered_hdr10_rgb(width: u32, height: u32, pitch: usize, rows: &[u8], step: usize, white: f32) -> (u32, u32, Vec<u8>) {
+    let step = step.max(1);
+    let (w, h) = ((width / step as u32).max(1), (height / step as u32).max(1));
+    let table = pq_table(white);
+    let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
+    for y in 0..h as usize {
+        raw.push(0);
+        let row = &rows[(step * y).min(height as usize - 1) * pitch..];
+        for x in 0..w as usize {
+            let p = &row[(step * x).min(width as usize - 1) * 4..][..4];
+            let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+            let [r, g, b] = [0, 10, 20].map(|shift| table[(v >> shift & 0x3ff) as usize]);
+            raw.extend(hdr10_to_srgb([r, g, b]));
+        }
+    }
+    (w, h, raw)
+}
+
+/// Saves 10-bit HDR10 (PQ, BT.2020) rows tone mapped to sRGB via the bounded PNG writer queue.
+fn save_hdr10(n: u64, width: u32, height: u32, pitch: usize, rows: &[u8], white: f32) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let Some(folder) = folder() else { return };
+    let path = folder.join(format!("frame-{n}.png"));
+    let Some(queue) = save_queue() else {
+        tracing::warn!(path = %path.display(), "capture: picture not saved; writer unavailable");
+        return;
+    };
+    let step = if full_res() { 1usize } else { 2usize };
+    let (w, h, raw) = filtered_hdr10_rgb(width, height, pitch, rows, step, white);
+    let sent = queue
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .try_send(SaveJob { path, w, h, raw });
+    if let Err(e) = sent {
+        let (why, job) = match e {
+            std::sync::mpsc::TrySendError::Full(job) => ("writer queue full", job),
+            std::sync::mpsc::TrySendError::Disconnected(job) => ("writer stopped", job),
+        };
+        tracing::warn!(path = %job.path.display(), "capture: picture dropped ({why})");
+    }
+}
+
+/// Saves a frame read back by [`read_back`] (8-bit color, or HDR10 10-bit tone mapped to sRGB).
 pub(crate) fn save_read_back(
     frame: u64,
     buffer: &ID3D12Resource,
     footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) {
     let f = footprint.Footprint;
+    let hdr10 = f.Format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active();
     let bgra = match f.Format {
         DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => false,
         DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => true,
+        DXGI_FORMAT_R10G10B10A2_UNORM if hdr10 => false,
         other => {
             tracing::warn!(format = other.0, "capture: picture not saved; not 8-bit colour");
             return;
@@ -492,7 +571,11 @@ pub(crate) fn save_read_back(
         }
         let len = f.RowPitch as usize * f.Height as usize;
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
-        save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
+        if hdr10 {
+            save_hdr10(frame, f.Width, f.Height, f.RowPitch as usize, rows, crate::hdr::paper_white());
+        } else {
+            save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
+        }
         buffer.Unmap(0, None);
     }
 }
@@ -1906,5 +1989,27 @@ mod packed_bgr_tests {
                 "format {format}"
             );
         }
+    }
+
+    #[test]
+    fn hdr10_shots_are_tone_mapped_not_washed_out() {
+        let table = super::pq_table(150.0);
+        // PQ code 0 is black; paper white (150 nits) is near code 565.
+        assert_eq!(table[0], 0.0);
+        assert!((table[565] - 1.0).abs() < 0.05, "{}", table[565]);
+        assert_eq!(super::hdr10_to_srgb([0.0; 3]), [0, 0, 0]);
+        // Paper white grey stays a neutral near-white, not a raised grey.
+        let [r, g, b] = super::hdr10_to_srgb([1.0; 3]);
+        assert!(r == g && g == b && r > 235, "{r} {g} {b}");
+        // A mid grey (18% of paper white) is a mid sRGB grey, as on screen.
+        let [m, _, _] = super::hdr10_to_srgb([0.18; 3]);
+        assert!((110..=125).contains(&m), "{m}");
+        // Bright highlights do not clip below them.
+        assert_eq!(super::hdr10_to_srgb([50.0; 3])[0], 255);
+        // One pixel of paper white in HDR10.
+        let v = 565u32 | (565 << 10) | (565 << 20);
+        let (w, h, raw) = super::filtered_hdr10_rgb(1, 1, 4, &v.to_le_bytes(), 1, 150.0);
+        assert_eq!((w, h), (1, 1));
+        assert!(raw[1] > 235 && raw[1] == raw[2] && raw[2] == raw[3], "{raw:?}");
     }
 }

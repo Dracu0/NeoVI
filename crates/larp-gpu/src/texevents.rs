@@ -1132,10 +1132,19 @@ struct Pending {
 /// or the drain that reaches the upload first. A release of the memory
 /// marks the upload ([`release`], before the memory goes): a read that ends
 /// after the mark is thrown away, and none starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadBy {
+    /// Worker shard or drain may read and detile it.
+    Any,
+    /// Only the drain may read it (e.g. `ours()` after a layer write).
+    DrainOnly,
+}
+
 struct Late {
     hosted: Arc<Hosted>,
     shape: Arc<Shape>,
     address: u64,
+    read_by: ReadBy,
     state: Mutex<Bytes>,
     /// Told when a read ends or the upload is dropped (a drain waits for a
     /// read the texture thread is in).
@@ -1154,14 +1163,30 @@ enum Bytes {
     /// In upload memory (the buffer and the offset in it; none: they could
     /// not be detiled, no copy), with the bytes counted against [`BOUND`].
     Read(Option<versions::Prepared>, u64),
-    /// Their memory was released first: no copy, only the move to the
-    /// shader-read state.
+    /// Cancelled by a memory release before or during reading.
+    Cancelled,
+    /// Consumed by the drain.
     Dropped,
 }
 
 impl Late {
     fn new(hosted: Arc<Hosted>, shape: Arc<Shape>, address: u64) -> Arc<Late> {
-        Arc::new(Late { hosted, shape, address, state: Mutex::new(Bytes::Waiting), settled: std::sync::Condvar::new() })
+        Self::with_reader(hosted, shape, address, ReadBy::Any)
+    }
+
+    fn new_drain_only(hosted: Arc<Hosted>, shape: Arc<Shape>, address: u64) -> Arc<Late> {
+        Self::with_reader(hosted, shape, address, ReadBy::DrainOnly)
+    }
+
+    fn with_reader(hosted: Arc<Hosted>, shape: Arc<Shape>, address: u64, read_by: ReadBy) -> Arc<Late> {
+        Arc::new(Late {
+            hosted,
+            shape,
+            address,
+            read_by,
+            state: Mutex::new(Bytes::Waiting),
+            settled: std::sync::Condvar::new(),
+        })
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, Bytes> {
@@ -1174,6 +1199,9 @@ impl Late {
 /// `by_drain`: a drain reads what the texture thread has not reached; the
 /// texture thread leaves an upload over the upload bound to the drain.
 fn read_late(late: &Late, by_drain: bool) {
+    if !by_drain && late.read_by == ReadBy::DrainOnly {
+        return;
+    }
     {
         let mut state = late.state();
         while by_drain && matches!(*state, Bytes::Reading) {
@@ -1286,36 +1314,73 @@ fn read_late(late: &Late, by_drain: bool) {
     }
 }
 
-/// Maximum workers in the [`send_late`] texture detiling pool (capped to keep
-/// per-worker TLS read buffers bounded).
+/// Maximum default workers in the [`send_late`] per-address FIFO shards.
 const LATE_MAX_WORKERS: usize = 3;
+const LATE_MAX_OVERRIDE: usize = 16;
 
-/// Ensures the `larp-textures` detiling pool is initialized outside locks.
-fn late_pool() -> Option<&'static Arc<crate::work_queue::WorkQueue<Arc<Late>>>> {
-    static POOL: OnceLock<Option<Arc<crate::work_queue::WorkQueue<Arc<Late>>>>> = OnceLock::new();
-    POOL.get_or_init(|| {
-        let workers = crate::work_queue::pool_workers(
-            crate::work_queue::available_parallelism(),
-            LATE_MAX_WORKERS,
-        );
-        crate::work_queue::spawn_pool(
-            "larp-textures",
-            workers,
-            None,
-            crate::host::frame_thread,
-            |late: Arc<Late>| {
-                read_late(&late, false);
-            },
+fn texevent_threads(raw: Option<&str>, parallelism: usize) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .map_or_else(
+            || crate::work_queue::pool_workers(parallelism, LATE_MAX_WORKERS),
+            |n| n.min(LATE_MAX_OVERRIDE),
         )
+}
+
+fn shard_index(address: u64, count: usize) -> usize {
+    let h = address.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    ((h ^ (h >> 32)) as usize) % count.max(1)
+}
+
+/// Per-address FIFO worker shards (`vodka 24c529afd3`): every event for a
+/// given texture address routes to the same single-worker queue so updates at
+/// the same address strictly preserve FIFO ordering.
+struct LateShards {
+    shards: Vec<Arc<crate::work_queue::WorkQueue<Arc<Late>>>>,
+}
+
+impl LateShards {
+    fn push(&self, late: Arc<Late>) {
+        let idx = shard_index(late.address, self.shards.len());
+        let _ = self.shards[idx].push(late);
+    }
+}
+
+/// Ensures the per-address `larp-textures` FIFO shards are initialized outside locks.
+fn late_pool() -> Option<&'static LateShards> {
+    static POOL: OnceLock<Option<LateShards>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let raw = std::env::var("LARP_TEXEVENT_THREADS").ok();
+        let workers = texevent_threads(raw.as_deref(), crate::work_queue::available_parallelism());
+        let mut shards = Vec::with_capacity(workers);
+        for i in 0..workers {
+            let name = if workers == 1 {
+                "larp-textures".to_owned()
+            } else {
+                format!("larp-textures-{i}")
+            };
+            if let Some(q) = crate::work_queue::spawn_pool(
+                &name,
+                1,
+                None,
+                crate::host::frame_thread,
+                |late: Arc<Late>| {
+                    read_late(&late, false);
+                },
+            ) {
+                shards.push(q);
+            }
+        }
+        (!shards.is_empty()).then_some(LateShards { shards })
     })
     .as_ref()
 }
 
-/// Hands `late` to the texture worker pool, initialized ahead of `REGISTRY`.
+/// Hands `late` to its address's FIFO shard thread, initialized ahead of `REGISTRY`.
 /// Without workers, the drain reads it.
 fn send_late(late: &Arc<Late>) {
     if let Some(pool) = late_pool() {
-        let _ = pool.push(late.clone());
+        pool.push(late.clone());
     }
 }
 
@@ -1379,6 +1444,23 @@ fn in_release(index: &std::collections::BTreeSet<(u64, usize)>, start: u64, end:
 fn release_range_includes_every_version_but_excludes_end() {
     let index = std::collections::BTreeSet::from([(8, 0), (9, 1), (8, 2), (12, 3)]);
     assert_eq!(in_release(&index, 8, 12).collect::<Vec<_>>(), [0, 2, 1]);
+}
+
+#[test]
+fn late_shards_route_same_address_deterministically_and_honor_thread_override() {
+    assert_eq!(texevent_threads(None, 12), crate::work_queue::pool_workers(12, LATE_MAX_WORKERS));
+    assert_eq!(texevent_threads(None, 32), crate::work_queue::pool_workers(32, LATE_MAX_WORKERS));
+    assert_eq!(texevent_threads(Some("0"), 12), crate::work_queue::pool_workers(12, LATE_MAX_WORKERS));
+    assert_eq!(texevent_threads(Some("bad"), 12), crate::work_queue::pool_workers(12, LATE_MAX_WORKERS));
+    assert_eq!(texevent_threads(Some("4"), 12), 4);
+    assert_eq!(texevent_threads(Some("99"), 12), LATE_MAX_OVERRIDE);
+    let first = shard_index(0x1_0000_0000, 4);
+    for _ in 0..8 {
+        assert_eq!(shard_index(0x1_0000_0000, 4), first);
+    }
+    let spread: std::collections::HashSet<usize> =
+        (0u64..64).map(|i| shard_index(i << 16, 4)).collect();
+    assert!(spread.len() > 1, "page-aligned addresses should spread across shards");
 }
 
 // SAFETY: D3D12 objects are free-threaded; each arena cut's mapping is
@@ -3255,10 +3337,10 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
             let mut freed = 0;
             let mut cancel = |p: &Pending| {
                 let mut state = p.late.state();
-                let old = std::mem::replace(&mut *state, Bytes::Dropped);
+                let old = std::mem::replace(&mut *state, Bytes::Cancelled);
                 drop(state);
                 match &old {
-                    Bytes::Dropped => return,
+                    Bytes::Cancelled | Bytes::Dropped => return,
                     Bytes::Read(_, bytes) => freed += *bytes,
                     Bytes::Waiting | Bytes::Reading => {}
                 }
@@ -3318,7 +3400,7 @@ pub(crate) fn ours(at: usize, len: usize) {
                     e.hosted.queued.fetch_add(1, Relaxed);
                     // (Read at the drain, after the write.)
                     q.enqueue(Pending {
-                        late: Late::new(e.hosted.clone(), e.shape.clone(), a),
+                        late: Late::new_drain_only(e.hosted.clone(), e.shape.clone(), a),
                         frame: crate::frame::current(),
                     });
                 }
@@ -4521,9 +4603,12 @@ pub(crate) fn take(number: u64) -> Option<Drained> {
                 // finishes its current read. The final pass still waits for
                 // every outstanding read before taking the queue.
                 if unread.len() >= 2 {
+                    // Only run the first waiting entry per address in parallel so
+                    // same-address updates strictly preserve FIFO ordering.
+                    let mut seen_addr = crate::host::FastSet::default();
                     let waiting: Vec<_> = unread
                         .iter()
-                        .filter(|late| matches!(*late.state(), Bytes::Waiting))
+                        .filter(|late| matches!(*late.state(), Bytes::Waiting) && seen_addr.insert(late.address))
                         .cloned()
                         .collect();
                     crate::shadow::wide_for_each(waiting, |late| read_late(&late, true));

@@ -1146,7 +1146,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     let Some(cut) = upload(len as u64) else {
         add(NO_UPLOAD, 1);
         said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once; counted)");
-        release_room(len as u64);
+        release_room(state(), len as u64);
         return;
     };
     // SAFETY: the upload memory cut for these `len` bytes.
@@ -1162,8 +1162,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     let s = g.get_or_insert_with(State::default);
     let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
     else {
-        s.bytes = s.bytes.saturating_sub(len as u64);
-        drop(g);
+        release_room(g, len as u64);
         return;
     };
     let (to, offset_in) = to;
@@ -1181,8 +1180,8 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     });
 }
 
-/// Waits, if upload bytes over the bound wait for a submission, until one
-/// took them (at most a second, counted); then counts `len` with them.
+/// Waits up to a second for room, then reserves `len` through preparation
+/// and queueing until the copy is taken or cancelled.
 fn wait_for_room(len: u64) {
     let mut g = state();
     let busy = |g: &Option<State>| g.as_ref().is_some_and(|s| s.bytes > 0 && s.bytes + len > MOST);
@@ -1201,9 +1200,11 @@ fn wait_for_room(len: u64) {
     g.get_or_insert_with(State::default).bytes += len;
 }
 
-fn release_room(len: u64) {
-    if let Some(s) = state().as_mut() {
+fn release_room(mut g: std::sync::MutexGuard<'_, Option<State>>, len: u64) {
+    if let Some(s) = g.as_mut() {
         s.bytes = s.bytes.saturating_sub(len);
+        drop(g);
+        DRAINED.notify_all();
     }
 }
 
@@ -1211,7 +1212,7 @@ fn release_room(len: u64) {
 /// ahead of its lists), with each upload arena marked submitted.
 pub(crate) fn take(number: u64) -> Vec<TakenCopy> {
     let retired;
-    let (copies, had) = {
+    let copies = {
         let mut g = state();
         let Some(s) = g.as_mut() else { return Vec::new() };
         retired = s.settle();
@@ -1220,15 +1221,14 @@ pub(crate) fn take(number: u64) -> Vec<TakenCopy> {
         for q in queued {
             // Record `sent_in` while holding `STATE` before dropping the pin.
             s.uploads.submitted(q.arena, number);
+            s.bytes = s.bytes.saturating_sub(q.copy.len);
             copies.push(TakenCopy { copy: q.copy, own_upload: q.arena.is_none() });
             drop(q.pin);
         }
-        let had = s.bytes;
-        s.bytes = 0;
-        (copies, had)
+        copies
     };
     drop(retired);
-    if had != 0 {
+    if !copies.is_empty() {
         DRAINED.notify_all();
     }
     copies
@@ -2207,5 +2207,34 @@ mod tests {
         let fit2 = find_units_mapped(&free2, geom.units + 500, Some(&mapped2), geom.units).unwrap();
         assert_eq!(fit2.new_chunks, 1);
         assert_eq!(fit2.pos, geom.units);
+    }
+
+    #[test]
+    fn take_keeps_uploads_still_being_prepared_and_cancel_wakes_waiters() {
+        // Reserve directly to simulate in-flight uploads before queuing.
+        let prev = state().take();
+        wait_for_room(37);
+        wait_for_room(19);
+        assert!(take(1).is_empty());
+        assert_eq!(state().as_ref().unwrap().bytes, 56);
+        release_room(state(), 19);
+        assert_eq!(state().as_ref().unwrap().bytes, 37);
+
+        wait_for_room(MOST - 37);
+        let mut g = state();
+        let cancel = std::thread::spawn(|| release_room(state(), MOST - 37));
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while g.as_ref().unwrap().bytes == MOST {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            let (next, result) = DRAINED.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner());
+            g = next;
+            assert!(!result.timed_out(), "cancellation did not signal DRAINED");
+        }
+        assert_eq!(g.as_ref().unwrap().bytes, 37);
+        drop(g);
+        cancel.join().unwrap();
+        release_room(state(), 37);
+        assert_eq!(state().as_ref().unwrap().bytes, 0);
+        *state() = prev;
     }
 }

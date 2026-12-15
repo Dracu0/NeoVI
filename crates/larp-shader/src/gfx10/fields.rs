@@ -300,7 +300,13 @@ impl Instruction {
                             | "ds_gws_sema_release_all"
                     ) {
                     0
-                } else if pair || name.contains("cmpst") || name.contains("mskor") {
+                } else if pair
+                    || name.contains("cmpst")
+                    || name.contains("mskor")
+                    || name.starts_with("ds_wrap")
+                {
+                    // (ds_wrap_rtn_b32 takes the wrap limit and the value
+                    // to add: data0 and data1; GimzzyLarp 1fe93d3e0c / #3641.)
                     2
                 } else {
                     1
@@ -735,7 +741,8 @@ fn data_dwords(name: &str) -> u8 {
 }
 
 /// Address dwords of an image opcode: offset, bias, compare, derivatives,
-/// coordinates, then LOD/clamp/mip, packed in pairs with `a16`.
+/// coordinates, then LOD/clamp/mip. A16 packs coordinates and LOD/clamp/mip;
+/// the G16 opcode independently packs each direction of derivatives.
 fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
     // (coordinates, derivatives per direction) for 1D 2D 3D CUBE 1D_ARRAY
     // 2D_ARRAY 2D_MSAA 2D_MSAA_ARRAY.
@@ -764,6 +771,7 @@ fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
         _ => {}
     }
     let (mut whole, mut derivs, mut packed): (u8, u8, u8) = (0, 0, coords);
+    let mut g16 = false;
     if let Some(rest) = name
         .strip_prefix("image_sample")
         .or_else(|| name.strip_prefix("image_gather4"))
@@ -773,15 +781,330 @@ fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
                 "o" | "b" | "c" => whole += 1,
                 "d" | "cd" => derivs = grads,
                 "l" | "cl" => packed += 1,
+                "g16" => g16 = true,
                 _ => {}
             }
         }
     } else if name.contains("_mip") {
         packed += 1;
     }
-    if a16 {
-        whole + 2 * derivs.div_ceil(2) + packed.div_ceil(2)
+    let derivs = if g16 {
+        2 * derivs.div_ceil(2)
     } else {
-        whole + 2 * derivs + packed
+        2 * derivs
+    };
+    let packed = if a16 { packed.div_ceil(2) } else { packed };
+    whole + derivs + packed
+}
+
+#[cfg(test)]
+mod operand_count_tests {
+    use super::*;
+
+    const DIM_2D: u8 = 1;
+    const DIM_3D: u8 = 2;
+
+    /// The `_g16` forms pack their derivatives two to a dword; the
+    /// coordinates and the rest stay 32-bit.
+    #[test]
+    fn g16_derivatives_are_packed_two_to_a_dword() {
+        assert_eq!(image_addr_dwords("image_sample_d", DIM_2D, false), 6);
+        assert_eq!(image_addr_dwords("image_sample_d_g16", DIM_2D, false), 4);
+        assert_eq!(image_addr_dwords("image_sample_d", DIM_3D, false), 9);
+        assert_eq!(image_addr_dwords("image_sample_d_g16", DIM_3D, false), 7);
+        assert_eq!(image_addr_dwords("image_sample_c_d_g16", DIM_2D, false), 5);
+        assert_eq!(image_addr_dwords("image_sample_d", DIM_2D, true), 5);
+        assert_eq!(image_addr_dwords("image_sample_d_g16", DIM_2D, true), 3);
+    }
+
+    #[test]
+    fn a16_coordinates_keep_full_gradients_without_g16() {
+        // GFX10.3: image_sample_d v10, [v1,v7,v5,v9,v11], s[0:7], s[8:11]
+        // dmask:0x1 dim:SQ_RSRC_IMG_2D a16, followed by s_endpgm.
+        let words = [0xf088_010au32, 0x4040_0a01, 0x0b09_0507, 0xbf81_0000];
+        let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let list = crate::gfx10::decode(&code).unwrap();
+        assert_eq!(list[0].name(), Some("image_sample_d"));
+        assert_eq!(list[1].name(), Some("s_endpgm"));
+        for wave64 in [false, true] {
+            let Fields::Image { addr, .. } = list[0].fields(wave64) else {
+                panic!("expected image operands");
+            };
+            assert_eq!(addr, [1, 7, 5, 9, 11].map(|r| vector(r, 1)));
+        }
+    }
+
+    fn ds_data_operands(opcode: u32) -> usize {
+        let words: [u32; 3] = [
+            (0x36 << 26) | (opcode << 18),
+            // addr v1, data0 v2, data1 v3, vdst v4.
+            0x0403_0201,
+            0xBF81_0000, // s_endpgm
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let list = crate::gfx10::decode(&code).expect("decode");
+        match list[0].fields(false) {
+            Fields::Ds { data, .. } => data.len(),
+            other => panic!("not a DS instruction: {other:?}"),
+        }
+    }
+
+    /// ds_wrap_rtn_b32 takes the wrap limit and the value to add.
+    #[test]
+    fn ds_wrap_takes_two_data_operands() {
+        assert_eq!(ds_data_operands(0x34), 2, "ds_wrap_rtn_b32");
+        assert_eq!(ds_data_operands(0x20), 1, "ds_add_rtn_u32");
+    }
+
+    /// An NSA image_sample_d_g16 (2D) followed by s_endpgm: its four
+    /// addresses (s, t and the packed derivatives) are the four VGPRs it
+    /// names, none taken from past its own dwords, and the next instruction
+    /// is decoded where it starts.
+    #[test]
+    fn nsa_g16_addresses_are_the_ones_encoded() {
+        // MIMG, opcode 0xa2 (bits 24:18 and 0), one NSA dword, dim 2D,
+        // dmask 0xF.
+        let w0 = (0x3C << 26)
+            | ((0xa2 & 0x7F) << 18)
+            | (0xa2 >> 7)
+            | (1 << 1)
+            | (u32::from(DIM_2D) << 3)
+            | (0xF << 8);
+        let words: [u32; 4] = [
+            w0,
+            // vaddr v1, vdata v10, srsrc s[0:7], ssamp s[0:3].
+            0x0000_0A01,
+            // The NSA dword: v7, v5, v9 (the last byte unused).
+            0x0009_0507,
+            0xBF81_0000, // s_endpgm
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let list = crate::gfx10::decode(&code).expect("decode");
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].name(), Some("image_sample_d_g16"));
+        assert_eq!(list[0].words.len(), 3);
+        assert_eq!(list[1].name(), Some("s_endpgm"));
+        match list[0].fields(false) {
+            Fields::Image { addr, .. } => {
+                assert_eq!(addr, [1, 7, 5, 9].map(|r| vector(r, 1)));
+            }
+            other => panic!("not an image instruction: {other:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// No operand width is in the encoding: `fields_raw` asks these helpers how
+    /// many registers an opcode takes, so a wrong answer is silent - the
+    /// instruction reads or writes the wrong registers, or `lower` drops the
+    /// access with "an image address". Each case below names a rule the helper
+    /// exists for, not just an opcode.
+    /// Ported from Darner 88d68a078c (GPL-3.0-or-later).
+    #[test]
+    fn data_dwords_follows_the_type_tokens() {
+        let cases: &[(&str, u8)] = &[
+            ("buffer_load_dword", 1),
+            ("buffer_store_dword", 1),
+            ("buffer_load_dwordx2", 2),
+            ("buffer_load_dwordx3", 3),
+            ("buffer_load_dwordx4", 4),
+            ("buffer_load_dwordx8", 8),
+            ("buffer_load_dwordx16", 16),
+            // The format forms spell the count out as channels.
+            ("buffer_load_format_x", 1),
+            ("buffer_load_format_xy", 2),
+            ("buffer_load_format_xyz", 3),
+            ("buffer_load_format_xyzw", 4),
+            ("buffer_store_format_xy", 2),
+            // d16 packs two half channels per dword.
+            ("buffer_load_format_d16_x", 1),
+            ("buffer_load_format_d16_xy", 1),
+            ("buffer_load_format_d16_xyz", 2),
+            ("buffer_load_format_d16_xyzw", 2),
+            ("buffer_load_format_d16_hi_x", 1),
+            // An atomic compare-and-swap carries the compare and the value.
+            ("buffer_atomic_add", 1),
+            ("buffer_atomic_add_x2", 2),
+            ("buffer_atomic_cmpswap", 2),
+            ("buffer_atomic_cmpswap_x2", 4),
+            ("s_atomic_cmpswap", 2),
+            ("s_atomic_cmpswap_x2", 4),
+            // The other memory families share the token rules.
+            ("s_buffer_load_dwordx4", 4),
+            ("global_load_dwordx2", 2),
+            ("flat_load_dword", 1),
+            ("scratch_store_dwordx2", 2),
+            ("ds_read_b64", 2),
+            ("ds_write_b96", 3),
+            ("ds_write_b128", 4),
+        ];
+        for &(name, want) in cases {
+            assert_eq!(data_dwords(name), want, "{name}");
+        }
+    }
+
+    /// `ds_pair` picks the two-address LDS forms, which carry `offset0` and
+    /// `offset1` and use two values. The test is per token: `ds_read2st64_b64`
+    /// has no "read2_" prefix, and `ds_condxchg32_rtn_b64` mentions "chg" but
+    /// takes one address.
+    #[test]
+    fn ds_pair_finds_the_two_address_forms() {
+        let pairs = [
+            "ds_read2_b32",
+            "ds_read2_b64",
+            "ds_read2st64_b32",
+            "ds_read2st64_b64",
+            "ds_write2_b32",
+            "ds_write2st64_b64",
+            "ds_wrxchg2_rtn_b32",
+            "ds_wrxchg2st64_rtn_b64",
+        ];
+        for name in pairs {
+            assert!(ds_pair(name), "{name}");
+        }
+        let singles = [
+            "ds_add_u32",
+            "ds_read_b32",
+            "ds_read_b96",
+            "ds_read_b128",
+            "ds_write_b64",
+            "ds_wrxchg_rtn_b32",
+            "ds_condxchg32_rtn_b64",
+        ];
+        for name in singles {
+            assert!(!ds_pair(name), "{name}");
+        }
+    }
+
+    /// The scalar 64-bit forms: a 64-bit shift takes a 32-bit amount, a
+    /// bitfield mask writes two dwords from one, and the count and bit-test
+    /// forms read two dwords and write one. `s_lshl_b64` is the case a plain
+    /// "last token" rule gets wrong: it would size the shift amount at two.
+    #[test]
+    fn salu_dwords_sizes_the_two_dword_forms() {
+        let cases: &[(&str, (u8, u8, u8))] = &[
+            ("s_add_u32", (1, 1, 1)),
+            ("s_mov_b32", (1, 1, 1)),
+            ("s_cselect_b64", (2, 2, 2)),
+            ("s_cmp_eq_u64", (2, 2, 2)),
+            ("s_lshl_b64", (2, 2, 1)),
+            ("s_lshr_b64", (2, 2, 1)),
+            ("s_ashr_i64", (2, 2, 1)),
+            ("s_bfe_u64", (2, 2, 1)),
+            ("s_bitcmp1_b64", (2, 2, 1)),
+            ("s_bfm_b64", (2, 1, 1)),
+            ("s_bitset0_b64", (2, 1, 1)),
+            ("s_bitreplicate_b64_b32", (2, 1, 1)),
+            ("s_bcnt0_i32_b64", (1, 2, 2)),
+            ("s_flbit_i32_b64", (1, 2, 2)),
+            ("s_flbit_i32_i64", (1, 2, 2)),
+        ];
+        for &(name, want) in cases {
+            assert_eq!(salu_dwords(name), want, "{name}");
+        }
+    }
+
+    /// The vector 64-bit forms: the shifts take a 32-bit amount, `v_ldexp_f64`
+    /// a 32-bit exponent, and the `v_cvt_<dst>_<src>` rule reads each side's
+    /// own type. Everything else falls back to the last token, which is why
+    /// `v_dot4_i32_i8` is one dword on every operand.
+    #[test]
+    fn valu_dwords_sizes_the_two_dword_forms() {
+        let cases: &[(&str, (u8, [u8; 3]))] = &[
+            ("v_add_f32", (1, [1, 1, 1])),
+            ("v_mov_b32", (1, [1, 1, 1])),
+            ("v_fma_f32", (1, [1, 1, 1])),
+            ("v_add_f64", (2, [2, 2, 2])),
+            ("v_lshlrev_b64", (2, [1, 2, 2])),
+            ("v_ashrrev_i64", (2, [1, 2, 2])),
+            ("v_ldexp_f64", (2, [2, 1, 2])),
+            ("v_trig_preop_f64", (2, [2, 1, 2])),
+            ("v_cmp_class_f64", (2, [2, 1, 2])),
+            ("v_mad_u64_u32", (2, [1, 1, 2])),
+            ("v_qsad_pk_u16_u8", (2, [2, 1, 2])),
+            ("v_mqsad_u32_u8", (4, [2, 1, 4])),
+            ("v_frexp_exp_i32_f64", (1, [2, 2, 2])),
+            ("v_cvt_f64_f32", (2, [1, 1, 1])),
+            ("v_cvt_f32_f64", (1, [2, 2, 2])),
+            ("v_cvt_f16_f32", (1, [1, 1, 1])),
+            ("v_cvt_f32_ubyte0", (1, [1, 1, 1])),
+            ("v_cvt_pkrtz_f16_f32", (1, [1, 1, 1])),
+            ("v_dot4_i32_i8", (1, [1, 1, 1])),
+        ];
+        for &(name, want) in cases {
+            assert_eq!(valu_dwords(name), want, "{name}");
+        }
+    }
+
+    /// The image address width is the number of VGPRs the instruction reads:
+    /// `DIMS` sizes the coordinates per dimension, the opcode tokens add the
+    /// whole dwords (offset, bias, compare), the gradient pairs, and the
+    /// trailing LOD or clamp, and `a16` packs two 16-bit components per dword.
+    /// `lower` reads the address by index, so an undercount loses the access
+    /// and an overcount claims a register the instruction does not touch.
+    #[test]
+    fn image_address_dwords_follow_the_dimension_and_the_suffix() {
+        // Row per dimension: 1D, 2D, 3D, CUBE, 1D_ARRAY, 2D_ARRAY,
+        // 2D_MSAA, 2D_MSAA_ARRAY.
+        let dims: [(u8, u8); 8] = [(0, 1), (1, 2), (2, 3), (3, 3), (4, 2), (5, 3), (6, 3), (7, 4)];
+        for (dim, want) in dims {
+            assert_eq!(image_addr_dwords("image_load", dim, false), want, "dim {dim}");
+            assert_eq!(image_addr_dwords("image_load", dim, true), want.div_ceil(2), "dim {dim} a16");
+        }
+        let cases: &[(&str, u8, bool, u8)] = &[
+            // (opcode, dimension, a16, dwords)
+            ("image_load_mip", 1, false, 3),
+            ("image_load_mip", 1, true, 2),
+            ("image_store_mip", 1, false, 3),
+            ("image_get_resinfo", 1, false, 1),
+            ("image_get_resinfo", 1, true, 1),
+            // 2D MSAA: two coordinates and the sample index.
+            ("image_msaa_load", 6, false, 3),
+            // Sampling address order: offset, bias and compare first, then the
+            // gradients, then the coordinates, then the LOD or clamp.
+            ("image_sample", 1, false, 2),
+            ("image_sample", 1, true, 1),
+            ("image_sample_o", 1, false, 3),
+            ("image_sample_o", 1, true, 2),
+            ("image_sample_l", 1, false, 3),
+            ("image_sample_l_o", 1, false, 4),
+            ("image_sample_lz", 1, false, 2),
+            ("image_sample_b", 1, false, 3),
+            ("image_sample_c", 1, false, 3),
+            ("image_sample_c_lz", 1, false, 3),
+            ("image_sample_cl", 1, false, 3),
+            ("image_sample_b_cl", 1, false, 4),
+            ("image_sample_c_b_cl", 1, false, 5),
+            ("image_sample_d", 1, false, 6),
+            ("image_sample_d", 1, true, 5),
+            ("image_sample_d_cl", 1, false, 7),
+            ("image_sample_c_d", 1, false, 7),
+            ("image_sample_c_d", 1, true, 6),
+            ("image_sample_c_d_cl", 1, false, 8),
+            ("image_gather4", 1, false, 2),
+            ("image_gather4_lz", 1, false, 2),
+            ("image_gather4_c_lz", 1, false, 3),
+            // CUBE: three coordinates but two gradient pairs.
+            ("image_sample", 3, false, 3),
+            ("image_sample", 3, true, 2),
+            ("image_sample_d", 3, false, 7),
+            ("image_sample_d", 3, true, 6),
+            ("image_sample_c_lz", 3, false, 4),
+            // Ray tracing: a fixed address vector.
+            ("image_bvh_intersect_ray", 2, false, 11),
+            ("image_bvh_intersect_ray", 2, true, 8),
+            ("image_bvh64_intersect_ray", 2, false, 12),
+            ("image_bvh64_intersect_ray", 2, true, 9),
+        ];
+        for &(name, dim, a16, want) in cases {
+            assert_eq!(
+                image_addr_dwords(name, dim, a16),
+                want,
+                "{name} dim {dim} a16 {a16}"
+            );
+        }
     }
 }
