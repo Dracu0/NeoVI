@@ -99,7 +99,7 @@ Run `python3 -B linux/launcher.py` from the source root for the desktop UI. Test
 
 ### Building the candidate
 
-Use a clean checkout of the release commit on x86-64 Ubuntu 22.04 with the pinned Rust toolchain, Node 24, pnpm 11.21.0 and the native dependencies listed in `.github/workflows/linux.yml`. Run `bash linux/build-native.sh`. It builds the shared frontend and the native release executable, and prints the build ID, path and SHA-256. To match an existing Windows build, set `NEOVI_BUILD_ID` to that build’s ID before running the script.
+Use a clean checkout of the release commit on x86-64 Ubuntu 22.04 with the pinned Rust toolchain, Node 24, pnpm 12.29.0 and the native dependencies listed in `.github/workflows/linux.yml`. Run `bash linux/build-native.sh`. It builds the shared frontend and the native release executable, and prints the build ID, path and SHA-256. To match an existing Windows build, set `NEOVI_BUILD_ID` to that build’s ID before running the script.
 
 Transfer the binary and independently recorded digest from a trusted build to the Windows release host. Never source release binaries from untrusted pull request artifacts. Run `scripts/build-release.ps1 -WithLinux -LinuxLauncher <file> -LinuxLauncherSha256 <digest> -BuildId <id>` on the same clean commit. With `-SkipBuild` the executable IDs must still match. The packager checks ELF architecture, embedded commit and version, build identity and SHA-256 before publishing the archive locally. The Windows ZIP and installer contain no candidate. For an existing portable build, `python3 -B linux/package.py /path/to/neovi-win64 /path/to/neovi-linux-x86_64.tar.gz` still produces a Tk-only archive.
 

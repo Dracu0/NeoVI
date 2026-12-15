@@ -58,10 +58,10 @@ class PackageTests(unittest.TestCase):
         path = self.base / "native launcher"
         commit = "a" * 40
         build = commit[:12] + "-20260101000000"
-        marker = f"NeoVI-BUILD-ID:{build};".encode()
+        marker = f"NEOVI-BUILD-ID:{build};".encode()
         (self.portable / "neovi.exe").write_bytes(marker)
         header = b"\x7fELF\x02\x01\x01".ljust(16, b"\0") + b"\x03\x00\x3e\x00"
-        source = f"NeoVI-SOURCE:{commit}:1.2.3;".encode()
+        source = f"NEOVI-SOURCE:{commit}:1.2.3;".encode()
         path.write_bytes(header.ljust(64, b"\0") + marker + b"\r\n\0" + source)
         return ["--native", path, "--commit", commit, "--version", "1.2.3",
                 "--build-id", build, "--sha256", hashlib.sha256(path.read_bytes()).hexdigest()]
@@ -87,7 +87,7 @@ class PackageTests(unittest.TestCase):
         for bad in (blob[:17], blob.replace(b"ELF", b"BAD"), blob.replace(b"\x3e\0", b"\xb7\0"),
                     blob.replace(b"\x02\x01", b"\x01\x02"), blob.replace(b"BUILD-ID", b"missing"),
                     blob.replace(b"20260101", b"20261231"), blob.replace(b"1.2.3", b"1.2.4"),
-                    blob + b"NeoVI-BUILD-ID:bbbbbbbbbbbb-20260101000000;"):
+                    blob + b"NEOVI-BUILD-ID:bbbbbbbbbbbb-20260101000000;"):
             path.write_bytes(bad)
             self.package(*args[:-1], hashlib.sha256(bad).hexdigest(), success=False)
         path.write_bytes(blob)

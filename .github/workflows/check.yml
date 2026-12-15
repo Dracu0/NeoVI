@@ -26,17 +26,17 @@ jobs:
       CARGO_TARGET_DIR: ${{ github.workspace }}\target
       pnpm_config_store_dir: ${{ github.workspace }}\launcher\.pnpm-store
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - name: Check version alignment
         run: .\scripts\set-version.ps1 -Check
       - name: Check packaging with temporary release files
         run: .\scripts\tests\build-release.ps1
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v5
         with:
           version: '12.29.0'
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: '24'
           cache: 'pnpm'

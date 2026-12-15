@@ -45,8 +45,8 @@ def checked(path: Path, *, directory: bool = False) -> Path:
 
 
 NATIVE = "neovi-launcher-native"
-BUILD = re.compile(rb"NeoVI-BUILD-ID:([^;\x00]{1,96});")
-SOURCE = re.compile(rb"NeoVI-SOURCE:([^;\x00]{1,128});")
+BUILD = re.compile(rb"NEOVI-BUILD-ID:([^;\x00]{1,96});")
+SOURCE = re.compile(rb"NEOVI-SOURCE:([^;\x00]{1,128});")
 
 
 def check_identity(blob: bytes, build_id: str) -> None:

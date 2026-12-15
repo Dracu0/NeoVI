@@ -56,6 +56,9 @@ fn main() {
     println!("cargo:rerun-if-env-changed=NEOVI_BUILD_ID");
     let id = env::var("NEOVI_BUILD_ID").ok().filter(|v| !v.is_empty());
     println!("cargo:rustc-env=NEOVI_BUILD_ID={}", id.as_deref().unwrap_or("dev"));
+    println!("cargo:rerun-if-env-changed=NEOVI_SOURCE_COMMIT");
+    let commit = env::var("NEOVI_SOURCE_COMMIT").unwrap_or_else(|_| "dev".into());
+    println!("cargo:rustc-env=NEOVI_SOURCE_COMMIT={commit}");
     emit_shipped_shaders();
     tauri_build::build();
 }

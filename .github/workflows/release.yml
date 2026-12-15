@@ -27,7 +27,7 @@ jobs:
       # Align actions/setup-node's root `pnpm store path` lookup with launcher/pnpm-workspace.yaml.
       pnpm_config_store_dir: ${{ github.workspace }}\launcher\.pnpm-store
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -44,11 +44,11 @@ jobs:
       - name: Check version alignment
         run: .\scripts\set-version.ps1 -Check
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v5
         with:
           version: '12.29.0'
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: '24'
           cache: 'pnpm'

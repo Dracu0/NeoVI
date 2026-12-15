@@ -81,7 +81,7 @@ def smoke(args, base):
             shutil.copyfile(ROOT / name, path)
         else:
             path.write_bytes(b"fixture")
-    (stage / "neovi.exe").write_bytes(f"NeoVI-BUILD-ID:{args.build_id};".encode())
+    (stage / "neovi.exe").write_bytes(f"NEOVI-BUILD-ID:{args.build_id};".encode())
     (stage / "shader-replace").mkdir()
     (stage / "shader-replace/1234567890abcdef.pixel.dxil").write_bytes(b"fixture")
     output = base / "candidate.tar.gz"

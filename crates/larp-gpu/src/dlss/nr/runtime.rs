@@ -7,7 +7,7 @@ use super::{Host, Map, OnceLock, succeeded};
 use crate::dlss::{CreateFeature, DestroyParams, EvaluateFeature, Ngx, ReleaseFeature};
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
-use std::os::windows::ffi::OsStringExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, RawHandle};
 use std::path::{Component, Path, PathBuf, Prefix};
@@ -205,6 +205,25 @@ fn same_location(path: &Path, resolved: &Path) -> bool {
             .eq(path.components().skip(2).map(name))
 }
 
+fn long_path(path: &Path) -> Option<PathBuf> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLongPathNameW(short: *const u16, long: *mut u16, len: u32) -> u32;
+    }
+    let short: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut long = vec![0u16; 32768];
+    // SAFETY: NUL-terminated input and writable UTF-16 output buffer.
+    let n = unsafe { GetLongPathNameW(short.as_ptr(), long.as_mut_ptr(), long.len() as u32) } as usize;
+    if n == 0 || n >= long.len() {
+        return None;
+    }
+    Some(std::ffi::OsString::from_wide(&long[..n]).into())
+}
+
 fn local_copy(dir: &Path) -> Result<Option<LocalCopy>, &'static str> {
     if !local(dir) {
         return Err(NOT_LOCAL);
@@ -222,7 +241,10 @@ fn local_copy(dir: &Path) -> Result<Option<LocalCopy>, &'static str> {
     let Some(model) = open_component(&path, false)? else {
         return Ok(None);
     };
-    if !same_location(&path, &resolved_path(&model)?) {
+    // Expand DOS 8.3 short names (e.g. C:\Users\RUNNER~1\...) while every
+    // ancestor and the model handle stay pinned with FILE_SHARE_READ.
+    let expanded = long_path(&path).unwrap_or_else(|| path.clone());
+    if !same_location(&expanded, &resolved_path(&model)?) {
         return Err(NOT_LOCAL);
     }
     Ok(Some(LocalCopy {
@@ -879,12 +901,41 @@ mod tests {
         }
     }
 
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn short_path(path: &Path) -> Option<PathBuf> {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetShortPathNameW(long: *const u16, short: *mut u16, len: u32) -> u32;
+        }
+        let long: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut short = vec![0u16; 32768];
+        // SAFETY: NUL-terminated input and writable UTF-16 output buffer.
+        let n = unsafe { GetShortPathNameW(long.as_ptr(), short.as_mut_ptr(), short.len() as u32) }
+            as usize;
+        if n == 0 || n >= short.len() {
+            return None;
+        }
+        Some(std::ffi::OsString::from_wide(&short[..n]).into())
+    }
+
     #[test]
     fn missing_or_tampered_compatibility_gives_f10_guidance() {
-        let root = std::env::temp_dir().join(format!("larp-nr-compat-{}", std::process::id()));
+        let temp = TempDir(std::env::temp_dir().join(format!("larp-nr-compat-{}", std::process::id())));
+        let root = &temp.0;
+        let _ = std::fs::remove_dir_all(root);
         let compat = root.join("dlss-nr-compat");
         std::fs::create_dir_all(&compat).unwrap();
-        assert!(matches!(compatibility(&root), Err(MISSING)));
+        assert!(matches!(compatibility(root), Err(MISSING)));
         let dll = compat.join(RUNTIME);
         std::fs::write(&dll, b"not an allowlisted runtime").unwrap();
         // A compatibility copy next to a relocated model is never a
@@ -893,14 +944,40 @@ mod tests {
         std::fs::create_dir(&program).unwrap();
         assert!(matches!(compatibility(&program), Err(MISSING)));
         std::fs::remove_dir(program).unwrap();
-        assert!(matches!(compatibility(&root), Err(BAD_HASH)));
+        assert!(matches!(compatibility(root), Err(BAD_HASH)));
         for why in [MISSING, BAD_HASH] {
             let status = super::super::failure_status(why);
             assert!(status.contains("Get Runtimes") && status.len() <= 74);
         }
-        std::fs::remove_file(dll).unwrap();
-        std::fs::remove_dir(compat).unwrap();
-        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn local_copy_accepts_dos_short_path_without_weakening_comparator() {
+        let temp = TempDir(std::env::temp_dir().join(format!(
+            "larp-nr-long-short-path-test-{}",
+            std::process::id()
+        )));
+        let root = &temp.0;
+        let _ = std::fs::remove_dir_all(root);
+        let compat = root.join("dlss-nr-compat");
+        std::fs::create_dir_all(&compat).unwrap();
+        let dll = compat.join(RUNTIME);
+        std::fs::write(&dll, b"not an allowlisted runtime").unwrap();
+        let Some(short_root) = short_path(root) else {
+            return;
+        };
+        if short_root == *root {
+            return; // 8.3 short names disabled on this volume.
+        }
+        let short_compat = short_root.join("dlss-nr-compat");
+        let short_dll = short_compat.join(RUNTIME);
+        let copy = local_copy(&short_compat).unwrap().unwrap();
+        let resolved = resolved_path(&copy.model).unwrap();
+        assert!(!same_location(&short_dll, &resolved));
+        assert_eq!(compatibility(&short_root).err(), Some(BAD_HASH));
+        drop(copy);
+        let verbatim_root = PathBuf::from(format!(r"\\?\{}", short_root.display()));
+        assert!(local_copy(&verbatim_root.join("dlss-nr-compat")).unwrap().is_some());
     }
 
     #[test]
@@ -934,11 +1011,13 @@ mod tests {
 
     #[test]
     fn ordinary_local_model_is_pinned_and_still_requires_a_signature() {
-        let root = std::env::temp_dir().join(format!("larp-nr-path-{}", std::process::id()));
-        std::fs::create_dir(&root).unwrap();
+        let temp = TempDir(std::env::temp_dir().join(format!("larp-nr-path-{}", std::process::id())));
+        let root = &temp.0;
+        let _ = std::fs::remove_dir_all(root);
+        std::fs::create_dir(root).unwrap();
         let path = root.join(RUNTIME);
         std::fs::write(&path, b"unsigned model").unwrap();
-        let direct = local_copy(&root).unwrap().unwrap();
+        let direct = local_copy(root).unwrap().unwrap();
         assert_eq!(
             file_id(&direct.model).unwrap(),
             file_id(&File::open(&path).unwrap()).unwrap()
@@ -947,11 +1026,8 @@ mod tests {
         std::fs::write(&other, b"unsigned model").unwrap();
         assert_eq!(direct.recheck(&other), Err(UNVERIFIED));
         std::fs::remove_file(other).unwrap();
-        assert!(std::fs::rename(&root, root.with_extension("moved")).is_err());
-        assert!(matches!(verify_copy(&root), Err(INVALID)));
-        drop(direct);
-        std::fs::remove_file(path).unwrap();
-        std::fs::remove_dir(root).unwrap();
+        assert!(std::fs::rename(root, root.with_extension("moved")).is_err());
+        assert!(matches!(verify_copy(root), Err(INVALID)));
     }
 
     #[test]

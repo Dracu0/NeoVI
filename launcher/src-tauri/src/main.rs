@@ -524,6 +524,15 @@ fn webview_guidance_only_appears_when_runtime_detection_fails() {
 }
 
 fn main() {
+    // Keep the release identity in stripped ELF binaries under linker GC.
+    #[cfg(target_os = "linux")]
+    std::hint::black_box(concat!(
+        "NEOVI-SOURCE:",
+        env!("NEOVI_SOURCE_COMMIT"),
+        ":",
+        env!("CARGO_PKG_VERSION"),
+        ";"
+    ));
     std::hint::black_box(BUILD_ID);
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
