@@ -282,6 +282,11 @@ impl Config {
         let cache_dir = from_env("LARP_CACHE_DIR")
             .or_else(|| beside.and_then(|dir| existing_subdir(dir, "cache")))
             .unwrap_or_else(|| base.join("cache"));
+        let mut launch = LaunchOptions::default();
+        let rec = crate::pcsetup::current_recommended_launch(launch.async_compute);
+        launch.prepare_mode = rec.prepare_mode.into();
+        launch.lazy_pipelines = rec.lazy_pipelines;
+        launch.subrender_workers = rec.subrender_workers;
         Self {
             paths: Paths {
                 game_dir,
@@ -292,11 +297,16 @@ impl Config {
                 shader_replace: from_env("LARP_SHADER_REPLACE").unwrap_or_default(),
                 mods_dir: PathBuf::new(),
             },
+            launch,
             ..Self::default()
         }
     }
 
     pub fn load(base: &Path) -> Result<Self> {
+        Self::load_with_notice(base).map(|(config, _)| config)
+    }
+
+    pub fn load_with_notice(base: &Path) -> Result<(Self, Option<PathBuf>)> {
         let path = base.join("launcher-config.json");
         match fs::read(&path) {
             Ok(bytes) => {
@@ -308,6 +318,14 @@ impl Config {
                     .ok()
                     .and_then(|exe| exe.parent().map(Path::to_owned));
                 let mut dirty = migrate_core_exe(&mut config.paths, beside.as_deref());
+                let auto_updated_from = sync_paired_core_exe(
+                    &mut config.paths,
+                    beside.as_deref(),
+                    Some(env!("NEOVI_BUILD_ID")),
+                );
+                if auto_updated_from.is_some() {
+                    dirty = true;
+                }
                 let clamped = config.launch.subrender_workers.clamp(5, 8);
                 if clamped != config.launch.subrender_workers {
                     config.launch.subrender_workers = clamped;
@@ -328,9 +346,9 @@ impl Config {
                 if dirty {
                     let _ = config.save(base);
                 }
-                Ok(config)
+                Ok((config, auto_updated_from))
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::initial(base)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok((Self::initial(base), None)),
             Err(error) => Err(error).with_context(|| format!("Opening {}", path.display())),
         }
     }
@@ -565,6 +583,50 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
     Ok(())
 }
 
+pub fn paired_core_exe(beside: Option<&Path>, launcher_build_id: Option<&str>) -> Option<PathBuf> {
+    let id = launcher_build_id.filter(|s| crate::updater::history::is_release_build_id(s))?;
+    let paired = beside?.join("neovi.exe");
+    if !paired.is_file() {
+        return None;
+    }
+    (crate::updater::history::file_build_id(&paired).as_deref() == Some(id)).then_some(paired)
+}
+
+/// When a release launcher sits beside its matching `neovi.exe`, repoint a
+/// stale standard core executable (`neovi.exe`, `vodka.exe`, or `larp.exe`)
+/// from another build folder so opening `v0.4.12` never silently runs `v0.4.11`.
+pub fn sync_paired_core_exe(
+    paths: &mut Paths,
+    beside: Option<&Path>,
+    launcher_build_id: Option<&str>,
+) -> Option<PathBuf> {
+    let id = launcher_build_id.filter(|s| crate::updater::history::is_release_build_id(s))?;
+    let paired = paired_core_exe(beside, Some(id))?;
+    if paths.larp_exe.as_os_str().is_empty() {
+        return None;
+    }
+    let is_standard_name = paths
+        .larp_exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| {
+            n.eq_ignore_ascii_case("neovi.exe")
+                || n.eq_ignore_ascii_case("vodka.exe")
+                || n.eq_ignore_ascii_case("larp.exe")
+        });
+    if !is_standard_name {
+        return None;
+    }
+    if paths.larp_exe.canonicalize().ok() == paired.canonicalize().ok() {
+        return None;
+    }
+    if crate::updater::history::file_build_id(&paths.larp_exe).as_deref() == Some(id) {
+        return None;
+    }
+    let previous = std::mem::replace(&mut paths.larp_exe, paired);
+    Some(previous)
+}
+
 pub fn migrate_core_exe(paths: &mut Paths, beside: Option<&Path>) -> bool {
     let is_legacy_name = paths
         .larp_exe
@@ -732,6 +794,41 @@ mod tests {
         };
         assert!(migrate_core_exe(&mut vodka_paths, None));
         assert_eq!(vodka_paths.larp_exe, neovi);
+    }
+
+    #[test]
+    fn sync_paired_core_exe_repoints_stale_release_core_and_skips_dev_or_custom() {
+        let old_dir = tempfile::tempdir().unwrap();
+        let new_dir = tempfile::tempdir().unwrap();
+        let old_id = "ab30097b3b03-20261214220658";
+        let new_id = "e60fe511e791-20261214232847";
+        let old_core = old_dir.path().join("neovi.exe");
+        let new_core = new_dir.path().join("neovi.exe");
+        let custom_core = old_dir.path().join("custom-runner.exe");
+        fs::write(&old_core, format!("MZ...NEOVI-BUILD-ID:{old_id};")).unwrap();
+        fs::write(&new_core, format!("MZ...NEOVI-BUILD-ID:{new_id};")).unwrap();
+        fs::write(&custom_core, format!("MZ...NEOVI-BUILD-ID:{old_id};")).unwrap();
+
+        let mut paths = Paths {
+            larp_exe: old_core.clone(),
+            ..Paths::default()
+        };
+        assert_eq!(sync_paired_core_exe(&mut paths, Some(new_dir.path()), Some("dev")), None);
+        assert_eq!(paths.larp_exe, old_core);
+
+        assert_eq!(
+            sync_paired_core_exe(&mut paths, Some(new_dir.path()), Some(new_id)),
+            Some(old_core.clone())
+        );
+        assert_eq!(paths.larp_exe, new_core);
+        assert_eq!(sync_paired_core_exe(&mut paths, Some(new_dir.path()), Some(new_id)), None);
+
+        let mut custom = Paths {
+            larp_exe: custom_core.clone(),
+            ..Paths::default()
+        };
+        assert_eq!(sync_paired_core_exe(&mut custom, Some(new_dir.path()), Some(new_id)), None);
+        assert_eq!(custom.larp_exe, custom_core);
     }
 
     #[test]

@@ -134,8 +134,11 @@ pub(crate) fn draws_by_pipeline() -> bool {
 
 /// Marks a list keeps: one timestamp each and one at the close. By
 /// pipeline a list marks far more often than for the profiler's zones.
+/// With `times()` on, 4094 leaves `count = 4096` (plus close and probe) so
+/// the double-buffered readback buffer is an exact 64 KiB (`4096 * 8 * 2`)
+/// instead of rounding up to 128 KiB.
 fn limit() -> usize {
-    if times() { 4095 } else { 255 }
+    if times() { 4094 } else { 255 }
 }
 
 /// Marks not taken since the last report because their list was full.
@@ -400,6 +403,22 @@ thread_local! {
 /// Layers whose runs were read, or will not be: their timestamps are
 /// used again by the next [`layer`].
 static SPARE: Mutex<Vec<Layer>> = Mutex::new(Vec::new());
+
+/// Maximum idle layer stamp sets retained in [`SPARE`] across sweeps.
+const SPARE_KEEP: usize = 4;
+
+/// Releases excess idle layer timestamp buffers from [`SPARE`] down to
+/// [`SPARE_KEEP`], dropping the COM objects outside the lock.
+pub(crate) fn trim_idle() {
+    let excess: Vec<Layer> = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        if spare.len() <= SPARE_KEEP {
+            return;
+        }
+        spare.drain(SPARE_KEEP..).collect()
+    };
+    drop(excess);
+}
 
 /// At the start of `list`, a list of the layer's own, open and recorded
 /// while a submission is prepared on this thread (or, the present's copy,

@@ -348,6 +348,167 @@ fn keep_copy(number: u64, (lease, list): Small) {
     COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push((number, Some(lease), list));
 }
 
+const SMALL_LIST_IDLE_CAP: usize = 16;
+const COPY_LIST_IDLE_CAP: usize = 8;
+
+/// Releases allocator leases and held shadows on entries whose submission has
+/// finished (`<= finished`), returning them to be dropped outside the lock, and
+/// removes one finished list for reuse.
+fn take_small_list<L>(
+    pool: &mut Vec<(u64, Option<crate::allocators::Lease>, L, Vec<std::sync::Arc<crate::shadow::Shadow>>)>,
+    finished: u64,
+) -> (
+    Option<L>,
+    Vec<crate::allocators::Lease>,
+    Vec<Vec<std::sync::Arc<crate::shadow::Shadow>>>,
+) {
+    let mut dropped_leases = Vec::new();
+    let mut dropped_held = Vec::new();
+    let mut kept_index = None;
+    for (i, (n, lease, _, held)) in pool.iter_mut().enumerate() {
+        if *n <= finished {
+            if kept_index.is_none() {
+                kept_index = Some(i);
+            }
+            if let Some(lease) = lease.take() {
+                dropped_leases.push(lease);
+            }
+            if !held.is_empty() {
+                dropped_held.push(std::mem::take(held));
+            }
+        }
+    }
+    let kept = kept_index.map(|i| pool.swap_remove(i).2);
+    (kept, dropped_leases, dropped_held)
+}
+
+/// Releases allocator leases on entries whose submission has finished
+/// (`<= finished`), returning them to be dropped outside the lock, and removes
+/// one finished list for reuse.
+fn take_copy_list<L>(
+    pool: &mut Vec<(u64, Option<crate::allocators::Lease>, L)>,
+    finished: u64,
+) -> (Option<L>, Vec<crate::allocators::Lease>) {
+    let mut dropped_leases = Vec::new();
+    let mut kept_index = None;
+    for (i, (n, lease, _)) in pool.iter_mut().enumerate() {
+        if *n <= finished {
+            if kept_index.is_none() {
+                kept_index = Some(i);
+            }
+            if let Some(lease) = lease.take() {
+                dropped_leases.push(lease);
+            }
+        }
+    }
+    let kept = kept_index.map(|i| pool.swap_remove(i).2);
+    (kept, dropped_leases)
+}
+
+/// Releases leases and held shadows on all finished entries in `pool` and
+/// removes finished entries beyond `cap`. All returned objects must be dropped
+/// outside the pool lock.
+fn trim_small_pool<L>(
+    pool: &mut Vec<(u64, Option<crate::allocators::Lease>, L, Vec<std::sync::Arc<crate::shadow::Shadow>>)>,
+    finished: u64,
+    cap: usize,
+) -> (
+    Vec<(u64, Option<crate::allocators::Lease>, L, Vec<std::sync::Arc<crate::shadow::Shadow>>)>,
+    Vec<crate::allocators::Lease>,
+    Vec<Vec<std::sync::Arc<crate::shadow::Shadow>>>,
+) {
+    let mut dropped_lists = Vec::new();
+    let mut dropped_leases = Vec::new();
+    let mut dropped_held = Vec::new();
+    let mut idle_kept = 0usize;
+    let mut i = 0;
+    while i < pool.len() {
+        if pool[i].0 <= finished {
+            if idle_kept < cap {
+                if let Some(lease) = pool[i].1.take() {
+                    dropped_leases.push(lease);
+                }
+                if !pool[i].3.is_empty() {
+                    dropped_held.push(std::mem::take(&mut pool[i].3));
+                }
+                idle_kept += 1;
+                i += 1;
+            } else {
+                dropped_lists.push(pool.swap_remove(i));
+            }
+        } else {
+            i += 1;
+        }
+    }
+    if pool.capacity() > cap.saturating_mul(2) && pool.len() < pool.capacity() / 4 {
+        pool.shrink_to(pool.len().max(cap));
+    }
+    (dropped_lists, dropped_leases, dropped_held)
+}
+
+/// Releases leases on all finished entries in `pool` and removes finished
+/// entries beyond `cap`. All returned objects must be dropped outside the pool
+/// lock.
+fn trim_copy_pool<L>(
+    pool: &mut Vec<(u64, Option<crate::allocators::Lease>, L)>,
+    finished: u64,
+    cap: usize,
+) -> (
+    Vec<(u64, Option<crate::allocators::Lease>, L)>,
+    Vec<crate::allocators::Lease>,
+) {
+    let mut dropped_lists = Vec::new();
+    let mut dropped_leases = Vec::new();
+    let mut idle_kept = 0usize;
+    let mut i = 0;
+    while i < pool.len() {
+        if pool[i].0 <= finished {
+            if idle_kept < cap {
+                if let Some(lease) = pool[i].1.take() {
+                    dropped_leases.push(lease);
+                }
+                idle_kept += 1;
+                i += 1;
+            } else {
+                dropped_lists.push(pool.swap_remove(i));
+            }
+        } else {
+            i += 1;
+        }
+    }
+    if pool.capacity() > cap.saturating_mul(2) && pool.len() < pool.capacity() / 4 {
+        pool.shrink_to(pool.len().max(cap));
+    }
+    (dropped_lists, dropped_leases)
+}
+
+/// Releases allocator leases and held shadows on all finished entries in
+/// [`SMALL_LISTS`], [`SMALL_COMPUTE_LISTS`], and [`COPY_LISTS`], and caps idle
+/// finished lists per pool, dropping everything outside the pool locks.
+fn trim_small_and_copy_lists(finished: u64) {
+    for pool_lock in [&SMALL_LISTS, &SMALL_COMPUTE_LISTS] {
+        let (dropped_lists, dropped_leases, dropped_held) = {
+            let mut pool = pool_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if pool.is_empty() {
+                continue;
+            }
+            trim_small_pool(&mut pool, finished, SMALL_LIST_IDLE_CAP)
+        };
+        drop(dropped_leases);
+        drop(dropped_held);
+        drop(dropped_lists);
+    }
+    let (dropped_lists, dropped_leases) = {
+        let mut pool = COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.is_empty() {
+            return;
+        }
+        trim_copy_pool(&mut pool, finished, COPY_LIST_IDLE_CAP)
+    };
+    drop(dropped_leases);
+    drop(dropped_lists);
+}
+
 /// Copy-queue work still needs a fence signal ([`Host::signal_copies`]).
 static COPIES_UNSIGNALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -797,10 +958,11 @@ fn sweep() {
     }
     crate::pipeline::save_lists_soon();
     crate::drivercache::start();
+    let finished = finished();
+    trim_small_and_copy_lists(finished);
     crate::memory::let_go_idle();
     crate::shadow::let_go_idle();
     crate::heaps::trim_idle_card_spare();
-    let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
     crate::pieces::trim_uploads(finished, now);
@@ -1111,21 +1273,35 @@ pub(crate) fn retire<T: 'static>(object: T) {
     }
 }
 
+/// Extracts entries tagged `<= finished` in place and shrinks `retired` when
+/// empty and over-capacity.
+fn take_retired<T>(retired: &mut Vec<(u64, T)>, finished: u64) -> Vec<T> {
+    let mut done = Vec::new();
+    let mut i = 0;
+    while i < retired.len() {
+        if retired[i].0 <= finished {
+            done.push(retired.swap_remove(i).1);
+        } else {
+            i += 1;
+        }
+    }
+    if retired.is_empty() && retired.capacity() > 64 {
+        retired.shrink_to_fit();
+    }
+    done
+}
+
 /// Drops what waited for submissions up to `finished`.
 fn bury(finished: u64) {
     sweepfree::bury(finished);
-    let done: Vec<(u64, Retired)> = {
+    let done: Vec<Retired> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
         if retired.is_empty() {
             return;
         }
-        let (done, keep) = std::mem::take(&mut *retired)
-            .into_iter()
-            .partition(|(at, _)| *at <= finished);
-        *retired = keep;
-        done
+        take_retired(&mut retired, finished)
     };
-    drop_retired(done.into_iter().map(|(_, object)| object));
+    drop_retired(done);
 }
 
 /// Called after the submission tags for these objects have completed.
@@ -5306,23 +5482,30 @@ fn closed_in_line(closed: &[Closed]) -> impl Iterator<Item = (usize, usize, usiz
 /// still in the air declared it is said (`crate::shadow::RACE` 0), and
 /// ranges that were released twice are counted (1) either way.
 fn release(flight: &Flight) {
-    let mut all: Vec<Declared> = flight.back.clone();
-    for (shadow, ranges, _) in &flight.closed {
-        match all.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
-            Some((_, list)) => {
-                for range in ranges {
-                    if list.contains(range) {
-                        let number = flight.number;
-                        crate::shadow::race(1, || format!("flight {number}: {range:x?} both written and closed, or closed twice"));
-                    } else {
-                        list.push(*range);
+    let merged: Vec<Declared>;
+    let all: &[Declared] = if flight.closed.is_empty() {
+        &flight.back
+    } else {
+        let mut combined = flight.back.clone();
+        for (shadow, ranges, _) in &flight.closed {
+            match combined.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
+                Some((_, list)) => {
+                    for range in ranges {
+                        if list.contains(range) {
+                            let number = flight.number;
+                            crate::shadow::race(1, || format!("flight {number}: {range:x?} both written and closed, or closed twice"));
+                        } else {
+                            list.push(*range);
+                        }
                     }
                 }
+                None => combined.push((shadow.clone(), ranges.clone())),
             }
-            None => all.push((shadow.clone(), ranges.clone())),
         }
-    }
-    for (shadow, ranges) in &all {
+        merged = combined;
+        &merged
+    };
+    for (shadow, ranges) in all {
         shadow.copy_back_done(ranges);
     }
     #[cfg(feature = "diagnostics")]
@@ -8201,15 +8384,13 @@ impl Host {
         let kind = crate::queues::allocator_kind(compute);
         let is_compute = kind == crate::allocators::COMPUTE;
         let finished = FINISHED.load(Ordering::Acquire);
-        let kept = {
+        let (kept, dropped_leases, dropped_held) = {
             let pool_lock = if is_compute { &SMALL_COMPUTE_LISTS } else { &SMALL_LISTS };
             let mut pool = pool_lock.lock().unwrap_or_else(|e| e.into_inner());
-            // Those whose submission has finished give their allocators back.
-            for (_, lease, ..) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
-                *lease = None;
-            }
-            pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2)
+            take_small_list(&mut pool, finished)
         };
+        drop(dropped_leases);
+        drop(dropped_held);
         let list = match kept {
             Some(list) => list,
             None => self.closed_list(kind)?,
@@ -8623,14 +8804,11 @@ impl Host {
     /// a new one. [`keep_copy`] keeps it once it is closed and sent.
     fn copy_list(&self) -> Option<Small> {
         let finished = FINISHED.load(Ordering::Acquire);
-        let kept = {
+        let (kept, dropped_leases) = {
             let mut pool = COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner());
-            // Those whose submission has finished give their allocators back.
-            for (_, lease, _) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
-                *lease = None;
-            }
-            pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2)
+            take_copy_list(&mut pool, finished)
         };
+        drop(dropped_leases);
         let list = match kept {
             Some(list) => list,
             None => self.closed_list(crate::allocators::COPY)?,

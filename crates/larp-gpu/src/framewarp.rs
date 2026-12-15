@@ -1631,6 +1631,7 @@ impl GpuTimer {
         let range = D3D12_RANGE { Begin: 0, End: 16 };
         // SAFETY: persistent readback mapping.
         unsafe { readback.Map(0, Some(&range), Some(&mut ptr)) }.ok()?;
+        crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &rheap, &readback);
         Some(Self {
             heap,
             readback,
@@ -1771,6 +1772,7 @@ impl MatrixSlot {
         let read_range = D3D12_RANGE { Begin: 0, End: 0 };
         // SAFETY: write-only persistent CPU mapping of the 256-byte upload resource.
         unsafe { resource.Map(0, Some(&read_range), Some(&mut ptr)) }.ok()?;
+        crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, &resource);
         let slot = Self { resource, ptr: ptr.cast::<f32>() };
         let mut id = [0.0; 32];
         id[..16].copy_from_slice(&IDENTITY_F32);
@@ -2040,6 +2042,9 @@ impl FrameWarpEngine {
         if !matrices.is_empty() {
             done.push(Box::new(matrices));
         }
+        if let Some(timer) = self.timer.take() {
+            done.push(Box::new(timer));
+        }
         (self.retiring.is_empty(), done)
     }
 
@@ -2084,7 +2089,11 @@ impl FrameWarpEngine {
         {
             return false;
         }
-        self.output = out;
+        let Some(out) = out else {
+            return false;
+        };
+        crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, &out);
+        self.output = Some(out);
         self.out_size = size;
         self.out_fmt = fmt;
         true

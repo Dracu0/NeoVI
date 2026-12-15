@@ -642,9 +642,15 @@ fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
     // form does not translate.
     let hash = by_hash::hash(&c);
     if let Some(q) = sites::substituted_hashed(hash, &native, &p) {
+        drop(p);
         match translate_built(&c, hash, &native, &q) {
             Ok(shader) => return Ok(shader),
-            Err(e) => sites::note(hash, &format!("translated with its walks: {e}")),
+            Err(e) => {
+                sites::note(hash, &format!("translated with its walks: {e}"));
+                drop(q);
+                let p = crate::spill::build(&native)?;
+                return translate_built(&c, hash, &native, &p);
+            }
         }
     }
     translate_built(&c, hash, &native, &p)
@@ -1167,13 +1173,23 @@ fn emit_forms(
     // Only the winning attempt matters. For instance, 2cc4c197ee29e291
     // discards an earlier attempt with a divergent barrier.
     let need_pairs = chosen.loop_barriers || chosen.split_lds_atomics;
-    let paired = need_pairs.then(|| lane_pairs_with(c, meta.idle_lds, native, p));
+    if !need_pairs {
+        return Ok(chosen.shader);
+    }
     let hazard = if chosen.loop_barriers {
         "a group barrier in a loop each lane leaves on its own"
     } else {
         "multiple returning LDS counter atomics"
     };
-    paired_or_refused_for(Ok(chosen.shader), paired, meta.hash, lower::host_max_wave() == 32, hazard)
+    let host_wave32 = lower::host_max_wave() == 32;
+    let fallback = if host_wave32 {
+        drop(chosen);
+        Err(ShaderError::Unsupported { offset: 0, what: "" })
+    } else {
+        Ok(chosen.shader)
+    };
+    let paired = lane_pairs_with(c, meta.idle_lds, native, p);
+    paired_or_refused_for(fallback, Some(paired), meta.hash, host_wave32, hazard)
 }
 
 /// Keep the pairing decisions attached to their form through widening and retries.
@@ -1314,8 +1330,15 @@ fn choose_form(
     // (a mask with lanes elsewhere is only helped by the exact forms: not by each half-wave
     // on its own)
     let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);
+    let original_wide = matches!(&original, Ok((_, Some(64))));
+    let mut original = Some(original);
     let mut paired_err = None;
     if stuck && native.stage == HwStage::Cs && native.wave64 && host_uses_wave32() {
+        // Release the wave64 form's DXIL while trying 32-lane retries (including any recursive
+        // `without_stall_guard` call); if every retry fails, it is re-emitted below.
+        if original_wide {
+            original = None;
+        }
         let done = |r: &Result<(Form, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
         // A program named in [`by_hash`]: as the console runs it, two console lanes to a
         // host thread ([`lane_pairs`]).
@@ -1384,19 +1407,20 @@ fn choose_form(
         let forms = [form0, form1];
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
-        let mut deep = None;
+        let mut deep_p = None;
         for exact in [true, false] {
             if !exact {
                 // Before anything approximate, the exact forms that cost group barriers.
                 // Every skip left out that the code after it cannot see
                 // ([`ir::without_skips`], `deep`): most of the body is then code every
                 // lane runs, where the two host waves can exchange.
-                deep = form(ir::without_skips(p, true));
-                if let Some((p, st, io, res)) = &deep {
-                    let again = emit_program(c, native, p, st, io, res, meta.idle_lds);
+                if let Some((dp, dst, dio, dres)) = form(ir::without_skips(p, true)) {
+                    let again = emit_program(c, native, &dp, &dst, &dio, &dres, meta.idle_lds);
                     if done(&again) {
                         return again.map(|(shader, _)| shader);
                     }
+                    drop((dst, dio, dres));
+                    deep_p = Some(dp);
                 }
                 // A program named in [`by_hash`]: as the console runs it. The branches around
                 // its wave-wide values are taken by the whole console wave ([`widen`], on the
@@ -1462,19 +1486,17 @@ fn choose_form(
         // waves (its pipeline fails, E_INVALIDARG on an RTX 5070), so it never runs either
         // way. On an RTX 5070 this brings `CS_Tiling_Generate_Opaque` and `CS_Visibility` to
         // 32 lanes.
-        let bases = [
-            deep.as_ref().map(|f| &f.0),
-            forms[1].as_ref().map(|f| &f.0),
-            forms[0].as_ref().map(|f| &f.0),
-            Some(p),
-        ];
-        if let Some(base) = bases.into_iter().flatten().next() {
-            let again = widen(c, native, base, false, meta.idle_lds);
-            if done(&again) {
-                return again.map(|(shader, _)| shader);
-            }
+        let chosen_base = {
+            let [form0, form1] = forms;
+            deep_p.or_else(|| form1.or(form0).map(|(p, _, _, _)| p))
+        };
+        let base = chosen_base.as_ref().unwrap_or(p);
+        let again = widen(c, native, base, false, meta.idle_lds);
+        if done(&again) {
+            return again.map(|(shader, _)| shader);
         }
-        if matches!(&original, Ok((_, Some(64)))) {
+        drop(chosen_base);
+        if original_wide {
             if ir::stall_guard_off() {
                 ir::note_still_wide();
             } else {
@@ -1498,6 +1520,11 @@ fn choose_form(
     // skipped blocks).
     let mut deferred_split_joins = false;
     let mut cached_edges = None;
+    let original = original.unwrap_or_else(|| {
+        let r = emit_program(c, native, p, st, io, res, meta.idle_lds);
+        lower::take_needs();
+        r
+    });
     let original = match original {
         Err(ShaderError::Unsupported { offset, what })
             if native.stage == HwStage::Cs && what == lower::LANE_MASK =>
@@ -1848,6 +1875,7 @@ fn lane_pairs_with(
     let per_lane = structure::structure(p)?;
     let wide: std::collections::HashSet<usize> =
         (0..p.blocks.len()).filter(|&b| per_lane.wave_any.get(b).copied().flatten().is_some()).collect();
+    drop(per_lane);
     let st = structure::structure_wide(p, &wide)?;
     let io = io::raise(p, native)?;
     let res = resource::track(p, &native.layout, native.stage, Some(&st))?;

@@ -536,11 +536,11 @@ impl Staging {
     }
 
     /// Cuts `len` bytes from `made` allocated outside the user's lock,
-    /// keeping redundant arenas as warm spares.
-    pub(crate) fn cut_with(&mut self, len: u64, made: Made) -> Result<Piece, Made> {
+    /// returning any redundant arena as `Some(Made)` for unlocked drop.
+    pub(crate) fn cut_with(&mut self, len: u64, made: Made) -> Result<(Piece, Option<Made>), Made> {
         self.core
-            .cut_with(len, made.0, crate::host::finished, true, upload_tails_enabled(), false)
-            .map(|(cut, _)| Piece::from(cut))
+            .cut_with(len, made.0, crate::host::finished, false, upload_tails_enabled(), false)
+            .map(|(cut, spare)| (Piece::from(cut), spare.map(Made)))
             .map_err(Made)
     }
 
@@ -548,7 +548,10 @@ impl Staging {
     /// [`Staging::cut`]. Unused `made` remains in `*made` for unlocked drop.
     pub(crate) fn cut_from(&mut self, len: u64, made: &mut Option<Made>) -> Result<Piece, Want> {
         match made.take().map(|m| self.cut_with(len, m)) {
-            Some(Ok(piece)) => Ok(piece),
+            Some(Ok((piece, spare))) => {
+                *made = spare;
+                Ok(piece)
+            }
             Some(Err(m)) => {
                 *made = Some(m);
                 self.cut(len)

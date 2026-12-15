@@ -72,6 +72,68 @@ pub fn recommended_preset(vram_gb: f64) -> Option<(&'static str, &'static str)> 
     }
 }
 
+/// Recommended shader preparation, lazy compilation, and recording-thread
+/// count for a PC's RAM, logical threads, GPU vendor, free memory headroom,
+/// and async-compute setting. Mirrors `launcher/src/compileWarnings.ts`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecommendedLaunch {
+    pub prepare_mode: &'static str,
+    pub lazy_pipelines: bool,
+    pub subrender_workers: u8,
+}
+
+pub fn recommended_launch_config(
+    ram_gib: Option<u64>,
+    logical_cores: usize,
+    vendor_id: Option<u32>,
+    avail_headroom_gb: Option<f64>,
+    async_compute: bool,
+) -> RecommendedLaunch {
+    let cores = logical_cores.max(1);
+    let constrained = ram_gib.is_some_and(|gb| gb <= 16)
+        || cores <= 8
+        || avail_headroom_gb.is_some_and(|gb| gb < 6.0);
+    let mid_tier = ram_gib.is_some_and(|gb| gb <= 24) || cores <= 12;
+    let amd = vendor_id == Some(0x1002);
+
+    let (prepare_mode, lazy_pipelines) = if avail_headroom_gb.is_some_and(|gb| gb < 2.0) {
+        ("fast", true)
+    } else if constrained {
+        ("balanced", true)
+    } else if ram_gib.is_some_and(|gb| gb <= 24) {
+        ("balanced", true)
+    } else if mid_tier || amd {
+        ("balanced", false)
+    } else {
+        ("full", false)
+    };
+
+    // >5 recording threads disables the title's native async compute queue
+    // (`1 + n*2 > 12` slots). Only scale above 5 when async compute is off.
+    let subrender_workers = if async_compute {
+        5
+    } else {
+        (cores / 2).clamp(5, 8) as u8
+    };
+
+    RecommendedLaunch {
+        prepare_mode,
+        lazy_pipelines,
+        subrender_workers,
+    }
+}
+
+pub fn current_recommended_launch(async_compute: bool) -> RecommendedLaunch {
+    let f = facts();
+    recommended_launch_config(
+        f.ram_gib,
+        f.logical_cores,
+        (f.vendor != 0).then_some(f.vendor),
+        f.avail_headroom_gb,
+        async_compute,
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Small Windows readers, through the tools every Windows has (reg, tasklist).
 // ---------------------------------------------------------------------------
@@ -142,6 +204,9 @@ struct Facts {
     /// Hardware (non-software) adapters.
     adapters: usize,
     ram_gb: f64,
+    ram_gib: Option<u64>,
+    avail_headroom_gb: Option<f64>,
+    logical_cores: usize,
 }
 
 #[cfg(windows)]
@@ -192,14 +257,23 @@ fn facts() -> Facts {
         let mut memory = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
         if GlobalMemoryStatusEx(&mut memory).is_ok() {
             facts.ram_gb = memory.ullTotalPhys as f64 / (1u64 << 30) as f64;
+            if memory.ullTotalPhys > 0 {
+                facts.ram_gib = Some(memory.ullTotalPhys >> 30);
+            }
+            let min_bytes = memory.ullAvailPhys.min(memory.ullAvailPageFile);
+            facts.avail_headroom_gb = Some(min_bytes as f64 / (1u64 << 30) as f64);
         }
     }
+    facts.logical_cores = std::thread::available_parallelism().map_or(1, usize::from);
     facts
 }
 
 #[cfg(not(windows))]
 fn facts() -> Facts {
-    Facts::default()
+    Facts {
+        logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
+        ..Facts::default()
+    }
 }
 
 /// NVIDIA's version from the user-mode driver version `a.b.c.d` (e.g.
@@ -405,6 +479,50 @@ fn check_preset(facts: &Facts, console: &str, texture: &str) -> Option<Check> {
         Check::new("preset", title, Status::Warn, format!("Recommended for {:.0} GB: {wanted}.", facts.vram_gb))
             .fix("Apply recommended", false, false)
     })
+}
+
+fn check_compile_config(facts: &Facts, config: &Config) -> Check {
+    let title = "Compilation & thread tuning";
+    let launch = &config.launch;
+    let rec = recommended_launch_config(
+        facts.ram_gib,
+        facts.logical_cores,
+        (facts.vendor != 0).then_some(facts.vendor),
+        facts.avail_headroom_gb,
+        launch.async_compute,
+    );
+    let mode_label = match rec.prepare_mode {
+        "fast" => "Fast",
+        "balanced" => "Balanced",
+        _ => "Full",
+    };
+    let lazy_label = if rec.lazy_pipelines { "Lazy On" } else { "Lazy Off" };
+    let matches = launch.prepare_mode == rec.prepare_mode
+        && launch.lazy_pipelines == rec.lazy_pipelines
+        && launch.subrender_workers == rec.subrender_workers;
+    let summary = format!("{mode_label}, {lazy_label}, {} threads", rec.subrender_workers);
+    if matches {
+        Check::new(
+            "compile_preset",
+            title,
+            Status::Ok,
+            format!("Matches the recommendation for this PC ({summary})."),
+        )
+    } else {
+        let hw = match facts.ram_gib {
+            Some(gb) => format!("{gb} GiB RAM, {} CPU threads", facts.logical_cores.max(1)),
+            None => format!("{} CPU threads", facts.logical_cores.max(1)),
+        };
+        Check::new(
+            "compile_preset",
+            title,
+            Status::Warn,
+            format!(
+                "Recommended for {hw}: {summary}. Prevents long upfront shader queues, RAM throttling, and disabled async compute."
+            ),
+        )
+        .fix("Apply recommended", false, false)
+    }
 }
 
 fn check_nvprofile(facts: &Facts, exe: &Path, root: &Path) -> Option<Check> {
@@ -876,6 +994,7 @@ pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) ->
     let mut checks = vec![check_gpu(&facts)];
     checks.extend(check_driver(&facts));
     checks.extend(check_preset(&facts, console, texture));
+    checks.push(check_compile_config(&facts, config));
     checks.push(check_pagefile(&facts));
     if let Some(reason) = crate::cpu::incompatibility(exe) {
         checks.push(Check::new("cpu", "CPU", Status::Bad, reason));
@@ -1064,6 +1183,44 @@ mod tests {
         assert_eq!(recommended_preset(10.0), Some(("series-s", "default")));
         assert_eq!(recommended_preset(12.0), None);
         assert_eq!(recommended_preset(0.0), None);
+    }
+
+    #[test]
+    fn launch_config_follows_ram_cores_vendor_and_async_compute() {
+        // 16 GB / 12-thread laptop with async compute on (e.g. i5-11400H + RTX 3060 6 GB).
+        assert_eq!(
+            recommended_launch_config(Some(15), 12, Some(0x10de), Some(7.7), true),
+            RecommendedLaunch { prepare_mode: "balanced", lazy_pipelines: true, subrender_workers: 5 }
+        );
+        // Critical free memory (< 2 GiB) escalates to Fast + Lazy On.
+        assert_eq!(
+            recommended_launch_config(Some(31), 16, Some(0x10de), Some(1.5), true),
+            RecommendedLaunch { prepare_mode: "fast", lazy_pipelines: true, subrender_workers: 5 }
+        );
+        // 24 GB / 16-thread keeps Balanced + Lazy On to avoid RAM cap stalls.
+        assert_eq!(
+            recommended_launch_config(Some(23), 16, Some(0x10de), Some(14.0), true),
+            RecommendedLaunch { prepare_mode: "balanced", lazy_pipelines: true, subrender_workers: 5 }
+        );
+        // 12-thread / 32 GB still favors Balanced and 5 threads when async compute is on.
+        assert_eq!(
+            recommended_launch_config(Some(31), 12, Some(0x10de), Some(20.0), true),
+            RecommendedLaunch { prepare_mode: "balanced", lazy_pipelines: false, subrender_workers: 5 }
+        );
+        // AMD high-spec favors Balanced (8-worker driver cap).
+        assert_eq!(
+            recommended_launch_config(Some(63), 24, Some(0x1002), Some(40.0), true),
+            RecommendedLaunch { prepare_mode: "balanced", lazy_pipelines: false, subrender_workers: 5 }
+        );
+        // High-spec NVIDIA keeps Full + non-lazy, and scales recording threads when async compute is off.
+        assert_eq!(
+            recommended_launch_config(Some(63), 24, Some(0x10de), Some(40.0), true),
+            RecommendedLaunch { prepare_mode: "full", lazy_pipelines: false, subrender_workers: 5 }
+        );
+        assert_eq!(
+            recommended_launch_config(Some(63), 24, Some(0x10de), Some(40.0), false),
+            RecommendedLaunch { prepare_mode: "full", lazy_pipelines: false, subrender_workers: 8 }
+        );
     }
 
     #[test]

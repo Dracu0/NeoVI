@@ -2384,15 +2384,35 @@ impl Module {
         }
     }
 
-    pub fn write(&self) -> Vec<u8> {
-        let est_words = self
-            .insts
+    pub(crate) fn clear_func_ids(&mut self) {
+        self.func_ids = FxHashMap::default();
+    }
+
+    pub(crate) fn clear_id_maps(&mut self) {
+        self.type_ids = FxHashMap::default();
+        self.const_ids = FxHashMap::default();
+        self.func_ids = FxHashMap::default();
+    }
+
+    pub(crate) fn estimated_bitcode_bytes(&self) -> usize {
+        self.insts
             .len()
             .saturating_mul(4)
             .saturating_add(self.consts.len().saturating_mul(2))
             .saturating_add(self.mds.len().saturating_mul(4))
-            .saturating_add(256);
-        let mut w = Writer::with_capacity(est_words);
+            .saturating_add(256)
+            .saturating_mul(4)
+    }
+
+    #[cfg(test)]
+    pub fn write(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.write_into(&mut out);
+        out
+    }
+
+    pub(crate) fn write_into(&self, out: &mut Vec<u8>) {
+        let mut w = Writer::into_vec(std::mem::take(out), self.estimated_bitcode_bytes());
         // Reusable scratch buffer for variable-length records across all blocks.
         let mut r: Vec<u64> = Vec::with_capacity(16);
         w.bytes(b"BC\xC0\xDE");
@@ -2736,7 +2756,7 @@ impl Module {
         }
         w.exit();
         w.exit();
-        w.finish()
+        *out = w.finish();
     }
 }
 
@@ -2842,9 +2862,15 @@ struct Writer {
 }
 
 impl Writer {
+    #[cfg(test)]
     fn with_capacity(words: usize) -> Self {
+        Self::into_vec(Vec::new(), words.saturating_mul(4))
+    }
+
+    fn into_vec(mut bytes: Vec<u8>, cap_bytes: usize) -> Self {
+        bytes.reserve(cap_bytes);
         Self {
-            bytes: Vec::with_capacity(words * 4),
+            bytes,
             cur: 0,
             bits: 0,
             stack: Vec::with_capacity(4),

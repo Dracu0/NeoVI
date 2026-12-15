@@ -179,7 +179,7 @@ const FED_LEAD_LINES: u64 = 2;
 /// placed in it from another 64 KiB line on ([`Shadow::on_element`]): the
 /// fed heap's own heap (with 128 KiB lead padding so low `element=12` SRVs
 /// align cleanly, VODKA #302 / `7fa18955`), or a loose window's heap of its
-/// own (with spare lines for the aliases, issue #266).
+/// own (exact window bytes; aliases start at later 64 KiB lines, issue #266).
 struct Lines {
     heap: windows::Win32::Graphics::Direct3D12::ID3D12Heap,
     /// Offset in `heap` where the copy's main buffer begins (multiple of 64 KiB).
@@ -505,10 +505,12 @@ fn take_card_dirty(
     ranges
 }
 
-/// Notes `[from, to)` in a card's `dirty` (joined with the last range where
-/// they touch), then sets the card's and the global lock-free hints, both
-/// under `dirty`'s lock: a sweep that clears `any_dirty` before this store
-/// finds it set again at the next one ([`card_sweep_due`], LarpCity #5646).
+/// Notes `[from, to)` in a card's `dirty`, keeping the vector sorted with
+/// overlapping or touching ranges coalesced so alternating disjoint writes
+/// cannot fragment it without bound, then sets the card's and the global
+/// lock-free hints, both under `dirty`'s lock: a sweep that clears
+/// `any_dirty` before this store finds it set again at the next one
+/// ([`card_sweep_due`], LarpCity #5646).
 fn mark_card_dirty(
     dirty: &Mutex<Vec<(usize, usize)>>,
     has_dirty: &AtomicBool,
@@ -516,10 +518,34 @@ fn mark_card_dirty(
     from: usize,
     to: usize,
 ) {
+    if from >= to {
+        return;
+    }
     let mut dirty = dirty.lock().unwrap_or_else(|e| e.into_inner());
-    match dirty.last_mut() {
-        Some(last) if from <= last.1 && to >= last.0 => *last = (last.0.min(from), last.1.max(to)),
-        _ => dirty.push((from, to)),
+    match dirty.last().copied() {
+        None => dirty.push((from, to)),
+        Some((_, last_to)) if from > last_to => dirty.push((from, to)),
+        Some((last_from, last_to)) if from >= last_from => {
+            if to > last_to
+                && let Some(last) = dirty.last_mut()
+            {
+                last.1 = to;
+            }
+        }
+        Some(_) => {
+            let start = dirty.partition_point(|&(_, b)| b < from);
+            let end = start + dirty[start..].partition_point(|&(a, _)| a <= to);
+            if start == end {
+                dirty.insert(start, (from, to));
+            } else {
+                let merged_from = dirty[start].0.min(from);
+                let merged_to = dirty[end - 1].1.max(to);
+                dirty[start] = (merged_from, merged_to);
+                if end > start + 1 {
+                    dirty.drain(start + 1..end);
+                }
+            }
+        }
     }
     has_dirty.store(true, Ordering::Release);
     any_dirty.store(true, Ordering::Release);
@@ -2638,6 +2664,7 @@ impl Shadow {
         let lines = self.lines.as_ref()?;
         let offset = address.checked_sub(self.start)?;
         let (from, rel_offset, bytes) = element_grid_line(lines.lead, lines.bytes, offset, element)?;
+        debug_assert!(from.checked_add(bytes).is_some_and(|end| end <= lines.bytes));
         let mut made = lines.made.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(buffer) = made.iter().find(|m| m.0 == from) {
             return Some((buffer.1.clone(), rel_offset, bytes));
@@ -6120,20 +6147,14 @@ mod element_grid_tests {
     }
 }
 
-/// Spare 64 KiB lines in a window heap for the alias buffers
-/// [`Shadow::on_element`] places: 65,536 % 12 == 4, so lines 0, 1 and 2 put
-/// a stride-12 (`R32G32B32`) view on an element whatever its residue
-/// (issue #266).
-const GRID12_SLACK: u64 = 2 * (1 << 16);
-
 /// A window's buffer placed at the start of a host heap of its own, mapped
-/// for the CPU: the window's bytes on 64 KiB plus [`GRID12_SLACK`] spare, so
-/// that [`Shadow::on_element`] can place the 64 KiB-shifted alias buffers a
-/// typed view off the copy's element grid needs (stride-12 `R32G32B32` views
-/// read through them instead of going null). Shaped as
-/// [`Host::shared_buffer`]'s (write-back, CPU-mapped, unordered access) but
-/// placed; falls back to a committed buffer with no alias lines when the
-/// heap, the buffer or its mapping cannot be made.
+/// for the CPU: the window's bytes on 64 KiB, so that [`Shadow::on_element`]
+/// can place the 64 KiB-shifted alias buffers a typed view off the copy's
+/// element grid needs (stride-12 `R32G32B32` views read through them instead
+/// of going null). Shaped as [`Host::shared_buffer`]'s (write-back,
+/// CPU-mapped, unordered access) but placed; falls back to a committed buffer
+/// with no alias lines when the heap, the buffer or its mapping cannot be
+/// made.
 fn heap_window_buffer(start: u64, len: u64) -> Option<(ID3D12Resource, *mut u8, Option<Lines>)> {
     let host = host()?;
     let size = len.next_multiple_of(1 << 16).max(1);
@@ -6142,7 +6163,7 @@ fn heap_window_buffer(start: u64, len: u64) -> Option<(ID3D12Resource, *mut u8, 
     let made_heap = unsafe {
         host.device.CreateHeap(
             &D3D12_HEAP_DESC {
-                SizeInBytes: size + GRID12_SLACK,
+                SizeInBytes: size,
                 Properties: D3D12_HEAP_PROPERTIES {
                     Type: D3D12_HEAP_TYPE_CUSTOM,
                     CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
@@ -6214,8 +6235,7 @@ fn heap_window_buffer(start: u64, len: u64) -> Option<(ID3D12Resource, *mut u8, 
     let lines = Lines {
         heap,
         lead: 0,
-        // The copy's own bytes: aliases past them would read the spare
-        // lines, never the copy (as the fed heap's: no undefined bytes).
+        // The copy's own bytes: no alias is placed past `size` (no undefined bytes).
         bytes: size,
         made: Mutex::new(Vec::new()),
         // Not the fed heap: never written in place by `LARP_HEAP_DIRECT`.
@@ -6658,6 +6678,44 @@ mod card_dirty_tests {
             })
             .filter(|(_, ranges)| !ranges.is_empty())
             .collect()
+    }
+
+    #[test]
+    fn mark_card_dirty_coalesces_sorted_non_adjacent_ranges() {
+        let dirty = Mutex::new(Vec::new());
+        let has_dirty = AtomicBool::new(false);
+        let any_dirty = AtomicBool::new(false);
+
+        // Empty range is ignored without setting hints.
+        mark_card_dirty(&dirty, &has_dirty, &any_dirty, 64, 64);
+        mark_card_dirty(&dirty, &has_dirty, &any_dirty, 128, 64);
+        assert!(dirty.lock().unwrap().is_empty());
+        assert!(!has_dirty.load(Ordering::Acquire));
+        assert!(!any_dirty.load(Ordering::Acquire));
+
+        // Alternating disjoint writes stay coalesced to 2 intervals instead of growing.
+        for _ in 0..8 {
+            mark_card_dirty(&dirty, &has_dirty, &any_dirty, 0, 64);
+            mark_card_dirty(&dirty, &has_dirty, &any_dirty, 128, 192);
+        }
+        assert_eq!(*dirty.lock().unwrap(), vec![(0, 64), (128, 192)]);
+        assert!(has_dirty.load(Ordering::Acquire));
+        assert!(any_dirty.load(Ordering::Acquire));
+
+        // Disjoint out-of-order range stays sorted and separate.
+        mark_card_dirty(&dirty, &has_dirty, &any_dirty, 256, 320);
+        mark_card_dirty(&dirty, &has_dirty, &any_dirty, 80, 96);
+        assert_eq!(*dirty.lock().unwrap(), vec![(0, 64), (80, 96), (128, 192), (256, 320)]);
+
+        // Bridging range merges all touched and overlapping intervals.
+        mark_card_dirty(&dirty, &has_dirty, &any_dirty, 64, 128);
+        assert_eq!(*dirty.lock().unwrap(), vec![(0, 192), (256, 320)]);
+
+        // Extending from the tail and spanning across the whole list.
+        mark_card_dirty(&dirty, &has_dirty, &any_dirty, 320, 384);
+        assert_eq!(*dirty.lock().unwrap(), vec![(0, 192), (256, 384)]);
+        mark_card_dirty(&dirty, &has_dirty, &any_dirty, 100, 300);
+        assert_eq!(*dirty.lock().unwrap(), vec![(0, 384)]);
     }
 
     #[test]
@@ -7223,19 +7281,25 @@ mod taken_memory_tests {
     fn element_12_alias_lines_cover_every_window_offset() {
         // 65,536 % 12 == 4: lines 0, 1 and 2 shift the grid by 0, 4 and 8.
         assert_eq!(65536 % 12, 4);
-        assert_eq!(GRID12_SLACK, 2 * 65536);
-        for offset in (0..4 << 20).step_by(4) {
+        let window_bytes: u64 = 4 << 20;
+        for offset in (0..window_bytes).step_by(4) {
             let line = (0..3u64).find(|&k| k * 65536 <= offset && (offset - k * 65536) % 12 == 0);
-            // Past the spare lines every 4-aligned offset is on some line's grid...
+            // Past lines 0 and 1 every 4-aligned offset is on some line's grid...
             if offset >= 2 * 65536 {
                 let line = line.unwrap_or_else(|| panic!("offset {offset:#x} has no 64 KiB alias line"));
                 assert!(line <= 2, "offset {offset:#x} needs line {line}, the heap has 0-2");
-            }
-            // ...and a residue only its own line holds never needs a higher one:
-            // residue 4 is line 1's, residue 8 line 2's, residue 0 line 0's.
-            if offset >= 2 * 65536 {
+                // ...and a residue only its own line holds never needs a higher one:
+                // residue 4 is line 1's, residue 8 line 2's, residue 0 line 0's.
                 let want = (offset % 12) / 4;
-                assert_eq!(line, Some(want), "offset {offset:#x}");
+                assert_eq!(line, want, "offset {offset:#x}");
+                if want > 0 {
+                    let (from, rel, view_bytes) = element_grid_line(0, window_bytes, offset, 12)
+                        .unwrap_or_else(|| panic!("offset {offset:#x} missing element_grid_line"));
+                    assert_eq!(from, want * LINE_BYTES);
+                    assert_eq!(from + rel, offset);
+                    assert_eq!(rel % 12, 0);
+                    assert!(from + view_bytes <= window_bytes);
+                }
             }
         }
     }

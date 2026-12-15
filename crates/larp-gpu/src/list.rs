@@ -321,6 +321,62 @@ const IDLE_MOST: (usize, u64) = (1024, 256 << 20);
 /// without inheriting the much larger host-list retention ceiling.
 const SPARE_STATES_MOST: usize = 128;
 
+const IDLE_TRIM_NORMAL: usize = 96;
+const IDLE_TRIM_PRESSURE: usize = 24;
+const SPARE_STATES_TRIM_NORMAL: usize = 32;
+const SPARE_STATES_TRIM_PRESSURE: usize = 8;
+
+/// Trims idle host lists and cleared draw states outside their locks, keeping
+/// the hottest LIFO tail entries. Called from `host::sweep()`.
+pub(crate) fn trim_idle() {
+    let pressure = crate::cardmem::under_pressure() || crate::heaps::low_ram();
+    let idle_cap = if pressure {
+        IDLE_TRIM_PRESSURE
+    } else {
+        IDLE_TRIM_NORMAL
+    };
+    let states_cap = if pressure {
+        SPARE_STATES_TRIM_PRESSURE
+    } else {
+        SPARE_STATES_TRIM_NORMAL
+    };
+    let dropped_idle = {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let lens = [idle.0[0].len(), idle.0[1].len()];
+        let total = lens[0] + lens[1];
+        if total <= idle_cap {
+            Vec::new()
+        } else {
+            let caps = thin::split_caps_pub(lens, idle_cap);
+            let mut dropped = Vec::with_capacity(total - idle_cap);
+            for (pool, cap) in idle.0.iter_mut().zip(caps) {
+                if pool.len() > cap {
+                    let excess = pool.len() - cap;
+                    for item in pool.drain(..excess) {
+                        idle.1 = idle.1.saturating_sub(item.1);
+                        dropped.push(item);
+                    }
+                }
+            }
+            if idle.0[0].len() + idle.0[1].len() < IDLE_MOST.0 {
+                IDLE_FULL.store(false, std::sync::atomic::Ordering::Release);
+            }
+            dropped
+        }
+    };
+    drop(dropped_idle);
+    let dropped_states = {
+        let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+        if spare.len() <= states_cap {
+            Vec::new()
+        } else {
+            let excess = spare.len() - states_cap;
+            spare.drain(..excess).collect()
+        }
+    };
+    drop(dropped_states);
+}
+
 /// Draw states of lists that have run, cleared (`State::clear`), for the
 /// title's lists whose state goes with their submission ([`detach`]): a
 /// state taken new there grew its vectors and maps again in every
@@ -523,6 +579,22 @@ fn waited(address: u64, bytes: usize) -> bool {
         return false;
     };
     (address & !7..address + bytes as u64).step_by(8).any(|word| words.contains(&word))
+}
+
+/// Drops recorded wait words inside `[start, end)` when a title memory range
+/// is unmapped or freed.
+#[allow(dead_code)]
+pub(crate) fn prune_waited(start: u64, end: u64) {
+    if start >= end {
+        return;
+    }
+    let mut waited = WAITED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(words) = waited.as_mut() {
+        words.retain(|&w| w < start || w >= end);
+        if words.is_empty() && words.capacity() > 64 {
+            *waited = None;
+        }
+    }
 }
 
 /// A bottom-of-pipe value write into memory a value wait has named
@@ -4200,7 +4272,12 @@ extern "system" fn execute_indirect(
     thread_local! {
         static RECENT: [std::cell::Cell<Option<usize>>; 16] = const { [const { std::cell::Cell::new(None) }; 16] };
     }
+    const SEEN_MAX: usize = 1024;
+    static SEEN_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     static SEEN: std::sync::Mutex<Option<crate::host::FastSet<usize>>> = std::sync::Mutex::new(None);
+    if SEEN_FULL.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     let key = signature as usize;
     let first = RECENT.with(|recent| {
         let index = (((key >> 4) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 60) as usize;
@@ -4208,7 +4285,13 @@ extern "system" fn execute_indirect(
         if slot.replace(Some(key)) == Some(key) {
             return false;
         }
-        SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(key)
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let seen = seen.get_or_insert_with(Default::default);
+        let first = seen.len() < SEEN_MAX && seen.insert(key);
+        if seen.len() >= SEEN_MAX {
+            SEEN_FULL.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        first
     });
     if first {
         tracing::warn!(
@@ -4629,6 +4712,11 @@ static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
 static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 
 mod thin;
+
+/// Trims cached thin-list back-lists outside their locks.
+pub(crate) fn thin_trim_idle() {
+    thin::trim_idle();
+}
 
 /// Configured Windows priority of the list translators, without starting them.
 pub fn translator_priority() -> i32 {

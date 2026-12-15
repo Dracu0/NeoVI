@@ -91,6 +91,34 @@ impl std::fmt::Debug for Shader {
 /// Every container seen, by full content hash.
 static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
 
+type UnpromotedSlot = OnceLock<Option<Translated>>;
+type UnpromotedMap = HashMap<(&'static str, bool), HashMap<Box<str>, Box<UnpromotedSlot>>>;
+/// Side table for unpromoted (`lean`) translations, keyed by `(stage, quad)` and
+/// shader hash prefix (`Box<str>` so lookups borrow `&str` without cloning `hash`).
+/// Entries are never removed, and `Box` keeps each `OnceLock` address stable across
+/// `HashMap` growth/rehashing.
+static UNPROMOTED: Mutex<Option<UnpromotedMap>> = Mutex::new(None);
+
+fn unpromoted_slot(hash: &str, stage: &'static str, quad: bool) -> &'static UnpromotedSlot {
+    let mut guard = UNPROMOTED.lock().unwrap_or_else(|e| e.into_inner());
+    let inner = guard
+        .get_or_insert_with(HashMap::new)
+        .entry((stage, quad))
+        .or_default();
+    let slot_ptr: *const UnpromotedSlot = if let Some(slot) = inner.get(hash) {
+        std::ptr::from_ref(&**slot)
+    } else {
+        let slot = inner
+            .entry(Box::<str>::from(hash))
+            .or_insert_with(|| Box::new(OnceLock::new()));
+        std::ptr::from_ref(&**slot)
+    };
+    // SAFETY: `UNPROMOTED` is an append-only `static` map whose entries are never
+    // removed or overwritten, and each `OnceLock` lives in an owned heap `Box`
+    // whose pointee address stays fixed across `HashMap` rehashes.
+    unsafe { &*slot_ptr }
+}
+
 /// For the memory lines: containers kept and their bytes, translations
 /// kept and the bytes of their host code. None of them is ever let go.
 static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
@@ -133,17 +161,55 @@ fn reload_dxil(container: &[u8], quad: bool) -> Option<Arc<[u8]>> {
         }
     }
 }
-/// Drops translated DXIL bytecodes from non-replaced shaders once warmup has
-/// finished, keeping `Shader::container` and binding metadata resident. Late
-/// pipelines reload DXIL on demand via `Shader::dxil_bytes` without re-pinning.
-/// Only sheds a slot when the disk entry contains the held bytes.
+fn reload_dxil_unpromoted(container: &[u8], quad: bool) -> Option<Arc<[u8]>> {
+    let reloaded = if quad {
+        crate::shader_cache::host_shader_quad_unpromoted(container)
+    } else {
+        crate::shader_cache::host_shader_unpromoted(container)
+    };
+    match reloaded {
+        Ok(host) => Some(Arc::from(host.dxil)),
+        Err(e) => {
+            tracing::warn!(error = %e, quad, "shader: shed unpromoted DXIL could not be reloaded from shader cache");
+            None
+        }
+    }
+}
+/// Drops translated DXIL bytecodes (including replaced and unpromoted slots)
+/// once a batch drains, keeping `Shader::container` and binding metadata
+/// resident. Late pipelines reload DXIL on demand via `Shader::dxil_bytes_for`
+/// without re-pinning. Only sheds a slot when its persisted backing copy
+/// matches the held bytes (shader cache for translations, `shader_replace` for
+/// replaced shaders).
 pub(crate) fn shed_dxil() {
-    if !shed_dxil_enabled() {
+    if !shed_dxil_enabled() || KEPT[2].load(Ordering::Relaxed) == 0 {
         return;
     }
     let snapshot: Vec<Arc<Shader>> = {
         let guard = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
         guard.as_ref().map(|m| m.values().cloned().collect()).unwrap_or_default()
+    };
+    let unpromoted_targets: Vec<(usize, bool, &'static UnpromotedSlot)> = {
+        let guard = UNPROMOTED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(map) = guard.as_ref() {
+            snapshot
+                .iter()
+                .enumerate()
+                .flat_map(|(idx, s)| {
+                    [false, true].into_iter().filter_map(move |quad| {
+                        if s.container.is_empty() {
+                            return None;
+                        }
+                        let slot = map.get(&(s.stage, quad))?.get(s.hash.as_str())?;
+                        let ptr: *const UnpromotedSlot = std::ptr::from_ref(&**slot);
+                        // SAFETY: same invariant as `unpromoted_slot`.
+                        Some((idx, quad, unsafe { &*ptr }))
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        }
     };
     let mut count = 0u64;
     let mut freed = 0u64;
@@ -155,6 +221,21 @@ pub(crate) fn shed_dxil() {
             }
         }
         if let Some(bytes) = s.shed_unreplaced_if_safe() {
+            count += 1;
+            freed += bytes;
+        }
+    }
+    for (idx, quad, slot) in unpromoted_targets {
+        let s = &snapshot[idx];
+        if let Some(bytes) = shed_slot(
+            slot,
+            &s.container,
+            &s.hash,
+            s.stage,
+            quad,
+            &|container, q| crate::shader_cache::cached_dxil_variant(container, q, true),
+            &|_, _| None,
+        ) {
             count += 1;
             freed += bytes;
         }
@@ -252,42 +333,76 @@ impl Shader {
 
     /// Host DXIL for pipeline creation: held buffer, or reloaded from the shader cache once shed (without re-pinning). `fallback` mirrors `host::translation`'s unreplaced fallback selection.
     pub(crate) fn dxil_bytes(&self, quad: bool, fallback: bool) -> Option<Arc<[u8]>> {
-        self.dxil_bytes_with(quad, fallback, &reload_dxil)
+        self.dxil_bytes_with_replace(quad, fallback, &reload_dxil, &crate::shader_replace::bytes)
     }
     /// Like [`Self::dxil_bytes`], also selecting the unpromoted (`lean`) translation when
     /// requested by the 64-DWORD root-signature budget guard.
     pub(crate) fn dxil_bytes_for(&self, quad: bool, fallback: bool, lean: bool) -> Option<Arc<[u8]>> {
         if lean {
             let t = self.unpromoted_translated(quad)?;
-            return t.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(Arc::clone);
+            if let Some(bytes) = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                return Some(Arc::clone(bytes));
+            }
+            if self.container.is_empty() {
+                return None;
+            }
+            return reload_dxil_unpromoted(&self.container, quad);
         }
         self.dxil_bytes(quad, fallback)
     }
+    #[cfg(test)]
     fn dxil_bytes_with(&self, quad: bool, fallback: bool, reload: &dyn Fn(&[u8], bool) -> Option<Arc<[u8]>>) -> Option<Arc<[u8]>> {
+        self.dxil_bytes_with_replace(quad, fallback, reload, &|_, _| None)
+    }
+    fn dxil_bytes_with_replace(
+        &self,
+        quad: bool,
+        fallback: bool,
+        reload: &dyn Fn(&[u8], bool) -> Option<Arc<[u8]>>,
+        reload_replace: &dyn Fn(&str, &str) -> Option<Arc<[u8]>>,
+    ) -> Option<Arc<[u8]>> {
         let t = if quad { self.quad_translated()? } else if fallback && self.translated().is_some_and(|t| t.replaced) { self.unreplaced_translated()? } else { self.translated()? };
         if let Some(bytes) = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             return Some(Arc::clone(bytes));
         }
-        if t.replaced || self.container.is_empty() {
+        if t.replaced {
+            return reload_replace(&self.hash, self.stage);
+        }
+        if self.container.is_empty() {
             return None;
         }
         reload(&self.container, quad)
     }
     /// Sheds held DXIL when safely reloadable; returns bytes freed. Never sheds `container`.
     pub(crate) fn shed_dxil_if_safe(&self, quad: bool) -> Option<u64> {
-        self.shed_dxil_if_safe_with(quad, shed_dxil_enabled(), &crate::shader_cache::cached_dxil)
+        self.shed_dxil_if_safe_with_replace(
+            quad,
+            shed_dxil_enabled(),
+            &crate::shader_cache::cached_dxil,
+            &crate::shader_replace::bytes,
+        )
     }
+    #[cfg(test)]
     fn shed_dxil_if_safe_with(
         &self,
         quad: bool,
         enabled: bool,
         probe: &dyn Fn(&[u8], bool) -> Option<Vec<u8>>,
     ) -> Option<u64> {
+        self.shed_dxil_if_safe_with_replace(quad, enabled, probe, &|_, _| None)
+    }
+    fn shed_dxil_if_safe_with_replace(
+        &self,
+        quad: bool,
+        enabled: bool,
+        probe: &dyn Fn(&[u8], bool) -> Option<Vec<u8>>,
+        replace_probe: &dyn Fn(&str, &str) -> Option<Arc<[u8]>>,
+    ) -> Option<u64> {
         if !enabled || self.container.is_empty() {
             return None;
         }
         let slot = if quad { &self.quad } else { &self.translated };
-        shed_slot(slot, &self.container, quad, probe)
+        shed_slot(slot, &self.container, &self.hash, self.stage, quad, probe, replace_probe)
     }
     pub(crate) fn shed_unreplaced_if_safe(&self) -> Option<u64> {
         self.shed_unreplaced_if_safe_with(shed_dxil_enabled(), &crate::shader_cache::cached_dxil)
@@ -300,7 +415,7 @@ impl Shader {
         if !enabled || self.container.is_empty() {
             return None;
         }
-        shed_slot(&self.unreplaced, &self.container, false, probe)
+        shed_slot(&self.unreplaced, &self.container, &self.hash, self.stage, false, probe, &|_, _| None)
     }
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
@@ -475,14 +590,7 @@ impl Shader {
         if self.container.is_empty() {
             return self.translated();
         }
-        static UNPROMOTED: std::sync::LazyLock<
-            Mutex<HashMap<(String, &'static str, bool), &'static OnceLock<Option<Translated>>>>,
-        > = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
-        let slot: &'static OnceLock<Option<Translated>> = {
-            let mut map = UNPROMOTED.lock().unwrap_or_else(|e| e.into_inner());
-            let key = (self.hash.clone(), self.stage, quad);
-            *map.entry(key).or_insert_with(|| Box::leak(Box::new(OnceLock::new())))
-        };
+        let slot = unpromoted_slot(&self.hash, self.stage, quad);
         if let Some(t) = slot.get() {
             return t.as_ref();
         }
@@ -493,7 +601,7 @@ impl Shader {
     #[inline(never)]
     fn unpromoted_translated_slow(
         &self,
-        slot: &'static OnceLock<Option<Translated>>,
+        slot: &'static UnpromotedSlot,
         quad: bool,
     ) -> Option<&'static Translated> {
         timed(slot, || {
@@ -586,19 +694,25 @@ impl Shader {
     }
 }
 
-/// Only a read of the persisted variant can justify dropping the held bytes.
+/// Only a matching persisted variant (disk shader cache, or `shader_replace`
+/// for replaced shaders) can justify dropping the held bytes.
 fn shed_slot(
     slot: &OnceLock<Option<Translated>>,
     container: &[u8],
+    hash: &str,
+    stage: &'static str,
     quad: bool,
     probe: &dyn Fn(&[u8], bool) -> Option<Vec<u8>>,
+    replace_probe: &dyn Fn(&str, &str) -> Option<Arc<[u8]>>,
 ) -> Option<u64> {
     let t = slot.get()?.as_ref()?;
-    if t.replaced {
-        return None;
-    }
     let held = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
-    if probe(container, quad).as_deref() != Some(&held[..]) {
+    let persisted = if t.replaced {
+        replace_probe(hash, stage).is_some_and(|b| b.as_ref() == held.as_ref())
+    } else {
+        probe(container, quad).as_deref() == Some(&held[..])
+    };
+    if !persisted {
         return None;
     }
     let taken = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).take()?;
@@ -1728,5 +1842,28 @@ mod shed_tests {
         };
         assert_eq!(r.shed_unreplaced_if_safe_with(true, &persisted), Some(1));
         rebalance(r.translated().unwrap());
+    }
+
+    #[test]
+    fn replaced_dxil_sheds_and_reloads_only_when_replacement_matches() {
+        let _fixture = DXIL_FIXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        let s = shader("pixel", b"fake-container-replaced-match", Some(translated(vec![3, 4, 5], true)), None);
+        let probe = |_: &[u8], _: bool| -> Option<Vec<u8>> { panic!("replaced shader must not probe disk cache") };
+        let reload = |_: &[u8], _: bool| -> Option<Arc<[u8]>> { panic!("replaced shader must not reload disk cache") };
+        let wrong_replace = |_: &str, _: &str| Some(Arc::from(&[9u8, 9, 9][..]));
+        assert_eq!(s.shed_dxil_if_safe_with_replace(false, true, &probe, &wrong_replace), None);
+        assert!(s.translated().unwrap().dxil.lock().unwrap().is_some());
+        let ok_replace = |hash: &str, stage: &str| {
+            assert_eq!(hash, "0123456789abcdef");
+            assert_eq!(stage, "pixel");
+            Some(Arc::from(&[3u8, 4, 5][..]))
+        };
+        assert_eq!(s.shed_dxil_if_safe_with_replace(false, true, &probe, &ok_replace), Some(3));
+        assert!(s.translated().unwrap().dxil.lock().unwrap().is_none());
+        assert_eq!(
+            s.dxil_bytes_with_replace(false, false, &reload, &ok_replace).as_deref(),
+            Some(&[3u8, 4, 5][..])
+        );
+        assert!(s.translated().unwrap().dxil.lock().unwrap().is_none(), "reload must not re-pin");
     }
 }

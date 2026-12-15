@@ -866,6 +866,36 @@ impl BindTrace {
     }
 }
 
+#[cfg(feature = "diagnostics")]
+pub(crate) type PipelineState = String;
+
+/// Zero-sized placeholder so `draw.rs::State::queried` stays well-typed when
+/// `diagnostics` is disabled without allocating a state string per PSO.
+#[cfg(not(feature = "diagnostics"))]
+pub(crate) struct PipelineState;
+
+#[cfg(not(feature = "diagnostics"))]
+impl std::ops::Deref for PipelineState {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &str {
+        ""
+    }
+}
+
+#[inline]
+fn empty_pipeline_state() -> PipelineState {
+    #[cfg(feature = "diagnostics")]
+    {
+        String::new()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        PipelineState
+    }
+}
+
 pub(crate) struct HostPipeline {
     pub(crate) bind_trace: Option<Box<BindTrace>>,
     /// A compute pipeline (else graphics).
@@ -890,9 +920,8 @@ pub(crate) struct HostPipeline {
     /// Its shaders, for reports of slow submissions.
     pub(crate) name: Arc<str>,
     /// Its depth, stencil, cull and blend state in short, for the frame
-    /// listing (empty for compute).
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
-    pub(crate) state: String,
+    /// listing (empty for compute and when `diagnostics` is disabled).
+    pub(crate) state: PipelineState,
     /// The title's sample count and sample mask for it (1 and all enabled for
     /// compute): what the quad sample mask is compared with
     /// (`crate::draw::State::quad_class`).
@@ -1638,7 +1667,7 @@ impl HostPipeline {
                 inputs: Arc::from([]),
                 input_ranges: [(0, 0); 32],
                 rects: RectMode::None,
-                state: String::new(),
+                state: empty_pipeline_state(),
                 samples: 1,
                 sample_mask: u32::MAX,
                 quad_stage: false,
@@ -1705,7 +1734,7 @@ impl HostPipeline {
                 inputs: Arc::from([]),
                 input_ranges: [(0, 0); 32],
                 rects: RectMode::None,
-                state: String::new(),
+                state: empty_pipeline_state(),
                 samples: g.samples.Count.max(1),
                 sample_mask: g.sample_mask,
                 quad_stage: quad_stage.is_some(),
@@ -1866,32 +1895,39 @@ impl HostPipeline {
             card_name: std::sync::OnceLock::new(),
             group_base: None,
             state: {
-                let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
-                let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
+                #[cfg(feature = "diagnostics")]
+                {
+                    let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
+                    let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
+                        format!(
+                            "fail {} depth-fail {} pass {} func {}",
+                            f.StencilFailOp.0, f.StencilDepthFailOp.0, f.StencilPassOp.0, f.StencilFunc.0
+                        )
+                    };
+                    let bounds = if depth_bounds { " bounds true" } else { "" };
                     format!(
-                        "fail {} depth-fail {} pass {} func {}",
-                        f.StencilFailOp.0, f.StencilDepthFailOp.0, f.StencilPassOp.0, f.StencilFunc.0
+                        "depth {} write {} func {}{bounds}; stencil {} read {:#x} write {:#x} front [{}] back [{}]; cull {} front-ccw {}; blend {} src {} dst {} op {} mask {:#x}",
+                        d.DepthEnable.as_bool(),
+                        d.DepthWriteMask.0,
+                        d.DepthFunc.0,
+                        d.StencilEnable.as_bool(),
+                        d.StencilReadMask,
+                        d.StencilWriteMask,
+                        face(&d.FrontFace),
+                        face(&d.BackFace),
+                        r.CullMode.0,
+                        r.FrontCounterClockwise.as_bool(),
+                        b.BlendEnable.as_bool(),
+                        b.SrcBlend.0,
+                        b.DestBlend.0,
+                        b.BlendOp.0,
+                        b.RenderTargetWriteMask
                     )
-                };
-                let bounds = if depth_bounds { " bounds true" } else { "" };
-                format!(
-                    "depth {} write {} func {}{bounds}; stencil {} read {:#x} write {:#x} front [{}] back [{}]; cull {} front-ccw {}; blend {} src {} dst {} op {} mask {:#x}",
-                    d.DepthEnable.as_bool(),
-                    d.DepthWriteMask.0,
-                    d.DepthFunc.0,
-                    d.StencilEnable.as_bool(),
-                    d.StencilReadMask,
-                    d.StencilWriteMask,
-                    face(&d.FrontFace),
-                    face(&d.BackFace),
-                    r.CullMode.0,
-                    r.FrontCounterClockwise.as_bool(),
-                    b.BlendEnable.as_bool(),
-                    b.SrcBlend.0,
-                    b.DestBlend.0,
-                    b.BlendOp.0,
-                    b.RenderTargetWriteMask
-                )
+                }
+                #[cfg(not(feature = "diagnostics"))]
+                {
+                    PipelineState
+                }
             },
         })
     }

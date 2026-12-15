@@ -44,6 +44,9 @@ struct Bootstrap {
     app_version: String,
     repo: &'static str,
     build_id: &'static str,
+    core_build_id: Option<String>,
+    paired_core_exe: Option<PathBuf>,
+    core_auto_updated_from: Option<PathBuf>,
     system_language: Option<String>,
     config: Config,
     config_path: PathBuf,
@@ -55,14 +58,29 @@ struct Bootstrap {
 
 #[tauri::command]
 fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
-    let (config, notice) = match Config::load(&state.base) {
-        Ok(config) => (config, None),
-        Err(error) => (Config::initial(&state.base), Some(format!("{error:#}"))),
+    let (config, core_auto_updated_from, notice) = match Config::load_with_notice(&state.base) {
+        Ok((config, prev)) => (config, prev, None),
+        Err(error) => (Config::initial(&state.base), None, Some(format!("{error:#}"))),
+    };
+    let build_id = env!("NEOVI_BUILD_ID");
+    let beside = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_owned));
+    let paired_core_exe = config::paired_core_exe(beside.as_deref(), Some(build_id));
+    let core_build_id = if config.paths.larp_exe.as_os_str().is_empty() {
+        None
+    } else if paired_core_exe.as_ref().is_some_and(|p| p.canonicalize().ok() == config.paths.larp_exe.canonicalize().ok()) {
+        Some(build_id.to_owned())
+    } else {
+        updater::history::file_build_id(&config.paths.larp_exe)
     };
     Bootstrap {
         app_version: updater::CURRENT_VERSION.to_owned(),
         repo: updater::REPO,
-        build_id: env!("NEOVI_BUILD_ID"),
+        build_id,
+        core_build_id,
+        paired_core_exe,
+        core_auto_updated_from,
         system_language: config::system_language(),
         config,
         config_path: state.base.join("launcher-config.json"),
@@ -76,6 +94,22 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
 #[tauri::command]
 fn hardware_info() -> hardware::Hardware {
     hardware::detect()
+}
+
+#[tauri::command]
+fn memory_info() -> hardware::MemoryInfo {
+    hardware::memory()
+}
+
+#[tauri::command]
+async fn core_build_id(larp_exe: PathBuf) -> Option<String> {
+    if larp_exe.as_os_str().is_empty() {
+        return None;
+    }
+    async_runtime::spawn_blocking(move || updater::history::file_build_id(&larp_exe))
+        .await
+        .ok()
+        .flatten()
 }
 
 #[tauri::command]
@@ -540,6 +574,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             bootstrap,
             hardware_info,
+            memory_info,
+            core_build_id,
             check_path,
             save_config,
             load_settings,

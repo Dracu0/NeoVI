@@ -45,7 +45,7 @@
 use std::ffi::OsStr;
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::sync::atomic::{
-    AtomicU64,
+    AtomicU8, AtomicU64,
     Ordering::{AcqRel, Acquire, Relaxed},
 };
 use std::time::{Duration, Instant};
@@ -230,6 +230,13 @@ fn refresh_look(l: &mut Look) -> Option<Figures> {
         return None;
     }
     l.figures = fresh_figures();
+    if let Some(f) = l.figures
+        && f.budget != 0
+    {
+        let prev = TIGHT_BUDGET.load(Relaxed) == TIGHT_YES;
+        let next = next_tight_budget(prev, f.budget);
+        TIGHT_BUDGET.store(if next { TIGHT_YES } else { TIGHT_NORMAL }, Relaxed);
+    }
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     l.placed_look = reset_placed_word(&PLACED_SINCE);
     (l.frame, l.at) = (frame, Some(Instant::now()));
@@ -551,12 +558,18 @@ pub(crate) fn pressure_tick(frame: u64) {
 }
 
 /// Free space in the texture heaps the pool's next textures are placed in,
-/// less one heap (the allocator keeps one empty): room under the card's
-/// target for the elastic budget (`crate::pager`).
+/// less the empty blocks D3D12MA's five size pools can retain (3.25 base
+/// blocks): room under the card's target for the elastic budget
+/// (`crate::pager`).
 /// (LarpCity PR #5691.)
+fn texture_heap_room_for(heaps: u64, taken: u64, block: u64) -> u64 {
+    let retained = block.saturating_mul(13) / 4;
+    heaps.saturating_sub(taken).saturating_sub(retained)
+}
+
 fn texture_heap_room() -> u64 {
     crate::texheap::bytes().map_or(0, |[heaps, taken]| {
-        heaps.saturating_sub(taken).saturating_sub(crate::texheap::block())
+        texture_heap_room_for(heaps, taken, crate::texheap::block())
     })
 }
 
@@ -1051,16 +1064,38 @@ pub(crate) fn share_pool_of(own: u64, budget: Option<u64>) -> Option<&'static st
     })
 }
 
-/// Whether the card's budget is under [`SHARE_UNDER`] (e.g. 8 GB GPUs),
-/// independent of `LARP_ALIAS_SHARE`: used to pick smaller streamed-texture
-/// pool blocks to curb heap slack and WDDM paging near the VRAM budget.
-#[allow(dead_code)]
-pub(crate) fn tight_budget() -> bool {
-    static TIGHT: OnceLock<bool> = OnceLock::new();
-    match TIGHT.get() {
-        Some(&tight) => tight,
-        None => figures().is_some_and(|f| *TIGHT.get_or_init(|| f.budget < SHARE_UNDER)),
+/// Hysteresis exit threshold above [`SHARE_UNDER`] (10.5 GiB) so budgets
+/// oscillating near 10 GiB do not flap between tight and normal policies.
+const TIGHT_EXIT: u64 = SHARE_UNDER + (512 << 20);
+const TIGHT_UNKNOWN: u8 = 0;
+const TIGHT_NORMAL: u8 = 1;
+const TIGHT_YES: u8 = 2;
+/// Lock-free dynamic tight-budget state, updated whenever [`refresh_look`]
+/// samples a usable budget.
+static TIGHT_BUDGET: AtomicU8 = AtomicU8::new(TIGHT_UNKNOWN);
+
+#[inline]
+const fn next_tight_budget(current: bool, budget: u64) -> bool {
+    if budget == 0 {
+        current
+    } else if current {
+        budget < TIGHT_EXIT
+    } else {
+        budget < SHARE_UNDER
     }
+}
+
+/// Whether the card's budget is currently tight with hysteresis (enter below
+/// [`SHARE_UNDER`], exit at or above [`TIGHT_EXIT`]), independent of
+/// `LARP_ALIAS_SHARE`: used to pick smaller slack and pool limits to curb VRAM
+/// pressure and WDDM paging. Lock-free on the hot path after the first look.
+pub(crate) fn tight_budget() -> bool {
+    let state = TIGHT_BUDGET.load(Relaxed);
+    if state != TIGHT_UNKNOWN {
+        return state == TIGHT_YES;
+    }
+    let _ = figures();
+    TIGHT_BUDGET.load(Relaxed) == TIGHT_YES
 }
 
 /// The budget under which the alias pool's host copies share memory under
@@ -1813,6 +1848,29 @@ mod tests {
             line.contains("; staging placed: 3 card-mapped, 1 upload fallback, 2 upload over-budget"),
             "{line}"
         );
+    }
+
+    #[test]
+    fn texture_heap_room_subtracts_five_pool_empty_retention() {
+        let block = 64 << 20;
+        let retained = (block * 13) / 4; // 208 MiB (3.25 * 64 MiB)
+        assert_eq!(texture_heap_room_for(512 << 20, 200 << 20, block), (312 << 20) - retained);
+        assert_eq!(texture_heap_room_for(300 << 20, 100 << 20, block), 0);
+        assert_eq!(texture_heap_room_for(100 << 20, 200 << 20, block), 0);
+        let block32 = 32 << 20;
+        assert_eq!(texture_heap_room_for(200 << 20, 0, block32), (200 << 20) - (104 << 20));
+    }
+
+    #[test]
+    fn tight_budget_uses_hysteresis_and_ignores_zero_budget() {
+        assert!(!next_tight_budget(false, 0));
+        assert!(next_tight_budget(true, 0));
+        assert!(next_tight_budget(false, SHARE_UNDER - 1));
+        assert!(!next_tight_budget(false, SHARE_UNDER));
+        assert!(next_tight_budget(true, SHARE_UNDER));
+        assert!(next_tight_budget(true, TIGHT_EXIT - 1));
+        assert!(!next_tight_budget(true, TIGHT_EXIT));
+        assert!(!next_tight_budget(false, TIGHT_EXIT - 1));
     }
 
     #[test]

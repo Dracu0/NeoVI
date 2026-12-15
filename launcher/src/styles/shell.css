@@ -110,6 +110,12 @@
 .callout-body, .update-banner-copy, .kb-toolbar-meta { min-width: 0; flex: 1 1 230px; }
 .callout-body { justify-content: start; }
 .callout-icon { color: var(--accent); }
+.callout.is-warn { --signal: var(--warn); }
+.callout.is-warn .callout-icon { color: var(--warn); }
+.callout.is-warn.is-high { --signal: var(--danger); }
+.callout.is-warn.is-high .callout-icon { color: var(--danger); }
+#play-warnings { display: grid; gap: 10px; }
+#play-warnings:empty { display: none; }
 .notice.error { --signal: var(--danger); }
 .notice-body { white-space: pre-line; user-select: text; overflow-wrap: anywhere; min-width: 0; max-height: 26vh; overflow: auto; }
 .notice-actions { margin-top: 9px; justify-content: start; }

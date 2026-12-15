@@ -1080,6 +1080,7 @@ impl Shader {
                 self.flags |= flags::EARLY_DEPTH;
             }
         }
+        self.m.clear_func_ids();
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {
@@ -1567,15 +1568,21 @@ impl Shader {
         // the module as the lowering made it, once every loop has one latch.
         self.m.single_latches();
         self.m.shape_loops();
-        let bitcode = self.m.write();
-        let mut dxil = Vec::with_capacity(24 + bitcode.len());
+        self.m.clear_id_maps();
+        let mut dxil = Vec::with_capacity(24usize.saturating_add(self.m.estimated_bitcode_bytes()));
         dxil.extend((kind << 16 | 0x66).to_le_bytes());
-        dxil.extend((((24 + bitcode.len()) / 4) as u32).to_le_bytes());
+        dxil.extend(0u32.to_le_bytes());
         dxil.extend(b"DXIL");
         dxil.extend(0x106u32.to_le_bytes());
         dxil.extend(16u32.to_le_bytes());
-        dxil.extend((bitcode.len() as u32).to_le_bytes());
-        dxil.extend(&bitcode);
+        dxil.extend(0u32.to_le_bytes());
+        debug_assert_eq!(dxil.len(), 24);
+        self.m.write_into(&mut dxil);
+        let bitcode_len = dxil.len() - 24;
+        dxil[4..8].copy_from_slice(&(((24 + bitcode_len) / 4) as u32).to_le_bytes());
+        dxil[20..24].copy_from_slice(&(bitcode_len as u32).to_le_bytes());
+        // Drop the full IR/metadata module before allocating container parts.
+        self.m = Module::default();
 
         let mut features = 0u64;
         if self.flags & flags::UAVS_64 != 0 {

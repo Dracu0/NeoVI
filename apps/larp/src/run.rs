@@ -536,9 +536,26 @@ impl LateDlls {
                 return Ok(Some(base));
             }
             let new = {
+                struct UnloadGuard(Vec<(String, larp_loader::LoadedImage)>);
+                impl UnloadGuard {
+                    fn disarm(mut self) -> Vec<(String, larp_loader::LoadedImage)> {
+                        std::mem::take(&mut self.0)
+                    }
+                }
+                impl Drop for UnloadGuard {
+                    fn drop(&mut self) {
+                        for (_, dll) in self.0.drain(..) {
+                            larp_hle::runtime::forget_image(dll.base());
+                            // SAFETY: binding failed before `mapped.extend` or `attach`,
+                            // so no title code holds or entered these images.
+                            unsafe { dll.unload() };
+                        }
+                    }
+                }
+                let mut new = UnloadGuard(Vec::new());
                 let mut mapped = self.mapped.lock().unwrap_or_else(|e| e.into_inner());
                 let wanted = |dll: &str| title_dll(&self.host, dll) && image_named(dll).is_none();
-                let new = larp_loader::load_title_dll(
+                new.0 = larp_loader::load_title_dll(
                     file,
                     &self.title_dir,
                     &self.cache_dir,
@@ -551,9 +568,9 @@ impl LateDlls {
                 };
                 let resolver = larp_loader::WithTitleDlls {
                     inner: &old,
-                    dlls: &new,
+                    dlls: &new.0,
                 };
-                for (name, dll) in &new {
+                for (name, dll) in &new.0 {
                     println!(
                         "title dll      {name} at {:#x} (loaded by the title)",
                         dll.base()
@@ -562,8 +579,9 @@ impl LateDlls {
                     set_image_path(dll.base(), &self.title_dir.join(name));
                 }
                 // Visible before their `DllMain`s run, which may load more.
-                mapped.extend(new.iter().cloned());
-                new
+                mapped.extend(new.0.iter().cloned());
+                drop(mapped);
+                new.disarm()
             };
             let failed = new.iter().enumerate().find_map(|(i, (name, dll))| {
                 // SAFETY: bound above, dependencies attached first.

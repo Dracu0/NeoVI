@@ -1,4 +1,12 @@
 import { rtxSeries, runtimePlan, vendor } from './runtimePlan'
+import {
+  coreBuildMismatch,
+  evaluateCompileWarnings,
+  fieldCompileWarnings,
+  matchesRecommendedLaunch,
+  recommendedLaunchConfig,
+  type CompileWarning,
+} from './compileWarnings'
 import { updateFrameMetrics } from './frameMetrics'
 import { renderMods, type ModChange, type ModList } from './mods'
 import { ShaderStats } from './shaderStats'
@@ -68,6 +76,7 @@ import type {
   LiveTelemetry,
   LogFilter,
   LogLine,
+  MemoryInfo,
   Package,
   PathCheckState,
   Paths,
@@ -202,6 +211,9 @@ let lookKeysOpen = false
 let telemetry: LiveTelemetry = { startedAt: null, fps: null, frameMs: null }
 let shaderStats = new ShaderStats()
 let shaderResult: { interrupted: boolean } | undefined
+let coreBuildId: string | null = null
+let coreBuildRequest = 0
+let memoryRequest = 0
 
 /* ============================================================================
  * Utilities
@@ -1399,8 +1411,201 @@ function renderQuickGraphicsInner(): string {
 function updateQuickGraphics(): void {
   const host = el('quick-graphics-body')
   if (host) replaceContent(host, renderQuickGraphicsInner())
+  updatePlayWarnings()
   updateFactsBar()
   updateChrome()
+}
+
+function isCoreBuildMismatch(): boolean {
+  return coreBuildMismatch(boot?.buildId, coreBuildId)
+}
+
+function renderCompileWarningHtml(warnings: CompileWarning[]): string {
+  if (!warnings.length) return ''
+  return warnings
+    .map(w => `
+      <p class="setting-warn ${w.severity === 'high' ? 'is-high' : ''}" role="alert">
+        ${icons.issues ?? ''}<span>${esc(t(w.message, ...w.params))}</span>
+      </p>`)
+    .join('')
+}
+
+function renderCoreMismatchHtml(): string {
+  if (!isCoreBuildMismatch() || !coreBuildId || !boot) return ''
+  return `
+    <div class="setting-warn is-high" role="alert">
+      ${icons.issues}<span>${esc(t('Selected neovi.exe ({0}) does not match this launcher build ({1}).', coreBuildId, boot.buildId))}</span>
+      ${boot.pairedCoreExe ? `<button type="button" class="btn sm primary" data-action="use-paired-core">${tx('Use matching neovi.exe')}</button>` : ''}
+    </div>`
+}
+
+function formatRecommendedLaunchSummary(rec: { prepareMode: string; lazyPipelines: boolean; subrenderWorkers: number }): string {
+  const modeLabel = rec.prepareMode === 'fast' ? t('Fast') : rec.prepareMode === 'balanced' ? t('Balanced') : t('Full')
+  const lazyLabel = rec.lazyPipelines ? t('Lazy On') : t('Lazy Off')
+  return `${modeLabel} · ${lazyLabel} · ${t('{0} threads', rec.subrenderWorkers)}`
+}
+
+function renderRecommendedHardwareCallout(): string {
+  const rec = recommendedLaunchConfig(hardware, config.launch.asyncCompute)
+  if (!rec) return ''
+  const matched = matchesRecommendedLaunch(config.launch, rec)
+  const summary = formatRecommendedLaunchSummary(rec)
+  if (matched) {
+    return `
+      <div class="callout" role="note">
+        <div class="callout-body">
+          <span class="callout-icon">${icons.check}</span>
+          <p class="callout-text">${esc(t('Matches recommended settings for your hardware.'))} (${esc(summary)})</p>
+        </div>
+      </div>`
+  }
+  return `
+    <div class="callout is-warn" role="note">
+      <div class="callout-body">
+        <span class="callout-icon">${icons.spark}</span>
+        <p class="callout-text">${esc(t('Recommended for your hardware: {0}.', summary))}</p>
+      </div>
+      <div class="callout-actions">
+        <button type="button" class="btn sm primary" data-action="apply-recommended-hardware">${tx('Apply recommended')}</button>
+      </div>
+    </div>`
+}
+
+async function applyRecommendedHardwareConfig(includeVram: boolean): Promise<void> {
+  const rec = recommendedLaunchConfig(hardware, config.launch.asyncCompute)
+  let changedConfig = false
+  if (rec) {
+    if (config.launch.prepareMode !== rec.prepareMode) {
+      config.launch.prepareMode = rec.prepareMode
+      changedConfig = true
+    }
+    if (config.launch.lazyPipelines !== rec.lazyPipelines) {
+      config.launch.lazyPipelines = rec.lazyPipelines
+      changedConfig = true
+    }
+    if (config.launch.subrenderWorkers !== rec.subrenderWorkers) {
+      config.launch.subrenderWorkers = rec.subrenderWorkers
+      changedConfig = true
+    }
+  }
+  if (includeVram) {
+    const vramPreset = recommendedPreset()
+    if (vramPreset) {
+      if (config.launch.console !== vramPreset.console) {
+        config.launch.console = vramPreset.console
+        changedConfig = true
+      }
+      if (vramPreset.texture !== 'default' && settingValue('texture_detail') !== vramPreset.texture) {
+        saveTitleSetting('texture_detail', vramPreset.texture, t('Texture Detail'))
+        await flushSettingWrites(t('Recommended hardware settings applied.'))
+      }
+    }
+  }
+  if (changedConfig) {
+    await saveConfig(t('Recommended hardware settings applied.'))
+  } else {
+    setNotice(t('Recommended hardware settings applied.'))
+  }
+  updatePlayWarnings()
+  if (tab === 'Settings') drawSettingsTabContent()
+  void refreshPcChecks()
+}
+
+function renderPlayWarnings(): string {
+  const parts: string[] = []
+  if (isCoreBuildMismatch() && coreBuildId && boot) {
+    parts.push(`
+      <div class="callout is-warn is-high" role="alert">
+        <div class="callout-body">
+          <span class="callout-icon">${icons.issues}</span>
+          <p class="callout-text">${esc(t('Selected neovi.exe ({0}) does not match this launcher build ({1}).', coreBuildId, boot.buildId))}</p>
+        </div>
+        <div class="callout-actions">
+          ${boot.pairedCoreExe ? `<button type="button" class="btn sm primary" data-action="use-paired-core">${tx('Use matching neovi.exe')}</button>` : ''}
+          <button type="button" class="btn sm" data-jump-settings="game" data-focus-path="larpExe">${tx('Game & Paths')}</button>
+        </div>
+      </div>`)
+  }
+  const compileWarnings = evaluateCompileWarnings(config.launch, hardware)
+  if (compileWarnings.length) {
+    const top = compileWarnings.find(w => w.severity === 'high') ?? compileWarnings[0]
+    parts.push(`
+      <div class="callout is-warn ${top.severity === 'high' ? 'is-high' : ''}" role="note">
+        <div class="callout-body">
+          <span class="callout-icon">${icons.issues}</span>
+          <p class="callout-text">${esc(t(top.message, ...top.params))}</p>
+        </div>
+        <div class="callout-actions">
+          <button type="button" class="btn sm primary" data-action="apply-recommended-hardware">${tx('Apply recommended')}</button>
+          <button type="button" class="btn sm" data-jump-settings="advanced">${tx('Review in Advanced')}</button>
+        </div>
+      </div>`)
+  }
+  return parts.join('')
+}
+
+function updatePlayWarnings(): void {
+  const host = el('play-warnings')
+  if (host) replaceContent(host, renderPlayWarnings())
+}
+
+function updateInlineCompileWarnings(): void {
+  if (tab === 'Play') {
+    updatePlayWarnings()
+    return
+  }
+  if (tab !== 'Settings') return
+  const warnings = evaluateCompileWarnings(config.launch, hardware)
+  for (const field of ['prepareMode', 'lazyPipelines', 'subrenderWorkers', 'asyncCompute'] as const) {
+    const slot = el('compile-warn-' + field)
+    if (slot) replaceContent(slot, renderCompileWarningHtml(fieldCompileWarnings(field, warnings)))
+  }
+  const recSlot = el('recommended-hw-callout')
+  if (recSlot) replaceContent(recSlot, renderRecommendedHardwareCallout())
+}
+
+async function refreshMemoryInfo(): Promise<void> {
+  if (!hardware) return
+  const req = ++memoryRequest
+  try {
+    const mem = await invoke<MemoryInfo>('memory_info')
+    if (req !== memoryRequest || !hardware) return
+    const changed =
+      hardware.totalRamBytes !== mem.totalRamBytes ||
+      hardware.availRamBytes !== mem.availRamBytes ||
+      hardware.availCommitBytes !== mem.availCommitBytes
+    if (!changed) return
+    hardware = { ...hardware, ...mem }
+    updateInlineCompileWarnings()
+  } catch {
+    // Keep the last sampled memory reading.
+  }
+}
+
+async function refreshCoreBuildId(): Promise<void> {
+  const path = config.paths.larpExe
+  const req = ++coreBuildRequest
+  if (!path) {
+    coreBuildId = null
+    if (tab === 'Play') updatePlayWarnings()
+    else if (tab === 'Settings' && settingsTab === 'game') {
+      const slot = el('core-build-warn')
+      if (slot) replaceContent(slot, '')
+    }
+    return
+  }
+  try {
+    const id = await invoke<string | null>('core_build_id', { larpExe: path })
+    if (req !== coreBuildRequest || config.paths.larpExe !== path) return
+    coreBuildId = id
+    if (tab === 'Play') updatePlayWarnings()
+    else if (tab === 'Settings' && settingsTab === 'game') {
+      const slot = el('core-build-warn')
+      if (slot) replaceContent(slot, renderCoreMismatchHtml())
+    }
+  } catch {
+    // Ignore read failures; path validation reports unreadable files.
+  }
 }
 
 function renderFactsBarInner(): string {
@@ -1488,6 +1693,7 @@ function renderPlay(): string {
         <div id="quick-graphics-body">${renderQuickGraphicsInner()}</div>
       </section>`}
 
+      <div id="play-warnings">${renderPlayWarnings()}</div>
       <footer class="facts-bar" id="play-facts">${renderFactsBarInner()}</footer>
     </div>`
 }
@@ -1674,6 +1880,14 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
       </div>`
   }
 
+  const compileWarnSlot =
+    field.key === 'prepareMode' ||
+    field.key === 'lazyPipelines' ||
+    field.key === 'subrenderWorkers' ||
+    field.key === 'asyncCompute'
+      ? `<div id="compile-warn-${esc(field.key)}">${renderCompileWarningHtml(fieldCompileWarnings(field.key, evaluateCompileWarnings(config.launch, hardware)))}</div>`
+      : ''
+
   return `
     <div class="setting-row ${modified ? 'is-modified' : ''} ${dim.disabled ? 'is-dimmed' : ''}" data-row-key="${esc(field.key)}">
       <div class="setting-info">
@@ -1684,6 +1898,7 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
           <span class="mod-dot" title="${esc(t('Modified from default'))}"></span>
         </div>
         <p class="setting-desc">${esc(t(desc))}</p>
+        ${compileWarnSlot}
       </div>
       <div class="${cellClass}">
         <button type="button" class="btn sm icon-only ghost revert-btn"
@@ -1723,6 +1938,7 @@ function renderPathSettingRow(key: keyof Paths): string {
             <span class="${status.label}" id="path-state-${field.key}">${esc(status.detail)}</span>
           </div>
           <p class="setting-desc">${tx(field.help)}</p>
+          ${field.key === 'larpExe' ? `<div id="core-build-warn">${renderCoreMismatchHtml()}</div>` : ''}
         </div>
       </div>
       <div class="path-input-group">
@@ -2513,6 +2729,7 @@ function drawSettingsTabContent(): void {
     sections += `
       <div class="adv-section">
         <h3 class="adv-section-title">${tx('Engine & Performance')}</h3>
+        ${words.length ? '' : `<div id="recommended-hw-callout">${renderRecommendedHardwareCallout()}</div>`}
         <div class="flat-rows">${engineHtml}</div>
       </div>`
   }
@@ -3147,6 +3364,7 @@ async function refreshReady(): Promise<void> {
   if (tab === 'Play' && (wasReady !== ready || !ready)) {
     renderPane()
   } else if (tab === 'Play') {
+    updatePlayWarnings()
     updateFactsBar()
     updateChrome()
   } else {
@@ -3284,6 +3502,8 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
       packages = []
       runtimesChecked = false
       runtimeRequest++
+      coreBuildId = null
+      void refreshCoreBuildId()
       void refreshRuntimes(tab === 'Runtimes')
     }
     if (tab === 'Settings' && !edit) drawSettingsTabContent()
@@ -3520,6 +3740,14 @@ function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean 
     : value == null ? t('Default') : formatChoiceLabel(String(value))
   void saveConfig(`${label}: ${valStr}`).catch(() => undefined)
   refreshSettingsViewPreservingFocus()
+  if (
+    key === 'prepareMode' ||
+    key === 'lazyPipelines' ||
+    key === 'subrenderWorkers' ||
+    key === 'asyncCompute'
+  ) {
+    void refreshMemoryInfo()
+  }
 }
 
 function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: keyof LaunchOptions): void {
@@ -3719,6 +3947,9 @@ async function applySetupFix(id: string): Promise<boolean> {
         }
       }
       setupResults[id] = t('Recommended settings applied.')
+    } else if (id === 'compile_preset') {
+      await applyRecommendedHardwareConfig(false)
+      setupResults[id] = t('Recommended hardware settings applied.')
     } else if (id === 'gpu') {
       await invoke<void>('open_link', { name: 'larpcity-releases' })
     } else if (id === 'driver') {
@@ -3890,7 +4121,10 @@ function selectTab(next: Tab, focus = false): void {
     renderPane()
     const canvas = el('canvas')
     if (canvas) canvas.scrollTop = 0
-    if (tab === 'Settings' || tab === 'Play') void refreshSettings()
+    if (tab === 'Settings' || tab === 'Play') {
+      void refreshSettings()
+      void refreshMemoryInfo()
+    }
     if (tab === 'Runtimes' && !runtimeBusy) void refreshRuntimes()
     if (tab === 'Setup') void refreshSetup()
     if (tab === 'Mods') void refreshMods()
@@ -3943,6 +4177,14 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       if (tab === 'Settings') drawSettingsTabContent()
       else selectTab('Settings')
       el('category-graphics')?.focus()
+      break
+    case 'use-paired-core':
+      if (boot?.pairedCoreExe) {
+        await changePath('larpExe', boot.pairedCoreExe)
+      }
+      break
+    case 'apply-recommended-hardware':
+      await applyRecommendedHardwareConfig(true)
       break
     case 'topbar-launch':
       if (process?.active) await stopProcess()
@@ -4878,6 +5120,7 @@ async function changeLanguage(value: string): Promise<void> {
 async function main(): Promise<void> {
   boot = await invoke<Bootstrap>('bootstrap')
   config = boot.config
+  coreBuildId = boot.coreBuildId
   await setLanguage(config.language, boot.systemLanguage).catch(() => setLanguage('en', null))
   applyThemeToDocument(config.theme)
   mountShell()
@@ -4947,9 +5190,16 @@ async function main(): Promise<void> {
     void syncWindowMaxState()
     void applyUiScale()
   })
+  window.addEventListener('focus', () => {
+    if (tab === 'Play' || (tab === 'Settings' && settingsTab === 'advanced')) {
+      void refreshMemoryInfo()
+    }
+  })
 
   if (boot.notice) {
     setNotice(boot.notice + '\n' + boot.configPath, true)
+  } else if (boot.coreAutoUpdatedFrom) {
+    setNotice(t('Switched neovi.exe to match this launcher build ({0}).', boot.appVersion))
   }
 
   void refreshReady()

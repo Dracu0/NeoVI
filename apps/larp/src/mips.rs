@@ -1765,14 +1765,18 @@ extern "system" fn release(texture: u64) -> u64 {
         let mut parts = Block::<32>::new();
         parts.u64(0, get::<u64>(tex + 0x20));
         let mut flags = get::<u16>(tex + 0x10);
-        let address = if flags & 4 != 0 {
+        let (address, resource_handle) = if flags & 4 != 0 {
             // 0x144FB04D2
             let address = gpu_address(texture);
             flags = get::<u16>(tex + 0x10);
-            address
+            (address, (address != 0).then_some(address))
         } else {
-            0
+            let rh = (parts.get64(0) != 0).then(|| texture_address(tex));
+            (0, rh)
         };
+        let memory_was_loaded = layer::is_loaded(memory);
+        let resource_was_loaded =
+            resource_handle.is_some_and(|rh| rh != memory && layer::is_loaded(rh));
         parts.u64(8, address);
         parts.u32(0x10, get::<u32>(tex + 0x14));
         parts.0[0x14] = (flags & 3) as u8;
@@ -1809,18 +1813,59 @@ extern "system" fn release(texture: u64) -> u64 {
         put::<u64>(tex + 0x20, 0);
         if layer::is_loaded(memory) {
             layer::field_names(memory, false);
-            if RAMP_IMAGES_COUNT.load(Ordering::Acquire) != 0 {
-                let mut images = RAMP_IMAGES.write().unwrap_or_else(|e| e.into_inner());
-                if let Some(removed) = images.remove(&memory) {
-                    RAMP_IMAGES_COUNT.store(images.len(), Ordering::Release);
-                    drop(images);
-                    retire_ramp(removed);
-                }
-            }
             if ROWS_MISSING_COUNT.load(Ordering::Acquire) != 0 {
                 let mut missing = ROWS_MISSING.lock().unwrap_or_else(|e| e.into_inner());
                 if missing.remove(&memory) {
                     ROWS_MISSING_COUNT.store(missing.len(), Ordering::Release);
+                }
+            }
+        }
+        if memory_was_loaded || resource_was_loaded {
+            let rh = resource_handle.filter(|_| resource_was_loaded);
+            if RAMP_IMAGES_COUNT.load(Ordering::Acquire) != 0 {
+                let mut removed = Vec::new();
+                {
+                    let mut images = RAMP_IMAGES.write().unwrap_or_else(|e| e.into_inner());
+                    if memory_was_loaded
+                        && let Some(buf) = images.remove(&memory)
+                    {
+                        removed.push(buf);
+                    }
+                    if let Some(rh) = rh
+                        && let Some(buf) = images.remove(&rh)
+                    {
+                        removed.push(buf);
+                    }
+                    if !removed.is_empty() {
+                        RAMP_IMAGES_COUNT.store(images.len(), Ordering::Release);
+                    }
+                }
+                for buf in removed {
+                    retire_ramp(buf);
+                }
+            }
+            if VIEW_IMAGES_COUNT.load(Ordering::Acquire) != 0 {
+                let mut removed = Vec::new();
+                {
+                    let mut views = VIEW_IMAGES.lock().unwrap_or_else(|e| e.into_inner());
+                    let keys: Vec<ViewImageKey> = views
+                        .keys()
+                        .copied()
+                        .filter(|&(h, _, _, _)| {
+                            (memory_was_loaded && h == memory) || rh == Some(h)
+                        })
+                        .collect();
+                    for key in keys {
+                        if let Some(buf) = views.remove(&key) {
+                            removed.push(buf);
+                        }
+                    }
+                    if !removed.is_empty() {
+                        VIEW_IMAGES_COUNT.store(views.len(), Ordering::Release);
+                    }
+                }
+                for buf in removed {
+                    retire_ramp(buf);
                 }
             }
         }
@@ -2038,6 +2083,23 @@ extern "system" fn layout_plain_size(layout: *const PlainLayout) -> u32 {
 ///
 /// # Safety
 /// `block` is readable for 24 bytes, the description the title's.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct PlainLayoutKey {
+    level: u32,
+    subresource: u32,
+    row: u32,
+    slice: u32,
+    rows: u32,
+    depth: u32,
+    bytes_per_element: u32,
+    element: u32,
+}
+
+/// Deduplicated plain layout objects, kept for the process's life so callers
+/// that discard or ignore `layout_destroy` always reuse stable pointers.
+static PLAIN_LAYOUTS: LazyLock<Mutex<HashMap<PlainLayoutKey, usize>>> =
+    LazyLock::new(Default::default);
+
 pub unsafe fn plain_layout(block: usize) -> usize {
     let t = at();
     let c = &t.m.calls;
@@ -2072,13 +2134,29 @@ pub unsafe fn plain_layout(block: usize) -> usize {
             element: if shift != 0 { (2 * bits) & 0x1FFF_FFFE } else { bits >> 3 },
         }
     };
-    Box::leak(Box::new(layout)) as *mut PlainLayout as usize
+    let key = PlainLayoutKey {
+        level: layout.level,
+        subresource: layout.subresource,
+        row: layout.row,
+        slice: layout.slice,
+        rows: layout.rows,
+        depth: layout.depth,
+        bytes_per_element: layout.bytes_per_element,
+        element: layout.element,
+    };
+    let mut cache = PLAIN_LAYOUTS.lock().unwrap_or_else(|e| e.into_inner());
+    *cache.entry(key).or_insert_with(|| Box::leak(Box::new(layout)) as *mut PlainLayout as usize)
 }
 
-/// The plain images given to the views, kept for the process's life (as
-/// the title keeps the address it put in a view; a fill after the title's
-/// teardown cleared a view adds one).
-static VIEW_IMAGES: Mutex<Vec<Box<[u8]>>> = Mutex::new(Vec::new());
+type ViewImageKey = (u64, u32, u32, u32);
+/// The plain images given to the views, keyed by `(handle, level, row, rows)`.
+/// Refills after teardown reuse the existing buffer, and [`release`] moves
+/// released handles' buffers into [`RETIRED_RAMPS`] for the FIFO grace period.
+static VIEW_IMAGES: LazyLock<Mutex<HashMap<ViewImageKey, Box<[u8]>>>> =
+    LazyLock::new(Default::default);
+/// Entry count of [`VIEW_IMAGES`], maintained under its mutex so ordinary
+/// texture releases skip locking.
+static VIEW_IMAGES_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// The fill of view `index` (`larp_game::mips::Mips::fills`), the
 /// title's lines: once (the view's address 0 until then), the texture
@@ -2183,13 +2261,30 @@ unsafe fn loaded_view(texture: usize, handle: u64, title_layout: usize, function
                 )
             });
         }
+        let key = (handle, level, l.row, l.rows);
+        if VIEW_IMAGES_COUNT.load(Ordering::Acquire) != 0
+            && let Some(existing) = VIEW_IMAGES.lock().unwrap_or_else(|e| e.into_inner()).get(&key)
+        {
+            return (layout, existing.as_ptr() as u64);
+        }
         let Some(image) = layer::level_image(handle, level) else {
             unreached(function, "a CPU sampler view's texture has no plain image (the layer's premise line says why)");
         };
         let mut plain = vec![0u8; l.size as usize].into_boxed_slice();
         lay_out(&image, l.measures(), plain.as_mut_ptr(), plain.len(), "a CPU sampler view");
-        let texels = plain.as_ptr() as u64;
-        VIEW_IMAGES.lock().unwrap_or_else(|e| e.into_inner()).push(plain);
+        let texels = {
+            let mut views = VIEW_IMAGES.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = views.get(&key) {
+                existing.as_ptr() as u64
+            } else if !layer::is_loaded(handle) {
+                return (layout, 0);
+            } else {
+                let ptr = plain.as_ptr() as u64;
+                views.insert(key, plain);
+                VIEW_IMAGES_COUNT.store(views.len(), Ordering::Release);
+                ptr
+            }
+        };
         (layout, texels)
     }
 }
@@ -2200,23 +2295,41 @@ static RAMP_IMAGES: LazyLock<std::sync::RwLock<HashMap<u64, Box<[u8]>>>> = LazyL
 /// Entry count of [`RAMP_IMAGES`], maintained under its write lock so
 /// non-ramp texture releases skip locking.
 static RAMP_IMAGES_COUNT: AtomicUsize = AtomicUsize::new(0);
-/// Retired colour-ramp buffers moved out of [`RAMP_IMAGES`] by [`release`].
+/// Retired colour-ramp and view buffers moved out of [`RAMP_IMAGES`] /
+/// [`VIEW_IMAGES`] by [`release`].
 ///
-/// `ramp_address` returns a raw pointer without holding the map lock, so a
-/// concurrent `tex_colour_ramp_sample_cpu_q` call may still read the buffer
-/// briefly after `release` removes its handle. Retaining the most recently
-/// retired buffers in FIFO order keeps in-flight pointers valid while
-/// bounding memory during long sessions (colour ramps are small 4-byte-per-
-/// texel LUTs, typically a few KiB each).
+/// `ramp_address` and CPU sampler views read raw pointers without holding map
+/// locks, so a concurrent reader may still read a buffer briefly after
+/// `release` removes its handle. Retaining recently retired buffers in FIFO
+/// order keeps in-flight pointers valid while bounding both entry count and
+/// retained bytes during long sessions.
 const MAX_RETIRED_RAMPS: usize = 128;
-static RETIRED_RAMPS: LazyLock<Mutex<VecDeque<Box<[u8]>>>> = LazyLock::new(Default::default);
+const MAX_RETIRED_RAMP_BYTES: usize = 8 << 20;
+
+#[derive(Default)]
+struct RetiredRamps {
+    queue: VecDeque<Box<[u8]>>,
+    bytes: usize,
+}
+
+static RETIRED_RAMPS: LazyLock<Mutex<RetiredRamps>> = LazyLock::new(Default::default);
 
 fn retire_ramp(buf: Box<[u8]>) {
+    let buf_len = buf.len();
     let mut retired = RETIRED_RAMPS.lock().unwrap_or_else(|e| e.into_inner());
-    if retired.len() >= MAX_RETIRED_RAMPS {
-        retired.pop_front();
+    // If a single buffer exceeds MAX_RETIRED_RAMP_BYTES, drain older entries
+    // and still retain it alone until the next retirement so in-flight raw
+    // pointers keep a brief grace period without accumulating large buffers.
+    while !retired.queue.is_empty()
+        && (retired.queue.len() >= MAX_RETIRED_RAMPS
+            || retired.bytes.saturating_add(buf_len) > MAX_RETIRED_RAMP_BYTES)
+    {
+        if let Some(old) = retired.queue.pop_front() {
+            retired.bytes = retired.bytes.saturating_sub(old.len());
+        }
     }
-    retired.push_back(buf);
+    retired.bytes = retired.bytes.saturating_add(buf_len);
+    retired.queue.push_back(buf);
 }
 
 /// The format the colour ramp reads (it leaves any other alone,
@@ -2263,6 +2376,9 @@ extern "system" fn ramp_address(memory: u64, resource: u64) -> u64 {
     // SAFETY: `plain`'s bytes.
     unsafe { lay_out(&image, m, plain.as_mut_ptr(), plain.len(), "the colour ramp") };
     let mut images = RAMP_IMAGES.write().unwrap_or_else(|e| e.into_inner());
+    if !layer::is_loaded(handle) {
+        return 0;
+    }
     let ptr = images.entry(handle).or_insert(plain).as_ptr() as u64;
     RAMP_IMAGES_COUNT.store(images.len(), Ordering::Release);
     ptr

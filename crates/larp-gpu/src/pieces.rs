@@ -360,6 +360,38 @@ fn slot_address(slot: u32) -> u64 {
     RANGE[0].load(Relaxed) + u64::from(slot) * LARGE
 }
 
+/// Resources retired by [`State::settle_at`] to be dropped outside `STATE`
+/// and `SHADOWS` (dropping spans/sparse buffers locks `crate::sparse`).
+#[derive(Default)]
+struct Retired {
+    spans: Vec<crate::sparse::Span>,
+    shadows: Vec<Arc<Shadow>>,
+    buffers: Vec<Buffer>,
+}
+
+fn is_fully_free(free: &BTreeMap<u32, u32>) -> bool {
+    free.len() == 1 && free.get(&0) == Some(&UNITS)
+}
+
+/// Returns empty large buffer slots safe to evict (all units free and no
+/// remaining `Rest::Units` in `resting`), keeping at most `keep`
+/// lowest-numbered idle large buffers.
+fn evictable_large_slots<'a>(
+    buffers: impl IntoIterator<Item = (&'a u32, Option<&'a BTreeMap<u32, u32>>)>,
+    resting: &VecDeque<(u64, Rest)>,
+    keep: usize,
+) -> Vec<u32> {
+    buffers
+        .into_iter()
+        .filter(|&(slot, free)| {
+            free.is_some_and(is_fully_free)
+                && !resting.iter().any(|(_, r)| matches!(r, Rest::Units(s, ..) if s == slot))
+        })
+        .map(|(&slot, _)| slot)
+        .skip(keep)
+        .collect()
+}
+
 impl State {
     /// The piece holding `address`.
     fn at(&self, address: u64) -> Option<(&u64, &Piece)> {
@@ -379,8 +411,17 @@ impl State {
     }
 
     /// What waited for submissions that have now finished is free again.
-    fn settle(&mut self) {
-        let finished = crate::host::submissions().1;
+    /// Drop the returned [`Retired`] after releasing `STATE`.
+    #[must_use]
+    fn settle(&mut self) -> Retired {
+        self.settle_at(crate::host::submissions().1, crate::cardmem::under_pressure())
+    }
+
+    #[must_use]
+    fn settle_at(&mut self, finished: u64, under_pressure: bool) -> Retired {
+        let mut retired = Retired::default();
+        let mut to_clear = Vec::new();
+        let mut settled_units = false;
         while self.resting.front().is_some_and(|r| r.0 <= finished) {
             let Some((_, rest)) = self.resting.pop_front() else { break };
             add(SETTLED, 1);
@@ -388,28 +429,54 @@ impl State {
                 Rest::Units(slot, first, n, span) => {
                     if let Some(free) = self.buffers.get_mut(&slot).and_then(|b| b.free.as_mut()) {
                         give(free, first, n);
+                        settled_units = true;
                     }
-                    drop(span);
+                    if let Some(span) = span {
+                        retired.spans.push(span);
+                    }
                 }
                 Rest::Own(slot) => {
                     if let Some(b) = self.buffers.remove(&slot) {
-                        let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
-                        for s in slot..slot + b.slots {
-                            self.taken[s as usize] = false;
-                            if let Some(e) = shadows.get_mut(s as usize) {
-                                *e = None;
-                            }
-                        }
-                        // Views staged there answer no more.
-                        let start = slot_address(slot);
-                        crate::descriptor::stage::changed(start, start + u64::from(b.slots) * LARGE);
-                        // Lists not yet run that still hold the host copy
-                        // keep the buffer.
-                        drop(b);
+                        to_clear.push((slot, b.slots));
+                        retired.buffers.push(b);
                     }
                 }
             }
         }
+        if !self.buffers.is_empty() && (settled_units || under_pressure) {
+            let keep = usize::from(!under_pressure);
+            let evict = evictable_large_slots(
+                self.buffers.iter().map(|(slot, b)| (slot, b.free.as_ref())),
+                &self.resting,
+                keep,
+            );
+            for slot in evict {
+                debug_assert!(!self.pieces.values().any(|p| p.slot == slot));
+                if let Some(b) = self.buffers.remove(&slot) {
+                    to_clear.push((slot, b.slots));
+                    retired.buffers.push(b);
+                }
+            }
+        }
+        if !to_clear.is_empty() {
+            let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
+            for (slot, slots) in to_clear {
+                for s in slot..slot + slots {
+                    if let Some(t) = self.taken.get_mut(s as usize) {
+                        *t = false;
+                    }
+                    if let Some(e) = shadows.get_mut(s as usize)
+                        && let Some(shadow) = e.take()
+                    {
+                        retired.shadows.push(shadow);
+                    }
+                }
+                // Views staged there answer no more.
+                let start = slot_address(slot);
+                crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
+            }
+        }
+        retired
     }
 
     /// The first run of `n` free slots.
@@ -655,10 +722,11 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     let began = std::time::Instant::now();
     let kind = kind_of(vtable);
     let plen = (len as u64).max(1).next_multiple_of(UNIT);
+    let retired;
     let (address, id) = {
         let mut g = state();
         let s = g.get_or_insert_with(State::default);
-        s.settle();
+        retired = s.settle();
         // The same object made again with no end between: its piece is
         // not the title's any more.
         if let Some(&old) = s.by_object.get(&object) {
@@ -685,6 +753,8 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         }
         let Some((slot, offset, span)) = s.room(plen) else {
             add(REFUSED, 1);
+            drop(g);
+            drop(retired);
             return None;
         };
         let address = slot_address(slot) + offset;
@@ -714,6 +784,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         s.by_object.insert(object, address);
         (address, id)
     };
+    drop(retired);
     add(MADE + kind as usize, 1);
     #[cfg(feature = "diagnostics")]
     made_bind(bind, kind, vtable);
@@ -843,35 +914,45 @@ fn release_room(len: u64) {
 /// The copies waiting for the submission `number` (`Host::pieces_send`,
 /// ahead of its lists), with each upload arena marked submitted.
 pub(crate) fn take(number: u64) -> Vec<TakenCopy> {
-    let mut g = state();
-    let Some(s) = g.as_mut() else { return Vec::new() };
-    s.settle();
-    let queued = std::mem::take(&mut s.copies);
-    let mut copies = Vec::with_capacity(queued.len());
-    for q in queued {
-        // Record `sent_in` while holding `STATE` before dropping the pin.
-        s.uploads.submitted(q.arena, number);
-        copies.push(TakenCopy { copy: q.copy, own_upload: q.arena.is_none() });
-        drop(q.pin);
-    }
-    let had = s.bytes;
-    s.bytes = 0;
-    drop(g);
+    let retired;
+    let (copies, had) = {
+        let mut g = state();
+        let Some(s) = g.as_mut() else { return Vec::new() };
+        retired = s.settle();
+        let queued = std::mem::take(&mut s.copies);
+        let mut copies = Vec::with_capacity(queued.len());
+        for q in queued {
+            // Record `sent_in` while holding `STATE` before dropping the pin.
+            s.uploads.submitted(q.arena, number);
+            copies.push(TakenCopy { copy: q.copy, own_upload: q.arena.is_none() });
+            drop(q.pin);
+        }
+        let had = s.bytes;
+        s.bytes = 0;
+        (copies, had)
+    };
+    drop(retired);
     if had != 0 {
         DRAINED.notify_all();
     }
     copies
 }
 
-/// Drops idle spare upload arenas outside `STATE`.
+/// Settles retired piece buffers and drops empty buffers and idle spare
+/// upload arenas outside `STATE`.
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
-    let (released, stats) = match STATE.try_lock() {
+    let (retired, released, stats) = match STATE.try_lock() {
         Ok(mut g) => {
             let Some(s) = g.as_mut() else { return };
-            (s.uploads.trim(finished, now), s.uploads.stats())
+            let retired = s.settle();
+            let released = s.uploads.trim(finished, now);
+            let stats = s.uploads.stats();
+            (retired, released, stats)
         }
         Err(_) => return,
     };
+    let buffers = retired.buffers.len();
+    drop(retired);
     if !released.is_empty() {
         tracing::debug!(
             arenas = released.len(),
@@ -880,6 +961,9 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
             own = stats.2,
             "pieces: released idle upload arenas"
         );
+    }
+    if buffers != 0 {
+        tracing::debug!(buffers, "pieces: released empty piece buffers");
     }
 }
 
@@ -1718,5 +1802,43 @@ mod tests {
         );
         assert!(ok_full);
         assert_eq!(dst, full_src);
+    }
+
+    #[test]
+    fn evictable_large_slots_respects_full_free_resting_and_keep() {
+        let mut partial = BTreeMap::new();
+        give(&mut partial, 0, 10);
+        give(&mut partial, 20, UNITS - 20);
+        assert!(!is_fully_free(&partial));
+
+        let mut coalesced = partial.clone();
+        give(&mut coalesced, 10, 10);
+        assert!(is_fully_free(&coalesced));
+
+        let full = BTreeMap::from([(0, UNITS)]);
+        let slots = [0u32, 1, 2, 3, 4, 5];
+        let entries = [
+            (&slots[0], Some(&full)),
+            (&slots[1], Some(&partial)),
+            (&slots[2], None),
+            (&slots[3], Some(&coalesced)),
+            (&slots[4], Some(&full)),
+            (&slots[5], Some(&full)),
+        ];
+
+        let mut resting = VecDeque::new();
+        // Slot 4 still has a Rest::Units entry in flight; Rest::Own on slot 2 must not block others.
+        resting.push_back((10, Rest::Units(4, 0, 1, None)));
+        resting.push_back((10, Rest::Own(2)));
+
+        // Under VRAM pressure (keep == 0), all eligible empty large buffers are evicted.
+        assert_eq!(evictable_large_slots(entries, &resting, 0), vec![0, 3, 5]);
+        // Normal mode (keep == 1) keeps the lowest eligible empty large buffer (slot 0) warm.
+        assert_eq!(evictable_large_slots(entries, &resting, 1), vec![3, 5]);
+
+        // Once slot 4's Rest::Units retires, it becomes eligible too.
+        resting.pop_front();
+        assert_eq!(evictable_large_slots(entries, &resting, 0), vec![0, 3, 4, 5]);
+        assert_eq!(evictable_large_slots(entries, &resting, 1), vec![3, 4, 5]);
     }
 }

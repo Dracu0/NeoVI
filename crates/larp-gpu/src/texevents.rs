@@ -1440,8 +1440,18 @@ fn with_queue<R>(f: impl FnOnce(&mut Queue) -> R) -> R {
 /// One event at a time: its registry decision, host texture and upload.
 static EVENT: Mutex<()> = Mutex::new(());
 
+/// Ceiling retained for each thread's [`READ`] scratch buffer after a read ends.
+const READ_CAP: usize = 4 << 20;
+
 thread_local! {
     static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn shrink_read_buf(read: &mut Vec<u8>) {
+    if read.capacity() > READ_CAP {
+        read.truncate(READ_CAP);
+        read.shrink_to(READ_CAP);
+    }
 }
 
 /// Who reads title memory through [`with_runs`] (counted apart where pages
@@ -1487,7 +1497,9 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, 
                 crate::host::copy_mapped(piece.as_mut_ptr(), from as *const u8, len, false);
             }
         }
-        (f(bytes), missing)
+        let out = f(bytes);
+        shrink_read_buf(&mut read);
+        (out, missing)
     })
 }
 
@@ -3266,6 +3278,12 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
         });
         gone.len() as u64
     });
+    if why != HANDLE_RELEASES {
+        let mut g = OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(o) = g.as_mut() {
+            o.remove_filled_range(start, end);
+        }
+    }
     drop(displaced);
     gone
 }
@@ -3408,22 +3426,70 @@ struct Fed {
     footprints: Vec<(u32, Arc<Footprints>)>,
 }
 
-/// A title texture's lock pairing: the frames of the Maps open (oldest
-/// first; an Unmap closes the newest), and whether a lock among them may
-/// have written.
+/// A title texture's lock pairing: the frames of the recent Maps open
+/// (oldest first; an Unmap closes the newest), plus a count of older or
+/// overflowed open Maps pruned to keep `maps` bounded.
 #[derive(Default)]
 struct Open {
     maps: Vec<u64>,
+    old_open: usize,
+    /// Newest timestamp folded into `old_open` (0 when `old_open == 0`).
+    old_last: u64,
     written: bool,
     /// A lock among them stated a mode that may write (an Unmap with no
     /// mode is taken as a write for a texture the title fills only).
     stated: bool,
 }
 
+/// Most recent per-resource `Map` timestamps kept in [`Open::maps`].
+const OPEN_MAPS_CAP: usize = 64;
+/// Maximum video players retained in [`Objects::last_set`].
+const LAST_SET_CAP: usize = 64;
+
 impl Open {
+    fn prune(&mut self, frame: u64) {
+        let cutoff = frame.saturating_sub(KEPT_OPEN);
+        let old = self.maps.iter().take_while(|&&f| f < cutoff).count();
+        let overflow = (self.maps.len() - old).saturating_sub(OPEN_MAPS_CAP);
+        let drop_n = old + overflow;
+        if drop_n > 0 {
+            self.old_last = self.old_last.max(self.maps[drop_n - 1]);
+            self.maps.drain(..drop_n);
+            self.old_open = self.old_open.saturating_add(drop_n);
+        }
+    }
+
+    fn push(&mut self, frame: u64) {
+        self.maps.push(frame);
+        self.prune(frame);
+    }
+
+    fn pop(&mut self, frame: u64) {
+        self.prune(frame);
+        if self.maps.pop().is_none() {
+            self.old_open = self.old_open.saturating_sub(1);
+            if self.old_open == 0 {
+                self.old_last = 0;
+            }
+        }
+    }
+
+    #[cfg_attr(not(any(feature = "diagnostics", test)), allow(dead_code))]
+    fn len(&self) -> usize {
+        self.old_open.saturating_add(self.maps.len())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.old_open == 0 && self.maps.is_empty()
+    }
+
     /// Whether a Map open now is recent: not one kept by its title.
     fn recent(&self, frame: u64) -> bool {
-        self.maps.last().is_some_and(|&f| f + KEPT_OPEN >= frame)
+        if let Some(&f) = self.maps.last() {
+            f.saturating_add(KEPT_OPEN) >= frame
+        } else {
+            self.old_open > 0 && self.old_last.saturating_add(KEPT_OPEN) >= frame
+        }
     }
 }
 
@@ -3440,11 +3506,85 @@ struct Objects {
     fed: std::collections::HashMap<usize, Fed>,
     /// By resource: Maps not yet closed by an Unmap.
     open: std::collections::HashMap<usize, Open>,
-    /// Each video player's set at its last write-back.
-    last_set: std::collections::HashMap<usize, u32>,
+    /// Live texture objects tracked for safe `filled` reclamation: resource -> (memory, kind).
+    object_memory: std::collections::HashMap<usize, (u64, crate::resource::Creation)>,
+    /// Number of tracked live texture objects at each memory address.
+    memory_objects: std::collections::HashMap<u64, usize>,
+    /// Each video player's `(set, last_frame)` at its last write-back, bounded by [`LAST_SET_CAP`].
+    last_set: std::collections::HashMap<usize, (u32, u64)>,
     /// With diagnostics: what is known of each title texture, by resource.
     #[cfg(feature = "diagnostics")]
     seen: std::collections::HashMap<usize, Seen>,
+}
+
+impl Objects {
+    fn track_object(&mut self, key: usize, memory: u64, kind: crate::resource::Creation) {
+        if let Some(prev) = self.object_memory.insert(key, (memory, kind)) {
+            if prev.0 == memory {
+                return;
+            }
+            self.dec_memory_objects(prev.0);
+        }
+        *self.memory_objects.entry(memory).or_default() += 1;
+    }
+
+    fn untrack_object(&mut self, key: usize) -> Option<(u64, crate::resource::Creation)> {
+        let (memory, kind) = self.object_memory.remove(&key)?;
+        self.dec_memory_objects(memory).then_some((memory, kind))
+    }
+
+    fn dec_memory_objects(&mut self, memory: u64) -> bool {
+        if let Some(count) = self.memory_objects.get_mut(&memory) {
+            if *count > 1 {
+                *count -= 1;
+                return false;
+            }
+            self.memory_objects.remove(&memory);
+            return true;
+        }
+        false
+    }
+
+    fn remove_filled_range(&mut self, start: u64, end: u64) {
+        let gone: Vec<u64> = self.filled.range(start..end).map(|(&a, _)| a).collect();
+        for a in gone {
+            self.filled.remove(&a);
+        }
+    }
+
+    fn remove_object(&mut self, key: usize) {
+        self.fed.remove(&key);
+        self.open.remove(&key);
+        #[cfg(feature = "diagnostics")]
+        self.seen.remove(&key);
+        if let Some((memory, kind)) = self.untrack_object(key) {
+            // Committed/Heap allocations are not shared with `PLACED_TEXTURES`.
+            // For Address/PlacedView, keep `told` entries alive until memory
+            // release or a new creation in case a pre-existing PlacedView
+            // without an `object_created` notification still relies on `told`.
+            let can_remove = matches!(kind, crate::resource::Creation::Committed | crate::resource::Creation::Heap)
+                || self.filled.get(&memory).is_some_and(|p| !p.told);
+            if can_remove {
+                self.filled.remove(&memory);
+            }
+        }
+    }
+
+    fn note_last_set(&mut self, player: usize, set: u32, frame: u64) -> bool {
+        if let Some(entry) = self.last_set.get_mut(&player) {
+            let same = entry.0 == set;
+            *entry = (set, frame);
+            return same;
+        }
+        if self.last_set.len() >= LAST_SET_CAP {
+            let oldest = self.last_set.iter().min_by_key(|&(_, &(_, f))| f).map(|(&k, _)| k);
+            if let Some(oldest) = oldest {
+                self.last_set.remove(&oldest);
+            }
+        }
+        self.last_set.insert(player, (set, frame));
+        false
+    }
 }
 
 static OBJECTS: Mutex<Option<Objects>> = Mutex::new(None);
@@ -3508,7 +3648,7 @@ pub(crate) fn seen(resource: crate::object::This) -> String {
             s.creation.map_or("before the texture events", |c| c.name()),
             crate::writers::chain_text(&s.chain),
             s.maps,
-            o.open.get(&(resource as usize)).map_or(0, |e| e.maps.len()),
+            o.open.get(&(resource as usize)).map_or(0, Open::len),
             s.unmaps[0],
             s.unmaps[1],
             s.unmaps[2],
@@ -3527,12 +3667,14 @@ pub(crate) fn object_created(resource: crate::object::This, kind: crate::resourc
     // events said of the bytes there says nothing of this one's (seen in a run:
     // streamed textures created where another object had been filled by an
     // event were taken as filled at their making).
-    if kind != crate::resource::Creation::PlacedView {
-        if let Some((memory, _)) = crate::resource::texture_memory(resource) {
-            with_objects(|o| {
-                o.filled.remove(&(memory as u64));
-            });
-        }
+    if let Some((memory, _)) = crate::resource::texture_memory(resource) {
+        let memory = memory as u64;
+        with_objects(|o| {
+            if kind != crate::resource::Creation::PlacedView {
+                o.filled.remove(&memory);
+            }
+            o.track_object(resource as usize, memory, kind);
+        });
     }
     #[cfg(feature = "diagnostics")]
     {
@@ -3545,20 +3687,17 @@ pub(crate) fn object_created(resource: crate::object::This, kind: crate::resourc
 
 /// The title released texture `resource`: what was kept for it goes.
 pub(crate) fn object_released(resource: crate::object::This) {
-    with_objects(|o| {
-        let key = resource as usize;
-        o.fed.remove(&key);
-        o.open.remove(&key);
-        #[cfg(feature = "diagnostics")]
-        o.seen.remove(&key);
-    });
+    let mut g = OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(o) = g.as_mut() {
+        o.remove_object(resource as usize);
+    }
 }
 
 /// A Map of texture `resource` gave the title its memory.
 pub(crate) fn object_mapped(resource: crate::object::This) {
     let frame = crate::frame::current();
     with_objects(|o| {
-        o.open.entry(resource as usize).or_default().maps.push(frame);
+        o.open.entry(resource as usize).or_default().push(frame);
         #[cfg(feature = "diagnostics")]
         if let Some(s) = o.seen.get_mut(&(resource as usize)) {
             s.maps += 1;
@@ -3606,11 +3745,11 @@ pub(crate) fn object_unmapped(resource: crate::object::This) {
             // An Unmap with no Map seen: the last.
             None => Some((written, stated)),
             Some(e) => {
-                e.maps.pop();
+                e.pop(frame);
                 e.written |= written;
                 e.stated |= stated;
                 let w = (e.written, e.stated);
-                if e.maps.is_empty() {
+                if e.is_empty() {
                     o.open.remove(&key);
                     Some(w)
                 } else if w.0 && !e.recent(frame) {
@@ -3845,6 +3984,11 @@ fn feed(address: u64, found: Vec<crate::resource::AtAddress>, fill: Fill, counts
     uploaded
 }
 
+fn feed_tiled_size(layout: &larp_formats::texture::Layout, first: u32, runs: &[(u64, u64)]) -> usize {
+    let run_end = runs.iter().map(|&(a, l)| a.saturating_add(l)).max().unwrap_or(0);
+    layout.bytes_from(first).max(run_end) as usize
+}
+
 /// [`feed`] of the textures that have a host copy; `unmade` takes those that
 /// have none.
 fn feed_made(
@@ -3914,28 +4058,29 @@ fn feed_made(
             add(counts.left + kind, 1);
             continue;
         };
-        jobs.push((t.resource, kind, host, layout, footprints, runs));
+        let need = feed_tiled_size(&layout, first, &runs);
+        jobs.push((t.resource, kind, host, layout, footprints, runs, need));
     }
     if jobs.is_empty() {
         stated(address, fill, from);
         return 0;
     }
-    let size = jobs.iter().map(|(_, _, _, layout, _, _)| layout.size as usize).max().unwrap_or(0);
-    let runs = union(jobs.iter().flat_map(|(.., runs)| runs.iter().copied()).collect());
+    let size = jobs.iter().map(|(_, _, _, _, _, _, need)| *need).max().unwrap_or(0);
+    let runs = union(jobs.iter().flat_map(|(_, _, _, _, _, runs, _)| runs.iter().copied()).collect());
     let mut hash = None;
     let mut fed = Vec::with_capacity(jobs.len());
     let ((), _missing) = with_runs(address, size, &runs, Reader::Object, |tiled| {
         if check_on() {
             hash = Some(hash_runs(tiled, &runs));
         }
-        for (resource, kind, host, layout, f, _) in jobs {
+        for (resource, kind, host, layout, f, _, need) in jobs {
             // A host copy fed already that misses an event keeps the last
             // one's contents: counted apart.
             let Some(cut) = upload_then(f.total, |_| true, |_, cut| cut) else {
                 add(if host.fed() { EVENT_LOST } else { counts.left + kind }, 1);
                 continue;
             };
-            if !crate::texture::detile_into(&layout, &tiled[..layout.size as usize], cut.data, &f.parts) {
+            if !crate::texture::detile_into(&layout, &tiled[..need], cut.data, &f.parts) {
                 add(NOT_DETILED, 1);
                 if host.fed() {
                     add(EVENT_LOST, 1);
@@ -4051,7 +4196,7 @@ pub fn video_written(windows: crate::streamed::Windows, player: usize, set: u32,
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
     add(VIDEO_WRITEBACKS, 1);
-    if with_objects(|o| o.last_set.insert(player, set)) == Some(set) {
+    if with_objects(|o| o.note_last_set(player, set, crate::frame::current())) {
         add(VIDEO_SAME_SET, 1);
     }
     for &(plane, at) in planes {
@@ -6381,5 +6526,143 @@ mod arena_tests {
         let mut q = Queue::default();
         assert!(q.ring.cut(OWN_UPLOAD, 0).is_err());
         assert!(q.ring.cut(OWN_UPLOAD + 1, 0).is_err());
+    }
+}
+
+#[cfg(test)]
+mod object_state_tests {
+    use super::{
+        Filled, KEPT_OPEN, LAST_SET_CAP, OPEN_MAPS_CAP, Objects, Open, READ_CAP, feed_tiled_size,
+        runs, shrink_read_buf,
+    };
+    use crate::resource::Creation;
+    use larp_formats::texture::{Desc, Dimension, Layout, Swizzle};
+
+    #[test]
+    fn open_maps_prunes_old_and_caps_overflow_while_preserving_nested_detection() {
+        let mut o = Open::default();
+        o.push(1);
+        o.push(10);
+        // Frame 1 is older than 10 - KEPT_OPEN, so it folds into old_open.
+        assert_eq!(o.old_open, 1);
+        assert_eq!(o.old_last, 1);
+        assert_eq!(o.maps, vec![10]);
+        assert_eq!(o.len(), 2);
+        // Closing frame 10 leaves only the kept-open frame 1 map.
+        o.pop(10);
+        assert!(!o.is_empty());
+        assert!(!o.recent(10));
+        assert_eq!(o.len(), 1);
+        // Closing the kept-open map empties Open.
+        o.pop(10);
+        assert!(o.is_empty());
+        assert_eq!(o.old_last, 0);
+
+        // Overflowing OPEN_MAPS_CAP on a single frame keeps maps bounded while remaining recent.
+        for _ in 0..OPEN_MAPS_CAP + 5 {
+            o.push(20);
+        }
+        assert_eq!(o.maps.len(), OPEN_MAPS_CAP);
+        assert_eq!(o.old_open, 5);
+        assert_eq!(o.len(), OPEN_MAPS_CAP + 5);
+        for _ in 0..OPEN_MAPS_CAP {
+            o.pop(20);
+            assert!(!o.is_empty());
+            assert!(o.recent(20));
+        }
+        assert!(!o.recent(20 + KEPT_OPEN + 1));
+        for _ in 0..5 {
+            o.pop(20);
+        }
+        assert!(o.is_empty());
+    }
+
+    #[test]
+    fn objects_filled_cleanup_respects_range_shared_refs_and_told_address() {
+        let mut objs = Objects::default();
+        objs.filled.insert(0x1000, Filled { told: true, ..Filled::default() });
+        objs.filled.insert(0x2000, Filled { told: true, ..Filled::default() });
+        objs.filled.insert(0x3000, Filled { told: true, ..Filled::default() });
+        objs.remove_filled_range(0x1000, 0x2000);
+        assert!(!objs.filled.contains_key(&0x1000));
+        assert!(objs.filled.contains_key(&0x2000));
+        assert!(objs.filled.contains_key(&0x3000));
+
+        // Committed texture releases its filled entry when its refcount drops to 0.
+        objs.track_object(1, 0x4000, Creation::Committed);
+        objs.filled.insert(0x4000, Filled { told: true, ..Filled::default() });
+        objs.remove_object(1);
+        assert!(!objs.filled.contains_key(&0x4000));
+        assert!(objs.memory_objects.is_empty());
+
+        // Address + PlacedView share 0x2000: releasing Address while PlacedView lives keeps it,
+        // and releasing Address alone preserves `told == true` until range release.
+        objs.track_object(2, 0x2000, Creation::Address);
+        objs.track_object(3, 0x2000, Creation::PlacedView);
+        objs.remove_object(2);
+        assert!(objs.filled.contains_key(&0x2000));
+        objs.remove_object(3);
+        assert!(objs.filled.contains_key(&0x2000));
+
+        // Address with `told == false` is reclaimed immediately on object release.
+        objs.track_object(4, 0x5000, Creation::Address);
+        objs.filled.insert(0x5000, Filled { told: false, ..Filled::default() });
+        objs.remove_object(4);
+        assert!(!objs.filled.contains_key(&0x5000));
+    }
+
+    #[test]
+    fn last_set_is_bounded_and_evicts_oldest_player() {
+        let mut objs = Objects::default();
+        for i in 0..LAST_SET_CAP {
+            assert!(!objs.note_last_set(i, 1, i as u64 + 1));
+        }
+        assert!(objs.note_last_set(0, 1, 1000));
+        assert_eq!(objs.last_set.len(), LAST_SET_CAP);
+        // Player 1 is now the oldest (frame 2) and should be evicted.
+        assert!(!objs.note_last_set(LAST_SET_CAP + 10, 2, 1001));
+        assert_eq!(objs.last_set.len(), LAST_SET_CAP);
+        assert!(!objs.last_set.contains_key(&1));
+        assert!(objs.last_set.contains_key(&0));
+    }
+
+    #[test]
+    fn read_buf_shrinks_to_cap_and_feed_tiled_size_preserves_multislice_contract() {
+        let mut buf = vec![1u8; READ_CAP * 2];
+        shrink_read_buf(&mut buf);
+        assert!(buf.len() <= READ_CAP);
+        assert!(buf.capacity() <= READ_CAP);
+
+        let single = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 64,
+            height: 64,
+            depth: 1,
+            mips: 5,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        })
+        .expect("single-slice layout");
+        let r = runs(&single, 2).expect("single-slice runs");
+        assert_eq!(feed_tiled_size(&single, 2, &r), single.bytes_from(2) as usize);
+        assert!(feed_tiled_size(&single, 2, &r) < single.size as usize);
+
+        let array = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 64,
+            height: 64,
+            depth: 2,
+            mips: 5,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        })
+        .expect("array layout");
+        let r_arr = runs(&array, 2).expect("array runs");
+        // Layout::walk checks tiled_len >= bytes_from(mip), which is layout.size for multi-slice.
+        assert_eq!(feed_tiled_size(&array, 2, &r_arr), array.size as usize);
     }
 }

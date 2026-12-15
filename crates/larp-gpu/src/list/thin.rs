@@ -186,9 +186,9 @@ pub(super) struct Front {
     /// by `words` that have been `AddRef`d on the title thread and will move
     /// into [`Recording`]'s `inner.refs` at [`Self::hand_over`].
     refs: Vec<usize>,
-    /// Last object retained for this recording (avoids redundant atomics on
-    /// repeated binds of the same PSO/heap).
-    last_ref: usize,
+    /// Four most-recently retained objects for this recording (avoids redundant
+    /// `AddRef`/`Release` atomics on alternating 2–4 PSO/heap/resource binds).
+    last_refs: [usize; 4],
     closed: bool,
     submitted: bool,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
@@ -212,13 +212,20 @@ impl Front {
             return;
         }
         let addr = ptr as usize;
-        if addr == self.last_ref {
+        if let Some(pos) = self.last_refs.iter().position(|&r| r == addr) {
+            for i in (1..=pos).rev() {
+                self.last_refs[i] = self.last_refs[i - 1];
+            }
+            self.last_refs[0] = addr;
             return;
         }
         // SAFETY: title is actively passing this COM pointer into a list call.
         unsafe { com_add_ref(ptr) };
         self.refs.push(addr);
-        self.last_ref = addr;
+        self.last_refs[3] = self.last_refs[2];
+        self.last_refs[2] = self.last_refs[1];
+        self.last_refs[1] = self.last_refs[0];
+        self.last_refs[0] = addr;
     }
 
     /// Lets go of the recording there is: one never submitted is not run
@@ -238,7 +245,7 @@ impl Front {
             }
         }
         self.words.clear();
-        self.last_ref = 0;
+        self.last_refs = [0; 4];
         let refs = std::mem::take(&mut self.refs);
         if !refs.is_empty() {
             release_refs(refs);
@@ -308,6 +315,7 @@ impl Front {
             std::mem::replace(&mut self.words, take_word_buf())
         };
         let word_count = words.len() as u64;
+        self.last_refs = [0; 4];
         let refs = std::mem::take(&mut self.refs);
         let schedule = {
             let mut inner = held(&recording.inner);
@@ -855,6 +863,47 @@ const BACKS_MOST: usize = 48;
 /// Lists of ours no recording uses, split by host command list type:
 /// `[0]` direct, `[1]` compute (`kind == 2`).
 static BACKS: [Mutex<Vec<usize>>; 2] = [Mutex::new(Vec::new()), Mutex::new(Vec::new())];
+
+const BACKS_TRIM_NORMAL: usize = 32;
+const BACKS_TRIM_PRESSURE: usize = 8;
+
+fn split_caps(lens: [usize; 2], total_cap: usize) -> [usize; 2] {
+    if lens[0] + lens[1] <= total_cap {
+        return lens;
+    }
+    let half = total_cap / 2;
+    if lens[0] <= half {
+        [lens[0], (total_cap - lens[0]).min(lens[1])]
+    } else if lens[1] <= half {
+        [(total_cap - lens[1]).min(lens[0]), lens[1]]
+    } else {
+        [total_cap - half, half]
+    }
+}
+
+/// Trims cached back-lists outside the [`BACKS`] locks, keeping the hottest
+/// LIFO tail entries up to an aggregate cap (32 normal, 8 under pressure).
+pub(crate) fn trim_idle() {
+    let total_cap = if crate::cardmem::under_pressure() || crate::heaps::low_ram() {
+        BACKS_TRIM_PRESSURE
+    } else {
+        BACKS_TRIM_NORMAL
+    };
+    let lens = [held(&BACKS[0]).len(), held(&BACKS[1]).len()];
+    let caps = split_caps(lens, total_cap);
+    let mut dropped = Vec::new();
+    for (pool, cap) in BACKS.iter().zip(caps) {
+        let mut backs = held(pool);
+        if backs.len() > cap {
+            let excess = backs.len() - cap;
+            dropped.extend(backs.drain(..excess));
+        }
+    }
+    for back in dropped {
+        // SAFETY: `back_list` made it with `Box::into_raw`; nobody uses it.
+        unsafe { drop(Box::from_raw(back as *mut List)) };
+    }
+}
 
 /// A title list's calls, handed over in chunks, and the list of ours they
 /// are made on.

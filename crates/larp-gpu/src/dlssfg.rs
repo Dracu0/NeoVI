@@ -2145,9 +2145,10 @@ fn dlss_status(asked: u32, most: u32, recent: Option<u64>) -> String {
 }
 
 /// Streamline's frame generation off; releases our side textures, lists, and
-/// idle UI surfaces while Streamline keeps its own resources via RETAIN_RESOURCES_WHEN_OFF.
+/// idle UI surfaces, and clears `RETAIN_RESOURCES_WHEN_OFF` so Streamline
+/// releases its own DLSS-G resources as well.
 fn streamline_off() {
-    crate::streamline::dlssg(false, 1, false);
+    crate::streamline::dlssg(false, 1, false, false);
     SL_PRESENTS.store(0, Relaxed);
     SL_EACH.store(0, Relaxed);
     GENERATED_EACH.store(0, Relaxed);
@@ -2306,7 +2307,7 @@ fn streamline_frame(
         if SL_WAS_ON.swap(false, Relaxed) {
             tracing::info!(reason, "DLSS frame generation: paused for frame");
         }
-        crate::streamline::dlssg(false, count, false);
+        crate::streamline::dlssg(false, count, false, true);
         false
     };
     if plain {
@@ -2635,7 +2636,7 @@ fn streamline_frame(
         );
         (rearmed, true)
     } else {
-        let Some(active) = crate::streamline::dlssg(true, count, ui_tagged) else {
+        let Some(active) = crate::streamline::dlssg(true, count, ui_tagged, true) else {
             return off(&mut earlier, &FAILED[Generator::Dlss.index()], "dlssg_on_failed");
         };
         (active, false)
@@ -2805,22 +2806,46 @@ pub(crate) fn before_resize() {
             }
         }
     }
-    crate::ui_surface::clear_idle();
-    // Acquire SWAP_PRESENT before PRESENTING (global lock order) so any
-    // in-flight pacer `Present()` finishes before `ResizeBuffers`.
-    let _present_guard = held(&SWAP_PRESENT);
-    let mut presenting = held(&PRESENTING);
-    let Some(p) = presenting.as_mut() else { return };
-    DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
-    p.waiting.clear();
-    p.anchor = None;
-    p.anew = true;
-    p.earlier = None;
-    if let Some(old) = p.over_ui.take() {
-        p.retire(Box::new(old));
+    {
+        // Acquire SWAP_PRESENT before PRESENTING (global lock order) so any
+        // in-flight pacer `Present()` finishes before `ResizeBuffers`.
+        let _present_guard = held(&SWAP_PRESENT);
+        let mut presenting = held(&PRESENTING);
+        if let Some(p) = presenting.as_mut() {
+            DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
+            p.waiting.clear();
+            p.anchor = None;
+            p.anew = true;
+            p.earlier = None;
+            wake_pacer();
+            p.wait();
+            let finished = p.reap();
+            if finished != u64::MAX && finished >= p.sent {
+                p.over_ui = None;
+                p.pictures = None;
+                p.feature = None;
+            } else {
+                if let Some(old) = p.over_ui.take() {
+                    p.retire(Box::new(old));
+                }
+                if let Some(old_pics) = p.pictures.take() {
+                    p.retire(Box::new(old_pics));
+                }
+                if let Some(old_feat) = p.feature.take() {
+                    p.retire(Box::new(old_feat));
+                }
+            }
+        }
     }
-    wake_pacer();
-    p.wait();
+    crate::ui_surface::clear_idle();
+    forget_inputs();
+    // Even if NR, framewarp, or XeSS FG guards kept queued metadata, drop any
+    // idle copy slots after the GPU wait so resize does not hold 2x VRAM.
+    if COPIES_ANY.load(Relaxed) {
+        let mut pool = held(&COPIES);
+        pool.retain(|copies| Arc::strong_count(copies) > 1);
+        COPIES_ANY.store(!pool.is_empty(), Relaxed);
+    }
 }
 
 /// Whether the steps between shown pictures start when the card has made the

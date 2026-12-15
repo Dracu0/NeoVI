@@ -255,6 +255,10 @@ pub(crate) fn clear_idle() {
 static SHARED_POOL: Mutex<Vec<Arc<Surface>>> = Mutex::new(Vec::new());
 static HAS_POOLED: AtomicBool = AtomicBool::new(false);
 static UNUSED_FRAMES: AtomicU32 = AtomicU32::new(0);
+/// Frames to wait before retrying `alpha_only` allocation after an OOM failure
+/// (guarded by `SHARED_POOL` during acquire).
+const ALPHA_RETRY_BACKOFF: u32 = 120;
+static ALPHA_RETRY_IN: AtomicU32 = AtomicU32::new(0);
 
 fn should_trim_idle(unused: &AtomicU32, limit: u32) -> bool {
     let cur = unused.load(Relaxed);
@@ -266,16 +270,59 @@ fn should_trim_idle(unused: &AtomicU32, limit: u32) -> bool {
     next >= limit
 }
 
+fn should_retry_alpha(backoff: &AtomicU32) -> bool {
+    let cur = backoff.load(Relaxed);
+    if cur == 0 {
+        return true;
+    }
+    backoff.store(cur - 1, Relaxed);
+    false
+}
+
+fn create_alpha(device: &ID3D12Device, size: [u32; 2], backoff: &AtomicU32) -> Option<ID3D12Resource> {
+    let tex = create_tex(
+        device,
+        size,
+        DXGI_FORMAT_R8_UNORM,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ALPHA_REST,
+    );
+    if tex.is_some() {
+        backoff.store(0, Relaxed);
+    } else {
+        backoff.store(ALPHA_RETRY_BACKOFF, Relaxed);
+    }
+    tex
+}
+
 fn acquire_shared(device: &ID3D12Device, size: [u32; 2], want_alpha: bool) -> Option<Arc<Surface>> {
     let mut pool = SHARED_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut idle_same_size = None;
     let mut idle_mismatch = None;
     for (idx, item) in pool.iter().enumerate() {
         if Arc::strong_count(item) == 1 {
-            if item.size == size && (!want_alpha || item.alpha_only.is_some()) {
-                return Some(item.clone());
+            if item.size == size {
+                if (!want_alpha && item.alpha_only.is_none()) || (want_alpha && item.alpha_only.is_some()) {
+                    return Some(item.clone());
+                }
+                idle_same_size = Some(idx);
+            } else {
+                idle_mismatch = Some(idx);
             }
-            idle_mismatch = Some(idx);
         }
+    }
+    if let Some(idx) = idle_same_size {
+        if let Some(surface) = Arc::get_mut(&mut pool[idx]) {
+            if !want_alpha {
+                // HDR10 -> SDR: drop the unused R8 alpha mask in place.
+                surface.alpha_only = None;
+            } else if surface.alpha_only.is_none() && should_retry_alpha(&ALPHA_RETRY_IN) {
+                // Reuse the existing RGBA8 `color_alpha` texture even if R8
+                // allocation fails, backing off retries instead of churning VRAM.
+                surface.alpha_only = create_alpha(device, size, &ALPHA_RETRY_IN);
+            }
+        }
+        return Some(pool[idx].clone());
     }
     if idle_mismatch.is_none() && pool.len() >= TARGETS {
         return None;
@@ -287,14 +334,8 @@ fn acquire_shared(device: &ID3D12Device, size: [u32; 2], want_alpha: bool) -> Op
         D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
         REST,
     )?;
-    let alpha_only = if want_alpha {
-        create_tex(
-            device,
-            size,
-            DXGI_FORMAT_R8_UNORM,
-            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            ALPHA_REST,
-        )
+    let alpha_only = if want_alpha && should_retry_alpha(&ALPHA_RETRY_IN) {
+        create_alpha(device, size, &ALPHA_RETRY_IN)
     } else {
         None
     };
@@ -448,5 +489,15 @@ mod tests {
         // Stays latched while an in-flight surface still keeps strong_count > 1.
         assert!(should_trim_idle(&unused, 3));
         assert_eq!(unused.load(Relaxed), 3);
+    }
+
+    #[test]
+    fn alpha_retry_backoff_delays_and_counts_down() {
+        let backoff = AtomicU32::new(0);
+        assert!(should_retry_alpha(&backoff));
+        backoff.store(2, Relaxed);
+        assert!(!should_retry_alpha(&backoff));
+        assert!(!should_retry_alpha(&backoff));
+        assert!(should_retry_alpha(&backoff));
     }
 }

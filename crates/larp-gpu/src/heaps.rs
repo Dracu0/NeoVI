@@ -287,23 +287,42 @@ fn upload_growth_allowed() -> bool {
     UPLOAD_SPARES.load(Ordering::Relaxed) == UPLOAD_LIMIT
 }
 
-fn needs_room(pool: &Pool) -> bool {
-    if pool.growth != Growth::Ready || !upload_growth_allowed() {
-        return false;
-    }
+fn upload_prefill_floor(heap_size: u64) -> u64 {
+    (2 * MOST).min(heap_size / 2)
+}
+
+fn needs_chunks<'a>(
+    heaps: impl IntoIterator<Item = (u64, &'a BTreeMap<u64, u64>)>,
+    heap_size: u64,
+) -> bool {
+    let target_chunks = (upload_prefill_floor(heap_size) / MOST).max(1);
     let mut chunks = 0u64;
-    for h in pool.heaps.iter().flatten() {
-        if h.free_bytes < MOST {
+    for (free_bytes, free) in heaps {
+        if free_bytes < MOST {
             continue;
         }
-        for &n in h.free.values() {
+        for &n in free.values() {
             chunks += n / MOST;
-            if chunks >= 2 {
+            if chunks >= target_chunks {
                 return false;
             }
         }
     }
     true
+}
+
+fn needs_room_for(pool: &Pool, heap_size: u64) -> bool {
+    if pool.growth != Growth::Ready || !upload_growth_allowed() {
+        return false;
+    }
+    needs_chunks(
+        pool.heaps.iter().flatten().map(|h| (h.free_bytes, &h.free)),
+        heap_size,
+    )
+}
+
+fn needs_room(pool: &Pool) -> bool {
+    needs_room_for(pool, heap_size_of(Kind::Upload))
 }
 
 fn should_prefill_upload(one: bool, kind: Kind, pool: &Pool) -> bool {
@@ -354,6 +373,7 @@ pub(crate) fn second() {
     let limit = upload_spares(ram, headroom, video, UPLOAD_SPARES.load(Ordering::Relaxed));
     UPLOAD_SPARES.store(limit, Ordering::Relaxed);
     crate::detile_gpu::trim_idle();
+    crate::cardzones::trim_idle();
     let pressure = limit < UPLOAD_LIMIT;
     if !pressure && !crate::perf_flags::upload_heap_retain() {
         return;
@@ -513,7 +533,8 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     };
     let make = || {
         let made = grow(device, kind, len)?;
-        let ahead = one && kind == Kind::Upload && heap_size_of(kind) - len < 2 * MOST;
+        let size = heap_size_of(kind);
+        let ahead = one && kind == Kind::Upload && size.saturating_sub(len) < upload_prefill_floor(size);
         Some((made, ahead))
     };
     let (piece, ahead) = take_or_grow(kind, one, available, make)?;
@@ -1028,6 +1049,34 @@ mod tests {
         assert!(SMALL_CARD_HEAP >= 2 * MOST);
         assert_eq!(SMALL_CARD_HEAP % STEP, 0);
     }
+
+    #[test]
+    fn small_upload_heap_does_not_prefill_a_second_heap_while_one_chunk_remains() {
+        assert_eq!(upload_prefill_floor(SMALL_CARD_HEAP), MOST);
+        assert_eq!(upload_prefill_floor(HEAP), 2 * MOST);
+
+        let one_small_alloc = BTreeMap::from([(STEP, SMALL_CARD_HEAP - STEP)]);
+        assert!(!needs_chunks([(SMALL_CARD_HEAP - STEP, &one_small_alloc)], SMALL_CARD_HEAP));
+        assert!(needs_chunks([(SMALL_CARD_HEAP - STEP, &one_small_alloc)], HEAP));
+
+        let half_used = BTreeMap::from([(MOST, MOST)]);
+        assert!(!needs_chunks([(MOST, &half_used)], SMALL_CARD_HEAP));
+
+        let below_one_chunk = BTreeMap::from([(MOST + STEP, MOST - STEP)]);
+        assert!(needs_chunks([(MOST - STEP, &below_one_chunk)], SMALL_CARD_HEAP));
+
+        let fragmented = BTreeMap::from([(0, 20 << 20), (32 << 20, 20 << 20)]);
+        assert!(needs_chunks([(40 << 20, &fragmented)], SMALL_CARD_HEAP));
+
+        let one_small_alloc_large_heap = BTreeMap::from([(STEP, HEAP - STEP)]);
+        assert!(!needs_chunks([(HEAP - STEP, &one_small_alloc_large_heap)], HEAP));
+        assert!(needs_chunks([(MOST, &half_used)], HEAP));
+
+        // First `grow()` on a 64 MiB heap never triggers an immediate second prefill.
+        for len in [STEP, MOST] {
+            assert!(SMALL_CARD_HEAP.saturating_sub(len) >= upload_prefill_floor(SMALL_CARD_HEAP));
+        }
+    }
 }
 
 /// The piece a placed buffer lies in, given back when the host destroys the
@@ -1149,18 +1198,19 @@ pub(crate) fn buffer(
     // SAFETY: a COM object of ours, its first field its method table; the
     // `IUnknown` made here owns the reference it was made with.
     let unknown = unsafe { IUnknown::from_raw(piece.cast()) };
+    // Counted while `Piece` lives so `Piece::release` balances `hostmem` and
+    // `COUNT[0]`/`COUNT[1]` even when attaching private data fails.
+    crate::hostmem::piece(pool, kind.place(), len);
+    COUNT[0].fetch_add(1, Ordering::Relaxed);
     // SAFETY: a plain call on a live buffer; the host takes a reference of
     // its own, and releases it when it destroys the buffer.
     if unsafe { buffer.SetPrivateDataInterface(&KEY, &unknown) }.is_err() {
-        // The piece is given back when `unknown` goes, right here: keep it
-        // out of the heap instead, so that nothing else is placed in it
-        // while this buffer lives.
-        std::mem::forget(unknown);
-        COUNT[2].fetch_add(1, Ordering::Relaxed);
+        // Destroy the unpublished buffer before releasing `unknown` so
+        // `Piece::release` cannot return `[at, at + len)` while `buffer` lives.
+        drop(buffer);
+        drop(unknown);
+        return None;
     }
-    // Counted while taken; a lost piece stays counted, as it stays taken.
-    crate::hostmem::piece(pool, kind.place(), len);
-    COUNT[0].fetch_add(1, Ordering::Relaxed);
     Some(buffer)
 }
 

@@ -167,6 +167,14 @@ pub fn previous_releases() -> Result<Vec<UpdateInfo>> {
         .map_err(|github| anyhow!("Could not list releases. GitHub: {github:#}"))
 }
 
+fn valid_build_id(id: &[u8]) -> bool {
+    id.len() == 28
+        && id[..12].iter().all(u8::is_ascii_hexdigit)
+        && id[12] == b'-'
+        && id[13..27].iter().all(u8::is_ascii_digit)
+        && id[27] == b';'
+}
+
 // The checksum authenticates the ZIP against the release metadata. Check the
 // actual payload as well to catch mislabelled or mixed release artifacts.
 fn build_stamp(exe: &[u8]) -> Result<&[u8]> {
@@ -179,11 +187,7 @@ fn build_stamp(exe: &[u8]) -> Result<&[u8]> {
         else {
             continue;
         };
-        if id[..12].iter().all(u8::is_ascii_hexdigit)
-            && id[12] == b'-'
-            && id[13..27].iter().all(u8::is_ascii_digit)
-            && id[27] == b';'
-        {
+        if valid_build_id(id) {
             ensure!(
                 stamp.is_none_or(|prev| prev == id),
                 "Conflicting NeoVI build IDs"
@@ -192,6 +196,59 @@ fn build_stamp(exe: &[u8]) -> Result<&[u8]> {
         }
     }
     stamp.context("Missing NeoVI build ID")
+}
+
+/// Streams a PE executable to read its single `NEOVI-BUILD-ID:<id>;` stamp
+/// without buffering the entire binary in memory.
+pub(crate) fn file_build_id(path: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    const PREFIX: &[u8] = b"NEOVI-BUILD-ID:";
+    const STAMP_LEN: usize = PREFIX.len() + 28;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut carry = 0usize;
+    let mut checked_mz = false;
+    let mut found: Option<[u8; 27]> = None;
+    loop {
+        let n = file.read(&mut buf[carry..]).ok()?;
+        if n == 0 {
+            break;
+        }
+        let end = carry + n;
+        if !checked_mz {
+            if end < 2 || &buf[..2] != b"MZ" {
+                return None;
+            }
+            checked_mz = true;
+        }
+        let mut i = 0usize;
+        while i + STAMP_LEN <= end {
+            if buf[i] == b'N' && buf[i..].starts_with(PREFIX) {
+                let id = &buf[i + PREFIX.len()..i + STAMP_LEN];
+                if valid_build_id(id) {
+                    let body: [u8; 27] = id[..27].try_into().ok()?;
+                    if found.is_some_and(|prev| prev != body) {
+                        return None;
+                    }
+                    found = Some(body);
+                    i += STAMP_LEN;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        carry = end.min(STAMP_LEN - 1);
+        buf.copy_within(end - carry..end, 0);
+    }
+    found.and_then(|bytes| std::str::from_utf8(&bytes).ok().map(str::to_owned))
+}
+
+pub(crate) fn is_release_build_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    bytes.len() == 27
+        && bytes[..12].iter().all(u8::is_ascii_hexdigit)
+        && bytes[12] == b'-'
+        && bytes[13..27].iter().all(u8::is_ascii_digit)
 }
 
 // A suffix alone does not prove this is a self-update artifact. The runner
@@ -330,6 +387,30 @@ mod tests {
         exe[20] = b'f';
         assert!(verify_pair_for("v0.5.0", "0.6.0", core, &exe).is_err());
         assert!(build_stamp(b"MZ...NEOVI-BUILD-ID:dev;").is_err());
+    }
+
+    #[test]
+    fn file_build_id_streams_across_chunk_boundaries_and_rejects_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let split = dir.path().join("split.exe");
+        let mut bytes = vec![0u8; 64 * 1024 - 10];
+        bytes[..2].copy_from_slice(b"MZ");
+        bytes.extend_from_slice(b"NEOVI-BUILD-ID:e60fe511e791-20261214232847;");
+        fs::write(&split, &bytes).unwrap();
+        assert_eq!(
+            file_build_id(&split).as_deref(),
+            Some("e60fe511e791-20261214232847")
+        );
+
+        let conflict = dir.path().join("conflict.exe");
+        let mut dup = bytes;
+        dup.extend_from_slice(b"NEOVI-BUILD-ID:ab30097b3b03-20261214220658;");
+        fs::write(&conflict, &dup).unwrap();
+        assert_eq!(file_build_id(&conflict), None);
+
+        let dev = dir.path().join("dev.exe");
+        fs::write(&dev, b"MZ...NEOVI-BUILD-ID:dev;").unwrap();
+        assert_eq!(file_build_id(&dev), None);
     }
 
     #[test]

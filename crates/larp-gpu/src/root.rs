@@ -164,8 +164,6 @@ pub extern "system" fn create_deserializer(
 #[repr(C)]
 struct RootSignature {
     object: Object,
-    /// The serialized form, kept for translating pipelines later.
-    blob: Vec<u8>,
 }
 
 /// Device method.
@@ -180,12 +178,9 @@ pub(crate) extern "system" fn create(
     if blob.is_null() || size == 0 {
         return E_INVALIDARG;
     }
-    // SAFETY: the title passes `size` bytes.
-    let blob = unsafe { std::slice::from_raw_parts(blob, size) }.to_vec();
     tracing::debug!(size, "root signature: created");
     let root = Box::new(RootSignature {
         object: Object::new(&FUNCTIONS),
-        blob,
     });
     object::hand_out(ROOT_SIGNATURE, root, iid, &ROOT_SIGNATURE_IIDS, out)
 }

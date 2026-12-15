@@ -1,5 +1,13 @@
 use serde::Serialize;
 
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryInfo {
+    pub total_ram_bytes: Option<u64>,
+    pub avail_ram_bytes: Option<u64>,
+    pub avail_commit_bytes: Option<u64>,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Hardware {
@@ -8,6 +16,33 @@ pub struct Hardware {
     vram_bytes: Option<usize>,
     logical_cores: usize,
     os: String,
+    total_ram_bytes: Option<u64>,
+    avail_ram_bytes: Option<u64>,
+    avail_commit_bytes: Option<u64>,
+}
+
+#[cfg(windows)]
+pub fn memory() -> MemoryInfo {
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: dwLength is initialized and GlobalMemoryStatusEx fills the struct.
+    if unsafe { GlobalMemoryStatusEx(&mut status) }.is_ok() {
+        MemoryInfo {
+            total_ram_bytes: (status.ullTotalPhys > 0).then_some(status.ullTotalPhys),
+            avail_ram_bytes: Some(status.ullAvailPhys),
+            avail_commit_bytes: Some(status.ullAvailPageFile),
+        }
+    } else {
+        MemoryInfo::default()
+    }
+}
+
+#[cfg(not(windows))]
+pub fn memory() -> MemoryInfo {
+    MemoryInfo::default()
 }
 
 #[cfg(windows)]
@@ -67,6 +102,7 @@ pub fn detect() -> Hardware {
     } else {
         "Windows".into()
     };
+    let mem = memory();
     Hardware {
         gpu: adapter.as_ref().map(|desc| {
             String::from_utf16_lossy(&desc.Description)
@@ -77,6 +113,9 @@ pub fn detect() -> Hardware {
         vram_bytes: adapter.map(|desc| desc.DedicatedVideoMemory),
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
         os,
+        total_ram_bytes: mem.total_ram_bytes,
+        avail_ram_bytes: mem.avail_ram_bytes,
+        avail_commit_bytes: mem.avail_commit_bytes,
     }
 }
 
@@ -88,5 +127,8 @@ pub fn detect() -> Hardware {
         vram_bytes: None,
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
         os: std::env::consts::OS.to_owned(),
+        total_ram_bytes: None,
+        avail_ram_bytes: None,
+        avail_commit_bytes: None,
     }
 }

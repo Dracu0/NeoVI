@@ -1436,8 +1436,20 @@ unsafe fn bind_actions(base: usize, st: &mut EngineState, count: usize, cptr: u6
                     .map_or(0, |e| e.2);
 
                 let states = alloc(8, total * 8);
+                if states == 0 {
+                    continue;
+                }
                 let new_set = alloc(8, 0x10 + total * 12);
-                if states == 0 || new_set == 0 {
+                if new_set == 0 {
+                    // No prologue-verified title free function is in scope here (the
+                    // paired `free` at RVA `0x04d9_c130` in `larp-game` is not yet
+                    // checked in `install_for` or passed to `bind_actions`), so we
+                    // cannot safely free `states`. Never free previously published
+                    // arrays either (lock-free title readers).
+                    tracing::warn!(
+                        bytes = total * 8,
+                        "native actions: partial allocation failure; unpublished states buffer leaked (no verified free fn)"
+                    );
                     continue;
                 }
                 // SAFETY: fresh game-heap allocations; written under SYSTEM_LOCK on the

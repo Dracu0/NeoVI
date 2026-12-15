@@ -807,20 +807,23 @@ fn feed() -> std::sync::MutexGuard<'static, Feed> {
     FEED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Releases idle upload arenas of the feed and of its shards ([`shards`]).
+/// Releases idle upload arenas of the feed, its shards ([`shards`]), and
+/// [`SUBMIT_COALESCE`], dropping the released resources outside all locks.
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
-    let mut released = match FEED.try_lock() {
-        Ok(mut feed) => feed.staging.trim(finished, now).len(),
-        Err(_) => return,
-    };
+    let mut dropped = Vec::new();
+    if let Ok(mut feed) = FEED.try_lock() {
+        dropped.extend(feed.staging.trim(finished, now));
+    }
     for shard in shards() {
         if let Ok(mut shard) = shard.try_lock() {
-            released += shard.staging.trim(finished, now).len();
+            dropped.extend(shard.staging.trim(finished, now));
         }
     }
     if let Ok(mut sc) = SUBMIT_COALESCE.try_lock() {
-        released += sc.staging.trim(finished, now).len();
+        dropped.extend(sc.staging.trim(finished, now));
     }
+    let released = dropped.len();
+    drop(dropped);
     if released != 0 {
         tracing::debug!(arenas = released, "fed graphics heap: released idle upload arenas");
     }

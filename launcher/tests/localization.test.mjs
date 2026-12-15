@@ -100,6 +100,7 @@ test('PlayStation input uses one localized select and preserves effects while SD
     HTMLInputElement: class {}, isNvidiaGpu: () => false, settingValue: () => 'default',
     packages: [sdl], runtimesChecked: true, refreshSettingsViewPreservingFocus() {},
     saveConfig: async text => { notice = text },
+    hardware: null, evaluateCompileWarnings: () => [], fieldCompileWarnings: () => [], renderCompileWarningHtml: () => '',
   }
   runInNewContext(ts.transpileModule(functions.map(node => node.getText()).join('\n'), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
@@ -228,7 +229,7 @@ function requiredMessages() {
     }
   }
   const settings = read('../../crates/larp-game/src/settings.rs')
-  for (const file of ['main', 'controls', 'ui', 'palette', 'backend-text', 'mods', 'shaderStats']) {
+  for (const file of ['main', 'controls', 'ui', 'palette', 'backend-text', 'mods', 'shaderStats', 'compileWarnings']) {
     const root = ts.createSourceFile(file + '.ts', read('../src/' + file + '.ts'), ts.ScriptTarget.Latest, true)
     if (file === 'main') for (const label of titleChoiceLabels(root, settings)) required.add(label)
     function scan(node) {

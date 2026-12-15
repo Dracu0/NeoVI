@@ -637,12 +637,29 @@ struct Open {
     end: usize,
     /// Locks opened on the range and not yet unlocked.
     openers: u32,
+    /// Owning buffer's start address (0 when unknown) so [`released`] can drop
+    /// subrange locks even when `len` is unavailable.
+    origin: usize,
 }
 
 static OPEN: Mutex<BTreeMap<usize, Open>> = Mutex::new(BTreeMap::new());
 
 fn open() -> std::sync::MutexGuard<'static, BTreeMap<usize, Open>> {
     OPEN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Drops `OPEN` entries belonging to or overlapping a released buffer at
+/// `memory` (and covering `[memory, memory + len)` when `len` is known).
+fn purge_open(map: &mut BTreeMap<usize, Open>, memory: usize, len: Option<usize>) {
+    if map.is_empty() {
+        return;
+    }
+    let end = len.and_then(|l| memory.checked_add(l)).unwrap_or(memory.saturating_add(1));
+    map.retain(|&ptr, entry| {
+        let overlaps = ptr < end && entry.end > memory;
+        let same_origin = entry.origin == memory;
+        !(overlaps || same_origin)
+    });
 }
 
 /// `tex_lock` returned true for `lock`: a lock that may write (any mode
@@ -707,9 +724,13 @@ pub fn locked(lock: Lock) {
             counts::add(counts::TAKEN_LOCKS, 1);
         }
     }
+    let origin = lock.resource.map_or(0, |r| r.memory);
     let mut open = open();
-    let entry = open.entry(lock.ptr).or_insert(Open { end, openers: 0 });
+    let entry = open.entry(lock.ptr).or_insert(Open { end, openers: 0, origin });
     entry.end = entry.end.max(end);
+    if entry.origin == 0 {
+        entry.origin = origin;
+    }
     entry.openers += 1;
 }
 
@@ -771,7 +792,6 @@ pub fn unlocking(lock: Lock) {
         crate::bufobj::closed(&object, how);
         return;
     }
-    let Some(resource) = lock.resource else { return };
     if !crate::regions::meets_wc_heap(lock.ptr, lock.size) {
         return;
     }
@@ -789,6 +809,7 @@ pub fn unlocking(lock: Lock) {
             }
         }
     };
+    let Some(resource) = lock.resource else { return };
     // A taken buffer: no final range; the whole buffer goes up from title
     // memory to its copy ahead of the next submission.
     if seen.is_some() && is_taken(&resource) {
@@ -926,8 +947,9 @@ pub fn released(memory: usize, cpu_kind: u8) {
     if crate::copyback::readbacks::released(memory) {
         crate::regions::untake(memory);
         crate::shadow::let_go_taken(memory as u64);
-        if registry_on() {
-            registry().remove(&memory);
+        let len = if registry_on() { registry().remove(&memory).map(|b| b.len) } else { None };
+        if cpu_kind <= 1 {
+            purge_open(&mut open(), memory, len);
         }
         return;
     }
@@ -939,9 +961,8 @@ pub fn released(memory: usize, cpu_kind: u8) {
         #[cfg(feature = "diagnostics")]
         counts::add(counts::TAKEN_RELEASED, 1);
     }
-    if registry_on() {
-        registry().remove(&memory);
-    }
+    let len = if registry_on() { registry().remove(&memory).map(|b| b.len) } else { None };
+    purge_open(&mut open(), memory, len);
     #[cfg(feature = "diagnostics")]
     {
         counts::add(counts::RELEASES, 1);

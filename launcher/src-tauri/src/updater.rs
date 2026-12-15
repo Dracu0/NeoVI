@@ -16,7 +16,7 @@ use zip::ZipArchive;
 
 use crate::{config::Config, process};
 
-mod history;
+pub(crate) mod history;
 mod install;
 pub use history::previous_releases;
 

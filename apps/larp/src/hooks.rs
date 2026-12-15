@@ -440,7 +440,7 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         return;
     };
     larp_hle::title_wc_heap(base + c.wc_heap_allocator);
-    install_wc_demand(c, base);
+    let wc_demand = install_wc_demand(c, base);
     let target = crate::mods::ultrawide_target();
     // Native and oversized ini runs can write these same capacity sites.
     // Settle those before touching any site. A rejected patch falls back
@@ -449,13 +449,13 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         tracing::info!("hook: VI-Ultrawide owns the render pools and back-buffer budget");
         return;
     }
-    let enlarged = enlarge_render_pools(c, base);
+    let enlarged = enlarge_render_pools(c, base, wc_demand);
     backbuffer_budget(c, base, enlarged, target.filter(|t| t.hosted));
 }
 
-fn install_wc_demand(c: &larp_game::hooks::Capacities, base: usize) {
+fn install_wc_demand(c: &larp_game::hooks::Capacities, base: usize) -> bool {
     // The heap committed as it is used: both entries hooked, or the heap
-    // stays the title's own commit (at the size patched below).
+    // stays at the console's size (never enlarged without demand commit).
     let entries = [
         ("xmem_extheap_alloc_vfn", c.wc_heap_alloc, wc_heap_alloc as *const () as usize, &WC_HEAP_ALLOC),
         ("xmem_extheap_free_vfn", c.wc_heap_free, wc_heap_free as *const () as usize, &WC_HEAP_FREE),
@@ -465,7 +465,10 @@ fn install_wc_demand(c: &larp_game::hooks::Capacities, base: usize) {
         .iter()
         .find(|(_, f, ..)| unsafe { std::slice::from_raw_parts((base + f.rva) as *const u8, f.entry.len()) } != f.entry);
     match differs {
-        Some((name, f, ..)) => tracing::warn!("hook: {name} at title+{:#x} is not the code the table names", f.rva),
+        Some((name, f, ..)) => {
+            tracing::warn!("hook: {name} at title+{:#x} is not the code the table names", f.rva);
+            false
+        }
         None => {
             // SAFETY: the table is for this exact image (its hash), mapped at `base`, its
             // entries compared above, and no title code runs yet. The alloc's detour goes
@@ -482,29 +485,63 @@ fn install_wc_demand(c: &larp_game::hooks::Capacities, base: usize) {
             if placed {
                 larp_hle::wcdemand::arm(base + c.wc_heap_allocator);
                 tracing::debug!("hook: write-combined heap reserved, committed as the title allocates from it");
+                true
+            } else {
+                false
             }
         }
+    }
+}
+
+/// Releases a block returned by `larp_loader::near_data` after all patches
+/// referencing it have been rolled back before title code runs.
+///
+/// Kept local instead of calling a `larp_loader::near_data_free` re-export
+/// because `crates/larp-loader/src/lib.rs` is outside this batch's scope.
+unsafe fn free_near_data(ptr: usize) {
+    const MEM_RELEASE: u32 = 0x8000;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn VirtualFree(address: *mut c_void, size: usize, free_type: u32) -> i32;
+    }
+    // SAFETY: `ptr` is the base address returned by `VirtualAlloc` inside
+    // `larp_loader::near_data`, and all patched sites referencing it were
+    // restored before any title code executes.
+    if unsafe { VirtualFree(ptr as *mut c_void, 0, MEM_RELEASE) } == 0 {
+        tracing::warn!("hook: failed to release rolled-back alias page table at {ptr:#x}");
     }
 }
 
 /// Only a complete set of checked patches qualifies for Series S DLAA.
 /// Back buffers still need their own budget if any of these steps fail,
 /// and any partial pool patches are rolled back so the title stays at the
-/// console's sizes.
-fn enlarge_render_pools(c: &larp_game::hooks::Capacities, base: usize) -> bool {
+/// console's sizes. `c.wc_heap` is only enlarged when `wc_demand` is true;
+/// alias pool enlargement proceeds independently either way.
+fn enlarge_render_pools(c: &larp_game::hooks::Capacities, base: usize, wc_demand: bool) -> bool {
     // SAFETY (every patch below): the table is for this exact image (its
     // hash), mapped at `base`; each patch replaces bytes it compares
     // first with as many, and no title code runs yet.
-    let mut patched_heap: Vec<(usize, u64)> = Vec::with_capacity(c.wc_heap.len());
-    for &(rva, size) in c.wc_heap.iter() {
-        match unsafe { larp_loader::patch(base + rva, &size.to_le_bytes(), &WC_HEAP.to_le_bytes()) } {
-            Ok(()) => patched_heap.push((rva, size)),
-            Err(e) => {
-                tracing::warn!("hook: write-combined heap size at title+{rva:#x} not patched: {e}");
+    let mut patched_heap: Vec<(usize, u64)> = Vec::new();
+    if wc_demand {
+        patched_heap.reserve(c.wc_heap.len());
+        for &(rva, size) in c.wc_heap.iter() {
+            match unsafe { larp_loader::patch(base + rva, &size.to_le_bytes(), &WC_HEAP.to_le_bytes()) } {
+                Ok(()) => patched_heap.push((rva, size)),
+                Err(e) => {
+                    tracing::warn!("hook: write-combined heap size at title+{rva:#x} not patched: {e}");
+                }
             }
         }
+        let heap = patched_heap.len();
+        tracing::debug!(
+            "hook: write-combined heap of {WC_HEAP:#x} bytes in {heap} of {} rows of the title's sizes",
+            c.wc_heap.len()
+        );
+    } else {
+        tracing::warn!(
+            "hook: write-combined heap kept at the console's size (demand-commit detours not installed)"
+        );
     }
-    let heap = patched_heap.len();
     let restore_heap = |patched: &[(usize, u64)]| {
         for &(rva, size) in patched.iter().rev() {
             // SAFETY: as above; restores bytes patched earlier in this call.
@@ -513,11 +550,7 @@ fn enlarge_render_pools(c: &larp_game::hooks::Capacities, base: usize) -> bool {
             }
         }
     };
-    tracing::debug!(
-        "hook: write-combined heap of {WC_HEAP:#x} bytes in {heap} of {} rows of the title's sizes",
-        c.wc_heap.len()
-    );
-    if heap < c.wc_heap.len() {
+    if wc_demand && patched_heap.len() < c.wc_heap.len() {
         restore_heap(&patched_heap);
         return false;
     }
@@ -539,16 +572,21 @@ fn enlarge_render_pools(c: &larp_game::hooks::Capacities, base: usize) -> bool {
         Some(code)
     };
     let image = base + c.alias_page_table;
-    let restore_table_uses = |moved: usize| {
+    let restore_table_uses = |moved: usize| -> bool {
         // All four or none: the page allocation fills the table the placer reads.
+        let mut all_restored = true;
         for &(rva, head) in c.alias_page_table_uses[..moved].iter().rev() {
             if let (Some(old), Some(new)) = (lea(rva, head, image), lea(rva, head, table)) {
                 // SAFETY: as above; the bytes written a moment ago.
                 if let Err(e) = unsafe { larp_loader::patch(base + rva, &new, &old) } {
                     tracing::error!("hook: alias pool page table rollback at title+{rva:#x} failed: {e}");
+                    all_restored = false;
                 }
+            } else {
+                all_restored = false;
             }
         }
+        all_restored
     };
     let mut moved = 0;
     for &(rva, head) in &c.alias_page_table_uses {
@@ -563,7 +601,10 @@ fn enlarge_render_pools(c: &larp_game::hooks::Capacities, base: usize) -> bool {
         moved += 1;
     }
     if moved < c.alias_page_table_uses.len() {
-        restore_table_uses(moved);
+        if restore_table_uses(moved) {
+            // SAFETY: every patched instruction referencing `table` was restored above.
+            unsafe { free_near_data(table) };
+        }
         restore_heap(&patched_heap);
         return false;
     }
@@ -589,7 +630,10 @@ fn enlarge_render_pools(c: &larp_game::hooks::Capacities, base: usize) -> bool {
                 tracing::error!("hook: alias pool page count rollback at title+{rva:#x} failed: {e}");
             }
         }
-        restore_table_uses(moved);
+        if restore_table_uses(moved) {
+            // SAFETY: every patched instruction referencing `table` was restored above.
+            unsafe { free_near_data(table) };
+        }
         restore_heap(&patched_heap);
         tracing::warn!(
             "hook: alias pool not enlarged: only {pages} of {} console models' counts patched; rolled back render pool patches",
@@ -605,7 +649,7 @@ fn enlarge_render_pools(c: &larp_game::hooks::Capacities, base: usize) -> bool {
         ALIAS_PAGES as usize >> 4,
         c.alias_pages.len()
     );
-    true
+    wc_demand
 }
 
 /// The budget of the block the title's back buffers are carved from, sized

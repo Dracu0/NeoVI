@@ -371,10 +371,51 @@ impl Bools {
         self.mk(v, Bool::FALSE, Bool::TRUE)
     }
 
+    #[inline]
+    fn ensure_unique(&mut self) {
+        if self.unique.is_empty() {
+            let needed = self
+                .nodes
+                .len()
+                .saturating_sub(2)
+                .saturating_mul(2)
+                .max(UNIQUE_MIN)
+                .next_power_of_two();
+            self.remake_unique(needed);
+        }
+    }
+
+    #[inline]
+    fn ensure_memo(&mut self) {
+        if self.memo.is_empty() {
+            self.memo = vec![[u32::MAX; 4]; MEMO_MIN];
+            self.memo_stored = 0;
+        }
+    }
+
+    /// Drops the hash tables used while constructing nodes, keeping the node array and atom
+    /// metadata read by later passes. Any later mutating operation lazily rebuilds them.
+    fn release_tables(&mut self) {
+        self.unique = Vec::new();
+        self.memo = Vec::new();
+        self.memo_stored = 0;
+        let shrink_if_bloated = |cap: usize, len: usize| cap > len.saturating_mul(2) && cap > 1024;
+        if shrink_if_bloated(self.nodes.capacity(), self.nodes.len()) {
+            self.nodes.shrink_to_fit();
+        }
+        if shrink_if_bloated(self.atoms.capacity(), self.atoms.len()) {
+            self.atoms.shrink_to_fit();
+        }
+        if shrink_if_bloated(self.born.capacity(), self.born.len()) {
+            self.born.shrink_to_fit();
+        }
+    }
+
     fn mk(&mut self, v: u32, lo: Bool, hi: Bool) -> Bool {
         if lo == hi {
             return lo;
         }
+        self.ensure_unique();
         let h = unique_hash(v, lo, hi);
         let tag = unique_slot(h, Bool::FALSE);
         let mask = self.unique.len() - 1;
@@ -449,6 +490,7 @@ impl Bools {
         } else if g == Bool::TRUE && h.0 < f.0 {
             std::mem::swap(&mut f, &mut h);
         }
+        self.ensure_memo();
         let slot = memo_slot(f, g, h, self.memo.len());
         let e = self.memo[slot];
         if e[0] == f.0 && e[1] == g.0 && e[2] == h.0 {
@@ -477,6 +519,7 @@ impl Bools {
         if b.0 < a.0 {
             std::mem::swap(&mut a, &mut b);
         }
+        self.ensure_memo();
         let slot = memo_slot(a, b, Bool::FALSE, self.memo.len());
         let e = self.memo[slot];
         if e[0] == a.0 && e[1] == b.0 && e[2] == Bool::FALSE.0 {
@@ -507,6 +550,7 @@ impl Bools {
         if b.0 < a.0 {
             std::mem::swap(&mut a, &mut b);
         }
+        self.ensure_memo();
         let slot = memo_slot(a, Bool::TRUE, b, self.memo.len());
         let e = self.memo[slot];
         if e[0] == a.0 && e[1] == Bool::TRUE.0 && e[2] == b.0 {
@@ -531,6 +575,7 @@ impl Bools {
         if a == Bool::TRUE {
             return Bool::FALSE;
         }
+        self.ensure_memo();
         let slot = memo_slot(a, Bool::FALSE, Bool::TRUE, self.memo.len());
         let e = self.memo[slot];
         if e[0] == a.0 && e[1] == Bool::FALSE.0 && e[2] == Bool::TRUE.0 {
@@ -546,6 +591,7 @@ impl Bools {
 
     #[inline]
     fn memo_put(&mut self, f: Bool, g: Bool, h: Bool, r: Bool) {
+        self.ensure_memo();
         self.memo_stored += 1;
         if self.memo_stored * 8 > self.memo.len() && self.memo.len() < MEMO_MAX {
             let grown = (self.memo.len() * 4).min(MEMO_MAX);
@@ -1673,6 +1719,7 @@ impl<'a> Lanes<'a> {
         if !sites.is_empty() && self.b.overflow {
             return Err(TOO_LARGE);
         }
+        self.b.release_tables();
         Ok(Structured {
             masks: self.masks.iter().map(|(&(lo, _), &m)| (lo, m)).collect(),
             highs: self

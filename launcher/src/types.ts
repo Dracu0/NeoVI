@@ -102,6 +102,9 @@ export interface Bootstrap {
   appVersion: string
   repo: string
   buildId: string
+  coreBuildId: string | null
+  pairedCoreExe: string | null
+  coreAutoUpdatedFrom: string | null
   systemLanguage: string | null
   config: Config
   configPath: string
@@ -131,7 +134,13 @@ export interface UpdateProgress {
   total: number | null
 }
 
-export interface Hardware {
+export interface MemoryInfo {
+  totalRamBytes: number | null
+  availRamBytes: number | null
+  availCommitBytes: number | null
+}
+
+export interface Hardware extends MemoryInfo {
   gpu: string | null
   vendorId: number | null
   vramBytes: number | null

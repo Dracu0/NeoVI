@@ -433,6 +433,34 @@ struct Running {
     meter: Meter,
 }
 
+impl Drop for Running {
+    fn drop(&mut self) {
+        let fg = std::mem::replace(&mut self.fg, null_mut());
+        let xell = std::mem::replace(&mut self.xell, null_mut());
+        if !xell.is_null() {
+            let _ = XELL_HANDLE.compare_exchange(xell as usize, 0, Release, Relaxed);
+        }
+        PRESENTS.store(false, Release);
+        let Some(api) = API.get().and_then(|r| r.as_ref().ok()) else {
+            return;
+        };
+        if !fg.is_null()
+            && let Some(destroy) = api.destroy
+        {
+            // SAFETY: `fg` is uniquely owned by `self` and destroyed before `xell`
+            // (matching `cleanup_all`); nulling prevents double destruction.
+            unsafe { destroy(fg) };
+        }
+        if !xell.is_null()
+            && let Some(destroy) = api.xell_destroy
+        {
+            // SAFETY: `xell` is uniquely owned by `self` and unpublished from
+            // `XELL_HANDLE` before destruction.
+            unsafe { destroy(xell) };
+        }
+    }
+}
+
 /// What a log line every 5 s says of the presents through Intel's swap chain: the times between them, the pictures
 /// shown, XeLL's waits, and the frames generation paused for (no inputs, or switched off and on again).
 struct Meter {
@@ -520,6 +548,12 @@ pub(crate) fn swap_chain(
     desc: &DXGI_SWAP_CHAIN_DESC1,
 ) -> Option<IDXGISwapChain3> {
     if !on() {
+        return None;
+    }
+    if held().is_some() {
+        tracing::warn!(
+            "XeSS frame generation: swap_chain called while a live context already exists; refusing double init"
+        );
         return None;
     }
     let Some(api) = api() else {
@@ -638,8 +672,18 @@ pub(crate) fn swap_chain(
         ui_composition = api.set_ui_composition.is_some(),
         "XeSS frame generation: its swap chain presents"
     );
+    let mut slot = held();
+    if slot.is_some() {
+        drop(slot);
+        tracing::warn!(
+            "XeSS frame generation: concurrent swap_chain init lost race; cleaning up duplicate context"
+        );
+        drop(swap_chain);
+        cleanup_all(fg, xell);
+        return None;
+    }
     XELL_HANDLE.store(xell as usize, Release);
-    *held() = Some(Running {
+    *slot = Some(Running {
         fg,
         xell,
         id: 0,
@@ -651,6 +695,7 @@ pub(crate) fn swap_chain(
         slept: None,
         meter: Meter::new(),
     });
+    drop(slot);
     SHOWN_EACH.store(0, Relaxed);
     CREATE_FAILED.store(false, Release);
     PRESENTS.store(true, Release);

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.12 — Audit fixes, memory/VRAM pressure hardening, live warnings, and paired launcher sync
+
+- **Launcher paired build sync (`config.rs`, `updater/history.rs`, `main.rs`, `main.ts`):** Added streaming `NEOVI-BUILD-ID` scanning and `sync_paired_core_exe()` so opening a release launcher beside its matching `neovi.exe` automatically repoints a stale standard runner from an older build folder (leaving dev builds and custom-named runners untouched), plus live mismatch alerts with a one-click **Use matching neovi.exe** button on **Play** and **Game & Paths**.
+- **Launcher live compilation warnings & hardware recommendations (`hardware.rs`, `pcsetup.rs`, `compileWarnings.ts`, `main.ts`, 12 locales):** Added `GlobalMemoryStatusEx` total/available RAM and commit headroom telemetry, live inline warnings for `prepareMode`, `lazyPipelines`, `subrenderWorkers`, and `asyncCompute` thresholds (matching `larp-gpu` and `subrender` rules), hardware-aware defaults on fresh installs, a `compile_preset` check in **PC Setup**, and one-click **Apply recommended** callouts across **Play**, **PC Setup**, and **Settings → Advanced** (translated across all 12 locales).
+- **39 verified audit fixes & F7b RT shader CSE (`e60fe51`):** Landed the full Neon-validated audit batch across `larp-gpu`, `larp-shader`, `larp-hle`, `apps/larp`, and `launcher`, removed 248 additional dominated `view_shifts.Load<uint>` calls across 20 RT compute shaders (`-2,864` total across 47 RT shaders), and fixed the two `--features diagnostics` compile errors.
+- **Runtime RAM & VRAM pressure hardening (`apps/larp`, `larp-gpu`, `larp-hle`, `larp-shader`):** Shed persisted DXIL after drained pipeline batches and shared replacement bytes via `Arc<[u8]>`; added idle pool/list/arena/timestamp trimming (`trim_idle`, `trim_small_and_copy_lists`, `pieces::settle_at`, `heapfeed`, `ui_surface` retry backoff, `dlssfg`/`streamline` teardown release); bounded `mips::RETIRED_RAMPS` bytes, `texevents` maps/`last_set`/`READ_CAP` buffers, and `inflate_cache` shards (with `trim_under_pressure`); added tight-budget hysteresis in `cardmem`, range coalescing in `shadow`, `wcheap` subrange purge, `PipelineState` ZST when `!diagnostics`, `structure::release_tables`, `bitcode::clear_id_maps`/`write_into`, and demand-commit gating + `free_near_data` rollback in `hooks.rs`.
+- **Verification:** `scripts/check.ps1` green (`2,254` workspace tests, `56` launcher JS tests, `150` launcher Rust tests); clean paired `neovi.exe` + `neovi-launcher.exe` portable release.
+
 ## 0.4.11 — larp-shader compile-time CPU and RAM optimizations
 
 > **Note:** Build and verification run at the Final Gate immediately following this commit (all Phase 1–6 edits complete across `v0.4.6` → `v0.4.11`).

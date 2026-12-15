@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 const SHARDS: usize = 16;
 const MIB: usize = 1 << 20;
 const MAX_ENTRIES: usize = 4096;
+const MAX_ENTRIES_PER_SHARD: usize = MAX_ENTRIES / SHARDS;
 const MAX_RECORD_BYTES: usize = 4 * MIB;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -48,7 +49,7 @@ impl Shard {
         if cost > budget || self.data.contains_key(&key) {
             return;
         }
-        while self.used + cost > budget || self.order.len() >= MAX_ENTRIES {
+        while self.used + cost > budget || self.order.len() >= MAX_ENTRIES_PER_SHARD {
             let Some(old) = self.order.pop_front() else {
                 return;
             };
@@ -65,6 +66,31 @@ impl Shard {
         self.order.push_back(key);
         self.used += cost;
         self.data.insert(key, (value, false));
+    }
+
+    fn trim_to(&mut self, target_bytes: usize) {
+        // Evict cold entries first, then remaining entries in FIFO order.
+        while self.used > target_bytes {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            if let Some((_, referenced)) = self.data.get_mut(&old)
+                && std::mem::take(referenced)
+            {
+                self.order.push_back(old);
+                continue;
+            }
+            if let Some((old, _)) = self.data.remove(&old) {
+                self.used -= old.capacity();
+            }
+        }
+    }
+}
+
+fn shrink_decoded(data: &mut Vec<u8>, requested: usize) {
+    let n = data.len();
+    if n * 4 < requested * 3 || requested.saturating_sub(n) > 4096 {
+        data.shrink_to_fit();
     }
 }
 
@@ -94,8 +120,9 @@ fn budget() -> usize {
     })
 }
 
+static CACHE: OnceLock<[Mutex<Shard>; SHARDS]> = OnceLock::new();
+
 fn shard(key: &Key) -> &'static Mutex<Shard> {
-    static CACHE: OnceLock<[Mutex<Shard>; SHARDS]> = OnceLock::new();
     let shards = CACHE.get_or_init(|| std::array::from_fn(|_| Mutex::default()));
     let seed = match key.source {
         Source::File {
@@ -104,6 +131,29 @@ fn shard(key: &Key) -> &'static Mutex<Shard> {
         Source::Memory(bytes) => u64::from_le_bytes(bytes[..8].try_into().unwrap()),
     };
     &shards[(seed.wrapping_mul(0x9e3779b97f4a7c15) >> 60) as usize]
+}
+
+/// Evicts cached decoded zlib entries down to `target_bytes` across all shards
+/// (split evenly per shard). Ready to be called from `dstorage.rs` on
+/// `larp_gpu::heaps::low_ram()`.
+#[allow(dead_code)]
+pub fn trim_to(target_bytes: usize) {
+    let Some(shards) = CACHE.get() else {
+        return;
+    };
+    let per_shard = target_bytes / SHARDS;
+    for bucket in shards {
+        bucket
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .trim_to(per_shard);
+    }
+}
+
+/// Evicts the decoded zlib working set under host RAM pressure.
+#[allow(dead_code)]
+pub fn trim_under_pressure() {
+    trim_to(0);
 }
 
 fn count(hit: bool, size: usize, memory: bool) {
@@ -227,6 +277,7 @@ fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Entry<'_>,
             return Ok(Entry::Replay(compressed));
         };
         data.truncate(n);
+        shrink_decoded(&mut data, size as usize);
 
         let decoded = Arc::new(data);
         bucket
@@ -831,6 +882,65 @@ pub(super) mod tests {
         assert_eq!(changed.as_slice(), &[0x42; 4096]);
         req.options |= super::super::BCPACK;
         assert!(serve_with_limit(&req, MIB).is_none());
+    }
+
+    #[test]
+    fn truncated_buffer_shrinks_before_charging_shard_budget() {
+        let mut data = vec![0x5a; MIB];
+        data.truncate(4096);
+        shrink_decoded(&mut data, MIB);
+        let cap = data.capacity();
+        assert!(cap < 8192, "expected ~4 KiB capacity after shrink, got {cap}");
+
+        let mut cache = Shard::default();
+        cache.insert(key(42), Arc::new(data), MIB);
+        assert_eq!(cache.used, cap);
+
+        let src = compressed(4096);
+        let (req, req_key) = memory_request(&src, MIB);
+        let decoded = match serve_with_limit(&req, MIB).unwrap().unwrap() {
+            Entry::Decoded(bytes) => bytes,
+            Entry::Uncached(_) => panic!("cacheable stream unexpectedly bypassed the cache"),
+            Entry::Replay(_) => panic!("valid stream unexpectedly failed"),
+        };
+        assert_eq!(decoded.len(), 4096);
+        assert!(
+            decoded.capacity() < 8192,
+            "expected ~4 KiB cached capacity for 4 KiB payload in 1 MiB request, got {}",
+            decoded.capacity()
+        );
+        let cached = shard(&req_key)
+            .lock()
+            .unwrap()
+            .data
+            .get(&req_key)
+            .unwrap()
+            .0
+            .clone();
+        assert!(Arc::ptr_eq(&decoded, &cached));
+    }
+
+    #[test]
+    fn shard_caps_entries_at_global_limit_divided_by_shards_and_trims() {
+        let mut cache = Shard::default();
+        for i in 0..(MAX_ENTRIES_PER_SHARD as u64 + 10) {
+            cache.insert(key(i), Arc::new(vec![i as u8; 8]), MIB);
+        }
+        assert_eq!(cache.order.len(), MAX_ENTRIES_PER_SHARD);
+        assert_eq!(cache.data.len(), MAX_ENTRIES_PER_SHARD);
+
+        let mut small = Shard::default();
+        for i in 0..4 {
+            small.insert(key(i), Arc::new(vec![i as u8; 8]), 64);
+        }
+        assert!(small.get(&key(0)).is_some());
+        small.trim_to(16);
+        assert!(small.used <= 16);
+        assert!(small.get(&key(0)).is_some());
+        small.trim_to(0);
+        assert_eq!(small.used, 0);
+        assert!(small.data.is_empty());
+        assert!(small.order.is_empty());
     }
 
     #[test]

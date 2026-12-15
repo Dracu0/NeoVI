@@ -49,21 +49,54 @@ pub(crate) struct Desc {
     nodes: u32,
 }
 
+#[cfg(feature = "diagnostics")]
+#[repr(C)]
+struct AnswerWord {
+    answer: AtomicU64,
+    pending: AtomicU64,
+}
+
+#[cfg(not(feature = "diagnostics"))]
+#[repr(transparent)]
+struct AnswerWord {
+    answer: AtomicU64,
+}
+
+impl AnswerWord {
+    fn new(value: u64) -> Self {
+        Self {
+            answer: AtomicU64::new(value),
+            #[cfg(feature = "diagnostics")]
+            pending: AtomicU64::new(0),
+        }
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+const _: () = {
+    assert!(std::mem::size_of::<AnswerWord>() == 16);
+    assert!(std::mem::offset_of!(AnswerWord, answer) == 0);
+    assert!(std::mem::offset_of!(AnswerWord, pending) == 8);
+};
+
+#[cfg(not(feature = "diagnostics"))]
+const _: () = assert!(std::mem::size_of::<AnswerWord>() == 8);
+
 /// A heap's answers, one per query: the answer, then (diagnostics) a word
 /// that is not 0 from the recording of the query's End until the list that
 /// ended it has run. Held by the heap and by every host list whose steps
 /// name them, until it is reset.
 pub(crate) struct Answers {
-    words: Box<[[AtomicU64; 2]]>,
+    words: Box<[AnswerWord]>,
 }
 
 impl Answers {
     fn answer(&self, index: u32) -> usize {
-        std::ptr::from_ref(&self.words[index as usize][0]) as usize
+        std::ptr::from_ref(&self.words[index as usize].answer) as usize
     }
     #[cfg(feature = "diagnostics")]
     fn pending(&self, index: u32) -> &AtomicU64 {
-        &self.words[index as usize][1]
+        &self.words[index as usize].pending
     }
 }
 
@@ -108,7 +141,7 @@ pub(crate) extern "system" fn create(
         return E_INVALIDARG;
     };
     tracing::debug!(?desc, "query heap: created");
-    let words = (0..desc.count).map(|_| [AtomicU64::new(OLD), AtomicU64::new(0)]).collect();
+    let words = (0..desc.count).map(|_| AnswerWord::new(OLD)).collect();
     let heap = Box::new(Heap {
         object: Object::new(&FUNCTIONS),
         desc,

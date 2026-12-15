@@ -246,15 +246,22 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 
 /// Keeps the free command-allocator pools bounded, so a one-off recording
 /// spike does not pin its high-water mark of allocator memory for good:
-/// past [`idle_caps`] per kind, the reset allocators no list holds are let
-/// go (outside the pool's lock). Once a second, from `host::sweep`.
+/// reclaims idle threads' [`TakenShared`] allocators past [`idle_taken_frames`],
+/// then past [`idle_caps`] per kind lets go of reset allocators no list holds
+/// (outside the pool's lock). Once a second, from `host::sweep`.
 /// (VODKA PR #975.)
 pub(crate) fn trim_idle() {
+    let pressure = crate::cardmem::figures().is_some_and(|f| f.used >= f.target())
+        || crate::cardmem::under_pressure()
+        || crate::heaps::low_ram();
+    let frame_now = crate::queue::presented();
+    let idle_frames = if pressure { 4 } else { 32 };
+    let reclaimed = reclaim_idle_taken(frame_now, idle_frames);
+    let_go_items(reclaimed);
     if FREE_COUNT.load(Relaxed) == 0 {
         return;
     }
-    let over_target = crate::cardmem::figures().is_some_and(|f| f.used >= f.target());
-    let caps = idle_caps(over_target);
+    let caps = idle_caps(pressure);
     let homes: Vec<Arc<AllocatorHome>> = {
         let mut registry = HOMES.lock().unwrap_or_else(|e| e.into_inner());
         let mut live = Vec::with_capacity(registry.len());
@@ -295,10 +302,92 @@ fn free(pooled: Arc<Pooled>) {
     home.push(kind, pooled, &FREE_COUNT);
 }
 
-/// A thread's allocators for the frame, by kind, and its affine free pool.
-struct Taken {
+/// A thread's allocators for the frame, by kind, shared with [`trim_idle`]
+/// via a weak handle so idle threads release burst allocators without waiting
+/// for their next command list or thread exit.
+struct TakenShared {
     frame: u64,
     by_kind: [Vec<Arc<Pooled>>; 3],
+}
+
+impl TakenShared {
+    fn new() -> Self {
+        Self {
+            frame: 0,
+            by_kind: [Vec::new(), Vec::new(), Vec::new()],
+        }
+    }
+}
+
+/// Live threads' [`TakenShared`] tables for [`trim_idle`]. Never held while
+/// locking any [`TakenShared`], [`Pooled::state`], or [`Home::inner`].
+static TAKENS: Mutex<Vec<Weak<Mutex<TakenShared>>>> = Mutex::new(Vec::new());
+
+fn register_taken() -> Arc<Mutex<TakenShared>> {
+    let shared = Arc::new(Mutex::new(TakenShared::new()));
+    let mut registry = TAKENS.lock().unwrap_or_else(|e| e.into_inner());
+    registry.retain(|weak| weak.strong_count() > 0);
+    registry.push(Arc::downgrade(&shared));
+    shared
+}
+
+fn let_go_items(items: Vec<Arc<Pooled>>) {
+    for pooled in items {
+        let mut state = lock(&pooled);
+        if !state.taken {
+            continue;
+        }
+        state.taken = false;
+        if state.leases == 0 {
+            drop(state);
+            free(pooled);
+        }
+    }
+}
+
+fn reclaim_idle_taken(frame_now: u64, idle_frames: u64) -> Vec<Arc<Pooled>> {
+    let takens: Vec<Arc<Mutex<TakenShared>>> = {
+        let mut registry = TAKENS.lock().unwrap_or_else(|e| e.into_inner());
+        if registry.is_empty() {
+            return Vec::new();
+        }
+        let mut live = Vec::with_capacity(registry.len());
+        registry.retain(|weak| {
+            if let Some(taken) = weak.upgrade() {
+                live.push(taken);
+                true
+            } else {
+                false
+            }
+        });
+        if registry.is_empty() && registry.capacity() > 64 {
+            registry.shrink_to_fit();
+        }
+        live
+    };
+    let mut released = Vec::new();
+    for taken in takens {
+        let Ok(mut shared) = taken.try_lock() else {
+            continue;
+        };
+        if shared.frame.saturating_add(idle_frames) >= frame_now {
+            continue;
+        }
+        for q in &mut shared.by_kind {
+            if !q.is_empty() {
+                drain_preserving_capacity(q, |pooled| released.push(pooled));
+            }
+            if q.capacity() > 16 {
+                q.shrink_to_fit();
+            }
+        }
+    }
+    released
+}
+
+/// A thread's handle to its [`TakenShared`] frame allocators and affine free pool.
+struct Taken {
+    shared: Arc<Mutex<TakenShared>>,
     home: Option<Arc<AllocatorHome>>,
 }
 
@@ -436,26 +525,16 @@ mod tests {
     }
 }
 
-impl Taken {
-    /// The frame moved on (or the thread ends): its allocators take no
-    /// more lists, and those with no lease out are reset.
-    fn let_go(&mut self) {
-        for kind in &mut self.by_kind {
-            drain_preserving_capacity(kind, |pooled| {
-                let mut state = lock(&pooled);
-                state.taken = false;
-                if state.leases == 0 {
-                    drop(state);
-                    free(pooled);
-                }
-            });
-        }
-    }
-}
-
 impl Drop for Taken {
     fn drop(&mut self) {
-        self.let_go();
+        let mut items = Vec::new();
+        {
+            let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            for kind in &mut shared.by_kind {
+                drain_preserving_capacity(kind, |pooled| items.push(pooled));
+            }
+        }
+        let_go_items(items);
         if let Some(home) = self.home.take() {
             drop(home.close(&FREE_COUNT));
         }
@@ -463,9 +542,7 @@ impl Drop for Taken {
 }
 
 thread_local! {
-    static TAKEN: RefCell<Taken> = const {
-        RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new(), Vec::new()], home: None })
-    };
+    static TAKEN: RefCell<Option<Taken>> = const { RefCell::new(None) };
 }
 
 /// Opens a list on an allocator of `kind` of this thread's (`with` resets a
@@ -477,20 +554,40 @@ fn open_with<T>(
 ) -> windows::core::Result<(Lease, T)> {
     let frame = crate::queue::presented();
     let pooled = TAKEN
-        .try_with(|taken| -> windows::core::Result<Arc<Pooled>> {
-            let mut taken = taken.borrow_mut();
-            if taken.frame != frame {
-                taken.let_go();
-                taken.frame = frame;
+        .try_with(|slot| -> windows::core::Result<Arc<Pooled>> {
+            let mut slot = slot.borrow_mut();
+            let taken = slot.get_or_insert_with(|| Taken {
+                shared: register_taken(),
+                home: None,
+            });
+            let mut to_release = Vec::new();
+            let found = {
+                let mut shared = taken.shared.lock().unwrap_or_else(|e| e.into_inner());
+                if shared.frame != frame {
+                    for q in &mut shared.by_kind {
+                        drain_preserving_capacity(q, |p| to_release.push(p));
+                    }
+                    shared.frame = frame;
+                    None
+                } else {
+                    shared.by_kind[kind].iter().rev().find(|p| claim(p, frame)).cloned()
+                }
+            };
+            if !to_release.is_empty() {
+                let_go_items(to_release);
             }
-            let found = taken.by_kind[kind].iter().rev().find(|p| claim(p, frame)).cloned();
             match found {
                 Some(p) => Ok(p),
                 None => {
                     let home = taken.home.get_or_insert_with(register_home).clone();
                     let p = take(kind, true, Some(&home))?;
-                    claim(&p, frame);
-                    taken.by_kind[kind].push(p.clone());
+                    let claimed = claim(&p, frame);
+                    debug_assert!(claimed);
+                    taken.shared
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .by_kind[kind]
+                        .push(p.clone());
                     Ok(p)
                 }
             }
