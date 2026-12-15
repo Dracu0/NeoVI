@@ -2,7 +2,7 @@
 
 **[GitHub Repository](https://github.com/Dracu0/NeoVI)** · **[Releases](https://github.com/Dracu0/NeoVI/releases)**
 
-NeoVI is an NVIDIA-focused downstream fork of [VODKA](https://github.com/skuza-oss/vodka) (a standalone Windows x64 fork of `larp`, an Xbox Series compatibility layer). It runs the title from a copy you supply and focuses on visual correctness, long-session VRAM stability, frame pacing, and unified build/release tooling.
+NeoVI is a standalone Windows x64 Xbox Series compatibility layer focused on NVIDIA visual correctness, long-session VRAM stability, frame pacing, and unified build/release tooling. It runs the title from a copy you supply.
 
 **This repository and its release ZIP contain no original game files, game code, game assets, saves, caches, or proprietary SDK binaries.** Supply your own copy of the Xbox Series title. The project is independent of the game's developer and publisher. The layer uses replacement HLSL written by hand or adapted from the layer's own shader translation output. See `shaders/replace/README.md` in the source tree.
 
@@ -11,7 +11,6 @@ NeoVI is an NVIDIA-focused downstream fork of [VODKA](https://github.com/skuza-o
 - Source code & documentation: [Dracu0/NeoVI on GitHub](https://github.com/Dracu0/NeoVI) · [Architecture & Folder Layout](docs/ARCHITECTURE.md)
 - Releases & changelog: [GitHub Releases](https://github.com/Dracu0/NeoVI/releases)
 - Bug reports: [GitHub Issues](https://github.com/Dracu0/NeoVI/issues)
-- Upstream foundation: [skuza-oss/vodka](https://github.com/skuza-oss/vodka) (and its upstream Fluxer community)
 
 ## Requirements
 
@@ -291,7 +290,7 @@ See the [workspace guide](docs/WORKSPACE.md) for snapshot storage, runtime prese
 
 NeoVI is licensed under **GPL-3.0-or-later**. Third-party source retains its upstream notices. Publish each binary release alongside equivalent access to the complete corresponding source for that exact build at no additional charge, including its build scripts, shader sources, and launcher sources when applicable. See [LICENSE](LICENSE) and [GPLv3 section 6](https://www.gnu.org/licenses/gpl-3.0.html#section6).
 
-- **VODKA**, by **skuza** and contributors ([skuza-oss/vodka](https://github.com/skuza-oss/vodka)), provides the upstream foundation and v0.7.0 baseline (historical VODKA v0.2.2–v0.4.0 benchmarks are shown above).
+- **VODKA**, by **skuza** and contributors ([skuza-oss/vodka](https://github.com/skuza-oss/vodka)), provided the original fork foundation through v0.7.3 (historical v0.2.2–v0.4.0 benchmarks are shown above).
 
 - **VIctory**, by Marvisak and contributors, provides the original Xbox Series compatibility layer. [VIctory](https://github.com/Marvisak/VIctory).
 - **XCL**, by ivall and contributors, served as a reference for title behavior. The resulting fixes were written in VIctory's code. [XCL](https://github.com/ivall/xcl).

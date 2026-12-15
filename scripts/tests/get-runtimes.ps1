@@ -2,7 +2,7 @@
 # Run under Windows PowerShell 5.1 or pwsh. All runtime invocations use -WhatIf.
 $ErrorActionPreference = 'Stop'
 $temp = [IO.Path]::GetTempPath()
-$fixture = Join-Path $temp ('vodka-runtimes-[test]-' + [guid]::NewGuid().ToString('N'))
+$fixture = Join-Path $temp ('neovi-runtimes-[test]-' + [guid]::NewGuid().ToString('N'))
 $installer = Join-Path $fixture 'scripts/get-runtimes.ps1'
 $shell = if ($PSVersionTable.PSEdition -eq 'Desktop') { 'powershell.exe' } elseif ($IsWindows) { 'pwsh.exe' } else { 'pwsh' }
 $shell = Join-Path $PSHOME $shell

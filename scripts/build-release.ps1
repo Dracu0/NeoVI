@@ -547,7 +547,6 @@ try {
     $notesLines.Add('')
     $notesLines.Add("- **Build ID:** ``$buildId``")
     $notesLines.Add("- **Commit:** ``$commit``")
-    $notesLines.Add('- **Upstream Base:** `skuza-oss/vodka v0.7.3`')
     $notesLines.Add("- **Replacement Shaders:** $($shaderFiles.Count) files")
     $notesLines.Add('')
     $notesLines.Add('## Artifacts & SHA-256 Checksums')
@@ -570,7 +569,6 @@ try {
         "Build ID: $buildId"
         "Commit: $commit"
         "Built (UTC): $builtAtUtc"
-        "Upstream Base: skuza-oss/vodka v0.7.3"
         "Shader Files: $($shaderFiles.Count)"
         "SHA256 neovi.exe: $coreHash"
         "SHA256 neovi-launcher.exe: $launcherHash"
@@ -608,7 +606,6 @@ try {
         checkoutId = $workspace.CheckoutId
         dirty = ($dirty.Count -gt 0)
         repackaged = [bool]$SkipBuild
-        upstreamBase = 'skuza-oss/vodka v0.7.3'
         shaderCount = $shaderFiles.Count
         binaries = [ordered]@{
             core = [ordered]@{ name = 'neovi.exe'; sha256 = $coreHash }
