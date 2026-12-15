@@ -36,10 +36,10 @@
 //!   the tail.
 //! - **A large buffer's memory** is where its pieces lie. The buffer is a
 //!   reserved one (`crate::sparse`, class `Geometry`), its memory mapped in
-//!   chunks of [`CHUNK`]: a piece holds the chunks it lies on from its
+//!   chunks of [`DEFAULT_CHUNK`] (or `LARP_SPARSE_CHUNK_KB`): a piece holds the chunks it lies on from its
 //!   making until its space is free again, and a chunk no piece holds is
 //!   unmapped after the reserved buffers' idle time. So the card holds the
-//!   pieces' bytes on [`CHUNK`], not [`LARGE`] bytes a buffer: a drive as a
+//!   pieces' bytes on [`DEFAULT_CHUNK`], not [`LARGE`] bytes a buffer: a drive as a
 //!   Series S had 611 MB of pieces in four large buffers, 1,024 MB. Pieces
 //!   are placed first fit, which keeps them low and the chunks few. Where
 //!   the host cannot do it (`crate::sparse` has from which tier and why)
@@ -128,16 +128,79 @@ const UNIT: u64 = 256;
 const UNITS: u32 = ((LARGE - TAIL) / UNIT) as u32;
 /// A piece over this many bytes gets a buffer of its own.
 const OWN: u64 = LARGE / 2;
-/// The bytes of a large buffer that get their memory together: large enough
+/// Default bytes of a large buffer that get their memory together: large enough
 /// that the pieces made and released each frame map and unmap few of them
 /// (a mapping is an operation on the graphics queue, which the copy queue
 /// then waits for: `Host::copies_behind_tiles`), small against what a
-/// buffer holds.
-const CHUNK: u64 = 4 << 20;
-/// 256-byte units per sparse chunk, and sparse chunks per large buffer.
-const CHUNK_UNITS: u32 = (CHUNK / UNIT) as u32;
-const CHUNK_COUNT: usize = (LARGE / CHUNK) as usize;
-const _: () = assert!(LARGE % CHUNK == 0 && CHUNK % UNIT == 0 && CHUNK_COUNT == 64);
+/// buffer holds. Override for benchmarking with `LARP_SPARSE_CHUNK_KB`
+/// (power of 2, `64..=262144`).
+const DEFAULT_CHUNK: u64 = 4 << 20;
+const MIN_CHUNK_KB: u64 = 64;
+const MAX_CHUNK_KB: u64 = LARGE >> 10;
+const _: () = assert!(LARGE % DEFAULT_CHUNK == 0 && DEFAULT_CHUNK % UNIT == 0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ChunkGeometry {
+    bytes: u64,
+    units: u32,
+    count: usize,
+    words: usize,
+}
+
+impl ChunkGeometry {
+    const fn from_bytes(bytes: u64) -> Self {
+        let units = (bytes / UNIT) as u32;
+        let count = (LARGE / bytes) as usize;
+        Self {
+            bytes,
+            units,
+            count,
+            words: count.div_ceil(64),
+        }
+    }
+}
+
+fn parse_sparse_chunk_kb(raw: Option<&str>) -> Option<u64> {
+    let raw = raw?.trim();
+    if raw.is_empty() {
+        return Some(DEFAULT_CHUNK);
+    }
+    let kb = raw.parse::<u64>().ok()?;
+    if !kb.is_power_of_two() || !(MIN_CHUNK_KB..=MAX_CHUNK_KB).contains(&kb) {
+        return None;
+    }
+    let bytes = kb << 10;
+    (LARGE % bytes == 0 && bytes % UNIT == 0).then_some(bytes)
+}
+
+fn chunk_geometry() -> ChunkGeometry {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let bytes = *BYTES.get_or_init(|| match std::env::var("LARP_SPARSE_CHUNK_KB") {
+        Err(_) => DEFAULT_CHUNK,
+        Ok(raw) => match parse_sparse_chunk_kb(Some(&raw)) {
+            Some(bytes) => {
+                if bytes != DEFAULT_CHUNK {
+                    tracing::info!(
+                        chunk_kib = bytes >> 10,
+                        "pieces: sparse chunk size overridden (LARP_SPARSE_CHUNK_KB)"
+                    );
+                }
+                bytes
+            }
+            None => {
+                tracing::warn!(
+                    value = %raw,
+                    min_kib = MIN_CHUNK_KB,
+                    max_kib = MAX_CHUNK_KB,
+                    default_kib = DEFAULT_CHUNK >> 10,
+                    "pieces: ignoring invalid LARP_SPARSE_CHUNK_KB (expected power of 2 in range)"
+                );
+                DEFAULT_CHUNK
+            }
+        },
+    });
+    ChunkGeometry::from_bytes(bytes)
+}
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const UPLOAD: u64 = 32 << 20;
@@ -264,37 +327,39 @@ struct Buffer {
     /// A large buffer that is a reserved one: its memory follows its
     /// pieces' spans.
     sparse: Option<Arc<crate::sparse::Sparse>>,
-    /// Live or resting piece count holding each [`CHUNK`] of a large buffer,
-    /// mirrored into `mapped_chunks` for O(1) chunk-aware placement checks.
-    chunk_holders: [u32; CHUNK_COUNT],
-    mapped_chunks: u64,
+    /// Live or resting piece count holding each sparse chunk of a large buffer,
+    /// mirrored into `mapped_chunks` for fast chunk-aware placement checks.
+    /// Empty for own buffers.
+    chunk_holders: Box<[u32]>,
+    mapped_chunks: Box<[u64]>,
+    chunk_units: u32,
 }
 
 impl Buffer {
     fn add_holders(&mut self, first: u32, n: u32) {
-        if n == 0 {
+        if n == 0 || self.chunk_holders.is_empty() {
             return;
         }
-        let c0 = (first / CHUNK_UNITS) as usize;
-        let c1 = ((first + n - 1) / CHUNK_UNITS) as usize;
+        let c0 = (first / self.chunk_units) as usize;
+        let c1 = ((first + n - 1) / self.chunk_units) as usize;
         for c in c0..=c1 {
             if self.chunk_holders[c] == 0 {
-                self.mapped_chunks |= 1u64 << c;
+                self.mapped_chunks[c / 64] |= 1u64 << (c % 64);
             }
             self.chunk_holders[c] = self.chunk_holders[c].saturating_add(1);
         }
     }
 
     fn remove_holders(&mut self, first: u32, n: u32) {
-        if n == 0 {
+        if n == 0 || self.chunk_holders.is_empty() {
             return;
         }
-        let c0 = (first / CHUNK_UNITS) as usize;
-        let c1 = ((first + n - 1) / CHUNK_UNITS) as usize;
+        let c0 = (first / self.chunk_units) as usize;
+        let c1 = ((first + n - 1) / self.chunk_units) as usize;
         for c in c0..=c1 {
             self.chunk_holders[c] = self.chunk_holders[c].saturating_sub(1);
             if self.chunk_holders[c] == 0 {
-                self.mapped_chunks &= !(1u64 << c);
+                self.mapped_chunks[c / 64] &= !(1u64 << (c % 64));
             }
         }
     }
@@ -494,7 +559,7 @@ impl State {
             for slot in evict {
                 debug_assert!(!self.pieces.values().any(|p| p.slot == slot));
                 if let Some(b) = self.buffers.remove(&slot) {
-                    debug_assert_eq!(b.mapped_chunks, 0);
+                    debug_assert!(b.mapped_chunks.iter().all(|&w| w == 0));
                     to_clear.push((slot, b.slots));
                     retired.buffers.push(b);
                 }
@@ -545,12 +610,13 @@ impl State {
             return None;
         };
         let host = crate::host::host()?;
+        let geom = chunk_geometry();
         // A large buffer is a reserved one where the host can (module
         // comment): in the common state, as a committed one is.
         let sparse = if large {
             let sparse = crate::sparse::Sparse::new(
                 size,
-                CHUNK,
+                geom.bytes,
                 windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
                 crate::sparse::Class::Geometry,
             );
@@ -589,6 +655,15 @@ impl State {
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
         let free = large.then(|| BTreeMap::from([(0, UNITS)]));
+        let (chunk_holders, mapped_chunks, chunk_units) = if large {
+            (
+                vec![0u32; geom.count].into_boxed_slice(),
+                vec![0u64; geom.words].into_boxed_slice(),
+                geom.units,
+            )
+        } else {
+            (Box::default(), Box::default(), 0)
+        };
         self.buffers.insert(
             slot,
             Buffer {
@@ -596,8 +671,9 @@ impl State {
                 slots,
                 free,
                 sparse,
-                chunk_holders: [0; CHUNK_COUNT],
-                mapped_chunks: 0,
+                chunk_holders,
+                mapped_chunks,
+                chunk_units,
             },
         );
         if large {
@@ -623,8 +699,8 @@ impl State {
         let mut best: Option<(u32, UnitFit)> = None;
         for (&slot, b) in &self.buffers {
             let Some(free) = b.free.as_ref() else { continue };
-            let mapped = if b.sparse.is_some() { b.mapped_chunks } else { u64::MAX };
-            let Some(fit) = find_units_mapped(free, n, mapped) else { continue };
+            let mapped = b.sparse.is_some().then_some(b.mapped_chunks.as_ref());
+            let Some(fit) = find_units_mapped(free, n, mapped, b.chunk_units) else { continue };
             if best.is_none_or(|(_, cur)| fit.rank() < cur.rank()) {
                 best = Some((slot, fit));
                 if fit.new_chunks == 0 && fit.fit_len == n {
@@ -737,74 +813,133 @@ impl UnitFit {
     }
 }
 
-fn chunk_range_mask(first: u32, n: u32) -> u64 {
-    debug_assert!(n > 0);
-    let c0 = first / CHUNK_UNITS;
-    let c1 = (first + n - 1) / CHUNK_UNITS;
-    debug_assert!((c1 as usize) < CHUNK_COUNT);
-    let count = c1 - c0 + 1;
+fn word_range_mask(lo_bit: u32, hi_bit: u32) -> u64 {
+    debug_assert!(lo_bit <= hi_bit && hi_bit < 64);
+    let count = hi_bit - lo_bit + 1;
     let bits = if count >= 64 { u64::MAX } else { (1u64 << count) - 1 };
-    bits << c0
+    bits << lo_bit
+}
+
+fn count_unmapped_chunks(mapped: &[u64], first: u32, n: u32, chunk_units: u32) -> u32 {
+    debug_assert!(n > 0);
+    let c0 = (first / chunk_units) as usize;
+    let c1 = ((first + n - 1) / chunk_units) as usize;
+    let mut new_chunks = 0u32;
+    for w in (c0 / 64)..=(c1 / 64) {
+        let lo = if w == c0 / 64 { (c0 % 64) as u32 } else { 0 };
+        let hi = if w == c1 / 64 { (c1 % 64) as u32 } else { 63 };
+        let mask = word_range_mask(lo, hi);
+        new_chunks += (mask & !mapped[w]).count_ones();
+    }
+    new_chunks
 }
 
 /// Finds the best placement for `n` units in `free`, strongly preferring
 /// contiguous sub-runs wholly inside already-mapped sparse chunks
 /// (`new_chunks == 0`) with best-fit packing before touching unmapped chunks.
-fn find_units_mapped(free: &BTreeMap<u32, u32>, n: u32, mapped_chunks: u64) -> Option<UnitFit> {
+/// `mapped == None` treats the whole buffer as mapped (non-sparse fallback).
+fn find_units_mapped(
+    free: &BTreeMap<u32, u32>,
+    n: u32,
+    mapped: Option<&[u64]>,
+    chunk_units: u32,
+) -> Option<UnitFit> {
     if n == 0 {
         return None;
     }
+    let Some(mapped) = mapped else {
+        let mut best: Option<UnitFit> = None;
+        for (&start, &len) in free {
+            if len < n {
+                continue;
+            }
+            let cand = UnitFit {
+                run_start: start,
+                pos: start,
+                new_chunks: 0,
+                fit_len: len,
+            };
+            if best.is_none_or(|cur| cand.rank() < cur.rank()) {
+                best = Some(cand);
+                if len == n {
+                    return best;
+                }
+            }
+        }
+        return best;
+    };
     let mut best: Option<UnitFit> = None;
     for (&start, &len) in free {
         if len < n {
             continue;
         }
         let end = start + len;
-        let run_mask = chunk_range_mask(start, len);
-        let mapped_in_run = run_mask & mapped_chunks;
-        if mapped_in_run != 0 {
-            let mut bits = mapped_in_run;
-            while bits != 0 {
-                let c_lo = bits.trailing_zeros();
-                let shifted = bits >> c_lo;
-                let span_chunks = shifted.trailing_ones();
-                let c_hi = c_lo + span_chunks;
-                let sub_start = start.max(c_lo * CHUNK_UNITS);
-                let sub_end = end.min(c_hi * CHUNK_UNITS);
-                let sub_len = sub_end.saturating_sub(sub_start);
-                if sub_len >= n {
-                    let cand = UnitFit {
-                        run_start: start,
-                        pos: sub_start,
-                        new_chunks: 0,
-                        fit_len: sub_len,
-                    };
-                    if best.is_none_or(|cur| cand.rank() < cur.rank()) {
-                        best = Some(cand);
-                        if sub_len == n {
-                            return best;
-                        }
-                    }
-                }
-                let clear = if span_chunks >= 64 {
-                    u64::MAX
-                } else {
-                    ((1u64 << span_chunks) - 1) << c_lo
+        let c_first = (start / chunk_units) as usize;
+        let c_last = ((end - 1) / chunk_units) as usize;
+        debug_assert!(c_last / 64 < mapped.len());
+        let mut open: Option<(usize, usize)> = None;
+        let mut eval_span = |c_lo: usize, c_hi: usize| {
+            let sub_start = start.max((c_lo as u32) * chunk_units);
+            let sub_end = end.min((c_hi as u32) * chunk_units);
+            let sub_len = sub_end.saturating_sub(sub_start);
+            if sub_len >= n {
+                let cand = UnitFit {
+                    run_start: start,
+                    pos: sub_start,
+                    new_chunks: 0,
+                    fit_len: sub_len,
                 };
-                bits &= !clear;
+                if best.is_none_or(|cur| cand.rank() < cur.rank()) {
+                    best = Some(cand);
+                }
+            }
+        };
+        for w in (c_first / 64)..=(c_last / 64) {
+            let lo = if w == c_first / 64 { (c_first % 64) as u32 } else { 0 };
+            let hi = if w == c_last / 64 { (c_last % 64) as u32 } else { 63 };
+            let mut bits = mapped[w] & word_range_mask(lo, hi);
+            while bits != 0 {
+                let bit_lo = bits.trailing_zeros();
+                let span_chunks = (bits >> bit_lo).trailing_ones();
+                let seg_lo = w * 64 + bit_lo as usize;
+                let seg_hi = seg_lo + span_chunks as usize;
+                match open {
+                    Some((o_lo, o_hi)) if seg_lo == o_hi => open = Some((o_lo, seg_hi)),
+                    Some((o_lo, o_hi)) => {
+                        eval_span(o_lo, o_hi);
+                        open = Some((seg_lo, seg_hi));
+                    }
+                    None => open = Some((seg_lo, seg_hi)),
+                }
+                bits &= !word_range_mask(bit_lo, bit_lo + span_chunks - 1);
             }
         }
+        if let Some((o_lo, o_hi)) = open {
+            eval_span(o_lo, o_hi);
+        }
+        if best.is_some_and(|cur| cur.new_chunks == 0 && cur.fit_len == n) {
+            return best;
+        }
         // Only evaluate unmapped-chunk fallback if no mapped placement exists yet.
+        // Also check the next chunk boundary inside the run when it fits, to avoid
+        // straddling an unmapped leading partial chunk.
         if best.is_none_or(|cur| cur.new_chunks > 0) {
-            let new_chunks = (chunk_range_mask(start, n) & !mapped_chunks).count_ones();
-            let cand = UnitFit {
-                run_start: start,
-                pos: start,
-                new_chunks,
-                fit_len: len,
+            let mut consider = |pos: u32| {
+                let new_chunks = count_unmapped_chunks(mapped, pos, n, chunk_units);
+                let cand = UnitFit {
+                    run_start: start,
+                    pos,
+                    new_chunks,
+                    fit_len: len,
+                };
+                if best.is_none_or(|cur| cand.rank() < cur.rank()) {
+                    best = Some(cand);
+                }
             };
-            if best.is_none_or(|cur| cand.rank() < cur.rank()) {
-                best = Some(cand);
+            consider(start);
+            let aligned = start.next_multiple_of(chunk_units);
+            if aligned > start && aligned.saturating_add(n) <= end {
+                consider(aligned);
             }
         }
     }
@@ -1744,13 +1879,15 @@ pub(crate) fn report(frames: f64) {
         }
         held
     });
+    let geom = chunk_geometry();
     tracing::debug!(
         "  pieces, the large buffers as reserved buffers with memory where pieces lie (tiled resources tier {}; from \
-         tier 2): {} alive ({:.0} MB reserved, {:.1} MB with memory in {} chunks mapped); per frame: chunks mapped \
+         tier 2, chunk {} KiB): {} alive ({:.0} MB reserved, {:.1} MB with memory in {} chunks mapped); per frame: chunks mapped \
          {:.2}, unmapped {:.2}, the copy queue told to wait for mappings {:.2}; since the start: pieces refused for \
          want of a chunk's memory {} (expected 0), large buffers made whole instead {}; the live pieces lie on {:.0} \
          MB in steps of 64 KiB, {:.0} of 256 KiB, {:.0} of 1 MiB, {:.0} of 4 MiB (own buffers with them)",
         n.tier,
+        geom.bytes >> 10,
         n.buffers,
         mib(n.reserved),
         mib(n.held),
@@ -2005,37 +2142,70 @@ mod tests {
 
     #[test]
     fn find_units_mapped_prefers_mapped_best_fit_and_preserves_free_list() {
+        let cu = ChunkGeometry::from_bytes(DEFAULT_CHUNK).units;
         // Chunk 0 (0..16384): unmapped. Chunk 1 (16384..32768): mapped.
         // Chunk 2 (32768..49152): unmapped. Chunk 3 (49152..65536): mapped.
-        let mapped = (1u64 << 1) | (1u64 << 3);
+        let mapped = [(1u64 << 1) | (1u64 << 3)];
 
         // One coalesced run spans chunk 0 (unmapped) + chunk 1 (mapped, 1000 units)
         // + chunk 2 (unmapped). Chunk 3 has a tighter mapped run of 200 units.
         let mut free = BTreeMap::from([
-            (0u32, CHUNK_UNITS + 1000),
-            (3 * CHUNK_UNITS, 200),
+            (0u32, cu + 1000),
+            (3 * cu, 200),
         ]);
 
         // Small piece (100 units) must pick the tighter mapped run in chunk 3.
-        let fit = find_units_mapped(&free, 100, mapped).unwrap();
+        let fit = find_units_mapped(&free, 100, Some(&mapped), cu).unwrap();
         assert_eq!(fit.new_chunks, 0);
-        assert_eq!(fit.pos, 3 * CHUNK_UNITS);
+        assert_eq!(fit.pos, 3 * cu);
         assert_eq!(fit.fit_len, 200);
         take_range(&mut free, fit.run_start, fit.pos, 100);
-        assert_eq!(free.get(&(3 * CHUNK_UNITS + 100)), Some(&100));
+        assert_eq!(free.get(&(3 * cu + 100)), Some(&100));
 
         // 500-unit piece skips unmapped chunk 0 inside the coalesced run and
         // lands at the start of mapped chunk 1, splitting cleanly into two runs.
-        let fit = find_units_mapped(&free, 500, mapped).unwrap();
+        let fit = find_units_mapped(&free, 500, Some(&mapped), cu).unwrap();
         assert_eq!(fit.new_chunks, 0);
-        assert_eq!(fit.pos, CHUNK_UNITS);
+        assert_eq!(fit.pos, cu);
         take_range(&mut free, fit.run_start, fit.pos, 500);
-        assert_eq!(free.get(&0), Some(&CHUNK_UNITS));
-        assert_eq!(free.get(&(CHUNK_UNITS + 500)), Some(&500));
+        assert_eq!(free.get(&0), Some(&cu));
+        assert_eq!(free.get(&(cu + 500)), Some(&500));
 
         // Piece too large for any mapped sub-run falls back to minimum new chunks.
-        let fit = find_units_mapped(&free, 800, mapped).unwrap();
+        let fit = find_units_mapped(&free, 800, Some(&mapped), cu).unwrap();
         assert_eq!(fit.new_chunks, 1);
         assert_eq!(fit.pos, 0);
+    }
+
+    #[test]
+    fn sparse_chunk_kb_override_and_multiword_mapped_spans() {
+        assert_eq!(parse_sparse_chunk_kb(None), None);
+        assert_eq!(parse_sparse_chunk_kb(Some("")), Some(DEFAULT_CHUNK));
+        assert_eq!(parse_sparse_chunk_kb(Some("64")), Some(64 << 10));
+        assert_eq!(parse_sparse_chunk_kb(Some("512")), Some(512 << 10));
+        assert_eq!(parse_sparse_chunk_kb(Some("1024")), Some(1 << 20));
+        assert_eq!(parse_sparse_chunk_kb(Some("2048")), Some(2 << 20));
+        assert_eq!(parse_sparse_chunk_kb(Some("4096")), Some(4 << 20));
+        for bad in ["0", "32", "768", "524288", "nope"] {
+            assert_eq!(parse_sparse_chunk_kb(Some(bad)), None, "bad={bad}");
+        }
+
+        // 512 KiB chunks -> 8 u64 words; map chunks 63 and 64 across the word boundary.
+        let geom = ChunkGeometry::from_bytes(512 << 10);
+        assert_eq!((geom.count, geom.words), (512, 8));
+        let mut mapped = vec![0u64; geom.words];
+        mapped[0] |= 1u64 << 63;
+        mapped[1] |= 1u64 << 0;
+        let free = BTreeMap::from([(63 * geom.units, geom.units * 2)]);
+        let fit = find_units_mapped(&free, geom.units + 100, Some(&mapped), geom.units).unwrap();
+        assert_eq!((fit.new_chunks, fit.pos), (0, 63 * geom.units));
+
+        // Unmapped fallback picks chunk-aligned start when it avoids a leading unmapped chunk.
+        let mut mapped2 = vec![0u64; geom.words];
+        mapped2[0] |= 1u64 << 1;
+        let free2 = BTreeMap::from([(geom.units - 100, geom.units * 2 + 100)]);
+        let fit2 = find_units_mapped(&free2, geom.units + 500, Some(&mapped2), geom.units).unwrap();
+        assert_eq!(fit2.new_chunks, 1);
+        assert_eq!(fit2.pos, geom.units);
     }
 }

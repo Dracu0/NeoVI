@@ -2988,6 +2988,23 @@ fn host_texture(
         made = make(&casts);
     }
     if !casts.is_empty() && !matches!(made, Ok(Some(_))) {
+        let baseline = baseline_and_title_casts(d.format, &casts, title);
+        if !baseline.is_empty() && baseline.len() < casts.len() {
+            static SAID_EXTRA: std::sync::Once = std::sync::Once::new();
+            SAID_EXTRA.call_once(|| {
+                tracing::warn!(
+                    error = ?made.as_ref().err(),
+                    desc = ?d,
+                    ?casts,
+                    ?baseline,
+                    "format views: the host refused an extended castable format list; retrying with baseline and title casts only (said once)"
+                );
+            });
+            casts = baseline;
+            made = make(&casts);
+        }
+    }
+    if !casts.is_empty() && !matches!(made, Ok(Some(_))) {
         crate::formatviews::add(crate::formatviews::N::Failed, 1);
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -3033,6 +3050,19 @@ fn host_texture(
             None
         }
     }
+}
+
+/// Preserves every baseline cast and title-requested cast (after `pc_format`
+/// normalization) when retrying a castable texture whose extended cast list failed.
+fn baseline_and_title_casts(format: u32, casts: &[u32], title: &[u32]) -> Vec<u32> {
+    casts
+        .iter()
+        .copied()
+        .filter(|&f| {
+            crate::formatviews::is_baseline_cast(format, f)
+                || title.iter().any(|&t| pc_format(t) == f)
+        })
+        .collect()
 }
 
 /// A texture's console memory and description; `None` for buffers and for
@@ -4996,5 +5026,21 @@ mod placed_mip_tests {
                 (8, (height >> 3).max(1), 4)
             );
         }
+    }
+
+    #[test]
+    fn cast_retry_preserves_baseline_and_title_casts() {
+        // R32_UINT (42): baseline is 67; keep title-requested 28 and 90 while dropping extras 24, 26.
+        assert_eq!(
+            baseline_and_title_casts(42, &[67, 24, 26, 28, 90], &[28, 90]),
+            vec![67, 28, 90]
+        );
+        // Non-R32_UINT (17): no baseline entries, so title-requested 10 and console-mapped 119 -> 46 survive.
+        assert_eq!(
+            baseline_and_title_casts(17, &[10, 11, 12, 46], &[10, 119]),
+            vec![10, 46]
+        );
+        // Without baseline or title entries, returns empty so caller falls back to non-castable.
+        assert!(baseline_and_title_casts(17, &[10, 11, 12], &[]).is_empty());
     }
 }

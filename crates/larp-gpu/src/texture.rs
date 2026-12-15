@@ -343,6 +343,8 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             Some(plan) => plan,
             None => {
                 if alias_direct_enabled() && direct_copy_compatible(&of_from, &of_to) {
+                    #[cfg(feature = "diagnostics")]
+                    crate::formatviews::alias_pair(of_from.Format.0 as u32, of_to.Format.0 as u32);
                     tracing::debug!(
                         view = ?placed,
                         texture = ?source,
@@ -414,6 +416,8 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                     {
                         return false;
                     }
+                    #[cfg(feature = "diagnostics")]
+                    crate::formatviews::alias_pair(of_from.Format.0 as u32, of_to.Format.0 as u32);
                     tracing::debug!(
                         view = ?placed,
                         texture = ?source,
