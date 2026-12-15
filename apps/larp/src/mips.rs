@@ -1780,6 +1780,10 @@ extern "system" fn release(texture: u64) -> u64 {
         let memory_was_loaded = layer::is_loaded(memory);
         let resource_was_loaded =
             resource_handle.is_some_and(|rh| rh != memory && layer::is_loaded(rh));
+        let _release_guard = ReleaseGuard::enter(
+            memory_was_loaded.then_some(memory),
+            resource_handle.filter(|_| resource_was_loaded),
+        );
         parts.u64(8, address);
         parts.u32(0x10, get::<u32>(tex + 0x14));
         parts.0[0x14] = (flags & 3) as u8;
@@ -1856,24 +1860,18 @@ extern "system" fn release(texture: u64) -> u64 {
                 let mut removed = Vec::new();
                 {
                     let mut views = VIEW_IMAGES.lock().unwrap_or_else(|e| e.into_inner());
-                    let keys: Vec<ViewImageKey> = views
-                        .keys()
-                        .copied()
-                        .filter(|&(h, _, _, _)| {
-                            (memory_was_loaded && h == memory) || rh == Some(h)
-                        })
-                        .collect();
-                    for key in keys {
-                        if let Some(buf) = views.remove(&key) {
-                            removed.push(buf);
-                        }
+                    if memory_was_loaded {
+                        removed.extend(views.remove_handle(memory));
+                    }
+                    if let Some(rh) = rh {
+                        removed.extend(views.remove_handle(rh));
                     }
                     if !removed.is_empty() {
                         VIEW_IMAGES_COUNT.store(views.len(), Ordering::Release);
                     }
                 }
                 for buf in removed {
-                    retire_ramp(buf);
+                    retire_view(buf);
                 }
             }
         }
@@ -2157,11 +2155,169 @@ pub unsafe fn plain_layout(block: usize) -> usize {
 }
 
 type ViewImageKey = (u64, u32, u32, u32);
+/// Plain images given to CPU sampler views, keyed by `(handle, level, row, rows)`
+/// with a secondary handle index so [`release`] is O(1) for non-view textures.
+#[derive(Default)]
+struct ViewImageMap {
+    by_key: HashMap<ViewImageKey, Box<[u8]>>,
+    by_handle: HashMap<u64, Vec<ViewImageKey>>,
+}
+
+impl ViewImageMap {
+    fn get(&self, key: &ViewImageKey) -> Option<&Box<[u8]>> {
+        self.by_key.get(key)
+    }
+
+    fn insert(&mut self, key: ViewImageKey, buf: Box<[u8]>) -> u64 {
+        if let Some(existing) = self.by_key.get(&key) {
+            return existing.as_ptr() as u64;
+        }
+        let ptr = buf.as_ptr() as u64;
+        self.by_key.insert(key, buf);
+        self.by_handle.entry(key.0).or_default().push(key);
+        ptr
+    }
+
+    fn remove_handle(&mut self, handle: u64) -> Vec<Box<[u8]>> {
+        let Some(keys) = self.by_handle.remove(&handle) else {
+            return Vec::new();
+        };
+        let mut removed = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(buf) = self.by_key.remove(&key) {
+                removed.push(buf);
+            }
+        }
+        removed
+    }
+
+    fn len(&self) -> usize {
+        self.by_key.len()
+    }
+}
+
+/// Striped unload epochs plus active releasing handles so `loaded_view` and
+/// `ramp_address` cannot insert a leaked buffer across `release()`'s
+/// `release_parts` -> map removal window.
+const UNLOAD_EPOCH_STRIPES: usize = 1024;
+static UNLOAD_EPOCHS: [AtomicU64; UNLOAD_EPOCH_STRIPES] =
+    [const { AtomicU64::new(0) }; UNLOAD_EPOCH_STRIPES];
+static RELEASING_HANDLES: LazyLock<Mutex<HashMap<u64, usize>>> = LazyLock::new(Default::default);
+static RELEASING_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+fn unload_epoch_stripe(handle: u64) -> &'static AtomicU64 {
+    &UNLOAD_EPOCHS[(handle.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 54) as usize]
+}
+
+fn unload_epoch(handle: u64) -> u64 {
+    unload_epoch_stripe(handle).load(Ordering::Acquire)
+}
+
+fn is_releasing(handle: u64) -> bool {
+    RELEASING_COUNT.load(Ordering::Acquire) != 0
+        && RELEASING_HANDLES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&handle)
+}
+
+struct ReleaseGuard {
+    handles: [Option<u64>; 2],
+}
+
+impl ReleaseGuard {
+    fn enter(h0: Option<u64>, h1: Option<u64>) -> Self {
+        let handles = [h0, h1.filter(|&h| Some(h) != h0)];
+        if handles[0].is_some() || handles[1].is_some() {
+            {
+                let mut map = RELEASING_HANDLES.lock().unwrap_or_else(|e| e.into_inner());
+                for h in handles.into_iter().flatten() {
+                    *map.entry(h).or_insert(0) += 1;
+                }
+                RELEASING_COUNT.store(map.len(), Ordering::Release);
+            }
+            for h in handles.into_iter().flatten() {
+                unload_epoch_stripe(h).fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        Self { handles }
+    }
+}
+
+impl Drop for ReleaseGuard {
+    fn drop(&mut self) {
+        if self.handles[0].is_none() && self.handles[1].is_none() {
+            return;
+        }
+        for h in self.handles.into_iter().flatten() {
+            unload_epoch_stripe(h).fetch_add(1, Ordering::AcqRel);
+        }
+        let mut map = RELEASING_HANDLES.lock().unwrap_or_else(|e| e.into_inner());
+        for h in self.handles.into_iter().flatten() {
+            if let Some(count) = map.get_mut(&h) {
+                *count -= 1;
+                if *count == 0 {
+                    map.remove(&h);
+                }
+            }
+        }
+        RELEASING_COUNT.store(map.len(), Ordering::Release);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum InsertOutcome {
+    Inserted(u64),
+    Aborted,
+    Retry,
+}
+
+fn try_insert_view(
+    views: &mut ViewImageMap,
+    key: ViewImageKey,
+    plain: Box<[u8]>,
+    start_epoch: u64,
+    is_loaded: impl FnOnce() -> bool,
+) -> InsertOutcome {
+    if let Some(existing) = views.get(&key) {
+        return InsertOutcome::Inserted(existing.as_ptr() as u64);
+    }
+    if !is_loaded() || is_releasing(key.0) {
+        return InsertOutcome::Aborted;
+    }
+    if unload_epoch(key.0) != start_epoch {
+        return InsertOutcome::Retry;
+    }
+    let ptr = views.insert(key, plain);
+    VIEW_IMAGES_COUNT.store(views.len(), Ordering::Release);
+    InsertOutcome::Inserted(ptr)
+}
+
+fn try_insert_ramp(
+    images: &mut HashMap<u64, Box<[u8]>>,
+    handle: u64,
+    plain: Box<[u8]>,
+    start_epoch: u64,
+    is_loaded: impl FnOnce() -> bool,
+) -> InsertOutcome {
+    if let Some(existing) = images.get(&handle) {
+        return InsertOutcome::Inserted(existing.as_ptr() as u64);
+    }
+    if !is_loaded() || is_releasing(handle) {
+        return InsertOutcome::Aborted;
+    }
+    if unload_epoch(handle) != start_epoch {
+        return InsertOutcome::Retry;
+    }
+    let ptr = images.entry(handle).or_insert(plain).as_ptr() as u64;
+    RAMP_IMAGES_COUNT.store(images.len(), Ordering::Release);
+    InsertOutcome::Inserted(ptr)
+}
+
 /// The plain images given to the views, keyed by `(handle, level, row, rows)`.
 /// Refills after teardown reuse the existing buffer, and [`release`] moves
-/// released handles' buffers into [`RETIRED_RAMPS`] for the FIFO grace period.
-static VIEW_IMAGES: LazyLock<Mutex<HashMap<ViewImageKey, Box<[u8]>>>> =
-    LazyLock::new(Default::default);
+/// released handles' buffers into [`RETIRED_VIEWS`] for the grace window.
+static VIEW_IMAGES: LazyLock<Mutex<ViewImageMap>> = LazyLock::new(Default::default);
 /// Entry count of [`VIEW_IMAGES`], maintained under its mutex so ordinary
 /// texture releases skip locking.
 static VIEW_IMAGES_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -2275,24 +2431,30 @@ unsafe fn loaded_view(texture: usize, handle: u64, title_layout: usize, function
         {
             return (layout, existing.as_ptr() as u64);
         }
-        let Some(image) = layer::level_image(handle, level) else {
-            unreached(function, "a CPU sampler view's texture has no plain image (the layer's premise line says why)");
-        };
-        let mut plain = vec![0u8; l.size as usize].into_boxed_slice();
-        lay_out(&image, l.measures(), plain.as_mut_ptr(), plain.len(), "a CPU sampler view");
-        let texels = {
-            let mut views = VIEW_IMAGES.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = views.get(&key) {
-                existing.as_ptr() as u64
-            } else if !layer::is_loaded(handle) {
+        let mut texels = 0u64;
+        for _ in 0..3 {
+            let start_epoch = unload_epoch(handle);
+            if !layer::is_loaded(handle) || is_releasing(handle) {
                 return (layout, 0);
-            } else {
-                let ptr = plain.as_ptr() as u64;
-                views.insert(key, plain);
-                VIEW_IMAGES_COUNT.store(views.len(), Ordering::Release);
-                ptr
             }
-        };
+            let Some(image) = layer::level_image(handle, level) else {
+                unreached(function, "a CPU sampler view's texture has no plain image (the layer's premise line says why)");
+            };
+            let mut plain = vec![0u8; l.size as usize].into_boxed_slice();
+            lay_out(&image, l.measures(), plain.as_mut_ptr(), plain.len(), "a CPU sampler view");
+            let outcome = {
+                let mut views = VIEW_IMAGES.lock().unwrap_or_else(|e| e.into_inner());
+                try_insert_view(&mut views, key, plain, start_epoch, || layer::is_loaded(handle))
+            };
+            match outcome {
+                InsertOutcome::Inserted(ptr) => {
+                    texels = ptr;
+                    break;
+                }
+                InsertOutcome::Aborted => return (layout, 0),
+                InsertOutcome::Retry => continue,
+            }
+        }
         (layout, texels)
     }
 }
@@ -2303,41 +2465,65 @@ static RAMP_IMAGES: LazyLock<std::sync::RwLock<HashMap<u64, Box<[u8]>>>> = LazyL
 /// Entry count of [`RAMP_IMAGES`], maintained under its write lock so
 /// non-ramp texture releases skip locking.
 static RAMP_IMAGES_COUNT: AtomicUsize = AtomicUsize::new(0);
-/// Retired colour-ramp and view buffers moved out of [`RAMP_IMAGES`] /
-/// [`VIEW_IMAGES`] by [`release`].
+/// Separate grace-window retirement queues for colour-ramp and CPU sampler view
+/// buffers moved out of [`RAMP_IMAGES`] and [`VIEW_IMAGES`] by [`release`].
 ///
-/// `ramp_address` and CPU sampler views read raw pointers without holding map
-/// locks, so a concurrent reader may still read a buffer briefly after
-/// `release` removes its handle. Retaining recently retired buffers in FIFO
-/// order keeps in-flight pointers valid while bounding both entry count and
-/// retained bytes during long sessions.
-const MAX_RETIRED_RAMPS: usize = 128;
-const MAX_RETIRED_RAMP_BYTES: usize = 8 << 20;
+/// `ramp_address` and CPU sampler views hand out raw pointers without holding
+/// map locks, so concurrent readers may briefly read a buffer after `release`
+/// removes its handle. Pinning retired entries for their grace duration ensures
+/// a single >8 MiB release cannot immediately UAF live raw pointers, and
+/// keeping views separate from ramps ensures large view bursts cannot evict
+/// retired ramp buffers.
+const RAMP_RETIRE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+const VIEW_RETIRE_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
-#[derive(Default)]
-struct RetiredRamps {
-    queue: VecDeque<Box<[u8]>>,
+struct RetiredBuffers {
+    queue: VecDeque<(std::time::Instant, Box<[u8]>)>,
     bytes: usize,
+    grace: std::time::Duration,
 }
 
-static RETIRED_RAMPS: LazyLock<Mutex<RetiredRamps>> = LazyLock::new(Default::default);
-
-fn retire_ramp(buf: Box<[u8]>) {
-    let buf_len = buf.len();
-    let mut retired = RETIRED_RAMPS.lock().unwrap_or_else(|e| e.into_inner());
-    // If a single buffer exceeds MAX_RETIRED_RAMP_BYTES, drain older entries
-    // and still retain it alone until the next retirement so in-flight raw
-    // pointers keep a brief grace period without accumulating large buffers.
-    while !retired.queue.is_empty()
-        && (retired.queue.len() >= MAX_RETIRED_RAMPS
-            || retired.bytes.saturating_add(buf_len) > MAX_RETIRED_RAMP_BYTES)
-    {
-        if let Some(old) = retired.queue.pop_front() {
-            retired.bytes = retired.bytes.saturating_sub(old.len());
+impl RetiredBuffers {
+    const fn new(grace: std::time::Duration) -> Self {
+        Self {
+            queue: VecDeque::new(),
+            bytes: 0,
+            grace,
         }
     }
-    retired.bytes = retired.bytes.saturating_add(buf_len);
-    retired.queue.push_back(buf);
+
+    fn retire_at(&mut self, buf: Box<[u8]>, now: std::time::Instant) {
+        while let Some((retired_at, _)) = self.queue.front() {
+            if now.saturating_duration_since(*retired_at) >= self.grace {
+                if let Some((_, old)) = self.queue.pop_front() {
+                    self.bytes = self.bytes.saturating_sub(old.len());
+                }
+            } else {
+                break;
+            }
+        }
+        self.bytes = self.bytes.saturating_add(buf.len());
+        self.queue.push_back((now, buf));
+    }
+}
+
+static RETIRED_RAMPS: LazyLock<Mutex<RetiredBuffers>> =
+    LazyLock::new(|| Mutex::new(RetiredBuffers::new(RAMP_RETIRE_GRACE)));
+static RETIRED_VIEWS: LazyLock<Mutex<RetiredBuffers>> =
+    LazyLock::new(|| Mutex::new(RetiredBuffers::new(VIEW_RETIRE_GRACE)));
+
+fn retire_ramp(buf: Box<[u8]>) {
+    RETIRED_RAMPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retire_at(buf, std::time::Instant::now());
+}
+
+fn retire_view(buf: Box<[u8]>) {
+    RETIRED_VIEWS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retire_at(buf, std::time::Instant::now());
 }
 
 /// The format the colour ramp reads (it leaves any other alone,
@@ -2373,23 +2559,32 @@ extern "system" fn ramp_address(memory: u64, resource: u64) -> u64 {
     if let Some(image) = RAMP_IMAGES.read().unwrap_or_else(|e| e.into_inner()).get(&handle) {
         return image.as_ptr() as u64;
     }
-    let Some(image) = layer::level_image(handle, 0) else {
-        warn(Warn::RampTexture, || format!("the colour ramp's texture at handle {handle:#x} has no plain image: not sampled"));
-        return 0;
-    };
-    // SAFETY: `tex_level_row_pitch_q(width, format, level)`.
-    let row = unsafe { t.call3(t.m.calls.row_pitch, u64::from(image.width), RAMP_FORMAT, 0) as u32 };
-    let m = Measures { row, slice: row.wrapping_mul(image.rows), rows: image.rows, depth: 1 };
-    let mut plain = vec![0u8; m.slice as usize].into_boxed_slice();
-    // SAFETY: `plain`'s bytes.
-    unsafe { lay_out(&image, m, plain.as_mut_ptr(), plain.len(), "the colour ramp") };
-    let mut images = RAMP_IMAGES.write().unwrap_or_else(|e| e.into_inner());
-    if !layer::is_loaded(handle) {
-        return 0;
+    for _ in 0..3 {
+        let start_epoch = unload_epoch(handle);
+        if !layer::is_loaded(handle) || is_releasing(handle) {
+            return 0;
+        }
+        let Some(image) = layer::level_image(handle, 0) else {
+            warn(Warn::RampTexture, || format!("the colour ramp's texture at handle {handle:#x} has no plain image: not sampled"));
+            return 0;
+        };
+        // SAFETY: `tex_level_row_pitch_q(width, format, level)`.
+        let row = unsafe { t.call3(t.m.calls.row_pitch, u64::from(image.width), RAMP_FORMAT, 0) as u32 };
+        let m = Measures { row, slice: row.wrapping_mul(image.rows), rows: image.rows, depth: 1 };
+        let mut plain = vec![0u8; m.slice as usize].into_boxed_slice();
+        // SAFETY: `plain`'s bytes.
+        unsafe { lay_out(&image, m, plain.as_mut_ptr(), plain.len(), "the colour ramp") };
+        let outcome = {
+            let mut images = RAMP_IMAGES.write().unwrap_or_else(|e| e.into_inner());
+            try_insert_ramp(&mut images, handle, plain, start_epoch, || layer::is_loaded(handle))
+        };
+        match outcome {
+            InsertOutcome::Inserted(ptr) => return ptr,
+            InsertOutcome::Aborted => return 0,
+            InsertOutcome::Retry => continue,
+        }
     }
-    let ptr = images.entry(handle).or_insert(plain).as_ptr() as u64;
-    RAMP_IMAGES_COUNT.store(images.len(), Ordering::Release);
-    ptr
+    0
 }
 
 /// At the call of `tex_xg_layout_create_q(description block)` in
@@ -2925,5 +3120,78 @@ mod row_tests {
         assert!(missing.remove(&handle));
         ROWS_MISSING_COUNT.store(missing.len(), Ordering::Release);
         layer::field_names(handle, false);
+    }
+
+    #[test]
+    fn view_retirement_is_isolated_and_survives_large_bursts_within_grace() {
+        let now = std::time::Instant::now();
+        let mut ramps = RetiredBuffers::new(RAMP_RETIRE_GRACE);
+        let mut views = RetiredBuffers::new(VIEW_RETIRE_GRACE);
+        ramps.retire_at(vec![1u8; 4096].into_boxed_slice(), now);
+        views.retire_at(vec![2u8; 9 << 20].into_boxed_slice(), now);
+        views.retire_at(vec![3u8; 9 << 20].into_boxed_slice(), now + std::time::Duration::from_millis(10));
+        // Neither a >8 MiB burst nor view retirement drops still-in-grace buffers.
+        assert_eq!(ramps.queue.len(), 1);
+        assert_eq!(views.queue.len(), 2);
+        assert_eq!(views.bytes, 18 << 20);
+        // Once the grace window passes, expired buffers are reclaimed on the next retirement.
+        views.retire_at(vec![4u8; 64].into_boxed_slice(), now + VIEW_RETIRE_GRACE + std::time::Duration::from_secs(1));
+        assert_eq!(views.queue.len(), 1);
+        assert_eq!(views.bytes, 64);
+    }
+
+    #[test]
+    fn view_images_handle_index_and_release_guard_prevent_insert_leak() {
+        let mut views = ViewImageMap::default();
+        let h1 = 0xfeed_0001u64;
+        let h2 = 0xfeed_0002u64;
+        views.insert((h1, 0, 16, 4), vec![0xau8; 64].into_boxed_slice());
+        views.insert((h1, 1, 8, 2), vec![0xbu8; 16].into_boxed_slice());
+        assert_eq!(views.len(), 2);
+        // Non-view handle removal is an O(1) miss leaving existing entries intact.
+        assert!(views.remove_handle(h2).is_empty());
+        assert_eq!(views.len(), 2);
+        assert_eq!(views.remove_handle(h1).len(), 2);
+        assert_eq!(views.len(), 0);
+        assert!(views.by_handle.is_empty());
+
+        // Concurrent insert-vs-release: an earlier epoch or active ReleaseGuard blocks insert.
+        let h = 0xfeed_1234u64;
+        let before_epoch = unload_epoch(h);
+        let guard = ReleaseGuard::enter(Some(h), None);
+        assert!(is_releasing(h));
+        let mut ramps = HashMap::new();
+        assert_eq!(
+            try_insert_view(&mut views, (h, 0, 4, 4), vec![0; 16].into_boxed_slice(), before_epoch, || true),
+            InsertOutcome::Aborted
+        );
+        assert_eq!(
+            try_insert_ramp(&mut ramps, h, vec![0; 16].into_boxed_slice(), before_epoch, || true),
+            InsertOutcome::Aborted
+        );
+        drop(guard);
+        assert!(!is_releasing(h));
+        // Even after ReleaseGuard exits, a stale pre-release epoch must retry instead of inserting.
+        assert_eq!(
+            try_insert_view(&mut views, (h, 0, 4, 4), vec![0; 16].into_boxed_slice(), before_epoch, || true),
+            InsertOutcome::Retry
+        );
+        assert_eq!(
+            try_insert_ramp(&mut ramps, h, vec![0; 16].into_boxed_slice(), before_epoch, || true),
+            InsertOutcome::Retry
+        );
+        let fresh_epoch = unload_epoch(h);
+        assert!(matches!(
+            try_insert_view(&mut views, (h, 0, 4, 4), vec![0; 16].into_boxed_slice(), fresh_epoch, || true),
+            InsertOutcome::Inserted(_)
+        ));
+        assert!(matches!(
+            try_insert_ramp(&mut ramps, h, vec![0; 16].into_boxed_slice(), fresh_epoch, || true),
+            InsertOutcome::Inserted(_)
+        ));
+        // Restore global counters used by other tests.
+        let _ = views.remove_handle(h);
+        VIEW_IMAGES_COUNT.store(VIEW_IMAGES.lock().unwrap().len(), Ordering::Release);
+        RAMP_IMAGES_COUNT.store(RAMP_IMAGES.read().unwrap().len(), Ordering::Release);
     }
 }

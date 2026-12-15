@@ -506,7 +506,8 @@ fn memory_only(o: &Options, hud_at: Option<isize>, pages_at: Option<isize>) -> (
 const UI_SIZE: usize = 0x92D7924;
 const HUD_UPDATE: usize = 0x590C90; // per-wrapper update (rcx = wrapper): viewport re-apply, Advance, display
 const HUD_HASHES: [u32; 2] = [0x944FA9D9, 0x3D88F3F5]; // joaat("hud"), joaat("minimap") at [[wrapper+0xb0]]
-pub const HUD_MEM: usize = 0x2000;
+pub const HUD_DATA_OFF: usize = 0x2000;
+pub const HUD_MEM: usize = 0x3000;
 /// Bytes for the moved page array of the page pool (its qword per 64 KB page; 0x20000 pages = 8 GB).
 pub const PAGES_MEM: usize = 0x100000;
 // Every instruction that loads UI_SIZE (+0 or +4) through a rip-relative operand, with its bytes.
@@ -569,16 +570,19 @@ impl Asm {
     }
 }
 
-/// The HUD stub page at signed offset `at` from image base: (its bytes, the jumps into it). Page layout: 8 thread ids (threads inside a
-/// hud/minimap update), the scaled UI size (+0x20), the switch byte (+0x28, 0 unless changed live with
-/// notes/tools/vp.py), then code. Switch 0: every read of the UI size returns the scaled size; the game then sizes
-/// every movie's render target and viewport for it and draws it back over the screen. 1: everything native.
-/// 2: like 0, but only threads inside a hud/minimap update.
+/// The HUD stub block at signed offset `at` from image base: (its bytes, the
+/// jumps into it). Code stubs and read-only pause-map constants live in
+/// `[0, HUD_DATA_OFF)` (`PAGE_EXECUTE_READ`); writable runtime data lives in
+/// `[HUD_DATA_OFF, HUD_MEM)` (`PAGE_READWRITE`): 8 thread ids (threads inside a
+/// hud/minimap update), the scaled UI size (+0x20), and the switch byte (+0x28,
+/// 0 unless changed live with notes/tools/vp.py). Switch 0: every read of the
+/// UI size returns the scaled size. 1: everything native. 2: like 0, but only
+/// threads inside a hud/minimap update.
 fn hud_stubs(w: u32, h: u32, k: f64, at: isize) -> (Vec<u8>, Vec<Patch>) {
-    let (tids, gs, off) = (at, at + 0x20, at + 0x28);
+    let data = at + HUD_DATA_OFF as isize;
+    let (tids, gs, off) = (data, data + 0x20, data + 0x28);
     let r = |v: f64| v.round() as u32;
-    let mut a = Asm { at, c: vec![0; 0x20], labels: vec![], fix: vec![] };
-    a.d(r(w as f64 * k)).d(r(h as f64 * k)).c.resize(0x80, 0);
+    let mut a = Asm { at, c: Vec::new(), labels: vec![], fix: vec![] };
     // chk: ZF = the current thread is in a hud/minimap update. Keeps every register but the flags.
     a.l("chk").b("50").b("658b042548000000"); // push rax; mov eax, gs:[0x48] (thread id)
     for i in 0..8 { a.b("3b05").to_s(tids + 4 * i as isize).j("0f84", "chk_y"); }
@@ -618,7 +622,7 @@ fn hud_stubs(w: u32, h: u32, k: f64, at: isize) -> (Vec<u8>, Vec<Patch>) {
         // per-site labels: the three forward jumps are patched by hand below
         a.b("9c"); // pushfq
         // debug builds only (--features sitex): a set byte at +0x30 + index keeps this read native (notes/tools/sitex.py)
-        let j3 = cfg!(feature = "sitex").then(|| { a.cmp0_s(at + 0x30 + idx as isize).b("0f85").d(0); a.c.len() });
+        let j3 = cfg!(feature = "sitex").then(|| { a.cmp0_s(data + 0x30 + idx as isize).b("0f85").d(0); a.c.len() });
         a.cmp0_s(off).b("0f84").d(0); // cmp byte [off], 0; je scaled
         let j0 = a.c.len();
         a.b("803d").to_imm_s(off).b("02").b("0f85").d(0); // cmp byte [off], 2; jne native
@@ -645,7 +649,10 @@ fn hud_stubs(w: u32, h: u32, k: f64, at: isize) -> (Vec<u8>, Vec<Patch>) {
     pause_map(&mut a, &mut p, (w, h), (r(w as f64 * k), r(h as f64 * k)));
     p.extend(HUD_DEPTH.map(|(at, old)| (at, hex(old), vec![0x90; 6])));
     a.resolve();
-    assert!(a.c.len() <= HUD_MEM);
+    assert!(a.c.len() <= HUD_DATA_OFF, "HUD code stubs ({}) exceed RX region ({HUD_DATA_OFF})", a.c.len());
+    a.c.resize(HUD_DATA_OFF + 0x80, 0);
+    a.c[HUD_DATA_OFF + 0x20..HUD_DATA_OFF + 0x24].copy_from_slice(&r(w as f64 * k).to_le_bytes());
+    a.c[HUD_DATA_OFF + 0x24..HUD_DATA_OFF + 0x28].copy_from_slice(&r(h as f64 * k).to_le_bytes());
     let mut j = vec![0xe9];
     j.extend(rel_s(a.rva("upd"), (HUD_UPDATE + 5) as isize));
     j.resize(upd.len() / 2, 0x90);
@@ -807,6 +814,7 @@ fn within_rel32(base: usize, size: usize, addr: usize, bytes: usize) -> bool {
 
 /// Candidate 64 KiB-aligned addresses within signed rel32 reach of `[base, base + size)`:
 /// above the image first, then below `base` down to `0x10000`.
+#[cfg(test)]
 fn near_candidates(base: usize, size: usize, bytes: usize) -> impl Iterator<Item = usize> {
     const GRANULE: usize = 0x10000;
     const STEPS: usize = 0x8000; // up to 2 GiB each side
@@ -833,11 +841,21 @@ fn near_candidates(base: usize, size: usize, bytes: usize) -> impl Iterator<Item
 }
 
 /// Fresh memory within signed rel32 reach of the game image (above first, then below),
-/// with the requested page protection.
+/// located via a `VirtualQuery` `MEM_FREE` region walk instead of probing every 64 KiB slot.
 fn alloc_near(base: usize, read: Read, bytes: usize, protect: u32) -> Option<usize> {
+    const GRANULE: usize = 0x10000;
+    const MEM_FREE: u32 = 0x10000;
+    if bytes == 0 {
+        return None;
+    }
     let pe = u32::from_le_bytes(read(0x3c, 4)?.try_into().ok()?) as usize;
     let size = u32::from_le_bytes(read(pe.checked_add(0x50)?, 4)?.try_into().ok()?) as usize;
-    near_candidates(base, size, bytes).find_map(|a| {
+    let image_end = base.checked_add(size)?;
+    let align_up = |v: usize| v.checked_add(GRANULE - 1).map(|n| n & !(GRANULE - 1));
+    let try_alloc = |a: usize| -> Option<usize> {
+        if !within_rel32(base, size, a, bytes) {
+            return None;
+        }
         let p = unsafe { VirtualAlloc(a as *mut c_void, bytes, 0x3000, protect) }; // commit|reserve
         if p.is_null() {
             return None;
@@ -849,7 +867,72 @@ fn alloc_near(base: usize, read: Read, bytes: usize, protect: u32) -> Option<usi
             unsafe { VirtualFree(p, 0, 0x8000) };
             None
         }
-    })
+    };
+    let mut m = Mbi { base: 0, alloc: 0, ap: 0, _p1: 0, size: 0, state: 0, protect: 0, ty: 0, _p2: 0 };
+
+    // 1. Walk free regions above the image up to signed rel32 reach.
+    let max_above = base.saturating_add(i32::MAX as usize);
+    if let Some(mut cursor) = align_up(image_end) {
+        while cursor < max_above {
+            if unsafe { VirtualQuery(cursor as *const c_void, &mut m, size_of::<Mbi>()) } == 0
+                || m.size == 0
+            {
+                break;
+            }
+            let region_end = m.base.saturating_add(m.size).min(max_above);
+            if m.state == MEM_FREE
+                && let Some(a) = align_up(cursor.max(m.base))
+                && a.checked_add(bytes).is_some_and(|e| e <= region_end)
+                && let Some(addr) = try_alloc(a)
+            {
+                return Some(addr);
+            }
+            let next = m.base.saturating_add(m.size);
+            if next <= cursor {
+                break;
+            }
+            cursor = next;
+        }
+    }
+
+    // 2. Walk free regions below the image, then try from highest (closest) downward.
+    let low_limit = image_end.saturating_sub(i32::MAX as usize).max(GRANULE);
+    let mut below_regions = Vec::new();
+    let mut cursor = low_limit;
+    while cursor < base {
+        if unsafe { VirtualQuery(cursor as *const c_void, &mut m, size_of::<Mbi>()) } == 0
+            || m.size == 0
+        {
+            break;
+        }
+        let region_end = m.base.saturating_add(m.size).min(base);
+        if m.state == MEM_FREE {
+            let lo = cursor.max(m.base);
+            if region_end.saturating_sub(lo) >= bytes {
+                below_regions.push((lo, region_end));
+            }
+        }
+        let next = m.base.saturating_add(m.size);
+        if next <= cursor {
+            break;
+        }
+        cursor = next;
+    }
+    for (lo, hi) in below_regions.into_iter().rev() {
+        let Some(mut a) = hi.checked_sub(bytes).map(|v| v & !(GRANULE - 1)) else {
+            continue;
+        };
+        while a >= lo {
+            if let Some(addr) = try_alloc(a) {
+                return Some(addr);
+            }
+            match a.checked_sub(GRANULE) {
+                Some(prev) => a = prev,
+                None => break,
+            }
+        }
+    }
+    None
 }
 
 /// Camera field of view multiplier.
@@ -1126,6 +1209,8 @@ pub fn restore_exe() {
 unsafe extern "system" {
     fn VirtualQuery(a: *const c_void, i: *mut Mbi, n: usize) -> usize;
     fn ReadProcessMemory(p: *mut c_void, a: *const c_void, b: *mut c_void, n: usize, read: *mut usize) -> i32;
+    fn GetCurrentProcess() -> *mut c_void;
+    fn FlushInstructionCache(p: *mut c_void, a: *const c_void, n: usize) -> i32;
 }
 /// Copies `buf.len()` bytes into `buf`, or returns false if any page is unreadable. Unlike a plain read it cannot
 /// fault: the host (Dar***) maps and reprotects memory on other threads, so a page checked readable can be gone a moment later.
@@ -1242,8 +1327,8 @@ pub fn memory_patcher(o: Options) {
     let start = std::time::Instant::now();
     // NeoVI: built into neovi.exe, whose own image is large enough to look like a candidate; skip it.
     let own = unsafe { crate::sys::GetModuleHandleW(std::ptr::null()) } as usize;
-    let (mut hud_mem, mut hud_tried) = (NearAlloc(None), false); // (image base, stub page)
-    let (mut pages_mem, mut pages_tried) = (NearAlloc(None), false); // (image base, page array)
+    let (mut hud_mem, mut hud_tried) = (NearAlloc(None), Vec::<usize>::new()); // (image base, stub block)
+    let (mut pages_mem, mut pages_tried) = (NearAlloc(None), Vec::<usize>::new()); // (image base, page array)
     let mut scratch = Vec::with_capacity(64);
     let mut mz = [0u8; 2];
     let mut mismatches = 0u32;
@@ -1279,17 +1364,18 @@ pub fn memory_patcher(o: Options) {
                     addr = m.base + m.size.max(0x1000);
                     continue;
                 }
-                if !hud_tried && hud_k(&o).is_some() && peek_eq(base + SETVP, &[0x56, 0x57, 0x48, 0x83, 0xec, 0x68], &mut scratch) {
-                    hud_tried = true;
-                    // HUD_MEM holds code stubs and writable thread-id slots, so it needs RWX (0x40).
-                    hud_mem = NearAlloc(alloc_near(base, &read, HUD_MEM, 0x40).map(|m| (base, m)));
+                if !hud_tried.contains(&base) && hud_k(&o).is_some() && peek_eq(base + SETVP, &[0x56, 0x57, 0x48, 0x83, 0xec, 0x68], &mut scratch) {
+                    hud_tried.push(base);
+                    // Allocate HUD_MEM as RW (0x04); code pages [0, HUD_DATA_OFF) are protected
+                    // RX (0x20) after writing while data [HUD_DATA_OFF, HUD_MEM) stays RW.
+                    hud_mem = NearAlloc(alloc_near(base, &read, HUD_MEM, 0x04).map(|m| (base, m)));
                     if hud_mem.0.is_none() { eprintln!("uw: no memory near the game for the HUD scale"); }
                 }
                 let hud_addr = hud_mem.addr_for(base);
                 let hud_at = hud_mem.delta_for(base);
                 // NeoVI (`hosted`) grows the page pool itself.
-                if !pages_tried && !o.hosted && pool_px(&o).is_some() && peek_eq(base + 0x1d488b1, &[0xbe, 0x60, 0x2c, 0x00, 0x00], &mut scratch) {
-                    pages_tried = true;
+                if !pages_tried.contains(&base) && !o.hosted && pool_px(&o).is_some() && peek_eq(base + 0x1d488b1, &[0xbe, 0x60, 0x2c, 0x00, 0x00], &mut scratch) {
+                    pages_tried.push(base);
                     // PAGES_MEM stores page addresses only (data, never executed): PAGE_READWRITE (0x04).
                     pages_mem = NearAlloc(alloc_near(base, &read, PAGES_MEM, 0x04).map(|m| (base, m)));
                     if pages_mem.0.is_none() { eprintln!("uw: no memory near the game for the page pool"); }
@@ -1306,16 +1392,16 @@ pub fn memory_patcher(o: Options) {
                         extra_bad.push(addr);
                     }
                 }
-                let extra_applied = extra_bad.is_empty();
-                let list = patch_list(&o, &read).map(|mut l| {
-                    if extra_applied { l.extend(extra) } else { eprintln!("uw: game code differs at {}; HUD scale, menu and page pool patches left out", offsets(&extra_bad)) }
-                    l
-                });
+                let mut extra_applied = extra_bad.is_empty();
+                if !extra_applied {
+                    eprintln!("uw: game code differs at {}; HUD scale, menu and page pool patches left out", offsets(&extra_bad));
+                }
+                let list = patch_list(&o, &read);
                 if let Err(b) = &list && !b.is_empty() {
                     bad = b.clone();
                     saw_mismatch = true;
                 }
-                if let Ok(list) = list {
+                if let Ok(mut list) = list {
                     if o.disable_upscaling == DisableUpscaling::Full && list.iter().any(|(at, _, _)| *at == 0x007e_9421 || *at == 0x028e_f69a) {
                         eprintln!("uw: disable_upscaling = full: disabled active FSR_4K/upscaler patch in memory");
                     }
@@ -1328,15 +1414,37 @@ pub fn memory_patcher(o: Options) {
                     if extra_applied
                         && let (Some(addr), Some(code)) = (hud_addr, hud_code.as_ref())
                     {
-                        // `hud_addr` was allocated as PAGE_EXECUTE_READWRITE (0x40).
-                        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), addr as *mut u8, code.len()) };
+                        // Write code+data into the RW block, then switch code pages [0, HUD_DATA_OFF)
+                        // to PAGE_EXECUTE_READ (0x20) and keep [HUD_DATA_OFF, HUD_MEM) RW (0x04).
+                        let mut old = 0u32;
+                        let protected = unsafe {
+                            std::ptr::copy_nonoverlapping(code.as_ptr(), addr as *mut u8, code.len());
+                            let ok = VirtualProtect(addr as *mut c_void, HUD_DATA_OFF, 0x20, &mut old) != 0;
+                            FlushInstructionCache(GetCurrentProcess(), addr as *const c_void, HUD_DATA_OFF);
+                            ok
+                        };
+                        if !protected {
+                            eprintln!("uw: VirtualProtect(HUD code, RX) failed; leaving HUD/extra patches out");
+                            extra_applied = false;
+                        }
                     }
+                    if extra_applied {
+                        list.extend(extra);
+                    }
+                    let proc_handle = unsafe { GetCurrentProcess() };
                     for (at, _, new) in &list {
                         let mut old = 0u32;
+                        let dst = (base + at) as *mut c_void;
                         unsafe {
-                            VirtualProtect((base + at) as *mut c_void, new.len(), 0x40, &mut old);
-                            std::ptr::copy_nonoverlapping(new.as_ptr(), (base + at) as *mut u8, new.len());
-                            VirtualProtect((base + at) as *mut c_void, new.len(), old, &mut old);
+                            if VirtualProtect(dst, new.len(), 0x40, &mut old) == 0 {
+                                eprintln!("uw: VirtualProtect(+{at:#x}, RWX) failed; skipping patch");
+                                continue;
+                            }
+                            std::ptr::copy_nonoverlapping(new.as_ptr(), dst as *mut u8, new.len());
+                            if VirtualProtect(dst, new.len(), old, &mut old) == 0 {
+                                eprintln!("uw: VirtualProtect(+{at:#x}, restore {old:#x}) failed");
+                            }
+                            FlushInstructionCache(proc_handle, dst, new.len());
                         }
                     }
                     GATE.finish();
@@ -1360,8 +1468,9 @@ pub fn memory_patcher(o: Options) {
         let delay_ms = match mismatches {
             0..=15 => 1,
             16..=63 => 2,
-            64..=255 => 4,
-            _ => 8,
+            64..=127 => 8,
+            128..=255 => 32,
+            _ => 150,
         };
         std::thread::sleep(std::time::Duration::from_millis(delay_ms));
     }
@@ -1520,7 +1629,7 @@ mod tests {
         let at = 0xB100000isize;
         let (c, p) = super::hud_stubs(3440, 1440, 1.5, at);
         assert_eq!(p.len(), 78 + super::MAP_CAM_SIZE.len() + super::HUD_DEPTH.len());
-        assert_eq!(&c[0x20..0x28], &[0x28, 0x14, 0, 0, 0x70, 0x08, 0, 0]); // 5160 x 2160
+        assert_eq!(&c[super::HUD_DATA_OFF + 0x20..super::HUD_DATA_OFF + 0x28], &[0x28, 0x14, 0, 0, 0x70, 0x08, 0, 0]); // 5160 x 2160
         let cam = |a: &usize| super::MAP_CAM_SIZE.iter().any(|m| m.0 == *a) || super::HUD_DEPTH.iter().any(|d| d.0 == *a); // in-place edits, not hooks
         assert!(p.iter().all(|(a, old, new)| old.len() == new.len() && (*a as isize) < at && (cam(a) || new[0] == 0xe9)));
     }

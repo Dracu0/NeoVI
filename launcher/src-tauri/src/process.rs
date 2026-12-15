@@ -712,6 +712,7 @@ fn progress(text: &str) -> Option<(u64, u64)> {
 
 const MAX_OUTPUT_LINE_BYTES: usize = 64 * 1024;
 const OUTPUT_CHANNEL_CAPACITY: usize = 4096;
+const STDERR_CHANNEL_CAPACITY: usize = 1024;
 
 /// Reads up to `limit` bytes of one `\n`-terminated line into `out`, draining
 /// any remaining bytes on an overlong line up to `\n` (or EOF) without buffering.
@@ -1264,37 +1265,68 @@ impl Runner {
         } else if !output.status.message.starts_with("Translating") {
             output.message("Preparing shaders");
         }
-        let (send, receive) = mpsc::sync_channel(OUTPUT_CHANNEL_CAPACITY);
-        let error_send = send.clone();
+        let (stdout_send, stdout_receive) = mpsc::sync_channel(OUTPUT_CHANNEL_CAPACITY);
+        let (stderr_send, stderr_receive) = mpsc::sync_channel(STDERR_CHANNEL_CAPACITY);
         let dropped = Arc::new(AtomicU64::new(0));
         let stdout_dropped = Arc::clone(&dropped);
         let stderr_dropped = Arc::clone(&dropped);
-        thread::spawn(move || read_lines(stdout, "stdout", send, stdout_dropped));
-        thread::spawn(move || read_lines(stderr, "stderr", error_send, stderr_dropped));
+        thread::spawn(move || read_lines(stdout, "stdout", stdout_send, stdout_dropped));
+        thread::spawn(move || read_lines(stderr, "stderr", stderr_send, stderr_dropped));
         let mut unknown_prepare = false;
         let mut diagnostics = Diagnostics::default();
         let mut exit = None;
-        let mut disconnected = false;
+        let mut stdout_done = false;
+        let mut stderr_done = false;
         let mut exited_at = None;
         let mut last_drop_report = Instant::now();
         let mut pending_dropped = 0u64;
-        while exit.is_none() || !disconnected {
+        while exit.is_none() || !(stdout_done && stderr_done) {
             let mut lines = Vec::new();
-            match receive.recv_timeout(Duration::from_millis(60)) {
-                Ok(line) => lines.push(line),
-                Err(mpsc::RecvTimeoutError::Disconnected) => disconnected = true,
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-            }
-            for _ in 0..255 {
-                match receive.try_recv() {
-                    Ok(line) => lines.push(line),
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        disconnected = true;
-                        break;
+            // Always drain the reserved stderr channel first so a stdout flood
+            // cannot crowd out or starve fatal stderr diagnostics.
+            if !stderr_done {
+                for _ in 0..256 {
+                    match stderr_receive.try_recv() {
+                        Ok(line) => lines.push(line),
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            stderr_done = true;
+                            break;
+                        }
+                        Err(mpsc::TryRecvError::Empty) => break,
                     }
-                    Err(mpsc::TryRecvError::Empty) => break,
                 }
             }
+            if !stdout_done {
+                for _ in 0..256 {
+                    match stdout_receive.try_recv() {
+                        Ok(line) => lines.push(line),
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            stdout_done = true;
+                            break;
+                        }
+                        Err(mpsc::TryRecvError::Empty) => break,
+                    }
+                }
+            }
+            if lines.is_empty() && !(stdout_done && stderr_done) {
+                let waited = if !stdout_done {
+                    stdout_receive.recv_timeout(Duration::from_millis(60))
+                } else {
+                    stderr_receive.recv_timeout(Duration::from_millis(60))
+                };
+                match waited {
+                    Ok(line) => lines.push(line),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        if !stdout_done {
+                            stdout_done = true;
+                        } else {
+                            stderr_done = true;
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+            }
+            let disconnected = stdout_done && stderr_done;
             let mut update = None;
             for line in &lines {
                 let lower = line.text.to_ascii_lowercase();

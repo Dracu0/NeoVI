@@ -786,12 +786,20 @@ mod player {
         // SAFETY: COM calls with parameters built here; the render buffer is
         // written only between `GetBuffer` and `ReleaseBuffer`.
         unsafe {
-            let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+            let mut client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
             let format = client.GetMixFormat()?;
             if format.is_null() {
                 tracing::warn!(name, "haptics: controller returned null mix format; retrying");
                 return Ok(());
             }
+            struct FormatGuard(*mut std::ffi::c_void);
+            impl Drop for FormatGuard {
+                fn drop(&mut self) {
+                    // SAFETY: `self.0` was returned non-null by `GetMixFormat` and is freed once here.
+                    unsafe { CoTaskMemFree(Some(self.0)) };
+                }
+            }
+            let format_guard = FormatGuard(format.cast());
             let f = *format;
             let float = f.wFormatTag == FLOAT_TAG
                 || (f.wFormatTag == EXTENSIBLE_TAG && f.cbSize >= 22 && {
@@ -834,6 +842,7 @@ mod player {
                 );
                 if r.is_err() {
                     event = None;
+                    client = device.Activate(CLSCTX_ALL, None)?;
                     client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, BUFFER_HNS, 0, format, None)
                 } else {
                     r
@@ -841,14 +850,17 @@ mod player {
             } else {
                 client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, BUFFER_HNS, 0, format, None)
             };
-            CoTaskMemFree(Some(format as *const _));
             result?;
             if let Some(ev) = &event {
                 if let Err(e) = client.SetEventHandle(HANDLE(ev.0)) {
-                    tracing::debug!(error = %e, "haptics: SetEventHandle failed; falling back to sleep polling");
+                    tracing::debug!(error = %e, "haptics: SetEventHandle failed; re-initializing for sleep polling");
                     event = None;
+                    // Do not call Start() on an EVENTCALLBACK client without an event handle.
+                    client = device.Activate(CLSCTX_ALL, None)?;
+                    client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, BUFFER_HNS, 0, format, None)?;
                 }
             }
+            drop(format_guard);
             if !(float && bits == 32 || !float && bits == 16) {
                 tracing::warn!(
                     bits,

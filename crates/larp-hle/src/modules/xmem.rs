@@ -178,6 +178,23 @@ impl VirtualRegions {
         removed
     }
 
+    fn record_decommit_if_generation(
+        &mut self,
+        base: usize,
+        generation: u64,
+        from: usize,
+        to: usize,
+    ) -> usize {
+        let Some(region) = self.map.get_mut(&base) else {
+            return 0;
+        };
+        if region.generation != generation {
+            return 0;
+        }
+        let hi = to.min(base.saturating_add(region.len));
+        region.committed.remove(from, hi)
+    }
+
     fn take_if_generation(&mut self, base: usize, generation: u64) -> Option<usize> {
         if self.map.get(&base)?.generation != generation {
             return None;
@@ -230,14 +247,19 @@ pub(super) fn on_virtual_free_release(base: usize, len: usize, generation: u64) 
 }
 
 /// Subtracts decommitted bytes strictly within title-owned virtual reservations
-/// after host `VirtualFree(base, size, MEM_DECOMMIT)` succeeded.
-pub(super) fn on_virtual_free_decommit(base: usize, size: usize) {
+/// after host `VirtualFree(base, size, MEM_DECOMMIT)` succeeded. When
+/// `generation` is provided (for `size == 0` full-region decommits), ignores
+/// stale notifications if a concurrent release+realloc changed ownership.
+pub(super) fn on_virtual_free_decommit(base: usize, size: usize, generation: Option<u64>) {
     let Some((from, to)) = page_range(base, size) else {
         return;
     };
     let removed = {
         let mut regions = VIRTUAL_REGIONS.lock().unwrap_or_else(|e| e.into_inner());
-        regions.record_decommit(from, to)
+        match generation {
+            Some(generation) => regions.record_decommit_if_generation(base, generation, from, to),
+            None => regions.record_decommit(from, to),
+        }
     };
     if removed > 0 {
         VIRTUAL_COMMITTED_BYTES.fetch_sub(removed, Ordering::Relaxed);
@@ -951,9 +973,9 @@ impl Places {
 
 impl Section {
     /// Takes a place for a page: `wanted` if it is in the section and
-    /// free, else the first free one. Recycled places (freed and unmapped)
-    /// become available again.
-    fn take(&self, wanted: Option<usize>) -> usize {
+    /// free, else the first free one. Returns `None` when the section is full
+    /// so callers fail cleanly instead of aliasing an already-taken slot.
+    fn take(&self, wanted: Option<usize>) -> Option<usize> {
         let n = self.2 / PAGE;
         let mut places = self.3.lock().unwrap_or_else(|e| e.into_inner());
         places.ensure(n);
@@ -964,12 +986,15 @@ impl Section {
                 while places.next < n && !free(&places, places.next) {
                     places.next += 1;
                 }
-                places.next.min(n.saturating_sub(1))
+                if places.next >= n {
+                    return None;
+                }
+                places.next
             }
         };
         places.taken[at / 64] |= 1 << (at % 64);
         places.freed[at / 64] &= !(1 << (at % 64));
-        at
+        Some(at)
     }
 
     fn note_mapped(&self, start: usize, count: usize) {
@@ -1018,6 +1043,25 @@ impl Section {
                 places.freed[idx / 64] &= !(1 << (idx % 64));
             }
             places.next = places.next.min(idx);
+        }
+    }
+
+    /// Recycles any slice in `[start, start + count)` that is already freed
+    /// and unmapped (`maps == 0`) without decrementing `maps` again (used when
+    /// re-mapping a cut view's head or tail fails after `note_unmapped_only`).
+    fn recycle_freed_unmapped(&self, start: usize, count: usize) {
+        let mut places = self.3.lock().unwrap_or_else(|e| e.into_inner());
+        for idx in start..start.saturating_add(count).min(places.maps.len()) {
+            if places.maps[idx] == 0
+                && idx / 64 < places.freed.len()
+                && places.freed[idx / 64] >> (idx % 64) & 1 != 0
+            {
+                if idx / 64 < places.taken.len() {
+                    places.taken[idx / 64] &= !(1 << (idx % 64));
+                }
+                places.freed[idx / 64] &= !(1 << (idx % 64));
+                places.next = places.next.min(idx);
+            }
         }
     }
 
@@ -1198,7 +1242,7 @@ impl Physical {
         let index = match p.place {
             Some(index) => index,
             None => {
-                let index = p.section.take(wanted);
+                let index = p.section.take(wanted)?;
                 p.place = Some(index);
                 index
             }
@@ -1450,7 +1494,16 @@ pub extern "system" fn XMemMapPhysicalPages(
     // addresses (`Physical::slice`).
     let wanted = physical.wanted(base);
     for (k, page) in pages.iter().enumerate() {
-        physical.slice(*page, wanted.map(|w| w + k));
+        if physical.pages.contains_key(page)
+            && physical.slice(*page, wanted.map(|w| w + k)).is_none()
+        {
+            tracing::warn!(page, "XMemMapPhysicalPages: section exhausted");
+            drop(changing);
+            drop(physical);
+            // SAFETY: report allocation failure when section has no free place.
+            unsafe { SetLastError(ERROR_NOT_ENOUGH_MEMORY) };
+            return std::ptr::null_mut();
+        }
     }
     let mut i = 0;
     while i < n {
@@ -2144,20 +2197,10 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         let (gone, gone_end) = (at.max(base), (at + size).min(end));
         let gone_start_page = (gone - at) / PAGE;
         let gone_pages = (gone_end - gone) / PAGE;
-        if gone > at {
-            slice.section.note_unmapped_only(slice.index, gone_start_page);
-        }
-        if gone_end < at + size {
-            let tail_start = (gone_end - at) / PAGE;
-            slice.section.note_unmapped_only(slice.index + tail_start, (at + size - gone_end) / PAGE);
-        }
-        let recycle = slice.section.release_unmapped_pages(slice.index + gone_start_page, gone_pages);
-        if !slice.section.4 && !recycle.is_empty() {
-            discard_slice_runs(at, slice.index, &recycle);
-        }
-        if !recycle.is_empty() {
-            slice.section.recycle_places(&recycle);
-        }
+        let tail_start = (gone_end - at) / PAGE;
+        let tail_pages = (at + size - gone_end) / PAGE;
+        // Order matters on Windows:
+        // 1. Notify GPU side before tearing down the view.
         larp_gpu::title_memory_remapped(gone, gone_end - gone);
         if at < gone {
             larp_gpu::title_memory_view_again(at, gone - at);
@@ -2165,6 +2208,20 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         if gone_end < at + size {
             larp_gpu::title_memory_view_again(gone_end, at + size - gone_end);
         }
+        // 2. Release refcounts and call DiscardVirtualMemory while `at` is still mapped.
+        if gone > at {
+            slice.section.note_unmapped_only(slice.index, gone_start_page);
+        }
+        if gone_end < at + size {
+            slice.section.note_unmapped_only(slice.index + tail_start, tail_pages);
+        }
+        let recycle = slice
+            .section
+            .release_unmapped_pages(slice.index + gone_start_page, gone_pages);
+        if !slice.section.4 && !recycle.is_empty() {
+            discard_slice_runs(at, slice.index, &recycle);
+        }
+        // 3. Unmap the view preserving the placeholder.
         // SAFETY: a view we mapped; it becomes a placeholder again.
         let unmapped = larp_gpu::mapping_call(true, || unsafe {
             UnmapViewOfFile2(
@@ -2175,22 +2232,53 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
                 MEM_PRESERVE_PLACEHOLDER,
             )
         });
+        // 4. Recycle freed slices and re-map cut head/tail ONLY after UnmapViewOfFile2 succeeded.
+        if unmapped == 0 {
+            // SAFETY: UnmapViewOfFile2 just failed on this thread.
+            let error = unsafe { GetLastError() };
+            tracing::warn!(
+                address = format_args!("{at:#x}"),
+                size,
+                error = %std::io::Error::from_raw_os_error(error as i32),
+                "physical pages: UnmapViewOfFile2 failed; restoring view record"
+            );
+            slice.section.note_mapped(slice.index, size / PAGE);
+            physical.views.insert(at, (size, slice));
+            continue;
+        }
+        if !recycle.is_empty() {
+            slice.section.recycle_places(&recycle);
+        }
         // A placeholder of exactly the view's range (what is mapped again
         // of it below splits it).
-        if unmapped != 0 {
-            physical.placeholders.one(at, size);
-        }
+        physical.placeholders.one(at, size);
         larp_gpu::title_memory_view_call(false, size / PAGE, physical.views.len());
         let again = base.saturating_sub(at) + (at + size).saturating_sub(end);
         if again > 0 {
             larp_gpu::title_memory_view_cut(again / PAGE);
         }
-        if at < base {
-            let _ = map(physical, at, base - at, slice.clone(), (at, at));
+        if at < base
+            && let Err(error) = map(physical, at, base - at, slice.clone(), (at, at))
+        {
+            tracing::warn!(
+                address = format_args!("{at:#x}"),
+                len = base - at,
+                error = %std::io::Error::from_raw_os_error(error as i32),
+                "physical pages: re-mapping view head failed; recycling freed unmapped pages"
+            );
+            slice.section.recycle_freed_unmapped(slice.index, gone_start_page);
         }
         if at + size > end {
             let index = slice.index + (end - at) / PAGE;
-            let _ = map(physical, end, at + size - end, Slice { index, ..slice }, (end, end));
+            if let Err(error) = map(physical, end, at + size - end, Slice { index, ..slice.clone() }, (end, end)) {
+                tracing::warn!(
+                    address = format_args!("{end:#x}"),
+                    len = at + size - end,
+                    error = %std::io::Error::from_raw_os_error(error as i32),
+                    "physical pages: re-mapping view tail failed; recycling freed unmapped pages"
+                );
+                slice.section.recycle_freed_unmapped(index, tail_pages);
+            }
         }
     }
     hit.clear();
@@ -3065,7 +3153,8 @@ mod physical_pages_tests {
         assert_eq!(vr.record_decommit(0x2000, 0x4000), 0);
         // Re-commit overlapping span counts only the newly added bytes.
         assert_eq!(vr.record_commit(0x1000, 0x3000), 0x1000);
-        // Wrong generation cannot wipe a reused reservation.
+        // Wrong generation cannot wipe a reused reservation on release or decommit(size == 0).
+        assert_eq!(vr.record_decommit_if_generation(0x1000, gen1.wrapping_add(1), 0x1000, 0x5000), 0);
         assert_eq!(vr.take_if_generation(0x1000, gen1.wrapping_add(1)), None);
         assert_eq!(vr.take_if_generation(0x1000, gen1), Some(0x3000));
         assert!(vr.map.is_empty());
@@ -3080,5 +3169,49 @@ mod physical_pages_tests {
         let before = sparse.capacity();
         maybe_shrink_registry(&mut sparse);
         assert!(sparse.capacity() < before);
+    }
+
+    #[test]
+    fn section_take_returns_none_when_exhausted_without_clearing_freed() {
+        let sec = Section(std::ptr::null_mut(), Box::new([]), 2 * PAGE, Mutex::new(Places::default()), false, AtomicUsize::new(0));
+        assert_eq!(sec.take(None), Some(0));
+        assert_eq!(sec.take(None), Some(1));
+        sec.note_mapped(1, 1);
+        sec.mark_freed(1);
+        // Full section must return None and leave slot 1's `freed` bit intact.
+        assert_eq!(sec.take(None), None);
+        assert_eq!(sec.take(Some(1)), None);
+        {
+            let places = sec.3.lock().unwrap();
+            assert_ne!(places.freed[0] & (1 << 1), 0);
+        }
+        // Dropping `sec` would call CloseHandle on a null test handle.
+        std::mem::forget(sec);
+    }
+
+    #[test]
+    fn decommit_with_mismatched_generation_leaves_new_owner_committed_bytes_intact() {
+        let base = 0x7000_0000_0000usize;
+        let (old_gen, new_gen) = {
+            let mut regions = VIRTUAL_REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+            let (added1, _) = regions.record_reservation(base, 0x2000, Some((base, base + 0x2000)));
+            VIRTUAL_COMMITTED_BYTES.fetch_add(added1, Ordering::Relaxed);
+            let old_gen = regions.map[&base].generation;
+            let (added2, old) = regions.record_reservation(base, 0x2000, Some((base, base + 0x2000)));
+            if added2 > old {
+                VIRTUAL_COMMITTED_BYTES.fetch_add(added2 - old, Ordering::Relaxed);
+            } else if old > added2 {
+                VIRTUAL_COMMITTED_BYTES.fetch_sub(old - added2, Ordering::Relaxed);
+            }
+            let new_gen = regions.map[&base].generation;
+            (old_gen, new_gen)
+        };
+        assert_ne!(old_gen, new_gen);
+        let before = VIRTUAL_COMMITTED_BYTES.load(Ordering::Relaxed);
+        on_virtual_free_decommit(base, 0x2000, Some(old_gen));
+        assert_eq!(VIRTUAL_COMMITTED_BYTES.load(Ordering::Relaxed), before);
+        on_virtual_free_decommit(base, 0x2000, Some(new_gen));
+        assert_eq!(VIRTUAL_COMMITTED_BYTES.load(Ordering::Relaxed), before - 0x2000);
+        let _ = VIRTUAL_REGIONS.lock().unwrap_or_else(|e| e.into_inner()).take_if_generation(base, new_gen);
     }
 }

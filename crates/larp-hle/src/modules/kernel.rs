@@ -583,9 +583,9 @@ pub extern "system" fn VirtualFree(address: *mut c_void, size: usize, free_type:
             }
         } else if is_decommit {
             if size != 0 {
-                super::xmem::on_virtual_free_decommit(base, size);
-            } else if let Some((len, _)) = tracked_release {
-                super::xmem::on_virtual_free_decommit(base, len);
+                super::xmem::on_virtual_free_decommit(base, size, None);
+            } else if let Some((len, generation)) = tracked_release {
+                super::xmem::on_virtual_free_decommit(base, len, Some(generation));
             }
         } else if is_placeholder_op {
             super::xmem::on_virtual_free_placeholder_op(base, size);

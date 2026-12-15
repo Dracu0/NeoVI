@@ -1,6 +1,7 @@
 //! Short-lived working set for ordinary zlib requests. Changing the camera can
 //! repeatedly request the same compressed blocks, even when the file data is
 //! already in the OS cache. BCPack uses the separate persistent store.
+use super::scratch::RETAIN_CAP;
 use super::{HRESULT, MEMORY_SOURCE, Request, Scratch, SourceBytes, ZLIB};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -96,7 +97,6 @@ impl Shard {
     }
 }
 
-#[cfg(test)]
 fn shrink_decoded(data: &mut Vec<u8>, requested: usize) {
     let n = data.len();
     if n * 4 < requested * 3 || requested.saturating_sub(n) > 4096 {
@@ -317,29 +317,50 @@ fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Entry<'_>,
     // successful results, and never remember uninitialised destination tails.
     Some((|| {
         let compressed = super::unpacked_source(request, 0)?;
-        let mut scratch = match Scratch::intermediate(size as usize) {
-            Ok(s) => s,
-            Err(_) => {
-                trim_under_pressure();
-                Scratch::intermediate(size as usize).map_err(|_| {
-                    super::fail(request, super::E_OUTOFMEMORY, "allocating zlib output")
-                })?
-            }
-        };
+        let requested = size as usize;
         // #820/#827: a decoder may have written part of a block when it
         // fails, with no reliable byte count. Keep the same source alive
         // through recovery and any final replay inside into_destination.
-        let Ok(n) = super::inflate(&compressed, &mut scratch) else {
-            return Ok(Entry::Replay(compressed));
+        // Above `RETAIN_CAP`, `Scratch` does not retain the allocation anyway,
+        // so allocate `Vec<u8>` directly to avoid a second alloc+copy+free.
+        let data = if requested > RETAIN_CAP {
+            let mut data = Vec::new();
+            if data.try_reserve_exact(requested).is_err() {
+                trim_under_pressure();
+                data.try_reserve_exact(requested).map_err(|_| {
+                    super::fail(request, super::E_OUTOFMEMORY, "allocating zlib output")
+                })?;
+            }
+            data.resize(requested, 0);
+            let Ok(n) = super::inflate(&compressed, &mut data) else {
+                return Ok(Entry::Replay(compressed));
+            };
+            data.truncate(n);
+            shrink_decoded(&mut data, requested);
+            data
+        } else {
+            let mut scratch = match Scratch::intermediate(requested) {
+                Ok(s) => s,
+                Err(_) => {
+                    trim_under_pressure();
+                    Scratch::intermediate(requested).map_err(|_| {
+                        super::fail(request, super::E_OUTOFMEMORY, "allocating zlib output")
+                    })?
+                }
+            };
+            let Ok(n) = super::inflate(&compressed, &mut scratch) else {
+                return Ok(Entry::Replay(compressed));
+            };
+            let mut data = Vec::new();
+            if data.try_reserve_exact(n).is_err() {
+                trim_under_pressure();
+                data.try_reserve_exact(n).map_err(|_| {
+                    super::fail(request, super::E_OUTOFMEMORY, "allocating zlib output")
+                })?;
+            }
+            data.extend_from_slice(&scratch[..n]);
+            data
         };
-        let mut data = Vec::new();
-        if data.try_reserve_exact(n).is_err() {
-            trim_under_pressure();
-            data.try_reserve_exact(n).map_err(|_| {
-                super::fail(request, super::E_OUTOFMEMORY, "allocating zlib output")
-            })?;
-        }
-        data.extend_from_slice(&scratch[..n]);
 
         let decoded = Arc::new(data);
         bucket
@@ -980,6 +1001,21 @@ pub(super) mod tests {
             .0
             .clone();
         assert!(Arc::ptr_eq(&decoded, &cached));
+
+        // Requests above `RETAIN_CAP` allocate directly and still shrink sparse payloads.
+        let large_req_size = RETAIN_CAP + 4096;
+        let (large_req, _) = memory_request(&src, large_req_size);
+        let large_decoded = match serve_with_limit(&large_req, large_req_size * 2).unwrap().unwrap() {
+            Entry::Decoded(bytes) => bytes,
+            Entry::Uncached(_) => panic!("cacheable large stream unexpectedly bypassed the cache"),
+            Entry::Replay(_) => panic!("valid large stream unexpectedly failed"),
+        };
+        assert_eq!(large_decoded.len(), 4096);
+        assert!(
+            large_decoded.capacity() < 8192,
+            "expected ~4 KiB capacity for 4 KiB payload in >RETAIN_CAP request, got {}",
+            large_decoded.capacity()
+        );
     }
 
     #[test]
