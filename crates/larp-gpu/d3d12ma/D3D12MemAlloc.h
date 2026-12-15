@@ -901,6 +901,10 @@ enum POOL_FLAGS
     A caller-supplied `D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT` flag is preserved.
     */
     POOL_FLAG_DONT_USE_TIGHT_ALIGNMENT = 0x8,
+    /** Enables gradual block size ramping (1/8 -> 1/4 -> 1/2 -> 1x BlockSize)
+    for this pool while keeping `BlockSize != 0` (committed fallback disabled).
+    */
+    POOL_FLAG_BLOCK_RAMP = 0x10,
 
     // Bit mask to extract only `ALGORITHM` bits from entire set of flags.
     POOL_FLAG_ALGORITHM_MASK = POOL_FLAG_ALGORITHM_LINEAR
@@ -1055,6 +1059,11 @@ public:
     \returns Number of empty `ID3D12Heap` objects released to the system.
     */
     UINT TrimEmptyBlocks(UINT64* pBytesFreed = NULL);
+
+    /** \brief Returns the block size that would be chosen for the next heap
+    growth covering `allocSize` (reflects `POOL_FLAG_BLOCK_RAMP` when enabled).
+    */
+    UINT64 NextBlockSize(UINT64 allocSize);
 
 protected:
     void ReleaseThis() override;

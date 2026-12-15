@@ -3771,13 +3771,29 @@ static WORKER_NS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// The most pipelines waiting at once since the workers last ran out.
 static PEAK: AtomicU64 = AtomicU64::new(0);
 
-/// The workers ran out of work: shed persisted DXIL after any drained batch,
-/// and log "host pipelines: all made" after a batch of 10 or more.
+/// The workers ran out of work: shed persisted DXIL on warmup batches
+/// (`peak >= 10`) or after a cooldown for trickle compiles, and log
+/// "host pipelines: all made" after a batch of 10 or more.
 fn say_drained() {
     use super::blobs::{LOADED, MADE};
+    const SHED_COOLDOWN: Duration = Duration::from_secs(5);
+    static LAST_SHED: Mutex<Option<Instant>> = Mutex::new(None);
     let peak = PEAK.swap(0, Ordering::Relaxed);
-    if peak >= 1 {
-        super::shed_dxil();
+    if peak >= 1 && super::has_unshed() {
+        let should_shed = if peak >= 10 {
+            *LAST_SHED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+            true
+        } else {
+            let mut last = LAST_SHED.lock().unwrap_or_else(|e| e.into_inner());
+            let due = last.is_none_or(|t| t.elapsed() >= SHED_COOLDOWN);
+            if due {
+                *last = Some(Instant::now());
+            }
+            due
+        };
+        if should_shed {
+            super::shed_dxil();
+        }
     }
     if peak >= 10 {
         tracing::debug!(

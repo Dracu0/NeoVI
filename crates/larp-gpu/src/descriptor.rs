@@ -326,25 +326,68 @@ pub(crate) fn remake(handle: u64, by: host::By) {
     with_host_or_pending(handle, |host, index| host.remake(index, handle, by));
 }
 
-/// Monotonic 64-bit filter of table-backed `VIEWS` indices (`i & 63`) that have
-/// held a ray-tracing acceleration structure view (`dimension == 11`). Non-RT
-/// titles keep this 0 and skip locking `VIEWS` on frees and overwrites.
-static STRUCTURE_INDEX_BITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Exact paged atomic bitmap of table-backed `VIEWS` indices that currently
+/// hold a ray-tracing acceleration structure view (`dimension == 11`).
+/// `STRUCTURE_COUNT` stays 0 on non-RT titles so frees and overwrites skip
+/// locking `VIEWS`.
+const STRUCTURE_PAGE_WORDS: usize = 1024; // 65,536 indices per page (8 KiB)
+const STRUCTURE_PAGE_BITS: usize = STRUCTURE_PAGE_WORDS * 64;
+const STRUCTURE_PAGES: usize = u32::MAX as usize / STRUCTURE_PAGE_BITS + 1;
+static STRUCTURE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static STRUCTURE_BITMAP: [std::sync::OnceLock<Box<[std::sync::atomic::AtomicU64; STRUCTURE_PAGE_WORDS]>>; STRUCTURE_PAGES] =
+    [const { std::sync::OnceLock::new() }; STRUCTURE_PAGES];
 
+fn structure_page(page: usize) -> &'static [std::sync::atomic::AtomicU64; STRUCTURE_PAGE_WORDS] {
+    STRUCTURE_BITMAP[page].get_or_init(|| {
+        let mut words = Vec::with_capacity(STRUCTURE_PAGE_WORDS);
+        words.resize_with(STRUCTURE_PAGE_WORDS, || std::sync::atomic::AtomicU64::new(0));
+        words.into_boxed_slice().try_into().unwrap_or_else(|_| unreachable!())
+    })
+}
+
+/// Sets the exact bitmap bit for `VIEWS` index `i` (called under `VIEWS` lock).
 #[inline]
 fn note_structure_index(i: u32) {
-    STRUCTURE_INDEX_BITS.fetch_or(1u64 << (i & 63), std::sync::atomic::Ordering::Release);
+    let idx = i as usize;
+    let page = idx / STRUCTURE_PAGE_BITS;
+    let bit = idx % STRUCTURE_PAGE_BITS;
+    let mask = 1u64 << (bit & 63);
+    let word = &structure_page(page)[bit / 64];
+    if word.fetch_or(mask, std::sync::atomic::Ordering::Release) & mask == 0 {
+        STRUCTURE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Clears the exact bitmap bit for `VIEWS` index `i` (called under `VIEWS` lock).
+#[inline]
+fn clear_structure_index(i: u32) {
+    let idx = i as usize;
+    let page = idx / STRUCTURE_PAGE_BITS;
+    let Some(words) = STRUCTURE_BITMAP[page].get() else {
+        return;
+    };
+    let bit = idx % STRUCTURE_PAGE_BITS;
+    let mask = 1u64 << (bit & 63);
+    if words[bit / 64].fetch_and(!mask, std::sync::atomic::Ordering::Release) & mask != 0 {
+        STRUCTURE_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
 }
 
 #[inline]
 fn maybe_structure_index(i: u32) -> bool {
-    STRUCTURE_INDEX_BITS.load(std::sync::atomic::Ordering::Acquire) & (1u64 << (i & 63)) != 0
+    let idx = i as usize;
+    let page = idx / STRUCTURE_PAGE_BITS;
+    let Some(words) = STRUCTURE_BITMAP[page].get() else {
+        return false;
+    };
+    let bit = idx % STRUCTURE_PAGE_BITS;
+    words[bit / 64].load(std::sync::atomic::Ordering::Acquire) & (1u64 << (bit & 63)) != 0
 }
 
 /// The title address of the top level that the structure view at `handle`
 /// names, if a shader-visible heap holds one there.
 pub(crate) fn structure_view_at(handle: u64) -> Option<u64> {
-    if STRUCTURE_INDEX_BITS.load(std::sync::atomic::Ordering::Acquire) == 0 {
+    if STRUCTURE_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
         return None;
     }
     let (heap, _) = shader_slot(handle)?;
@@ -970,6 +1013,8 @@ impl Views {
                 let entry_gen = self.list[i as usize].1;
                 if structure_address(&view).is_some() {
                     note_structure_index(i);
+                } else {
+                    clear_structure_index(i);
                 }
                 let [r0, r1] = view.resources();
                 if r0 != 0 {
@@ -1055,6 +1100,9 @@ impl Views {
             }
             let view = view.clone();
             self.index.remove(&view);
+            if structure_address(&view).is_some() {
+                clear_structure_index(i);
+            }
             *current = ((generation + 1) & GENERATIONS).max(1);
             view
         };
@@ -1695,6 +1743,9 @@ pub(crate) fn forget(resource: usize) {
                 continue;
             }
             views.index.remove(&view);
+            if structure_address(&view).is_some() {
+                clear_structure_index(i);
+            }
             // (Below the bits that say a record is no table entry.)
             views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
             views.prune_other_resource(&view, resource, i);
@@ -2047,17 +2098,30 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         if kind == VIEWS_KIND {
             crate::tablefill::will_write(dst, len);
         }
-        let mut old_structures = Vec::new();
+        let mut old_structures: smallvec::SmallVec<[(u64, u64); 8]> = smallvec::SmallVec::new();
         if kind == VIEWS_KIND
             && step != 0
             && count != 0
-            && STRUCTURE_INDEX_BITS.load(std::sync::atomic::Ordering::Acquire) != 0
+            && STRUCTURE_COUNT.load(std::sync::atomic::Ordering::Acquire) != 0
             && shader_slot(dst).is_some_and(|(h, _)| !h.samplers())
         {
+            let mut candidates: smallvec::SmallVec<[(u64, u32, u32); 8]> = smallvec::SmallVec::new();
             for k in 0..u64::from(count) {
                 let handle = dst + k * step;
-                if let Some(addr) = structure_view_at(handle) {
-                    old_structures.push((handle, addr));
+                let [tag, i, generation] = read_record::<3>(handle);
+                if tag == VIEW_TAG && generation >> KIND_SHIFT == 0 && maybe_structure_index(i) {
+                    candidates.push((handle, i, generation));
+                }
+            }
+            if !candidates.is_empty() {
+                let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+                for (handle, i, generation) in candidates {
+                    if let Some((view, current)) = views.list.get(i as usize)
+                        && *current == generation
+                        && let Some(addr) = structure_address(view)
+                    {
+                        old_structures.push((handle, addr));
+                    }
                 }
             }
         }
@@ -2067,8 +2131,35 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
             // SAFETY: both ranges are descriptor slots the title owns.
             unsafe { std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, step as usize) };
         }
-        for (handle, old_addr) in old_structures {
-            if structure_view_at(handle) != Some(old_addr) {
+        if !old_structures.is_empty() {
+            let mut unshow: smallvec::SmallVec<[u64; 8]> = smallvec::SmallVec::new();
+            if STRUCTURE_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                unshow.extend(old_structures.iter().map(|&(h, _)| h));
+            } else {
+                let mut check: smallvec::SmallVec<[(u64, u64, u32, u32); 8]> = smallvec::SmallVec::new();
+                for (handle, old_addr) in old_structures {
+                    let [tag, i, generation] = read_record::<3>(handle);
+                    if tag == VIEW_TAG && generation >> KIND_SHIFT == 0 && maybe_structure_index(i) {
+                        check.push((handle, old_addr, i, generation));
+                    } else {
+                        unshow.push(handle);
+                    }
+                }
+                if !check.is_empty() {
+                    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+                    for (handle, old_addr, i, generation) in check {
+                        let new_addr = views
+                            .list
+                            .get(i as usize)
+                            .filter(|(_, current)| *current == generation)
+                            .and_then(|(view, _)| structure_address(view));
+                        if new_addr != Some(old_addr) {
+                            unshow.push(handle);
+                        }
+                    }
+                }
+            }
+            for handle in unshow {
                 crate::rt::unshow_handle(handle);
             }
         }
@@ -2404,5 +2495,36 @@ mod placed_view_tests {
         assert!(views.list.capacity() < 8_192);
         assert!(views.free.capacity() < 8_192);
         assert!(views.ownerless.capacity() < 8_192);
+    }
+
+    #[test]
+    fn structure_bitmap_tracks_exact_indices_and_clears_on_remove() {
+        let a = STRUCTURE_PAGE_BITS as u32 + 5;
+        let b = a + 64; // Same low 6 bits as `a`; old `i & 63` filter collided.
+        assert!(!maybe_structure_index(a));
+        assert!(!maybe_structure_index(b));
+
+        note_structure_index(a);
+        assert!(maybe_structure_index(a));
+        assert!(!maybe_structure_index(b));
+
+        // Duplicate set must not double-count.
+        let count_after_one = STRUCTURE_COUNT.load(std::sync::atomic::Ordering::Acquire);
+        note_structure_index(a);
+        assert_eq!(STRUCTURE_COUNT.load(std::sync::atomic::Ordering::Acquire), count_after_one);
+
+        note_structure_index(b);
+        assert!(maybe_structure_index(a) && maybe_structure_index(b));
+
+        clear_structure_index(a);
+        assert!(!maybe_structure_index(a));
+        assert!(maybe_structure_index(b));
+
+        clear_structure_index(b);
+        assert!(!maybe_structure_index(b));
+        note_structure_index(u32::MAX);
+        assert!(maybe_structure_index(u32::MAX));
+        clear_structure_index(u32::MAX);
+        assert!(!maybe_structure_index(u32::MAX));
     }
 }

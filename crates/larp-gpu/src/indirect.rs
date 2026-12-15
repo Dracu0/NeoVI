@@ -48,6 +48,7 @@ fn clamp_source(parts: u32) -> String {
         "static const uint SPLIT = {parts}u;\n\
          static const uint BUDGET = {BUDGET}u;\n\
          static const uint FINAL_GATHER = {FINAL_GATHER}u;\n\
+         #define DIAGNOSTICS {DIAGNOSTICS}\n\
          static const uint PART = {PART}u;\n\
          static const uint PART_WORDS = {}u;\n{SOURCE}",
         PART_BYTES / 4
@@ -92,9 +93,11 @@ static const uint GROUPS = 1u << 20;
 groupshared uint costs[64];
 groupshared uint fits[64];
 groupshared uint group_all_fit;
+#if DIAGNOSTICS
 groupshared uint largest_asked;
 groupshared uint all_asked;
 groupshared uint changed_count;
+#endif
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint eff_count = records;
@@ -200,9 +203,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint3 groups = uint3(0, 0, 0);
     uint3 orig = uint3(0, 0, 0);
     if (gi == 0) {
+#if DIAGNOSTICS
         largest_asked = 0;
         all_asked = 0;
         changed_count = 0;
+#endif
         group_all_fit = 0;
     }
     if (active && rkind <= 1) {
@@ -262,6 +267,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     }
     costs[gi] = cost;
     GroupMemoryBarrierWithGroupSync();
+#if DIAGNOSTICS
     if (active && rkind > 2 && asked != 0) {
         // Diagnostics, in the budget buffer's next words (below): the
         // largest group count a mesh record asked for, and the groups
@@ -270,6 +276,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         InterlockedMax(largest_asked, asked, was);
         InterlockedAdd(all_asked, min(asked, 1u << 24), was);
     }
+#endif
     // The group's own records: none for a group past a count buffer's
     // count (an execution may ask for thousands and count a few), which
     // touches the budget not at all, as its threads did not before.
@@ -335,6 +342,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     }
     GroupMemoryBarrierWithGroupSync();
     bool over = active && group_all_fit == 0u && fits[gi] == 0u;
+#if DIAGNOSTICS
     if (active) {
         // Diagnostics, budget words 5 and 6: aggregate changed records in
         // group-shared memory instead of issuing per-thread global atomics,
@@ -364,6 +372,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             InterlockedAdd(budget[5], changed_count, was);
         }
     }
+#endif
     if (!active) {
         return;
     }
@@ -638,6 +647,9 @@ pub(crate) fn bound_split(
 const IN_PARTS: u32 = 4;
 /// Bit 6 in diagnostics builds. A zero mask compiles the probe out of HLSL.
 const FINAL_GATHER: u32 = if cfg!(feature = "diagnostics") { 64 } else { 0 };
+/// Compiles diagnostic `budget[1,2,5,6]` groupshared reductions, sync barrier,
+/// and global UAV atomics out of HLSL in release builds.
+const DIAGNOSTICS: u32 = if cfg!(feature = "diagnostics") { 1 } else { 0 };
 
 fn split_flags(hash: &str) -> u32 {
     if FINAL_GATHER != 0 && matches!(hash, "2dc364df5d3278b8" | "940c2635dc1312f4") {
@@ -1621,13 +1633,13 @@ mod clamp_shader_tests {
 
         let active_source = clamp_source(SPLIT);
         let _ = compile_hlsl(&active_source);
-        // Verify both release (`FINAL_GATHER = 0`) and diagnostics (`FINAL_GATHER = 64`)
-        // shader variants compile cleanly under cs_5_1.
-        for fg in [0u32, 64u32] {
+        // Verify release and diagnostics shader variants compile cleanly under cs_5_1.
+        for (fg, diag) in [(0u32, 0u32), (64u32, 1u32)] {
             let variant = format!(
                 "static const uint SPLIT = {SPLIT}u;\n\
                  static const uint BUDGET = {BUDGET}u;\n\
                  static const uint FINAL_GATHER = {fg}u;\n\
+                 #define DIAGNOSTICS {diag}\n\
                  static const uint PART = {PART}u;\n\
                  static const uint PART_WORDS = {}u;\n{SOURCE}",
                 PART_BYTES / 4

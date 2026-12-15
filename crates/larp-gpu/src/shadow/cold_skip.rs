@@ -18,6 +18,20 @@ use std::ops::Range;
 /// Pages of a chunk: 2 MiB of 64 KiB pages.
 pub(crate) const CHUNK_PAGES: usize = 32;
 
+// watch batches 64 MiB journal stripes in ascending order into one Vec.
+// Chunk numbers use at most usize::BITS - 21 bits. Tag a stripe's scalar
+// floor separately so a real mark at its first chunk remains unambiguous.
+const FLOOR_TAG: usize = 1 << (usize::BITS - 1);
+const STRIPE_CHUNKS: usize = (64 << 20) / (65536 * CHUNK_PAGES);
+
+fn prune_freed_pages(first: usize, last: usize) {
+    // Partial frees share a journal page with live slots. The journal only
+    // receives page bounds, so retain those words conservatively.
+    if first < last {
+        crate::list::prune_waited((first as u64) << 16, (last as u64) << 16);
+    }
+}
+
 /// `LARP_COLD_SKIP`: 0 off, 1 on (default), 2 alternating (`alt`).
 pub(crate) fn mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
@@ -93,6 +107,7 @@ impl Written {
         touch_first: usize,
         touch_last: usize,
     ) {
+        prune_freed_pages(full_first, full_last);
         self.evict_marked(full_first, full_last, touch_first, touch_last, mode() != 0);
     }
 
@@ -127,6 +142,7 @@ impl Written {
     /// Shard-wide variant of [`Self::evict_range`] for ranges spanning at
     /// least all journal stripes (`>= 4 GiB`).
     pub(crate) fn evict_range_wide(&mut self, full_first: usize, full_last: usize) {
+        prune_freed_pages(full_first, full_last);
         self.evict_wide_marked(full_first, full_last, mode() != 0);
     }
 
@@ -150,32 +166,42 @@ impl Written {
     }
 
     /// Appends `[first, last)` written `(page, asking)` entries into `out` and,
-    /// when `marks` is `Some`, appends the covering `(chunk, mark)` pairs.
-    pub(crate) fn extend_noted(
+    /// when `marks` is `Some`, appends sparse covering `(chunk, mark)` pairs
+    /// clamped by `self.floor`, returning `self.floor` separately so callers
+    /// never need to materialize dense entries after `evict_range_wide`.
+    pub(crate) fn extend_noted_with_floor(
         &self,
         first: usize,
         last: usize,
         marks: Option<&mut Vec<(usize, u64)>>,
         out: &mut Vec<(usize, u64)>,
-    ) {
+    ) -> u64 {
         if let Some(marks) = marks {
             let first_chunk = first / CHUNK_PAGES;
             let last_chunk = last.div_ceil(CHUNK_PAGES);
-            if self.floor == 0 {
-                marks.extend(self.marks.range(first_chunk..last_chunk).map(|(&c, &m)| (c, m)));
-            } else {
-                let mut iter = self.marks.range(first_chunk..last_chunk).peekable();
-                for c in first_chunk..last_chunk {
-                    let m = if iter.peek().is_some_and(|&(&k, _)| k == c) {
-                        (*iter.next().unwrap().1).max(self.floor)
-                    } else {
-                        self.floor
-                    };
-                    marks.push((c, m));
-                }
-            }
+            let floor = self.floor;
+            marks.extend(
+                self.marks
+                    .range(first_chunk..last_chunk)
+                    .map(|(&c, &m)| (c, m.max(floor))),
+            );
         }
         out.extend(self.pages.range(first..last).map(|(&p, &w)| (p, w)));
+        self.floor
+    }
+
+    /// Preserve the journal's shared vector interface across multiple stripes.
+    pub(crate) fn extend_noted(
+        &self,
+        first: usize,
+        last: usize,
+        mut marks: Option<&mut Vec<(usize, u64)>>,
+        out: &mut Vec<(usize, u64)>,
+    ) {
+        if self.floor != 0 && first < last && let Some(entries) = marks.as_mut() {
+            entries.push((FLOOR_TAG | (first / CHUNK_PAGES), self.floor));
+        }
+        self.extend_noted_with_floor(first, last, marks, out);
     }
 }
 
@@ -199,6 +225,7 @@ pub(crate) struct Chunks<'a> {
     pages: Range<usize>,
     verified: &'a mut Vec<u64>,
     marks: &'a [(usize, u64)],
+    floor: u64,
 }
 
 impl<'a> Chunks<'a> {
@@ -207,6 +234,17 @@ impl<'a> Chunks<'a> {
         verified: &'a mut Vec<u64>,
         pages: Range<usize>,
         marks: &'a [(usize, u64)],
+    ) -> Self {
+        Self::with_floor(verified, pages, marks, 0)
+    }
+
+    /// Initializes a chunk cursor with a separate shard-wide `floor` scalar so
+    /// sparse `marks` remain monotonic after `evict_range_wide`.
+    pub(crate) fn with_floor(
+        verified: &'a mut Vec<u64>,
+        pages: Range<usize>,
+        marks: &'a [(usize, u64)],
+        floor: u64,
     ) -> Self {
         let count = pages
             .end
@@ -217,6 +255,7 @@ impl<'a> Chunks<'a> {
             pages,
             verified,
             marks,
+            floor,
         }
     }
 
@@ -224,8 +263,17 @@ impl<'a> Chunks<'a> {
         let chunk = page / CHUNK_PAGES;
         let mark = self
             .marks
-            .binary_search_by_key(&chunk, |m| m.0)
-            .map_or(0, |i| self.marks[i].1);
+            .binary_search_by_key(&(chunk, true), |&(key, _)| (key & !FLOOR_TAG, key & FLOOR_TAG == 0))
+            .map_or_else(
+                |i| {
+                    let stripe = chunk / STRIPE_CHUNKS;
+                    let first = self.marks[..i].partition_point(|&(key, _)| (key & !FLOOR_TAG) / STRIPE_CHUNKS < stripe);
+                    self.marks[..i].get(first)
+                        .filter(|&&(key, _)| key & FLOOR_TAG != 0)
+                        .map_or(self.floor, |&(_, floor)| floor)
+                },
+                |i| self.marks[i].1.max(self.floor),
+            );
         (chunk.saturating_sub(self.pages.start / CHUNK_PAGES), mark)
     }
 
@@ -497,9 +545,52 @@ mod tests {
         marks.clear();
         noted.clear();
         r.written.extend_noted(0, 64, Some(&mut marks), &mut noted);
-        assert_eq!(marks.len(), 2);
+        assert_eq!(marks, [(FLOOR_TAG, r.written.floor)]);
         let c_wide = Chunks::new(&mut r.verified, 0..64, &marks);
         assert!(!c_wide.unchanged(&(0..32)));
         assert!(!c_wide.unchanged(&(32..64)));
+    }
+
+    #[test]
+    fn journal_floors_are_sparse_and_do_not_leak_between_stripes() {
+        let pages = STRIPE_CHUNKS * CHUNK_PAGES;
+        let mut a = Written::new();
+        a.evict_wide_marked(0, pages, true);
+        a.note(0, 1, true);
+        let mut marks = Vec::new();
+        let mut noted = Vec::new();
+        a.extend_noted(0, pages, Some(&mut marks), &mut noted);
+        Written::new().extend_noted(pages, pages * 2, Some(&mut marks), &mut noted);
+        assert_eq!(marks.len(), 2);
+        let mut verified = Vec::new();
+        let cursor = Chunks::new(&mut verified, 0..pages * 2, &marks);
+        assert_eq!(cursor.of(0).1, 2);
+        assert_eq!(cursor.of(CHUNK_PAGES).1, 1);
+        assert_eq!(cursor.of(pages).1, 0);
+    }
+
+    #[test]
+    fn extend_noted_with_floor_stays_sparse_and_monotonic_after_wide_evict() {
+        let mut r = Rig::new(0, 128);
+        r.refresh(0, 127, true);
+        assert_eq!(r.refresh(0, 127, true), (vec![], 128));
+
+        r.written.evict_wide_marked(0, 128, true);
+        // Touch only chunk 2 after wide eviction; chunks 0, 1, 3 must not be materialized.
+        r.written.note(2 * CHUNK_PAGES + 1, 5, true);
+
+        let mut marks = Vec::new();
+        let mut noted = Vec::new();
+        let floor = r.written.extend_noted_with_floor(0, 128, Some(&mut marks), &mut noted);
+        assert!(floor > 0, "wide eviction must advance scalar floor");
+        assert_eq!(marks.len(), 1, "only touched chunk should be emitted sparsely");
+        assert_eq!(marks[0].0, 2);
+        assert!(marks[0].1 >= floor, "entry mark must stay >= floor");
+
+        let c = Chunks::with_floor(&mut r.verified, 0..128, &marks, floor);
+        for chunk in 0..4 {
+            let span = (chunk * CHUNK_PAGES)..((chunk + 1) * CHUNK_PAGES);
+            assert!(!c.unchanged(&span), "chunk {chunk} must invalidate against floor/mark");
+        }
     }
 }

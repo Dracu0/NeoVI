@@ -205,15 +205,27 @@ fn pass_state(list: usize, shard_idx: usize) -> (u64, Arc<PassState>) {
         return (PASS_EPOCHS[shard_idx].load(Relaxed), pass);
     }
     if map.len() >= PASS_SHARD_MOST {
-        // Prefer dropping idle (not-open) list states; fall back to clearing the shard.
+        // Drop only idle (not-open) list states; never evict live open lists.
+        let before = map.len();
         map.retain(|_, p| match p.0.try_lock() {
             Ok(g) => g.open,
             Err(_) => true,
         });
-        if map.len() >= PASS_SHARD_MOST {
-            map.clear();
+        if map.len() < before {
+            PASS_EPOCHS[shard_idx].fetch_add(1, Release);
         }
-        PASS_EPOCHS[shard_idx].fetch_add(1, Release);
+        if map.len() >= PASS_SHARD_MOST {
+            static OVERFLOW_WARNED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !OVERFLOW_WARNED.swap(true, Relaxed) {
+                tracing::warn!(
+                    shard = shard_idx,
+                    live = map.len(),
+                    cap = PASS_SHARD_MOST,
+                    "passes: shard saturated by open lists; soft-overflowing instead of clearing live state"
+                );
+            }
+        }
     }
     let pass = Arc::new(PassState(Mutex::new(Pass::default())));
     map.insert(list, pass.clone());

@@ -180,59 +180,108 @@ fn reload_dxil_unpromoted(container: &[u8], quad: bool) -> Option<Arc<[u8]>> {
         }
     }
 }
+static UNSHED_PENDING: AtomicBool = AtomicBool::new(false);
+static LAST_PERSIST_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[derive(Default)]
+struct UnshedQueue {
+    /// Lookup from `(stage, hash prefix)` to live `Shader` for O(1) dirty enqueue.
+    by_prefix: HashMap<(&'static str, Box<str>), std::sync::Weak<Shader>>,
+    /// Shaders needing DXIL or container shedding on the next drain.
+    shaders: Vec<Arc<Shader>>,
+    /// Newly populated unpromoted translation slots needing shedding.
+    unpromoted: Vec<(&'static str, Box<str>, bool, &'static UnpromotedSlot)>,
+    /// Entries whose `shed_misses` hit `MAX_SHED_MISSES`; retried once when
+    /// `shader_cache::persist_epoch()` advances after a cache write succeeds.
+    pinned_shaders: Vec<Arc<Shader>>,
+    pinned_unpromoted: Vec<(&'static str, Box<str>, bool, &'static UnpromotedSlot)>,
+    last_persist_epoch: u64,
+}
+
+static UNSHED: Mutex<Option<UnshedQueue>> = Mutex::new(None);
+
+fn register_unshed_shader(shader: &Arc<Shader>) {
+    let mut guard = UNSHED.lock().unwrap_or_else(|e| e.into_inner());
+    let q = guard.get_or_insert_with(UnshedQueue::default);
+    q.by_prefix.insert((shader.stage, Box::<str>::from(shader.hash.as_str())), Arc::downgrade(shader));
+    q.shaders.push(Arc::clone(shader));
+    UNSHED_PENDING.store(true, Ordering::Release);
+}
+
+fn queue_unshed_shader(stage: &'static str, hash: &str) {
+    let mut guard = UNSHED.lock().unwrap_or_else(|e| e.into_inner());
+    let q = guard.get_or_insert_with(UnshedQueue::default);
+    if let Some(shader) = q.by_prefix.get(&(stage, Box::<str>::from(hash))).and_then(std::sync::Weak::upgrade) {
+        q.shaders.push(shader);
+        UNSHED_PENDING.store(true, Ordering::Release);
+    }
+}
+
+fn queue_unshed_unpromoted(stage: &'static str, hash: &str, quad: bool, slot: &'static UnpromotedSlot) {
+    let mut guard = UNSHED.lock().unwrap_or_else(|e| e.into_inner());
+    let q = guard.get_or_insert_with(UnshedQueue::default);
+    q.unpromoted.push((stage, Box::<str>::from(hash), quad, slot));
+    UNSHED_PENDING.store(true, Ordering::Release);
+}
+
+pub(super) fn has_unshed() -> bool {
+    if !shed_dxil_enabled() {
+        return false;
+    }
+    UNSHED_PENDING.load(Ordering::Acquire)
+        || crate::shader_cache::persist_epoch() != LAST_PERSIST_EPOCH.load(Ordering::Acquire)
+}
+
 /// Drops translated DXIL bytecodes (including replaced and unpromoted slots)
 /// and persisted console containers once a batch drains, keeping binding
-/// metadata resident. Late pipelines reload DXIL from the shader cache and
-/// containers from `created-shaders.bin` on demand without re-pinning. Only
-/// sheds a slot when its persisted backing copy matches the held bytes (shader
-/// cache for translations, `shader_replace` for replaced shaders,
-/// `created-shaders.bin` for console containers).
+/// metadata resident. Walks only dirty entries queued in [`UNSHED`] instead of
+/// scanning all of `SHADERS`/`UNPROMOTED`.
 pub(crate) fn shed_dxil() {
     if !shed_dxil_enabled()
         || (KEPT[2].load(Ordering::Relaxed) == 0 && KEPT[0].load(Ordering::Relaxed) == 0)
     {
         return;
     }
-    let snapshot: Vec<Arc<Shader>> = {
-        let guard = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
-        guard.as_ref().map(|m| m.values().cloned().collect()).unwrap_or_default()
-    };
-    let cache_open = crate::shader_cache::disk_open();
-    let unpromoted_targets: Vec<(usize, bool, &'static UnpromotedSlot)> = if !cache_open {
-        Vec::new()
-    } else {
-        let guard = UNPROMOTED.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(map) = guard.as_ref()
-            && map.values().any(|inner| !inner.is_empty())
-        {
-            snapshot
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| s.container_len > 0)
-                .flat_map(|(idx, s)| {
-                    [false, true].into_iter().filter_map(move |quad| {
-                        let slot = map.get(&(s.stage, quad))?.get(s.hash.as_str())?;
-                        if !slot
-                            .get()
-                            .and_then(Option::as_ref)
-                            .is_some_and(|t| t.needs_shed_probe(true))
-                        {
-                            return None;
-                        }
-                        let ptr: *const UnpromotedSlot = std::ptr::from_ref(&**slot);
-                        // SAFETY: same invariant as `unpromoted_slot`.
-                        Some((idx, quad, unsafe { &*ptr }))
-                    })
-                })
-                .collect()
-        } else {
-            Vec::new()
+    let cur_epoch = crate::shader_cache::persist_epoch();
+    let (snapshot, unpromoted_raw, resolved_unpromoted) = {
+        let mut guard = UNSHED.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(q) = guard.as_mut() else {
+            return;
+        };
+        if cur_epoch != q.last_persist_epoch {
+            q.last_persist_epoch = cur_epoch;
+            LAST_PERSIST_EPOCH.store(cur_epoch, Ordering::Release);
+            for s in q.pinned_shaders.drain(..) {
+                s.reset_shed_misses();
+                q.shaders.push(s);
+            }
+            for item in q.pinned_unpromoted.drain(..) {
+                if let Some(t) = item.3.get().and_then(Option::as_ref) {
+                    t.shed_misses.store(0, Ordering::Relaxed);
+                }
+                q.unpromoted.push(item);
+            }
         }
+        let shaders = std::mem::take(&mut q.shaders);
+        let unpromoted = std::mem::take(&mut q.unpromoted);
+        let resolved: Vec<Option<Arc<Shader>>> = unpromoted
+            .iter()
+            .map(|(stage, hash, _, _)| q.by_prefix.get(&(*stage, hash.clone())).and_then(std::sync::Weak::upgrade))
+            .collect();
+        UNSHED_PENDING.store(false, Ordering::Release);
+        (shaders, unpromoted, resolved)
     };
-    let mut cached_containers: HashMap<usize, Option<Arc<Vec<u8>>>> = HashMap::new();
+    if snapshot.is_empty() && unpromoted_raw.is_empty() {
+        return;
+    }
+    let cache_open = crate::shader_cache::disk_open();
+    let mut retry_shaders: Vec<Arc<Shader>> = Vec::new();
+    let mut pinned_shaders: Vec<Arc<Shader>> = Vec::new();
+    let mut retry_unpromoted = Vec::new();
+    let mut pinned_unpromoted = Vec::new();
     let mut count = 0u64;
     let mut freed = 0u64;
-    for (idx, s) in snapshot.iter().enumerate() {
+    for s in &snapshot {
         let mut container_for_shader: Option<Arc<Vec<u8>>> = None;
         let mut fetched = false;
         let mut get_container = || -> Option<Arc<Vec<u8>>> {
@@ -252,30 +301,47 @@ pub(crate) fn shed_dxil() {
             count += 1;
             freed += bytes;
         }
-        if fetched {
-            cached_containers.insert(idx, container_for_shader);
-        }
     }
-    for (idx, quad, slot) in unpromoted_targets {
-        let s = &snapshot[idx];
-        let container = cached_containers
-            .entry(idx)
-            .or_insert_with(|| s.container_bytes())
-            .as_deref();
-        let Some(container) = container else { continue };
+    for ((stage, hash, quad, slot), shader_opt) in unpromoted_raw.into_iter().zip(resolved_unpromoted) {
+        if !cache_open {
+            retry_unpromoted.push((stage, hash, quad, slot));
+            continue;
+        }
+        let Some(t) = slot.get().and_then(Option::as_ref) else {
+            continue;
+        };
+        if !t.has_dxil() {
+            continue;
+        }
+        if !t.needs_shed_probe(true) {
+            pinned_unpromoted.push((stage, hash, quad, slot));
+            continue;
+        }
+        let Some(s) = shader_opt else {
+            continue;
+        };
+        let Some(container) = s.container_bytes() else {
+            retry_unpromoted.push((stage, hash, quad, slot));
+            continue;
+        };
         if let Some(bytes) = shed_slot(
             slot,
-            &s.hash,
-            s.stage,
+            &hash,
+            stage,
             quad,
-            &mut |q, expected| crate::shader_cache::has_cached_dxil(container, q, true, expected),
+            &mut |q, expected| crate::shader_cache::has_cached_dxil(&container, q, true, expected),
             &|_, _| None,
         ) {
             count += 1;
             freed += bytes;
+        } else if t.has_dxil() {
+            if t.shed_misses.load(Ordering::Relaxed) >= MAX_SHED_MISSES {
+                pinned_unpromoted.push((stage, hash, quad, slot));
+            } else {
+                retry_unpromoted.push((stage, hash, quad, slot));
+            }
         }
     }
-    drop(cached_containers);
     let mut shed_containers = 0u64;
     let mut freed_containers = 0u64;
     if KEPT[0].load(Ordering::Relaxed) > 0 {
@@ -287,6 +353,29 @@ pub(crate) fn shed_dxil() {
                 }
             }
         });
+    }
+    for s in snapshot {
+        if s.has_retryable_dxil(cache_open) {
+            retry_shaders.push(s);
+        } else if s.has_pinned_dxil(cache_open) {
+            pinned_shaders.push(s);
+        }
+    }
+    if !retry_shaders.is_empty()
+        || !retry_unpromoted.is_empty()
+        || !pinned_shaders.is_empty()
+        || !pinned_unpromoted.is_empty()
+    {
+        let mut guard = UNSHED.lock().unwrap_or_else(|e| e.into_inner());
+        let q = guard.get_or_insert_with(UnshedQueue::default);
+        let has_retry = !retry_shaders.is_empty() || !retry_unpromoted.is_empty();
+        q.shaders.extend(retry_shaders);
+        q.unpromoted.extend(retry_unpromoted);
+        q.pinned_shaders.extend(pinned_shaders);
+        q.pinned_unpromoted.extend(pinned_unpromoted);
+        if has_retry {
+            UNSHED_PENDING.store(true, Ordering::Release);
+        }
     }
     if count > 0 {
         tracing::info!(
@@ -333,6 +422,10 @@ fn shared_shader(stage: &'static str, full: blake3::Hash, bytes: Cow<'_, [u8]>) 
                 quad: OnceLock::new(),
             });
             entry.insert(Arc::clone(&shader));
+            drop(shaders);
+            if len > 0 {
+                register_unshed_shader(&shader);
+            }
             shader
         }
     }
@@ -393,6 +486,31 @@ impl Translated {
 }
 
 impl Shader {
+    fn reset_shed_misses(&self) {
+        for slot in [&self.translated, &self.unreplaced, &self.quad] {
+            if let Some(t) = slot.get().and_then(Option::as_ref) {
+                t.shed_misses.store(0, Ordering::Relaxed);
+            }
+        }
+    }
+    fn has_retryable_dxil(&self, cache_open: bool) -> bool {
+        self.container_len > 0
+            && [&self.translated, &self.unreplaced, &self.quad]
+                .into_iter()
+                .any(|slot| slot.get().and_then(Option::as_ref).is_some_and(|t| t.needs_shed_probe(cache_open)))
+    }
+    fn has_pinned_dxil(&self, cache_open: bool) -> bool {
+        self.container_len > 0
+            && [&self.translated, &self.unreplaced, &self.quad]
+                .into_iter()
+                .any(|slot| {
+                    slot.get().and_then(Option::as_ref).is_some_and(|t| {
+                        (t.replaced || cache_open)
+                            && t.has_dxil()
+                            && t.shed_misses.load(Ordering::Relaxed) >= MAX_SHED_MISSES
+                    })
+                })
+    }
     /// In-memory snapshot of the console container, without touching disk.
     pub(super) fn held_container(&self) -> Option<Arc<Vec<u8>>> {
         self.container.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -727,6 +845,7 @@ impl Shader {
                         );
                     }
                     t.store_dxil();
+                    queue_unshed_shader(self.stage, &self.hash);
                 }
                 match &done {
                     Ok(t) => tracing::trace!(
@@ -797,7 +916,11 @@ impl Shader {
             let done = translate(&container, false, false, spill_cell);
             drop(zone);
             match done {
-                Ok(mut t) => { t.store_dxil(); Some(t) },
+                Ok(mut t) => {
+                    t.store_dxil();
+                    queue_unshed_shader(self.stage, &self.hash);
+                    Some(t)
+                },
                 Err(e) => {
                     tracing::warn!(
                         stage = self.stage,
@@ -848,6 +971,7 @@ impl Shader {
             match done {
                 Ok(mut t) => {
                     t.store_dxil();
+                    queue_unshed_unpromoted(self.stage, &self.hash, quad, slot);
                     Some(t)
                 }
                 Err(e) => {
@@ -899,7 +1023,9 @@ impl Shader {
                 let done = translate(&container, true, false, None);
                 drop(zone);
                 match done {
-                    Ok(mut t) => { t.store_dxil();
+                    Ok(mut t) => {
+                        t.store_dxil();
+                        queue_unshed_shader(self.stage, &self.hash);
                         let first = depth_first(&container);
                         let stores = t.stores || t.stores_images;
                         tracing::trace!(
@@ -947,7 +1073,7 @@ fn shed_slot(
         let _ = t.shed_misses.fetch_update(
             Ordering::Relaxed,
             Ordering::Relaxed,
-            |n| (n < u8::MAX).then_some(n + 1),
+            |n| n.checked_add(1),
         );
         return None;
     }
@@ -957,6 +1083,7 @@ fn shed_slot(
     }
     let taken = guard.take()?;
     drop(guard);
+    t.shed_misses.store(0, Ordering::Relaxed);
     let len = taken.len() as u64;
     KEPT[2].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     KEPT[3].fetch_sub(len, std::sync::atomic::Ordering::Relaxed);

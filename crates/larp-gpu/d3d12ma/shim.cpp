@@ -42,17 +42,17 @@
 #include <unordered_map>
 #include <vector>
 
-// For the tests (`texheap`): the next this many growths of the heaps' counts throw as an
-// allocation that fails would. Zero otherwise. (LarpCity PR #5691.)
-static std::atomic<int> fail_growths{0};
+// For the tests (`texheap`): thread-local so parallel WARP tests cannot steal
+// another test's injected `std::bad_alloc` failures. Zero otherwise. (LarpCity PR #5691.)
+static thread_local int fail_growths = 0;
 
 extern "C" void larp_d3d12ma_fail_growths(int count) { fail_growths = count; }
 
 // Before each growth of the heaps' counts: throws where the tests asked it to.
 static void growth() {
-    int left = fail_growths.load();
-    while (left > 0) {
-        if (fail_growths.compare_exchange_weak(left, left - 1)) throw std::bad_alloc();
+    if (fail_growths > 0) {
+        --fail_growths;
+        throw std::bad_alloc();
     }
 }
 
@@ -74,8 +74,6 @@ static const GUID PIECE = { 0x5c2e8e1b, 0x93f4, 0x4b0c, { 0xa6, 0xd1, 0x3e, 0x7f
 namespace D3D12MA {
 // D3D12MemAlloc.cpp: the TLSF worst-case search narrowed to the lists that can hold the allocation.
 extern std::atomic<bool> g_LarpTlsfNarrowSearch;
-// D3D12MemAlloc.cpp: ramp custom-pool blocks from 1/8 to 1x BlockSize without enabling committed fallback.
-extern std::atomic<bool> g_LarpBlockRamp;
 }
 
 // VODKA #971: true while `cardmem` sees VRAM over target, so emptied pool heaps are freed
@@ -156,13 +154,17 @@ struct Heaps {
         int pool;
     };
     std::unordered_map<ID3D12Heap*, Held> taken;
+    // Sum of `Held::block_size` across all non-empty blocks in `taken` (under `lock`).
+    UINT64 non_empty_block_bytes = 0;
     // Under lock, including equal-size replacements and actual destruction
     // after GPU retirement. Rejected trial placements never become pieces.
     UINT64 revision[POOL_COUNT] = {};
+    std::atomic<uint32_t> pending_trim_mask{0};
     std::atomic<UINT64> sparse_scan{0};
 };
 
 static UINT64 trim_pool_empty_blocks_locked(Heaps* heaps, int pool_idx, UINT* freed_blocks = nullptr);
+static void drain_pending_trim_locked(Heaps* heaps);
 
 static const UINT64 MEDIUM_MOST   = 1ULL << 20;   // 1 MiB
 static const UINT64 RT_SMALL_MOST = 2ULL << 20;   // 2 MiB
@@ -233,12 +235,17 @@ struct Piece final : IUnknown {
             const UINT64 block_size = heap_block_size(heap);
             std::lock_guard<std::mutex> g(heaps->lock);
             growth();
-            Heaps::Held& held = heaps->taken[heap];
+            auto [it, inserted] = heaps->taken.try_emplace(heap, Heaps::Held{0, 0, pool});
+            Heaps::Held& held = it->second;
             held.taken += size;
-            if (block_size) {
-                held.block_size = block_size;
-            } else if (!held.block_size) {
-                held.block_size = heaps->sizes[pool];
+            const UINT64 next_block = block_size ? block_size : (held.block_size ? held.block_size : heaps->sizes[pool]);
+            if (inserted) {
+                held.block_size = next_block;
+                heaps->non_empty_block_bytes += next_block;
+            } else if (held.block_size != next_block) {
+                heaps->non_empty_block_bytes -= (std::min)(heaps->non_empty_block_bytes, held.block_size);
+                held.block_size = next_block;
+                heaps->non_empty_block_bytes += next_block;
             }
             held.pool = pool;
             ++heaps->revision[pool];
@@ -268,6 +275,8 @@ struct Piece final : IUnknown {
                     if (it != owner->taken.end()) {
                         it->second.taken -= (std::min)(it->second.taken, size);
                         if (it->second.taken == 0) {
+                            owner->non_empty_block_bytes -=
+                                (std::min)(owner->non_empty_block_bytes, it->second.block_size);
                             owner->taken.erase(it);
                             freed_heap = true;
                         }
@@ -275,8 +284,12 @@ struct Piece final : IUnknown {
                     }
                 }
                 allocation->Release();
-                if (freed_heap && g_over_budget.load(std::memory_order_acquire)) {
-                    trim_pool_empty_blocks_locked(owner, release_pool);
+                // Defer `TrimEmptyBlocks` out of `Piece::Release()` to avoid
+                // blocking arbitrary drop paths on `BlockVector::m_Mutex` and
+                // `ID3D12Heap::Release()`. Drained in `trim_empty()` and on
+                // `AllocateMemory` OOM retry.
+                if (freed_heap) {
+                    owner->pending_trim_mask.fetch_or(1u << release_pool, std::memory_order_release);
                 }
             } else {
                 allocation->Release();
@@ -321,13 +334,16 @@ static HRESULT create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block,
     made->block = block;
     made->cache = (flags & LARP_D3D12MA_INFO_CACHE) != 0;
     D3D12MA::g_LarpTlsfNarrowSearch.store((flags & LARP_D3D12MA_NARROW_SEARCH) != 0, std::memory_order_relaxed);
-    D3D12MA::g_LarpBlockRamp.store((flags & LARP_D3D12MA_BLOCK_RAMP) != 0, std::memory_order_relaxed);
+    const bool block_ramp = (flags & LARP_D3D12MA_BLOCK_RAMP) != 0;
     const bool residency_tiers = (flags & LARP_D3D12MA_RESIDENCY_TIERS) != 0;
     for (int i = 0; i < POOL_COUNT; ++i) made->sizes[i] = block_for_pool(block, i);
     HRESULT hr = D3D12MA::CreateAllocator(&desc, &made->allocator);
     for (int i = 0; SUCCEEDED(hr) && i < POOL_COUNT; ++i) {
         D3D12MA::POOL_DESC pool = {};
         pool.Flags = D3D12MA_RECOMMENDED_POOL_FLAGS;
+        if (block_ramp) {
+            pool.Flags = static_cast<D3D12MA::POOL_FLAGS>(pool.Flags | D3D12MA::POOL_FLAG_BLOCK_RAMP);
+        }
         pool.HeapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
         pool.HeapFlags = holds(is_target_pool(i)) | D3D12MA_RECOMMENDED_HEAP_FLAGS;
         pool.BlockSize = made->sizes[i];
@@ -462,8 +478,15 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
         piece = piece_for(heaps, allocation, pool);
     } else {
         pool = pool_for(target, on_small, info->SizeInBytes);
+        UINT64 grow_bytes = heaps->sizes[pool];
+        if (may_grow) {
+            std::shared_lock<std::shared_mutex> poolRead(heaps->poolLock);
+            if (heaps->pools[pool]) {
+                grow_bytes = heaps->pools[pool]->NextBlockSize(info->SizeInBytes);
+            }
+        }
         // Query `cardmem` before taking `poolLock` so lock ordering stays strictly LOOK -> poolLock.
-        const bool can_grow = may_grow ? (may_grow(heaps->sizes[pool]) != 0) : (grow != 0);
+        const bool can_grow = may_grow ? (may_grow(grow_bytes) != 0) : (grow != 0);
         {
             std::shared_lock<std::shared_mutex> poolRead(heaps->poolLock);
             D3D12MA::ALLOCATION_DESC in = {};
@@ -471,7 +494,13 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
             in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY |
                        (can_grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE);
             hr = heaps->allocator->AllocateMemory(&in, info, &allocation);
+            if (FAILED(hr) && heaps->pending_trim_mask.load(std::memory_order_acquire) != 0) {
+                // Drain deferred empty-block trims before giving up or growing (poolLock -> m_Mutex).
+                drain_pending_trim_locked(heaps);
+                hr = heaps->allocator->AllocateMemory(&in, info, &allocation);
+            }
             if (FAILED(hr) && !can_grow) {
+                drain_pending_trim_locked(heaps);
                 in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY;
                 hr = heaps->allocator->AllocateMemory(&in, info, &allocation);
                 *how = 1;
@@ -539,14 +568,52 @@ extern "C" HRESULT larp_d3d12ma_texture_budgeted(Heaps* heaps, ID3D12Device* dev
     });
 }
 
+// Only the room estimate needs pool statistics. Ordinary budget snapshots
+// on every allocation must remain independent of the number of blocks.
+static thread_local bool t_sample_empty = false;
+static thread_local UINT64 t_last_empty_bytes = 0;
+static thread_local bool t_has_last_empty_bytes = false;
+
+static UINT64 compute_empty_bytes_locked(Heaps* heaps) {
+    UINT64 pooled_blocks = 0;
+    for (D3D12MA::Pool* pool : heaps->pools) {
+        if (!pool) continue;
+        D3D12MA::Statistics s = {};
+        pool->GetStatistics(&s);
+        pooled_blocks += s.BlockBytes;
+    }
+    UINT64 non_empty = 0;
+    {
+        std::lock_guard<std::mutex> g(heaps->lock);
+        non_empty = heaps->non_empty_block_bytes;
+    }
+    return pooled_blocks > non_empty ? pooled_blocks - non_empty : 0;
+}
+
+extern "C" void larp_d3d12ma_sample_empty_bytes() {
+    t_sample_empty = true;
+    t_has_last_empty_bytes = false;
+}
+
+extern "C" UINT64 larp_d3d12ma_last_empty_bytes(UINT8* valid) {
+    if (valid) *valid = t_has_last_empty_bytes ? 1 : 0;
+    return t_last_empty_bytes;
+}
+
 // The bytes of the allocator's heaps of the card's own memory, and those of them in pieces taken (the
-// allocator's own counts; no pass over its heaps).
+// allocator's own counts; no pass over its heaps). Also records exact empty-block bytes for the
+// calling thread (`larp_d3d12ma_last_empty_bytes`).
 extern "C" void larp_d3d12ma_bytes(Heaps* heaps, UINT64* all, UINT64* taken) {
     std::shared_lock<std::shared_mutex> poolRead(heaps->poolLock);
     D3D12MA::Budget own = {};
     heaps->allocator->GetBudget(&own, nullptr);
     *all = own.Stats.BlockBytes;
     *taken = own.Stats.AllocationBytes;
+    if (t_sample_empty) {
+        t_sample_empty = false;
+        t_last_empty_bytes = compute_empty_bytes_locked(heaps);
+        t_has_last_empty_bytes = true;
+    }
 }
 
 // Where `texture`'s piece lies: its heap (as a number; 0 for a texture with a heap of its own or not
@@ -672,8 +739,47 @@ extern "C" UINT32 larp_d3d12ma_last_refusal() noexcept {
     return static_cast<UINT32>(last_refusal);
 }
 
-static constexpr bool fuller(UINT64 there, UINT64 here) { return here != 0 && there > here; }
-static_assert(!fuller(10, 10) && !fuller(0, 10) && fuller(11, 10));
+struct U128 {
+    UINT64 hi;
+    UINT64 lo;
+};
+
+static constexpr U128 mul_u64(UINT64 a, UINT64 b) noexcept {
+    const UINT64 a_lo = a & 0xffffffffULL;
+    const UINT64 a_hi = a >> 32;
+    const UINT64 b_lo = b & 0xffffffffULL;
+    const UINT64 b_hi = b >> 32;
+    const UINT64 p0 = a_lo * b_lo;
+    const UINT64 p1 = a_lo * b_hi;
+    const UINT64 p2 = a_hi * b_lo;
+    const UINT64 p3 = a_hi * b_hi;
+    const UINT64 mid = (p0 >> 32) + (p1 & 0xffffffffULL) + (p2 & 0xffffffffULL);
+    const UINT64 lo = (p0 & 0xffffffffULL) | (mid << 32);
+    const UINT64 hi = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32);
+    return { hi, lo };
+}
+
+// 128-bit occupancy ratio comparison: `there / there_block > here / here_block`.
+static constexpr bool fuller(UINT64 there, UINT64 there_block, UINT64 here, UINT64 here_block) noexcept {
+    if (here == 0 || here_block == 0 || there_block == 0) return false;
+    const U128 lhs = mul_u64(there, here_block);
+    const U128 rhs = mul_u64(here, there_block);
+    return lhs.hi > rhs.hi || (lhs.hi == rhs.hi && lhs.lo > rhs.lo);
+}
+static_assert(!fuller(10, 100, 10, 100) && !fuller(0, 100, 10, 100) && fuller(11, 100, 10, 100));
+static_assert(fuller(5, 16, 6, 32) && !fuller(6, 32, 5, 16));
+static_assert(!fuller(1, 2, 2, 4));
+static_assert(!fuller(UINT64_MAX / 2, UINT64_MAX, UINT64_MAX / 2, UINT64_MAX));
+
+static void drain_pending_trim_locked(Heaps* heaps) {
+    const uint32_t mask = heaps->pending_trim_mask.exchange(0, std::memory_order_acq_rel);
+    if (mask == 0) return;
+    for (int p = 0; p < POOL_COUNT; ++p) {
+        if (mask & (1u << p)) {
+            trim_pool_empty_blocks_locked(heaps, p);
+        }
+    }
+}
 
 // A texture like `old` (its description and pool) in `state`, placed in the free space of a heap
 // there is that holds more than `old`'s heap holds: no heap is made for it. `old` is left as it is;
@@ -702,6 +808,7 @@ extern "C" UINT64 larp_d3d12ma_trim_empty_stats(Heaps* heaps, UINT32* freed_bloc
     UINT32 total_blocks = 0;
     guarded([&]() -> HRESULT {
         std::shared_lock<std::shared_mutex> poolRead(heaps->poolLock);
+        heaps->pending_trim_mask.exchange(0, std::memory_order_acq_rel);
         for (int p = 0; p < POOL_COUNT; ++p) {
             UINT blocks = 0;
             freed += trim_pool_empty_blocks_locked(heaps, p, &blocks);
@@ -752,7 +859,11 @@ static HRESULT relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old,
             auto was = heaps->taken.find(old_heap);
             const UINT64 there = at == heaps->taken.end() ? 0 : at->second.taken;
             const UINT64 here = was == heaps->taken.end() ? 0 : was->second.taken;
-            denser = fuller(there, here);
+            const UINT64 there_block =
+                at == heaps->taken.end() ? 0 : (at->second.block_size ? at->second.block_size : heaps->sizes[pool]);
+            const UINT64 here_block =
+                was == heaps->taken.end() ? 0 : (was->second.block_size ? was->second.block_size : heaps->sizes[pool]);
+            denser = fuller(there, there_block, here, here_block);
         }
     } catch (...) {
         // Nothing holds the allocation yet.

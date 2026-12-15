@@ -4846,9 +4846,6 @@ void BlockMetadata_TLSF::GetAllocationInfo(AllocHandle allocHandle, VIRTUAL_ALLO
 // larp: the worst case of `CreateAllocationRequest` below searches only the lists that can hold
 // the allocation (`larp_d3d12ma_create`, LARP_TEXHEAP_FAST_SEARCH); false: every list, as released.
 std::atomic<bool> g_LarpTlsfNarrowSearch{true};
-// larp: when true, pools with a 512 KiB-aligned `BlockSize` ramp block sizes up from 1/8 to 1x
-// while keeping `m_Desc.BlockSize != 0` so `SupportsCommittedAllocations()` stays false.
-std::atomic<bool> g_LarpBlockRamp{false};
 
 bool BlockMetadata_TLSF::CreateAllocationRequest(
     UINT64 allocSize,
@@ -5849,6 +5846,7 @@ public:
 
     void Free(Allocation* hAllocation);
     UINT FreeEmptyBlocks(UINT64* pBytesFreed = NULL);
+    UINT64 CalcNextBlockSize(UINT64 size);
 
     HRESULT CreateResource(
         UINT64 size,
@@ -6163,6 +6161,7 @@ public:
 
     HRESULT Init();
     UINT TrimEmptyBlocks(UINT64* pBytesFreed = NULL);
+    UINT64 NextBlockSize(UINT64 allocSize);
     void GetStatistics(Statistics& outStats);
     void CalculateStatistics(DetailedStatistics& outStats);
     void AddDetailedStatistics(DetailedStatistics& inoutStats);
@@ -8908,6 +8907,29 @@ HRESULT BlockVector::CreateResource(
     return hr;
 }
 
+UINT64 BlockVector::CalcNextBlockSize(UINT64 size)
+{
+    UINT64 newBlockSize = m_PreferredBlockSize;
+    if (!m_ExplicitBlockSize)
+    {
+        MutexLockRead lock(m_Mutex, m_hAllocator->UseMutex());
+        const UINT64 maxExistingBlockSize = CalcMaxBlockSize();
+        for (UINT i = 0; i < NEW_BLOCK_SIZE_SHIFT_MAX; ++i)
+        {
+            const UINT64 smallerNewBlockSize = newBlockSize / 2;
+            if (smallerNewBlockSize > maxExistingBlockSize && smallerNewBlockSize >= size * 2)
+            {
+                newBlockSize = smallerNewBlockSize;
+            }
+            else
+            {
+                break;
+            }
+        }
+    }
+    return newBlockSize;
+}
+
 void BlockVector::AddStatistics(Statistics& inoutStats)
 {
     MutexLockRead lock(m_Mutex, m_hAllocator->UseMutex());
@@ -9859,7 +9881,7 @@ PoolPimpl::PoolPimpl(AllocatorPimpl* allocator, const POOL_DESC& desc)
     m_BlockVector(NULL),
     m_Name(NULL)
 {
-    const bool canRamp = g_LarpBlockRamp.load(std::memory_order_relaxed) &&
+    const bool canRamp = (desc.Flags & POOL_FLAG_BLOCK_RAMP) != 0 &&
         desc.BlockSize != 0 &&
         (desc.BlockSize & ((512ULL << 10) - 1)) == 0;
     const bool explicitBlockSize = (desc.BlockSize != 0) && !canRamp;
@@ -9900,6 +9922,11 @@ HRESULT PoolPimpl::Init()
 UINT PoolPimpl::TrimEmptyBlocks(UINT64* pBytesFreed)
 {
     return m_BlockVector->FreeEmptyBlocks(pBytesFreed);
+}
+
+UINT64 PoolPimpl::NextBlockSize(UINT64 allocSize)
+{
+    return m_BlockVector->CalcNextBlockSize(allocSize);
 }
 
 void PoolPimpl::GetStatistics(Statistics& outStats)
@@ -10312,6 +10339,12 @@ UINT Pool::TrimEmptyBlocks(UINT64* pBytesFreed)
 {
     D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
     return m_Pimpl->TrimEmptyBlocks(pBytesFreed);
+}
+
+UINT64 Pool::NextBlockSize(UINT64 allocSize)
+{
+    D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
+    return m_Pimpl->NextBlockSize(allocSize);
 }
 
 void Pool::ReleaseThis()

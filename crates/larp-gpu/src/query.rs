@@ -280,7 +280,9 @@ fn take_chunk() -> Option<Chunk> {
         CHUNK_POOL_ACTIVE.store(true, Ordering::Relaxed);
         return Some(c);
     }
-    chunk()
+    let c = chunk()?;
+    CHUNK_POOL_ACTIVE.store(true, Ordering::Relaxed);
+    Some(c)
 }
 
 fn return_chunks(chunks: &mut Vec<Chunk>) {

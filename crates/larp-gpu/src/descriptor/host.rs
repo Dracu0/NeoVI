@@ -1546,6 +1546,9 @@ impl HostHeap {
         if index >= self.count {
             return false;
         }
+        if !self.sampler {
+            ensure_neutral_textures();
+        }
         let mut made = self.made.lock(index);
         let shows = self.kept.get(index as usize).is_some_and(|k| {
             k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|kept| kept.as_raw() == texture.as_raw())
@@ -1872,6 +1875,7 @@ impl HostHeap {
         };
         let kept = make_shaped(view, at)?;
         let (stand_in, fallback_shape) = if kept.is_none() {
+            ensure_neutral_textures();
             neutral_for(view, at)
         } else {
             (None, 0)
@@ -1904,6 +1908,7 @@ impl HostHeap {
         };
         let kept = make_raw_uav(view, at)?;
         let (stand_in, fallback_shape) = if kept.is_none() {
+            ensure_neutral_textures();
             neutral_for(view, at)
         } else {
             (None, 0)
@@ -2508,6 +2513,10 @@ impl HostHeap {
                     return Mirrored::Resolved(Some(view));
                 }
             }
+        }
+        // Initialize batched 1x1 neutral textures strictly outside `MadeSlot`.
+        if !self.sampler {
+            ensure_neutral_textures();
         }
         #[cfg(not(feature = "diagnostics"))]
         let mut made = self.made.lock(index);
@@ -4999,7 +5008,7 @@ impl TextureSide {
                 let this = *resource as crate::object::This;
                 TextureSide {
                     cast: placed && !crate::resource::made_for_views(this),
-                    copy: crate::resource::host_side(this).map(|(copy, _)| copy),
+                    copy: crate::resource::host_copy(this),
                     twin: None,
                     alias: crate::resource::alias_of(this).map(|source| source as usize),
                 }
@@ -5183,96 +5192,130 @@ fn neutral_kind(raw_format: u32) -> NeutralKind {
     }
 }
 
-/// Shared 1x1 neutral texels for 2D texture views waiting for their uploads,
-/// allocated lazily per [`NeutralKind`] only when first hit.
-fn neutral_texture(host: &crate::host::Host, kind: NeutralKind) -> Option<&'static ID3D12Resource> {
-    use std::sync::OnceLock;
+const ALL_NEUTRAL_KINDS: [NeutralKind; 5] = [
+    NeutralKind::UnormGray,
+    NeutralKind::SnormZero,
+    NeutralKind::UintZero,
+    NeutralKind::SintZero,
+    NeutralKind::FloatZero,
+];
 
-    static UNORM_GRAY: OnceLock<Option<ID3D12Resource>> = OnceLock::new();
-    static SNORM_ZERO: OnceLock<Option<ID3D12Resource>> = OnceLock::new();
-    static UINT_ZERO: OnceLock<Option<ID3D12Resource>> = OnceLock::new();
-    static SINT_ZERO: OnceLock<Option<ID3D12Resource>> = OnceLock::new();
-    static FLOAT_ZERO: OnceLock<Option<ID3D12Resource>> = OnceLock::new();
-    let slot = match kind {
-        NeutralKind::UnormGray => &UNORM_GRAY,
-        NeutralKind::SnormZero => &SNORM_ZERO,
-        NeutralKind::UintZero => &UINT_ZERO,
-        NeutralKind::SintZero => &SINT_ZERO,
-        NeutralKind::FloatZero => &FLOAT_ZERO,
-    };
-    slot.get_or_init(|| make_neutral_texture(host, kind)).as_ref()
+fn neutral_index(kind: NeutralKind) -> usize {
+    match kind {
+        NeutralKind::UnormGray => 0,
+        NeutralKind::SnormZero => 1,
+        NeutralKind::UintZero => 2,
+        NeutralKind::SintZero => 3,
+        NeutralKind::FloatZero => 4,
+    }
 }
 
-fn make_neutral_texture(host: &crate::host::Host, kind: NeutralKind) -> Option<ID3D12Resource> {
+static NEUTRAL_TEXTURES: std::sync::OnceLock<Option<[ID3D12Resource; 5]>> =
+    std::sync::OnceLock::new();
+
+/// Ensures all 5 1x1 neutral textures are initialized once outside `MadeSlot`.
+fn ensure_neutral_textures() {
+    if NEUTRAL_TEXTURES.get().is_some() {
+        return;
+    }
+    if let Some(host) = host() {
+        let _ = NEUTRAL_TEXTURES.get_or_init(|| make_neutral_textures(host));
+    }
+}
+
+/// Shared 1x1 neutral texels for 2D texture views waiting for their uploads,
+/// batched into a single COPY submission on first use.
+fn neutral_texture(kind: NeutralKind) -> Option<&'static ID3D12Resource> {
+    NEUTRAL_TEXTURES
+        .get()?
+        .as_ref()
+        .map(|textures| &textures[neutral_index(kind)])
+}
+
+fn make_neutral_textures(host: &crate::host::Host) -> Option<[ID3D12Resource; 5]> {
     use std::mem::ManuallyDrop;
     use windows::core::Interface;
 
+    const STRIDE: u64 = 512; // D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT
     let device = &host.device;
-    let format = kind.format();
-    let (fill, bytes) = kind.texel_bytes();
-    let (upload, data) = host.upload_buffer(crate::hostmem::Pool::Textures, 256)?;
-    // SAFETY: the upload mapping holds the texel. The copy queue and
-    // both resources stay live until the fence signals.
+    let (upload, data) =
+        host.upload_buffer(crate::hostmem::Pool::Textures, STRIDE * ALL_NEUTRAL_KINDS.len() as u64)?;
+    // SAFETY: the upload mapping holds all 5 aligned texels. The copy queue,
+    // allocator, list, upload buffer, and textures stay live until the fence signals.
     unsafe {
-        std::ptr::write_bytes(data, fill, bytes);
-        let mut texture: Option<ID3D12Resource> = None;
-        device.CreateCommittedResource(
-            &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-            D3D12_HEAP_FLAG_NONE,
-            &D3D12_RESOURCE_DESC {
-                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-                Width: 1,
-                Height: 1,
-                DepthOrArraySize: 1,
-                MipLevels: 1,
-                Format: format,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                ..Default::default()
-            },
-            D3D12_RESOURCE_STATE_COMMON,
-            None,
-            &mut texture,
-        ).ok()?;
-        let texture = texture?;
-        let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-            Type: D3D12_COMMAND_LIST_TYPE_COPY,
-            ..Default::default()
-        }).ok()?;
-        let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).ok()?;
-        let list: ID3D12GraphicsCommandList =
-            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None).ok()?;
-        let command: ID3D12CommandList = list.cast().ok()?;
-        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
-        let to = D3D12_TEXTURE_COPY_LOCATION {
-            pResource: ManuallyDrop::new(Some(texture.clone())),
-            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-        };
-        let source = D3D12_TEXTURE_COPY_LOCATION {
-            pResource: ManuallyDrop::new(Some(upload.clone())),
-            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                    Offset: 0,
-                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                        Format: format,
+        let mut textures: Vec<ID3D12Resource> = Vec::with_capacity(ALL_NEUTRAL_KINDS.len());
+        for (i, &kind) in ALL_NEUTRAL_KINDS.iter().enumerate() {
+            let (fill, bytes) = kind.texel_bytes();
+            std::ptr::write_bytes(data.add(i * STRIDE as usize), fill, bytes);
+            let mut texture: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
                         Width: 1,
                         Height: 1,
-                        Depth: 1,
-                        RowPitch: 256,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        Format: kind.format(),
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut texture,
+                )
+                .ok()?;
+            textures.push(texture?);
+        }
+        let queue: ID3D12CommandQueue = device
+            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                ..Default::default()
+            })
+            .ok()?;
+        let allocator: ID3D12CommandAllocator =
+            device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).ok()?;
+        let list: ID3D12GraphicsCommandList = device
+            .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)
+            .ok()?;
+        let command: ID3D12CommandList = list.cast().ok()?;
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+        for (i, (&kind, texture)) in ALL_NEUTRAL_KINDS.iter().zip(textures.iter()).enumerate() {
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: ManuallyDrop::new(Some(texture.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let source = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: ManuallyDrop::new(Some(upload.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: i as u64 * STRIDE,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: kind.format(),
+                            Width: 1,
+                            Height: 1,
+                            Depth: 1,
+                            RowPitch: 256,
+                        },
                     },
                 },
-            },
-        };
-        list.CopyTextureRegion(&to, 0, 0, 0, &source, None);
-        drop(ManuallyDrop::into_inner(to.pResource));
-        drop(ManuallyDrop::into_inner(source.pResource));
+            };
+            list.CopyTextureRegion(&to, 0, 0, 0, &source, None);
+            drop(ManuallyDrop::into_inner(to.pResource));
+            drop(ManuallyDrop::into_inner(source.pResource));
+        }
         list.Close().ok()?;
         queue.ExecuteCommandLists(&[Some(command)]);
         queue.Signal(&fence, 1).ok()?;
         // A null event makes the fence wait synchronously.
-        fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).ok()?;
-        Some(texture)
+        fence
+            .SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default())
+            .ok()?;
+        textures.try_into().ok()
     }
 }
 
@@ -5308,7 +5351,7 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> (Option<ID3D12Re
         return (None, 0);
     };
     let kind = neutral_kind(raw_format);
-    let Some(texture) = neutral_texture(host, kind) else {
+    let Some(texture) = neutral_texture(kind) else {
         let sh = null_for_shaped(view, at);
         return (None, sh);
     };

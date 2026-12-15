@@ -122,7 +122,7 @@ struct List {
     earlier: Vec<Part>,
     /// The waits recorded before the first work of `host`: the queue stands
     /// at them before it runs `host`.
-    gate: Vec<ValueWait>,
+    gate: Vec<PendingWait>,
     /// A submission took the host side since the title last reset the
     /// list; then whether what it took did work besides the title's
     /// pipeline syncs (`crate::host::HostList::untouched`).
@@ -145,7 +145,7 @@ impl Drop for List {
 /// One part of a title list cut at its waits: the waits the queue stands
 /// at, then the host list that runs once they are met.
 struct Part {
-    waits: Vec<ValueWait>,
+    waits: Vec<PendingWait>,
     host: crate::host::HostList,
 }
 const _: () = assert!(offset_of!(List, put) == 0x18);
@@ -515,7 +515,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
 /// list too ([`end_at_write`]), so that a waiter goes behind what was
 /// recorded before the write and nothing after it.
 fn cut(this: This, wait: ValueWait) {
-    waited_at(&wait);
+    let wait = PendingWait::new(wait);
     if this.is_null() {
         return;
     }
@@ -572,45 +572,107 @@ fn cut(this: This, wait: ValueWait) {
 /// slot is named by the first frame's waits; a write into a slot no wait
 /// has named yet counts when its flight has run, later than its place,
 /// never earlier.
-static WAITED: std::sync::Mutex<Option<std::collections::HashSet<u64>>> = std::sync::Mutex::new(None);
+static WAITED: std::sync::Mutex<std::collections::BTreeMap<u64, WaitWord>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-/// Notes the memory `wait` reads ([`WAITED`]).
-fn waited_at(wait: &ValueWait) {
-    let (address, bytes) = wait.place();
-    if address == 0 {
-        return;
-    }
-    let mut waited = WAITED.lock().unwrap_or_else(|e| e.into_inner());
-    let words = waited.get_or_insert_with(Default::default);
-    for word in (address as u64 & !7..address as u64 + bytes as u64).step_by(8) {
-        words.insert(word);
+#[derive(Default)]
+struct WaitWord {
+    pending: usize,
+    retired: bool,
+}
+
+/// Moves with the wait from the recording list through submission to the held queue.
+/// Reset, cancellation and completion all release the same registration.
+#[derive(Debug)]
+pub(crate) struct PendingWait(ValueWait);
+
+impl std::ops::Deref for PendingWait {
+    type Target = ValueWait;
+
+    fn deref(&self) -> &ValueWait {
+        &self.0
     }
 }
 
-/// Whether a value wait has named any of the `bytes` at `address`
-/// ([`WAITED`]).
+fn wait_words(address: u64, bytes: usize) -> impl Iterator<Item = u64> {
+    (address & !7..address.saturating_add(bytes as u64)).step_by(8)
+}
+
+impl PendingWait {
+    fn new(wait: ValueWait) -> Self {
+        let (address, bytes) = wait.place();
+        if address != 0 {
+            let mut words = WAITED.lock().unwrap_or_else(|e| e.into_inner());
+            for word in wait_words(address as u64, bytes) {
+                let entry = words.entry(word).or_default();
+                entry.pending += 1;
+                entry.retired = false;
+            }
+        }
+        Self(wait)
+    }
+}
+
+impl Drop for PendingWait {
+    fn drop(&mut self) {
+        let (address, bytes) = self.place();
+        if address == 0 {
+            return;
+        }
+        let mut words = WAITED.lock().unwrap_or_else(|e| e.into_inner());
+        for word in wait_words(address as u64, bytes) {
+            if let Some(entry) = words.get_mut(&word) {
+                entry.pending -= 1;
+                if entry.retired && entry.pending == 0 {
+                    words.remove(&word);
+                }
+            }
+        }
+    }
+}
+
 fn waited(address: u64, bytes: usize) -> bool {
-    let waited = WAITED.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(words) = waited.as_ref() else {
-        return false;
-    };
-    (address & !7..address + bytes as u64).step_by(8).any(|word| words.contains(&word))
+    let words = WAITED.lock().unwrap_or_else(|e| e.into_inner());
+    wait_words(address, bytes).any(|word| words.contains_key(&word))
 }
 
-/// Drops recorded wait words inside `[start, end)` when a title memory range
-/// is unmapped or freed.
-#[allow(dead_code)]
+/// Retire only fully freed words. Pending waits retain the split point until
+/// the last one drops, unless a new recording has named the word again.
 pub(crate) fn prune_waited(start: u64, end: u64) {
+    let end = end & !7;
     if start >= end {
         return;
     }
-    let mut waited = WAITED.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(words) = waited.as_mut() {
-        words.retain(|&w| w < start || w >= end);
-        if words.is_empty() && words.capacity() > 64 {
-            *waited = None;
+    let mut words = WAITED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut next = start;
+    while let Some((&word, entry)) = words.range_mut(next..end).next() {
+        next = word + 8;
+        if entry.pending == 0 {
+            words.remove(&word);
+        } else {
+            entry.retired = true;
         }
     }
+}
+
+#[test]
+fn freed_words_keep_pending_waits_until_drop_and_respect_reuse() {
+    let address = 0x7ffe_0000_0000;
+    let wait = ValueWait { address, comparison: 3, reference: 1, mask: None };
+    let a = PendingWait::new(wait);
+    let b = PendingWait::new(wait);
+    crate::watch::evict_range(address as usize, 65536);
+    drop(a);
+    assert!(waited(address, 8));
+    drop(b);
+    assert!(!waited(address, 8));
+    let old = PendingWait::new(wait);
+    prune_waited(address, address + 8);
+    drop(PendingWait::new(wait));
+    drop(old);
+    assert!(waited(address, 8));
+    prune_waited(address, address + 8);
+    assert!(!waited(address, 8));
 }
 
 /// A bottom-of-pipe value write into memory a value wait has named
@@ -712,7 +774,7 @@ pub(crate) fn cut_list(this: This) -> bool {
 /// What a queue is given for submitted lists that were cut at their waits:
 /// the waits it stands at, the host lists it runs once they are met, and
 /// the order those run in.
-pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
+pub(crate) type Parts = Vec<(Vec<PendingWait>, Vec<Detached>, Vec<usize>)>;
 
 /// Takes the host sides of the submitted `lists`, part by part ([`cut`]),
 /// and leaves each list a closed host list for its next reset, as
@@ -768,7 +830,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let spare = spare_state();
         let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
         let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
-        let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
+        let mut pieces: Vec<(Vec<PendingWait>, Detached)> = earlier
             .into_iter()
             .map(|part| {
                 (
@@ -1104,7 +1166,7 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
     // resource on the host, which is every resource. A texture of the
     // layer's own (an object at a loaded handle) is named as it is.
     let host = |r: This| -> Option<This> {
-        let (copy, _) = crate::resource::host_side(r)?;
+        let copy = crate::resource::host_copy(r)?;
         if copy.rest().is_none() {
             return Some(std::ptr::null());
         }
@@ -1119,7 +1181,7 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             if b.flags & BEGIN_ONLY != 0 {
                 return None;
             }
-            if crate::resource::host_side(b.first).is_some() {
+            if crate::resource::host_copy(b.first).is_some() {
                 let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
                 crate::barriers::title_transition(list, b.first as usize, subresource, before, b.last as u32);
             }
@@ -1222,7 +1284,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
 /// texture.
 #[cfg_attr(feature = "diagnostics", track_caller)]
 pub(crate) fn uses(list: &crate::host::HostList, resource: This, state: u32) {
-    if let Some((copy, _)) = crate::resource::host_side(resource) {
+    if let Some(copy) = crate::resource::host_copy(resource) {
         list.uses(resource, &copy, state);
     }
 }
