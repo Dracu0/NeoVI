@@ -82,6 +82,144 @@ fn newest_include(dir: &Path, newest: &mut Option<SystemTime>) {
     }
 }
 
+fn fnv1a_update(mut h: u128, bytes: &[u8]) -> u128 {
+    const PRIME: u128 = 0x0000000001000000000000000000013b;
+    h = bytes.len() as u128 ^ h;
+    h = h.wrapping_mul(PRIME);
+    for &b in bytes {
+        h = (h ^ u128::from(b)).wrapping_mul(PRIME);
+    }
+    h
+}
+
+const FNV_OFFSET: u128 = 0x6c62272e07bb014262b821756295c58d;
+
+fn dxc_signature(dxc: &Path) -> Vec<u8> {
+    if let Ok(out) = Command::new(dxc).arg("--version").output()
+        && out.status.success()
+        && !out.stdout.is_empty()
+    {
+        return out.stdout;
+    }
+    // Fallback to compiler binary metadata if `--version` is unavailable.
+    let meta = std::fs::metadata(dxc).ok();
+    let len = meta.as_ref().map_or(0, |m| m.len());
+    let mtime = meta
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    format!("{}:{len}:{mtime}", dxc.display()).into_bytes()
+}
+
+/// Computes the deterministic content digest across `file` and all files it
+/// transitively `#include`s (sorted by relative path). Falls back to hashing
+/// all `*.hlsli` / `*.h` files under `shaders_root` when an `#include` cannot
+/// be resolved locally.
+fn collect_include_files(
+    dir: &Path,
+    out: &mut Vec<PathBuf>,
+) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_include_files(&path, out);
+        } else if matches!(path.extension().and_then(|e| e.to_str()), Some("hlsli" | "h")) {
+            out.push(path);
+        }
+    }
+}
+
+fn transitive_include_hash(
+    file: &Path,
+    shaders_root: &Path,
+    text_cache: &mut HashMap<PathBuf, Option<Vec<u8>>>,
+    visited: &mut HashSet<PathBuf>,
+    deps: &mut Vec<PathBuf>,
+) -> bool {
+    let mut stack = vec![file.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        if !visited.insert(cur.clone()) {
+            continue;
+        }
+        let bytes = text_cache
+            .entry(cur.clone())
+            .or_insert_with(|| std::fs::read(&cur).ok())
+            .clone();
+        let Some(bytes) = bytes else {
+            return false;
+        };
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            return false;
+        };
+        let parent = cur.parent().unwrap_or(shaders_root);
+        for line in text.lines() {
+            let trimmed = line.trim_start();
+            let Some(rest) = trimmed.strip_prefix("#include") else {
+                continue;
+            };
+            let rest = rest.trim_start();
+            let Some(after_quote) = rest.strip_prefix('"') else {
+                return false;
+            };
+            let Some(end) = after_quote.find('"') else {
+                return false;
+            };
+            let rel = &after_quote[..end];
+            let candidate = parent.join(rel);
+            let target = if candidate.is_file() {
+                candidate
+            } else {
+                let alt = shaders_root.join(rel);
+                if alt.is_file() { alt } else { return false }
+            };
+            deps.push(target.clone());
+            stack.push(target);
+        }
+    }
+    true
+}
+
+fn read_hash_manifest(path: &Path) -> HashMap<String, String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    let mut map = HashMap::new();
+    for line in text.lines() {
+        if let Some((k, v)) = line.split_once('\t')
+            && !k.is_empty()
+            && v.len() == 32
+        {
+            map.insert(k.to_owned(), v.to_owned());
+        }
+    }
+    map
+}
+
+fn write_hash_manifest(path: &Path, map: &HashMap<String, String>) -> Result<(), String> {
+    let mut entries: Vec<(&String, &String)> = map.iter().collect();
+    entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    let mut body = String::with_capacity(entries.len() * 64);
+    for (k, v) in entries {
+        body.push_str(k);
+        body.push('\t');
+        body.push_str(v);
+        body.push('\n');
+    }
+    let tmp = path.with_extension("tsv.part");
+    std::fs::write(&tmp, body).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn touch_if_older(path: &Path, min_time: Option<SystemTime>) {
+    let Some(min_t) = min_time else { return };
+    if modified(path).is_some_and(|m| m >= min_t) {
+        return;
+    }
+    if let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) {
+        let _ = file.set_modified(min_t.max(SystemTime::now()));
+    }
+}
+
 /// Computes the newest modification time across all files transitively
 /// `#include`d by `file`. Falls back conservatively to `fallback_all` if any
 /// file cannot be read or any `#include` directive cannot be resolved locally.
@@ -210,9 +348,9 @@ fn stage_replacements(out: &Path, built: &[PathBuf]) {
 // The output directory is locked across builds. Within a build every job
 // owns a distinct destination (and staging file). Limit parallel DXC memory
 // use even on large machines, and keep cargo -j1 serial.
-fn compile_pending(jobs: Vec<(&Path, PathBuf, &str, &str)>, failed: &mut Vec<String>) {
+fn compile_pending(jobs: Vec<(String, &Path, PathBuf, &str, &str, String)>, failed: &mut Vec<String>) -> Vec<(String, String)> {
     if jobs.is_empty() {
-        return;
+        return Vec::new();
     }
     let compiler = dxc();
     let workers = std::env::var("NUM_JOBS")
@@ -222,10 +360,20 @@ fn compile_pending(jobs: Vec<(&Path, PathBuf, &str, &str)>, failed: &mut Vec<Str
         .clamp(1, 8)
         .min(jobs.len());
     let queue = std::sync::Mutex::new(jobs.into_iter());
+    let succeeded = std::sync::Mutex::new(Vec::new());
     let worker = || {
-        std::iter::from_fn(|| queue.lock().unwrap().next())
-            .filter_map(|(from, to, profile, opt)| compile(&compiler, from, &to, profile, opt).err())
-            .collect::<Vec<_>>()
+        let mut local_fail = Vec::new();
+        let mut local_ok = Vec::new();
+        for (key, from, to, profile, opt, digest) in std::iter::from_fn(|| queue.lock().unwrap().next()) {
+            match compile(&compiler, from, &to, profile, opt) {
+                Ok(()) => local_ok.push((key, digest)),
+                Err(err) => local_fail.push(err),
+            }
+        }
+        if !local_ok.is_empty() {
+            succeeded.lock().unwrap().extend(local_ok);
+        }
+        local_fail
     };
     std::thread::scope(|scope| {
         let others: Vec<_> = (1..workers).map(|_| scope.spawn(worker)).collect();
@@ -235,6 +383,7 @@ fn compile_pending(jobs: Vec<(&Path, PathBuf, &str, &str)>, failed: &mut Vec<Str
         }
     });
     failed.sort_unstable();
+    succeeded.into_inner().unwrap()
 }
 
 fn replacements() {
@@ -266,6 +415,29 @@ fn replacements() {
         .open(target.join("shader-replace.lock"))
         .expect("open shader replacement build lock");
     guard.lock().expect("lock shader replacement outputs");
+    let manifest_path = out.join(".shader-hashes.tsv");
+    let mut hashes = read_hash_manifest(&manifest_path);
+    let mut hashes_dirty = false;
+    let build_rs_bytes = std::fs::read(manifest.join("build.rs")).unwrap_or_default();
+    let shader_out_bytes = std::fs::read(manifest.join("build_support/shader_output.rs")).unwrap_or_default();
+    let mut common_hash = fnv1a_update(FNV_OFFSET, &build_rs_bytes);
+    common_hash = fnv1a_update(common_hash, &shader_out_bytes);
+    let mut dxc_sig_cache: Option<Vec<u8>> = None;
+    let mut all_inc_files = Vec::new();
+    collect_include_files(&shaders, &mut all_inc_files);
+    all_inc_files.sort();
+    let mut text_cache: HashMap<PathBuf, Option<Vec<u8>>> = HashMap::new();
+    let mut all_includes_hash = FNV_OFFSET;
+    for inc in &all_inc_files {
+        let rel = inc.strip_prefix(&shaders).unwrap_or(inc).to_string_lossy();
+        all_includes_hash = fnv1a_update(all_includes_hash, rel.as_bytes());
+        let bytes = text_cache
+            .entry(inc.clone())
+            .or_insert_with(|| std::fs::read(inc).ok())
+            .as_deref()
+            .unwrap_or(&[]);
+        all_includes_hash = fnv1a_update(all_includes_hash, bytes);
+    }
     let build_script_mtime = modified(&manifest.join("build.rs"))
         .max(modified(&manifest.join("build_support/shader_output.rs")));
     let mut all_includes = build_script_mtime;
@@ -275,6 +447,37 @@ fn replacements() {
     let mut jobs = Vec::new();
     let mut failed: Vec<String> = Vec::new();
     let mut built = Vec::new();
+    let mut compute_digest = |key_path: &Path, profile: &str, opt: &str, text_cache: &mut HashMap<PathBuf, Option<Vec<u8>>>| -> String {
+        let sig = dxc_sig_cache.get_or_insert_with(|| dxc_signature(&dxc()));
+        let mut h = fnv1a_update(common_hash, sig);
+        h = fnv1a_update(h, profile.as_bytes());
+        h = fnv1a_update(h, opt.as_bytes());
+        let src_bytes = text_cache
+            .entry(key_path.to_path_buf())
+            .or_insert_with(|| std::fs::read(key_path).ok())
+            .clone()
+            .unwrap_or_default();
+        h = fnv1a_update(h, &src_bytes);
+        let mut visited = HashSet::new();
+        let mut deps = Vec::new();
+        if transitive_include_hash(key_path, &shaders, text_cache, &mut visited, &mut deps) {
+            deps.sort();
+            deps.dedup();
+            for dep in deps {
+                let rel = dep.strip_prefix(&shaders).unwrap_or(&dep).to_string_lossy().into_owned();
+                h = fnv1a_update(h, rel.as_bytes());
+                let bytes = text_cache
+                    .entry(dep.clone())
+                    .or_insert_with(|| std::fs::read(&dep).ok())
+                    .as_deref()
+                    .unwrap_or(&[]);
+                h = fnv1a_update(h, bytes);
+            }
+        } else {
+            h = fnv1a_update(h, &all_includes_hash.to_le_bytes());
+        }
+        format!("{h:032x}")
+    };
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -293,12 +496,19 @@ fn replacements() {
         };
         let from = modified(path);
         let extension = if kind == "hlsl" { "dxil" } else { kind };
-        let to = out.join(format!("{name}.{extension}"));
+        let rel_out = format!("{name}.{extension}");
+        let to = out.join(&rel_out);
         built.push(to.clone());
         if kind != "hlsl" {
-            if modified(&to) < from
-                && let Err(e) = std::fs::copy(path, &to)
-            {
+            let need_copy = if modified(&to) >= from && to.is_file() {
+                false
+            } else {
+                match (std::fs::read(path), std::fs::read(&to)) {
+                    (Ok(src), Ok(dst)) => src != dst,
+                    _ => true,
+                }
+            };
+            if need_copy && let Err(e) = std::fs::copy(path, &to) {
                 failed.push(format!("{}: {e}", to.display()));
             }
             continue;
@@ -310,21 +520,39 @@ fn replacements() {
             &mut include_cache,
             &mut visiting,
         ));
-        let fresh = |to: &Path| modified(to).is_some_and(|made| Some(made) >= from && Some(made) >= deps);
-        if !fresh(&to) {
-            jobs.push((path.as_path(), to, profile, "-O3"));
+        let min_time = from.max(deps);
+        let is_valid = |p: &Path| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() >= 32);
+        let digest = compute_digest(path, profile, "-O3", &mut text_cache);
+        if is_valid(&to) && hashes.get(&rel_out).map(String::as_str) == Some(digest.as_str()) {
+            // Keep timestamps aligned after CI cache restores / fresh checkouts.
+            touch_if_older(&to, min_time);
+        } else {
+            jobs.push((rel_out, path.as_path(), to, profile, "-O3", digest));
         }
         if name == "191ecaed66eea3b1.compute" {
             let dir = out.join("nvidia-od");
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             println!("cargo:rerun-if-changed={}", dir.display());
+            let od_rel = format!("nvidia-od/{name}.dxil");
             let od = dir.join(format!("{name}.dxil"));
-            if !fresh(&od) {
-                jobs.push((path.as_path(), od, profile, "-Od"));
+            let od_digest = compute_digest(path, profile, "-Od", &mut text_cache);
+            if is_valid(&od) && hashes.get(&od_rel).map(String::as_str) == Some(od_digest.as_str()) {
+                touch_if_older(&od, min_time);
+            } else {
+                jobs.push((od_rel, path.as_path(), od, profile, "-Od", od_digest));
             }
         }
     }
-    compile_pending(jobs, &mut failed);
+    let succeeded = compile_pending(jobs, &mut failed);
+    for (k, v) in succeeded {
+        hashes.insert(k, v);
+        hashes_dirty = true;
+    }
+    if hashes_dirty
+        && let Err(e) = write_hash_manifest(&manifest_path, &hashes)
+    {
+        println!("cargo:warning=Could not save shader hash manifest: {e}");
+    }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
     stage_replacements(&out, &built);
 }

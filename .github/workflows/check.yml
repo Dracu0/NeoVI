@@ -50,6 +50,10 @@ jobs:
           workspaces: |
             .
             launcher/src-tauri
+      - uses: actions/cache@v6
+        with:
+          path: target/shader-replace
+          key: shader-replace-${{ hashFiles('shaders/**', 'apps/larp/build.rs', 'apps/larp/build_support/**') }}
       - uses: taiki-e/install-action@nextest
       - name: Check issue attachment handling offline
         run: node --test scripts/tests/issue-logs.test.mjs

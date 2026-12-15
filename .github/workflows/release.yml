@@ -10,12 +10,17 @@ on:
         description: Publish as draft release
         type: boolean
         default: true
+      skip_checks:
+        description: Skip check job (use only after check.yml already passed on this commit)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   check:
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.skip_checks) }}
     runs-on: windows-2025
     timeout-minutes: 45
     defaults:
@@ -63,6 +68,11 @@ jobs:
           workspaces: |
             .
             launcher/src-tauri
+
+      - uses: actions/cache@v6
+        with:
+          path: target/shader-replace
+          key: shader-replace-${{ hashFiles('shaders/**', 'apps/larp/build.rs', 'apps/larp/build_support/**') }}
 
       - uses: taiki-e/install-action@nextest
 
@@ -122,7 +132,21 @@ jobs:
             .
             launcher/src-tauri
 
+      - uses: actions/cache@v6
+        with:
+          path: target/shader-replace
+          key: shader-replace-${{ hashFiles('shaders/**', 'apps/larp/build.rs', 'apps/larp/build_support/**') }}
+
+      - uses: actions/cache@v6
+        id: nsis-cache
+        with:
+          path: |
+            C:\Program Files (x86)\NSIS
+            C:\ProgramData\chocolatey\lib\nsis
+          key: windows-nsis-v1
+
       - name: Install NSIS
+        if: steps.nsis-cache.outputs.cache-hit != 'true'
         run: choco install nsis -y
 
       - name: Build release artifacts
@@ -144,6 +168,7 @@ jobs:
 
   publish:
     needs: [check, build]
+    if: ${{ !cancelled() && needs.build.result == 'success' && (needs.check.result == 'success' || needs.check.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

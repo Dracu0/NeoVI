@@ -241,7 +241,7 @@ if ($SkipBuild) {
     } else {
         ''
     }
-    Write-Host "Building neovi.exe (lto=$Lto, codegen-units=$effectiveCgu$pgoLabel)..."
+    Write-Host "neovi.exe build config: lto=$Lto, codegen-units=$effectiveCgu$pgoLabel"
     $neoviRustFlags = '-C target-cpu=x86-64-v3'
     $neoviEncodedRustFlags = $null
     if ($PgoInstrument) {
@@ -262,8 +262,6 @@ if ($SkipBuild) {
         NEOVI_BUILD_ID = $buildId
     }
     foreach ($key in $cargoCommonEnv.Keys) { $neoviEnv[$key] = $cargoCommonEnv[$key] }
-    Invoke-Build $repo $neoviEnv { cargo @cargoExtraArgs build --release --locked -p larp --target $targetTriple --features release-log-cap }
-
     # Embed the web UI built above.
     $launcherEnv = @{
         RUSTFLAGS = $null
@@ -272,7 +270,65 @@ if ($SkipBuild) {
         NEOVI_BUILD_ID = $buildId
     }
     foreach ($key in $cargoCommonEnv.Keys) { $launcherEnv[$key] = $cargoCommonEnv[$key] }
-    Invoke-Build (Join-Path $launcherDir 'src-tauri') $launcherEnv { cargo @cargoExtraArgs build --release --locked }
+    # Build neovi.exe and neovi-launcher.exe concurrently (separate workspaces and target dirs).
+    $cargoExe = (Get-Command cargo -CommandType Application | Select-Object -First 1).Source
+    $neoviArgs = @($cargoExtraArgs) + @('build', '--release', '--locked', '-p', 'larp', '--target', $targetTriple, '--features', 'release-log-cap')
+    $launcherArgs = @($cargoExtraArgs) + @('build', '--release', '--locked')
+    $launcherManifestDir = Join-Path $launcherDir 'src-tauri'
+    $runDir = Join-Path ([IO.Path]::GetTempPath()) ('neovi-build-logs-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $runDir | Out-Null
+    function Start-BuildChild([string]$Label, [string]$WorkDir, [hashtable]$EnvMap, [string[]]$ArgsList) {
+        $stdout = Join-Path $runDir "$Label.out.log"
+        $stderr = Join-Path $runDir "$Label.err.log"
+        $prev = @{}
+        try {
+            foreach ($key in $EnvMap.Keys) {
+                $prev[$key] = [Environment]::GetEnvironmentVariable($key, 'Process')
+                Set-ProcessEnvironmentVariable $key $EnvMap[$key]
+            }
+            $quoted = $ArgsList | ForEach-Object {
+                if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ }
+            }
+            $proc = Start-Process -FilePath $cargoExe -ArgumentList ($quoted -join ' ') `
+                -WorkingDirectory $WorkDir -NoNewWindow -PassThru `
+                -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+            # Force handle creation so Windows PowerShell 5.1 populates ExitCode after WaitForExit().
+            $null = $proc.Handle
+            return [pscustomobject]@{ Label = $Label; Proc = $proc; StdOut = $stdout; StdErr = $stderr }
+        } finally {
+            foreach ($key in $prev.Keys) {
+                Set-ProcessEnvironmentVariable $key $prev[$key]
+            }
+        }
+    }
+    $neoviJob = $null
+    $launcherJob = $null
+    try {
+        Write-Host "Building neovi.exe and neovi-launcher.exe in parallel..."
+        $neoviJob = Start-BuildChild 'neovi' $repo $neoviEnv $neoviArgs
+        $launcherJob = Start-BuildChild 'launcher' $launcherManifestDir $launcherEnv $launcherArgs
+        $neoviJob.Proc.WaitForExit()
+        $launcherJob.Proc.WaitForExit()
+        foreach ($job in @($neoviJob, $launcherJob)) {
+            if (Test-Path -LiteralPath $job.StdOut) {
+                $text = [IO.File]::ReadAllText($job.StdOut)
+                if ($text) { Write-Host $text.TrimEnd() }
+            }
+            if (Test-Path -LiteralPath $job.StdErr) {
+                $text = [IO.File]::ReadAllText($job.StdErr)
+                if ($text) { Write-Host $text.TrimEnd() }
+            }
+        }
+        if ($neoviJob.Proc.ExitCode -ne 0) { throw "neovi.exe build failed with exit code $($neoviJob.Proc.ExitCode)." }
+        if ($launcherJob.Proc.ExitCode -ne 0) { throw "neovi-launcher.exe build failed with exit code $($launcherJob.Proc.ExitCode)." }
+    } finally {
+        foreach ($job in @($neoviJob, $launcherJob)) {
+            if ($null -ne $job -and -not $job.Proc.HasExited) {
+                $job.Proc.WaitForExit()
+            }
+        }
+        Remove-Item -LiteralPath $runDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
 Assert-BuildId 'neovi.exe' ([IO.File]::ReadAllBytes($exe)) $buildId
