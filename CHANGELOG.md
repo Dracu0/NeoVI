@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.2 — GPU promoted caches, priority inversion fix, and coalesced card-copy barriers
+
+- **GPU promoted caches (`dd35ee4`, `8a7160c`):** Keeps promoted CBV/SRV caches across read-only mesh and indirect draws (only bumping epochs for stages that store or are replaced), caches heap tables by `(list, heaps)` in `heap_buffers`/`view_shifts` (port of `skuza-oss/vodka#2864`), and caches `card_constants` snapshots in `promoted_cbv_gpu`.
+- **Coalesced `card_copy` enhanced barriers (`8a7160c`):** Defers `card_copy_after` into `HostList`'s pending barrier flush (`card_copy_after_batch`, mutually exclusive with queued title barriers) so back-to-back `card_constants_at` / `card_srv_padded` copies emit one batched post-copy barrier group right before the next GPU action or title barrier.
+- **Thread priority & launcher default (`8a7160c`):** Defaults `LARP_SUBRENDER_BOOST_PRIORITY` to off (keeping `above`/`highest`/`critical` opt-in) so recording workers do not preempt `NORMAL`-priority deferred-list translators before submission, adds `SubmitterBoostGuard` in `thin::submitted()` while draining incomplete recordings inline, and aligns `LaunchOptions::default().subrender_workers` to `5` (matching `async_compute: true`).
+- **Verification:** `larp-gpu` (1,339 passed), `neovi` `subrender` (21 passed), and `neovi-launcher` (157 passed) green.
+
 ## 0.5.1 — Wave 0.5 hotfixes: GPU RT/present/core, runtime and launcher fixes, and shared shader bodies
 
 - **GPU ray tracing (`gpu-rt-wave05-hotfixes`):** BLAS range sharing is marked only once a copy is admitted (`share_blas_range` no longer freezes a source range on failure), post-build slot ownership is snapshotted once so barriers and `give_sizes` agree, `drain_ended` and `KeptLease` handling is tightened, and the N19 fixes landed. Merged onto the batched `publish_builds` path, which keeps its own stale-generation guard.
