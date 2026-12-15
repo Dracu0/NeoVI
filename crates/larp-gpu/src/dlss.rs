@@ -1036,6 +1036,8 @@ struct Feature {
     auto_exposure: bool,
     /// None for Super Resolution, or whether RR packs roughness with normals.
     packed: Option<bool>,
+    /// Conservative VRAM guard if DXGI did not yet report growth from a newly created RR feature.
+    untracked_bytes: u64,
     last_evaluated: AtomicU64,
 }
 
@@ -1063,6 +1065,7 @@ struct Context {
     max_upscale: [u32; 2],
     feature: Mutex<FeatureSlot>,
     rr_feature: Mutex<FeatureSlot>,
+    rr_streak: AtomicU32,
     dispatches: AtomicU64,
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
     fsr: Option<crate::fsr::Context>,
@@ -1216,6 +1219,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         max_upscale: [read(desc, 0x1C), read(desc, 0x20)],
         feature: Mutex::default(),
         rr_feature: Mutex::default(),
+        rr_streak: AtomicU32::new(0),
         dispatches: AtomicU64::new(0),
         fsr,
         xess,
@@ -1255,6 +1259,7 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
     drop(ctx);
     if was_dlss {
         crate::rr::release_guides();
+        RR_LAST_FRAME.store(RR_LAST_UNSET, Relaxed);
     }
     if uses_sharpen {
         crate::sharpen::release_scratch();
@@ -1473,6 +1478,7 @@ fn make_feature(
             host.log_video_memory(when);
         }
     };
+    let before_rr = if packed.is_some() { crate::cardmem::fresh_figures().map(|m| m.used) } else { None };
     memory(if packed.is_some() {
         "right before the DLSS Ray Reconstruction feature is made"
     } else {
@@ -1480,11 +1486,16 @@ fn make_feature(
     });
     // SAFETY: an open host list, a map of the core's and its out pointer.
     let result = unsafe { (ngx.create)(list, feature_id, params, &mut handle) };
+    let after_rr = if packed.is_some() { crate::cardmem::fresh_figures().map(|m| m.used) } else { None };
     memory(if packed.is_some() {
         "right after the DLSS Ray Reconstruction feature is made"
     } else {
         "right after the DLSS feature is made"
     });
+    let untracked_bytes = match (before_rr, after_rr) {
+        (Some(before), Some(after)) if after <= before => RR_UNTRACKED_GUARD,
+        _ => 0,
+    };
     if !succeeded(result) || handle.is_null() {
         // SAFETY: a map from `allocate`.
         unsafe { (ngx.destroy)(params) };
@@ -1510,6 +1521,7 @@ fn make_feature(
         quality,
         auto_exposure,
         packed,
+        untracked_bytes,
         last_evaluated: AtomicU64::new(0),
     })
 }
@@ -1609,14 +1621,51 @@ fn release_idle(slot: &Mutex<FeatureSlot>) -> bool {
     feature.is_some()
 }
 
+/// Above this DXGI budget, keep SR resident alongside RR and allow speculative
+/// SR prewarm by default. At or below 12 GiB, avoid double-occupying VRAM
+/// unless explicitly overridden via env vars.
+const SMALL_VRAM_KEEP_SR_CEILING: u64 = 12 << 30;
+/// Conservative reserve added when DXGI has not yet reflected a newly created RR feature.
+const RR_UNTRACKED_GUARD: u64 = 256 << 20;
+/// Sustained RR evaluations required before retiring an idle SR feature.
+const RR_RETIRE_SR_AFTER: u32 = 120;
+/// Frames without a successful RR evaluation before releasing idle conversion guides/targets.
+const RR_IDLE_EVICT_FRAMES: u64 = 180;
+const RR_LAST_UNSET: u64 = u64::MAX;
+static RR_LAST_FRAME: AtomicU64 = AtomicU64::new(RR_LAST_UNSET);
+
+fn env_override(name: &str) -> Option<bool> {
+    let value = std::env::var(name).ok()?;
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    Some(!(value == "0" || value.eq_ignore_ascii_case("off") || value.eq_ignore_ascii_case("false")))
+}
+
+fn keep_sr_override() -> Option<bool> {
+    static KEEP: OnceLock<Option<bool>> = OnceLock::new();
+    *KEEP.get_or_init(|| env_override("LARP_DLSS_KEEP_SR"))
+}
+
+fn rr_prewarm_override() -> Option<bool> {
+    static PREWARM: OnceLock<Option<bool>> = OnceLock::new();
+    *PREWARM.get_or_init(|| env_override("LARP_RR_PREWARM_SR"))
+}
+
 /// Keep the DLSS Super Resolution feature resident in VRAM while DLSS Ray
-/// Reconstruction is active (`LARP_DLSS_KEEP_SR`: default on; set `0`/`off`
-/// to free SR when RR runs). Prevents synchronous NGX feature re-creation
-/// freezes on cutscenes and black fades that briefly drop back from RR to SR
-/// (credit: Xmarc / @recompdev).
-fn keep_sr_with_rr() -> bool {
-    static KEEP: OnceLock<bool> = OnceLock::new();
-    *KEEP.get_or_init(|| crate::enabled_by_default("LARP_DLSS_KEEP_SR"))
+/// Reconstruction is active (`LARP_DLSS_KEEP_SR`: explicit override wins;
+/// otherwise default on only when DXGI budget exceeds 12 GiB).
+fn keep_sr_policy(explicit: Option<bool>, budget: Option<u64>) -> bool {
+    explicit.unwrap_or_else(|| budget.is_some_and(|b| b > SMALL_VRAM_KEEP_SR_CEILING))
+}
+
+fn rr_prewarm_allowed(explicit: Option<bool>, budget: u64, used: u64, extra: u64) -> bool {
+    match explicit {
+        Some(false) => false,
+        Some(true) => prewarm_room(budget, used.saturating_add(extra)),
+        None => budget > SMALL_VRAM_KEEP_SR_CEILING && prewarm_room(budget, used.saturating_add(extra)),
+    }
 }
 
 // Tequila 94e3ef8: RR can first succeed well after dispatch one. Prepare
@@ -2489,8 +2538,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 !slot.matches(render, rr_req) && slot.refused == Some(rr_req)
             });
         if rr_refused {
+            ctx.rr_streak.store(0, Relaxed);
             if crate::rr::has_targets() {
                 crate::rr::release_guides();
+                RR_LAST_FRAME.store(RR_LAST_UNSET, Relaxed);
             }
             crate::rr::creation_failed();
         } else if rr_ready
@@ -2534,28 +2585,44 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     })
                 };
                 state.after_foreign(list);
+                let rr_extra = feature.untracked_bytes;
                 list.hold(Box::new(feature));
                 evaluated_reset = result.map_err(crate::rr::eval_failed).ok();
                 if evaluated_reset.is_some() {
-                    if !keep_sr_with_rr() {
-                        release_idle(&ctx.feature);
-                    } else if made && crate::enabled_by_default("LARP_RR_PREWARM_SR") {
-                        let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(sr) = standby_request(request, slot.feature.is_some(), slot.refused)
-                            && crate::cardmem::fresh_figures().is_some_and(|m| prewarm_room(m.budget, m.used))
+                    let rr_streak = ctx.rr_streak.fetch_add(1, Relaxed) + 1;
+                    RR_LAST_FRAME.store(crate::queue::presented(), Relaxed);
+                    let keep_override = keep_sr_override();
+                    let prewarm_override = rr_prewarm_override();
+                    let effective_keep = keep_override.or(prewarm_override.filter(|&v| v));
+                    if made {
+                        // `cardmem::refresh_look` is private; `fresh_figures` queries DXGI directly
+                        // after RR creation so prewarm checks include the new RR feature.
+                        let fresh = crate::cardmem::fresh_figures();
+                        if let Some(m) = fresh
+                            && keep_sr_policy(effective_keep, Some(m.budget))
+                            && rr_prewarm_allowed(prewarm_override, m.budget, m.used, rr_extra)
                         {
-                            let standby = {
-                                let _held = lock();
-                                make_feature(ngx, ctx, raw, sr).map(Arc::new)
-                            };
-                            // A speculative failure must not poison a real SR request.
-                            slot.install_standby(&standby);
-                            drop(slot);
-                            state.after_foreign(list);
-                            if let Some(feature) = standby {
-                                list.hold(Box::new(feature));
+                            let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(sr) = standby_request(request, slot.feature.is_some(), slot.refused) {
+                                let standby = {
+                                    let _held = lock();
+                                    make_feature(ngx, ctx, raw, sr).map(Arc::new)
+                                };
+                                // A speculative failure must not poison a real SR request.
+                                slot.install_standby(&standby);
+                                drop(slot);
+                                state.after_foreign(list);
+                                if let Some(feature) = standby {
+                                    list.hold(Box::new(feature));
+                                }
                             }
                         }
+                    } else if rr_streak >= RR_RETIRE_SR_AFTER
+                        && !keep_sr_policy(effective_keep, crate::cardmem::figures().map(|m| m.budget))
+                    {
+                        // Every in-flight list retains its own `Arc<Feature>` via `list.hold`,
+                        // so NGX release only runs once the last GPU execute finishes.
+                        release_idle(&ctx.feature);
                     }
                     crate::rr::took(true);
                     crate::rr::eval_succeeded();
@@ -2567,13 +2634,27 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 crate::rr::creation_failed();
                 if made {
                     crate::rr::release_guides();
+                    RR_LAST_FRAME.store(RR_LAST_UNSET, Relaxed);
                 }
             }
         }
 
         if evaluated_reset.is_none() {
-            if !crate::rr::ready() && release_idle(&ctx.rr_feature) {
-                crate::rr::release_guides();
+            ctx.rr_streak.store(0, Relaxed);
+            if !crate::rr::ready() {
+                if release_idle(&ctx.rr_feature) {
+                    crate::rr::release_guides();
+                    RR_LAST_FRAME.store(RR_LAST_UNSET, Relaxed);
+                }
+            } else if crate::rr::has_targets() {
+                let now_frame = crate::queue::presented();
+                let last = RR_LAST_FRAME.load(Relaxed);
+                if last == RR_LAST_UNSET {
+                    let _ = RR_LAST_FRAME.compare_exchange(RR_LAST_UNSET, now_frame, Relaxed, Relaxed);
+                } else if now_frame.saturating_sub(last) >= RR_IDLE_EVICT_FRAMES {
+                    crate::rr::release_guides();
+                    RR_LAST_FRAME.store(RR_LAST_UNSET, Relaxed);
+                }
             }
             list.flush_pending_barriers();
             let (feature, made) = ensure_feature(ngx, ctx, &ctx.feature, raw, render, request);
@@ -3033,6 +3114,24 @@ mod tests {
         assert!(!super::prewarm_room(11 << 30, 10 << 30));
         assert!(!super::prewarm_room(11 << 30, 12 << 30));
         assert!(super::prewarm_room(11 << 30, 9 << 30));
+    }
+
+    #[test]
+    fn sr_keep_and_prewarm_are_conservative_on_small_vram_and_respect_overrides() {
+        assert!(!super::keep_sr_policy(None, None));
+        assert!(!super::keep_sr_policy(None, Some(8 << 30)));
+        assert!(!super::keep_sr_policy(None, Some(12 << 30)));
+        assert!(super::keep_sr_policy(None, Some(16 << 30)));
+        assert!(super::keep_sr_policy(Some(true), Some(8 << 30)));
+        assert!(!super::keep_sr_policy(Some(false), Some(24 << 30)));
+
+        assert!(!super::rr_prewarm_allowed(None, 11 << 30, 8 << 30, 0));
+        assert!(!super::rr_prewarm_allowed(None, 12 << 30, 8 << 30, 0));
+        assert!(super::rr_prewarm_allowed(None, 16 << 30, 12 << 30, 0));
+        assert!(!super::rr_prewarm_allowed(None, 16 << 30, 14 << 30, super::RR_UNTRACKED_GUARD));
+        assert!(super::rr_prewarm_allowed(Some(true), 11 << 30, 9 << 30, 0));
+        assert!(!super::rr_prewarm_allowed(Some(true), 11 << 30, 9 << 30, super::RR_UNTRACKED_GUARD));
+        assert!(!super::rr_prewarm_allowed(Some(false), 24 << 30, 4 << 30, 0));
     }
 
     #[test]

@@ -421,6 +421,20 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
     Ok(data)
 }
 
+const MAP_SHRINK_MIN_CAP: usize = 64;
+
+fn shrink_map_if_oversized<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>) {
+    if map.capacity() > MAP_SHRINK_MIN_CAP && map.len().saturating_mul(4) < map.capacity() {
+        map.shrink_to_fit();
+    }
+}
+
+fn shrink_vec_if_oversized<T>(vec: &mut Vec<T>) {
+    if vec.capacity() > MAP_SHRINK_MIN_CAP && vec.len().saturating_mul(4) < vec.capacity() {
+        vec.shrink_to_fit();
+    }
+}
+
 /// The title released `resource`: its buffer goes ([`release`]).
 pub(crate) fn forget(resource: usize) {
     if !kept().by_resource.contains_key(&resource) {
@@ -432,8 +446,13 @@ pub(crate) fn forget(resource: usize) {
             return;
         };
         #[cfg(feature = "diagnostics")]
-        kepts.by_data.remove(&k.data);
+        {
+            kepts.by_data.remove(&k.data);
+            shrink_map_if_oversized(&mut kepts.by_data);
+        }
         kepts.first.retain(|(f, _)| !Arc::ptr_eq(f, &k));
+        shrink_map_if_oversized(&mut kepts.by_resource);
+        shrink_vec_if_oversized(&mut kepts.first);
         k
     };
     release(Block { buffer: k.buffer.clone(), data: k.data, size: k.size });
@@ -626,8 +645,13 @@ pub fn item_copy(list: usize, block: usize) -> bool {
 /// The title frees an item's copy destination `block`: the block goes
 /// ([`release`]). False if `block` is no block of ours.
 pub fn item_free(block: usize) -> bool {
-    let Some(b) = kept_mut().items.remove(&block) else {
-        return false;
+    let b = {
+        let mut kepts = kept_mut();
+        let Some(b) = kepts.items.remove(&block) else {
+            return false;
+        };
+        shrink_map_if_oversized(&mut kepts.items);
+        b
     };
     add(ITEMS_FREED, 1);
     release(b.block);

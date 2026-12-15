@@ -5845,6 +5845,7 @@ public:
         Allocation** pAllocations);
 
     void Free(Allocation* hAllocation);
+    UINT FreeEmptyBlocks(UINT64* pBytesFreed = NULL);
 
     HRESULT CreateResource(
         UINT64 size,
@@ -6158,6 +6159,7 @@ public:
     CommittedAllocationList* GetCommittedAllocationList() { return SupportsCommittedAllocations() ? &m_CommittedAllocations : NULL; }
 
     HRESULT Init();
+    UINT TrimEmptyBlocks(UINT64* pBytesFreed = NULL);
     void GetStatistics(Statistics& outStats);
     void CalculateStatistics(DetailedStatistics& outStats);
     void AddDetailedStatistics(DetailedStatistics& inoutStats);
@@ -8774,6 +8776,91 @@ void BlockVector::Free(Allocation* hAllocation)
     }
 }
 
+UINT BlockVector::FreeEmptyBlocks(UINT64* pBytesFreed)
+{
+    if (pBytesFreed != NULL)
+    {
+        *pBytesFreed = 0;
+    }
+
+    UINT freedCount = 0;
+    UINT64 freedBytes = 0;
+
+    // Collect empty blocks in bounded stack batches so trimming never allocates
+    // on the heap under memory pressure and releases ID3D12Heaps outside m_Mutex,
+    // matching BlockVector::Free. MemoryBlock::~MemoryBlock calls m_Heap->Release()
+    // and m_Budget.RemoveBlock() (which uses atomics).
+    static const size_t BATCH_SIZE = 32;
+    for (;;)
+    {
+        NormalBlock* blocksToDelete[BATCH_SIZE];
+        size_t batchCount = 0;
+        bool moreToFree = false;
+
+        {
+            MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+            if (m_Blocks.size() <= m_MinBlockCount)
+            {
+                bool hasEmpty = false;
+                for (size_t i = 0; i < m_Blocks.size(); ++i)
+                {
+                    if (m_Blocks[i]->m_pMetadata->IsEmpty())
+                    {
+                        hasEmpty = true;
+                        break;
+                    }
+                }
+                m_HasEmptyBlock = hasEmpty;
+                break;
+            }
+
+            bool remainingEmpty = false;
+            for (size_t i = m_Blocks.size(); i-- > 0; )
+            {
+                NormalBlock* const pBlock = m_Blocks[i];
+                if (pBlock->m_pMetadata->IsEmpty())
+                {
+                    if (m_Blocks.size() > m_MinBlockCount && batchCount < BATCH_SIZE)
+                    {
+                        blocksToDelete[batchCount++] = pBlock;
+                        m_Blocks.remove(i);
+                    }
+                    else
+                    {
+                        remainingEmpty = true;
+                    }
+                }
+            }
+            m_HasEmptyBlock = remainingEmpty;
+            moreToFree = remainingEmpty && m_Blocks.size() > m_MinBlockCount;
+        }
+
+        if (batchCount == 0)
+        {
+            break;
+        }
+
+        for (size_t i = 0; i < batchCount; ++i)
+        {
+            NormalBlock* const pBlock = blocksToDelete[i];
+            freedBytes += pBlock->GetSize();
+            ++freedCount;
+            D3D12MA_DELETE(m_hAllocator->GetAllocs(), pBlock);
+        }
+
+        if (!moreToFree)
+        {
+            break;
+        }
+    }
+
+    if (pBytesFreed != NULL)
+    {
+        *pBytesFreed = freedBytes;
+    }
+    return freedCount;
+}
+
 HRESULT BlockVector::CreateResource(
     UINT64 size,
     UINT64 alignment,
@@ -9804,6 +9891,11 @@ HRESULT PoolPimpl::Init()
     return m_BlockVector->CreateMinBlocks();
 }
 
+UINT PoolPimpl::TrimEmptyBlocks(UINT64* pBytesFreed)
+{
+    return m_BlockVector->FreeEmptyBlocks(pBytesFreed);
+}
+
 void PoolPimpl::GetStatistics(Statistics& outStats)
 {
     ClearStatistics(outStats);
@@ -10208,6 +10300,12 @@ HRESULT Pool::BeginDefragmentation(const DEFRAGMENTATION_DESC* pDesc, Defragment
     AllocatorPimpl* allocator = m_Pimpl->GetAllocator();
     *ppContext = D3D12MA_NEW(allocator->GetAllocs(), DefragmentationContext)(allocator, *pDesc, m_Pimpl->GetBlockVector());
     return S_OK;
+}
+
+UINT Pool::TrimEmptyBlocks(UINT64* pBytesFreed)
+{
+    D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
+    return m_Pimpl->TrimEmptyBlocks(pBytesFreed);
 }
 
 void Pool::ReleaseThis()

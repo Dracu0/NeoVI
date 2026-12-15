@@ -773,13 +773,13 @@ fn pause_map(a: &mut Asm, p: &mut Vec<Patch>, (w, h): (u32, u32), (sw, sh): (u32
     a.l("map_is").c.extend(f32b(1.0 / s));
 }
 
-/// Fresh executable memory within rel32 reach above the game image.
-fn alloc_near(base: usize, read: Read, bytes: usize) -> Option<usize> {
+/// Fresh memory within rel32 reach above the game image, with the requested page protection.
+fn alloc_near(base: usize, read: Read, bytes: usize, protect: u32) -> Option<usize> {
     let pe = u32::from_le_bytes(read(0x3c, 4)?.try_into().ok()?) as usize;
     let size = u32::from_le_bytes(read(pe + 0x50, 4)?.try_into().ok()?) as usize;
     let start = (base + size + 0xffff) & !0xffff;
     (0..0x4000).map(|i| start + i * 0x10000).find_map(|a| {
-        let p = unsafe { VirtualAlloc(a as *mut c_void, bytes, 0x3000, 0x40) }; // commit|reserve, rwx
+        let p = unsafe { VirtualAlloc(a as *mut c_void, bytes, 0x3000, protect) }; // commit|reserve
         (!p.is_null()).then_some(p as usize)
     })
 }
@@ -913,6 +913,7 @@ const BUILDS: [(u32, u32, &str); 1] = [(0x6AF783D4, 0xB06D000, "1.0.2.1")];
 const GAME_MIN_SIZE: u32 = 0x4000000;
 
 /// (TimeDateStamp, SizeOfImage) from a mapped image's PE header.
+#[cfg(test)]
 fn image_id(read: Read) -> Option<(u32, u32)> {
     let u32_at = |rva: usize| read(rva, 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
     let pe = u32_at(0x3c)? as usize;
@@ -997,15 +998,55 @@ fn game_exe() -> Option<PathBuf> {
     None
 }
 
+fn read_full_or_eof(r: &mut impl std::io::Read, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut total = 0;
+    while total < buf.len() {
+        match r.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(total)
+}
+
 /// Older versions could patch the game exe on disk (patch_mode = exe, with a .bak-uw copy of the original). The game
 /// is only patched in memory now, so an exe left patched is put back from that copy (which a patched exe would
 /// otherwise make the memory patches refuse).
 pub fn restore_exe() {
     let Some(exe) = game_exe() else { return };
     let bak = exe.with_extension("exe.bak-uw");
-    let Ok(orig) = std::fs::read(&bak) else { return };
-    // Nothing to do when the exe is already the original (or the copy doesn't look like an exe).
-    if orig.len() < 0x100000 || !orig.starts_with(b"MZ") || std::fs::read(&exe).is_ok_and(|e| e == orig) { return }
+    let Ok(mut bak_file) = std::fs::File::open(&bak) else { return };
+    let Ok(bak_meta) = bak_file.metadata() else { return };
+    let bak_len = bak_meta.len();
+    // Nothing to do when the copy doesn't look like an exe.
+    if !bak_meta.is_file() || bak_len < 0x100000 { return }
+    let mut buf_a = vec![0u8; 64 * 1024];
+    let Ok(first_n) = read_full_or_eof(&mut bak_file, &mut buf_a) else { return };
+    if first_n < 2 || &buf_a[..2] != b"MZ" { return }
+    let same = (|| -> std::io::Result<bool> {
+        let mut exe_file = std::fs::File::open(&exe)?;
+        let exe_meta = exe_file.metadata()?;
+        if !exe_meta.is_file() || exe_meta.len() != bak_len {
+            return Ok(false);
+        }
+        let mut buf_b = vec![0u8; 64 * 1024];
+        let mut n_a = first_n;
+        loop {
+            let n_b = read_full_or_eof(&mut exe_file, &mut buf_b)?;
+            if n_a != n_b || buf_a[..n_a] != buf_b[..n_b] {
+                return Ok(false);
+            }
+            if n_a == 0 {
+                return Ok(true);
+            }
+            n_a = read_full_or_eof(&mut bak_file, &mut buf_a)?;
+        }
+    })();
+    // Close both files before renaming on Windows.
+    drop(bak_file);
+    if same.unwrap_or(false) { return }
     match std::fs::rename(&bak, &exe) {
         Ok(()) => eprintln!("uw: restored the original {} from its .bak-uw", exe.display()),
         Err(e) => eprintln!("uw: cannot restore {} from its .bak-uw ({e}); restore it by hand", exe.display()),
@@ -1018,13 +1059,54 @@ unsafe extern "system" {
     fn VirtualQuery(a: *const c_void, i: *mut Mbi, n: usize) -> usize;
     fn ReadProcessMemory(p: *mut c_void, a: *const c_void, b: *mut c_void, n: usize, read: *mut usize) -> i32;
 }
-/// Copies n bytes, or None if any page is unreadable. Unlike a plain read it cannot fault: the host
-/// (Dar***) maps and reprotects memory on other threads, so a page checked readable can be gone a moment later.
+/// Copies `buf.len()` bytes into `buf`, or returns false if any page is unreadable. Unlike a plain read it cannot
+/// fault: the host (Dar***) maps and reprotects memory on other threads, so a page checked readable can be gone a moment later.
+fn peek_into(addr: usize, buf: &mut [u8]) -> bool {
+    let mut got = 0usize;
+    let ok = unsafe {
+        ReadProcessMemory(-1isize as *mut c_void, addr as *const c_void, buf.as_mut_ptr().cast(), buf.len(), &mut got)
+    };
+    ok != 0 && got == buf.len()
+}
+/// Copies n bytes, or None if any page is unreadable.
 fn peek(addr: usize, n: usize) -> Option<Vec<u8>> {
     let mut v = vec![0u8; n];
-    let mut got = 0usize;
-    let ok = unsafe { ReadProcessMemory(-1isize as *mut c_void, addr as *const c_void, v.as_mut_ptr().cast(), n, &mut got) };
-    (ok != 0 && got == n).then_some(v)
+    peek_into(addr, &mut v).then_some(v)
+}
+fn peek_eq(addr: usize, expected: &[u8], scratch: &mut Vec<u8>) -> bool {
+    scratch.resize(expected.len(), 0);
+    peek_into(addr, scratch) && scratch.as_slice() == expected
+}
+fn image_id_at(base: usize) -> Option<(u32, u32)> {
+    let mut word = [0u8; 4];
+    if !peek_into(base.checked_add(0x3c)?, &mut word) { return None }
+    let pe = base.checked_add(u32::from_le_bytes(word) as usize)?;
+    if !peek_into(pe, &mut word) || word != *b"PE\0\0" { return None }
+    if !peek_into(pe.checked_add(8)?, &mut word) { return None }
+    let ts = u32::from_le_bytes(word);
+    if !peek_into(pe.checked_add(0x50)?, &mut word) { return None }
+    Some((ts, u32::from_le_bytes(word)))
+}
+fn differing_at(p: &[Patch], base: usize, scratch: &mut Vec<u8>) -> Vec<usize> {
+    p.iter().filter(|(at, old, _)| base.checked_add(*at).is_none_or(|a| !peek_eq(a, old, scratch))).map(|x| x.0).collect()
+}
+
+struct NearAlloc(Option<(usize, usize)>); // (image base, address)
+impl NearAlloc {
+    fn rva_for(&self, base: usize) -> Option<usize> {
+        self.0.filter(|h| h.0 == base).map(|h| h.1 - base)
+    }
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+impl Drop for NearAlloc {
+    fn drop(&mut self) {
+        if let Some((_, addr)) = self.0.take() {
+            // MEM_RELEASE (0x8000) requires size 0.
+            unsafe { VirtualFree(addr as *mut c_void, 0, 0x8000) };
+        }
+    }
 }
 
 /// NeoVI: whether the patcher's writes may still land, for a host that has to size memory from the outcome
@@ -1089,8 +1171,11 @@ pub fn memory_patcher(o: Options) {
     let start = std::time::Instant::now();
     // NeoVI: built into neovi.exe, whose own image is large enough to look like a candidate; skip it.
     let own = unsafe { crate::sys::GetModuleHandleW(std::ptr::null()) } as usize;
-    let (mut hud_mem, mut hud_tried): (Option<(usize, usize)>, bool) = (None, false); // (image base, stub page)
-    let (mut pages_mem, mut pages_tried): (Option<(usize, usize)>, bool) = (None, false); // (image base, page array)
+    let (mut hud_mem, mut hud_tried) = (NearAlloc(None), false); // (image base, stub page)
+    let (mut pages_mem, mut pages_tried) = (NearAlloc(None), false); // (image base, page array)
+    let mut scratch = Vec::with_capacity(64);
+    let mut mz = [0u8; 2];
+    let mut mismatches = 0u32;
     let mut seen: Vec<(usize, (u32, u32), bool)> = vec![]; // (base, id, patchable)
     let mut bad: Vec<usize> = vec![]; // differing offsets
     // 30 min: a fork may prepare thousands of pipelines before it maps the game (VIctory-xmem: 8 min)
@@ -1099,46 +1184,59 @@ pub fn memory_patcher(o: Options) {
             eprintln!("uw: the host went on without the patches; none made");
             return;
         }
+        let mut saw_mismatch = false;
+        let mut saw_new_image = false;
         let mut addr = 0x10000usize;
         let mut m = Mbi { base: 0, alloc: 0, ap: 0, _p1: 0, size: 0, state: 0, protect: 0, ty: 0, _p2: 0 };
         while addr < 0x7fff_ffff_0000 && unsafe { VirtualQuery(addr as *const c_void, &mut m, size_of::<Mbi>()) } != 0 {
-            // peek(), not a raw read: a plain read here crashed (0xc0000005) on Dar***.
-            if m.state == 0x1000 && m.base == m.alloc && m.base != own && m.size >= 0x1000 && peek(m.base, 2).is_some_and(|b| b == b"MZ") {
+            // peek_into(), not a raw read: a plain read here crashed (0xc0000005) on Dar***.
+            if m.state == 0x1000 && m.base == m.alloc && m.base != own && m.size >= 0x1000 && peek_into(m.base, &mut mz) && mz == *b"MZ" {
                 let base = m.base;
+                let Some(id) = image_id_at(base).filter(|id| id.1 >= GAME_MIN_SIZE) else { addr = m.base + m.size.max(0x1000); continue };
                 let read = |rva: usize, n: usize| -> Option<Vec<u8>> { peek(base + rva, n) };
-                let Some(id) = image_id(&read).filter(|id| id.1 >= GAME_MIN_SIZE) else { addr = m.base + m.size.max(0x1000); continue };
                 let ok = match seen.iter().find(|s| s.0 == base && s.1 == id) {
                     Some(&(_, _, ok)) => ok,
                     None => {
+                        saw_new_image = true;
                         let ok = is_game_image(id, &read) && version_ok(&o, id);
                         seen.push((base, id, ok));
                         ok
                     }
                 };
-                if !ok { addr = m.base + m.size.max(0x1000); continue }
-                if !hud_tried && hud_k(&o).is_some() && read(SETVP, 6) == Some(hex("56574883ec68")) {
+                if !ok {
+                    saw_mismatch = true;
+                    addr = m.base + m.size.max(0x1000);
+                    continue;
+                }
+                if !hud_tried && hud_k(&o).is_some() && peek_eq(base + SETVP, &[0x56, 0x57, 0x48, 0x83, 0xec, 0x68], &mut scratch) {
                     hud_tried = true;
-                    hud_mem = alloc_near(base, &read, HUD_MEM).map(|m| (base, m));
-                    if hud_mem.is_none() { eprintln!("uw: no memory near the game for the HUD scale"); }
+                    // HUD_MEM holds code stubs and writable thread-id slots, so it needs RWX (0x40).
+                    hud_mem = NearAlloc(alloc_near(base, &read, HUD_MEM, 0x40).map(|m| (base, m)));
+                    if hud_mem.0.is_none() { eprintln!("uw: no memory near the game for the HUD scale"); }
                 }
-                let hud_at = hud_mem.filter(|h| h.0 == base).map(|h| h.1 - base);
+                let hud_at = hud_mem.rva_for(base);
                 // NeoVI (`hosted`) grows the page pool itself.
-                if !pages_tried && !o.hosted && pool_px(&o).is_some() && read(0x1d488b1, 5) == Some(hex("be602c0000")) {
+                if !pages_tried && !o.hosted && pool_px(&o).is_some() && peek_eq(base + 0x1d488b1, &[0xbe, 0x60, 0x2c, 0x00, 0x00], &mut scratch) {
                     pages_tried = true;
-                    pages_mem = alloc_near(base, &read, PAGES_MEM).map(|m| (base, m));
-                    if pages_mem.is_none() { eprintln!("uw: no memory near the game for the page pool"); }
+                    // PAGES_MEM stores page addresses only (data, never executed): PAGE_READWRITE (0x04).
+                    pages_mem = NearAlloc(alloc_near(base, &read, PAGES_MEM, 0x04).map(|m| (base, m)));
+                    if pages_mem.0.is_none() { eprintln!("uw: no memory near the game for the page pool"); }
                 }
-                let pages_at = pages_mem.filter(|h| h.0 == base).map(|h| h.1 - base);
+                let pages_at = pages_mem.rva_for(base);
                 // native: disable_upscaling, or the game's render scale is 1.0 already (a fork's VICTORY_RENDER_SCALE=1)
                 let native = o.disable_upscaling != DisableUpscaling::Off || full_render_scale(&read).is_some_and(|p| p.is_empty());
                 let mut extra = memory_only(&o, hud_at, pages_at);
                 extra.extend(lighting(&o, native, tiles::create_device as *const () as u64));
-                let extra_bad = differing(&extra, &read);
+                let extra_bad = differing_at(&extra, base, &mut scratch);
+                let extra_applied = extra_bad.is_empty();
                 let list = patch_list(&o, &read).map(|mut l| {
-                    if extra_bad.is_empty() { l.extend(extra) } else { eprintln!("uw: game code differs at {}; HUD scale, menu and page pool patches left out", offsets(&extra_bad)) }
+                    if extra_applied { l.extend(extra) } else { eprintln!("uw: game code differs at {}; HUD scale, menu and page pool patches left out", offsets(&extra_bad)) }
                     l
                 });
-                if let Err(b) = &list && !b.is_empty() { bad = b.clone() }
+                if let Err(b) = &list && !b.is_empty() {
+                    bad = b.clone();
+                    saw_mismatch = true;
+                }
                 if let Ok(list) = list {
                     if o.disable_upscaling == DisableUpscaling::Full && list.iter().any(|(at, _, _)| *at == 0x007e_9421 || *at == 0x028e_f69a) {
                         eprintln!("uw: disable_upscaling = full: disabled active FSR_4K/upscaler patch in memory");
@@ -1158,13 +1256,30 @@ pub fn memory_patcher(o: Options) {
                         }
                     }
                     GATE.finish();
+                    if extra_applied && hud_at.is_some() {
+                        hud_mem.disarm();
+                    }
+                    if extra_applied && pages_at.is_some() {
+                        pages_mem.disarm();
+                    }
                     eprintln!("uw: patched the game in memory at {base:#x} ({} patches)", list.len());
                     return;
                 }
             }
             addr = m.base + m.size.max(0x1000);
         }
-        std::thread::sleep(std::time::Duration::from_millis(1));
+        if saw_mismatch && !saw_new_image {
+            mismatches = mismatches.saturating_add(1);
+        } else {
+            mismatches = 0;
+        }
+        let delay_ms = match mismatches {
+            0..=15 => 1,
+            16..=63 => 2,
+            64..=255 => 4,
+            _ => 8,
+        };
+        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
     }
     if bad.is_empty() {
         eprintln!("uw: game image not found in memory; no ultrawide patches");

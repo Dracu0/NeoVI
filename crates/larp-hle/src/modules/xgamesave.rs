@@ -326,6 +326,31 @@ fn summaries(root: &Path) -> Vec<Summary> {
     out
 }
 
+/// Compares a file's contents against `expected` by streaming into `buf` so
+/// migration does not allocate a second full copy of every blob.
+fn file_matches(path: &Path, expected: &[u8], buf: &mut [u8]) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut offset = 0usize;
+    loop {
+        let n = match file.read(buf) {
+            Ok(0) => return offset == expected.len(),
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        };
+        let Some(next) = offset.checked_add(n) else {
+            return false;
+        };
+        if next > expected.len() || buf[..n] != expected[offset..next] {
+            return false;
+        }
+        offset = next;
+    }
+}
+
 /// Convert an old save only if every blob and its optional display name are
 /// readable. An existing committed save is not proof that these are its files.
 fn migrate(root: &Path, name: &str, old: &Path) -> std::io::Result<Option<PathBuf>> {
@@ -355,8 +380,9 @@ fn migrate(root: &Path, name: &str, old: &Path) -> std::io::Result<Option<PathBu
 
     // Never recursively remove a legacy folder. Leave unrelated files and any
     // input that changed while writing the new version in the original place.
+    let mut compare_buf = vec![0u8; 64 << 10];
     for (_, path, data) in blobs {
-        if fs::read(&path).is_ok_and(|bytes| bytes == data) {
+        if file_matches(&path, &data, &mut compare_buf) {
             let _ = fs::remove_file(path);
         }
     }
@@ -483,6 +509,22 @@ macro_rules! io_error {
 }
 
 impl Update {
+    /// Returns the index in `changes` to overwrite (or `changes.len()` to push)
+    /// when setting `name` to `new_len` bytes stays within `MAX_UPDATE`
+    /// cumulatively across distinct blob names.
+    fn can_set_blob(&self, name: &str, new_len: usize) -> Option<usize> {
+        let existing_idx = self.changes.iter().position(|(n, _)| n == name);
+        let other_total: usize = self
+            .changes
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| Some(i) != existing_idx)
+            .map(|(_, (_, d))| d.as_ref().map_or(0, Vec::len))
+            .sum();
+        (other_total.saturating_add(new_len) <= MAX_UPDATE)
+            .then_some(existing_idx.unwrap_or(self.changes.len()))
+    }
+
     #[cfg(test)]
     fn submit(&self) -> HRESULT {
         self.apply(saves_lock())
@@ -982,6 +1024,85 @@ mod legacy_tests {
         assert_eq!(fs::read(&target).unwrap(), b"kept");
         assert!(copy_flushed(&source, &target).is_err());
     }
+
+    #[test]
+    fn stream_compare_handles_multi_chunk_match_and_mismatch() {
+        let fixture = Fixture::new();
+        let path = fixture.0.join("big");
+        let expected: Vec<u8> = (0..(150 << 10)).map(|i| (i * 37 & 0xff) as u8).collect();
+        fs::write(&path, &expected).unwrap();
+        let mut buf = vec![0u8; 64 << 10];
+        assert!(file_matches(&path, &expected, &mut buf));
+        assert!(!file_matches(&path, &expected[..expected.len() - 1], &mut buf));
+        let mut changed = expected.clone();
+        changed[100 << 10] ^= 1;
+        assert!(!file_matches(&path, &changed, &mut buf));
+        assert!(!file_matches(&path, &[expected.as_slice(), &[0]].concat(), &mut buf));
+        assert!(!file_matches(&fixture.0.join("missing"), &expected, &mut buf));
+    }
+
+    #[test]
+    fn update_coalesces_overwrites_and_enforces_cumulative_max_update() {
+        let mut update = Arc::new(Update {
+            name: "slot".into(),
+            dir: PathBuf::new(),
+            display: None,
+            changes: Vec::new(),
+        });
+        let half = vec![0x11u8; MAX_UPDATE / 2];
+        assert_eq!(
+            write_blob(std::ptr::null(), &mut update, c"a".as_ptr(), half.as_ptr(), half.len()),
+            S_OK
+        );
+        // Repeated overwrite of "a" coalesces instead of exceeding MAX_UPDATE.
+        assert_eq!(
+            write_blob(std::ptr::null(), &mut update, c"a".as_ptr(), half.as_ptr(), half.len()),
+            S_OK
+        );
+        assert_eq!(update.changes.len(), 1);
+        assert_eq!(
+            write_blob(std::ptr::null(), &mut update, c"b".as_ptr(), half.as_ptr(), half.len()),
+            S_OK
+        );
+        assert_eq!(update.changes.len(), 2);
+        // Adding 1 more byte in a distinct blob fails cumulative MAX_UPDATE without mutating.
+        let one = [0x22u8; 1];
+        assert_eq!(
+            write_blob(std::ptr::null(), &mut update, c"c".as_ptr(), one.as_ptr(), one.len()),
+            UPDATE_TOO_BIG
+        );
+        assert_eq!(update.changes.len(), 2);
+        // Deleting "a" drops its payload in place, freeing room for "c".
+        assert_eq!(delete_blob(std::ptr::null(), &mut update, c"a".as_ptr()), S_OK);
+        assert_eq!(update.changes.len(), 2);
+        assert!(update.changes[0].1.is_none());
+        assert_eq!(
+            write_blob(std::ptr::null(), &mut update, c"c".as_ptr(), one.as_ptr(), one.len()),
+            S_OK
+        );
+        assert_eq!(update.changes.len(), 3);
+    }
+
+    #[test]
+    fn read_blobs_size_probe_rejects_before_writing() {
+        let fixture = Fixture::new();
+        let dir = container_dir(&fixture.0, "probe");
+        commit(&dir, 1, "probe", "", &[("x", Source::Data(b"hello"))]).unwrap();
+        let c = Container { name: "probe".into(), dir };
+        let mut count = 99u32;
+        assert_eq!(
+            read_blobs(std::ptr::null(), &c, std::ptr::null(), &mut count, 0, std::ptr::null_mut()),
+            BUFFER_TOO_SMALL
+        );
+        assert_eq!(count, 99);
+        let mut small = [0x55u8; 8];
+        assert_eq!(
+            read_blobs(std::ptr::null(), &c, std::ptr::null(), &mut count, small.len(), small.as_mut_ptr()),
+            BUFFER_TOO_SMALL
+        );
+        assert_eq!(small, [0x55u8; 8]);
+        assert_eq!(count, 99);
+    }
 }
 
 /// Do not construct root.join(file_name(name)): a valid new name may exceed
@@ -1141,31 +1262,51 @@ fn read_version(
 /// One blob as the public API lays it out: name, size, data.
 const BLOB: usize = 24;
 
-/// Blobs laid out as the title reads them: the blob array, then each name
-/// (NUL-terminated) and its data, with pointers `base` plus offset.
-fn layout(blobs: &[(String, Vec<u8>)], base: usize) -> Result<Vec<u8>, HRESULT> {
+/// Computes `(headers_len, total_len)` for [`layout`] and validates every
+/// blob's 32-bit wire size without allocating a flattened output buffer.
+fn layout_size(blobs: &[(String, Vec<u8>)]) -> Result<(usize, usize), HRESULT> {
     let headers = blobs.len().checked_mul(BLOB).ok_or(NO_ACCESS)?;
-    let total = blobs
-        .iter()
-        .try_fold(headers, |len, (name, data)| {
-            len.checked_add(name.len() + 1)?.checked_add(data.len())
-        })
-        .ok_or(NO_ACCESS)?;
-    let mut out = Vec::new();
-    out.try_reserve_exact(total).map_err(|_| NO_ACCESS)?;
-    out.resize(headers, 0);
+    let total = blobs.iter().try_fold(headers, |len, (name, data)| {
+        blob_size(data.len() as u64)?;
+        len.checked_add(name.len() + 1)
+            .and_then(|n| n.checked_add(data.len()))
+            .ok_or(NO_ACCESS)
+    })?;
+    Ok((headers, total))
+}
+
+/// Writes the flattened blob table, NUL-terminated names, and payloads into
+/// `out[..total]` with pointers relative to `base`.
+fn fill_layout(blobs: &[(String, Vec<u8>)], base: usize, out: &mut [u8], headers: usize) -> Result<(), HRESULT> {
+    out[..headers].fill(0);
+    let mut cursor = headers;
     for (i, (name, data)) in blobs.iter().enumerate() {
         let size = blob_size(data.len() as u64)?;
-        let name_at = base + out.len();
-        out.extend_from_slice(name.as_bytes());
-        out.push(0);
-        let data_at = base + out.len();
-        out.extend_from_slice(data);
+        let name_at = base + cursor;
+        out[cursor..cursor + name.len()].copy_from_slice(name.as_bytes());
+        cursor += name.len();
+        out[cursor] = 0;
+        cursor += 1;
+        let data_at = base + cursor;
+        out[cursor..cursor + data.len()].copy_from_slice(data);
+        cursor += data.len();
         let entry = &mut out[i * BLOB..(i + 1) * BLOB];
         entry[..8].copy_from_slice(&name_at.to_le_bytes());
         entry[8..12].copy_from_slice(&size.to_le_bytes());
         entry[16..].copy_from_slice(&data_at.to_le_bytes());
     }
+    debug_assert_eq!(cursor, out.len());
+    Ok(())
+}
+
+/// Blobs laid out as the title reads them: the blob array, then each name
+/// (NUL-terminated) and its data, with pointers `base` plus offset.
+fn layout(blobs: &[(String, Vec<u8>)], base: usize) -> Result<Vec<u8>, HRESULT> {
+    let (headers, total) = layout_size(blobs)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(total).map_err(|_| NO_ACCESS)?;
+    out.resize(total, 0);
+    fill_layout(blobs, base, &mut out, headers)?;
     Ok(out)
 }
 
@@ -1426,15 +1567,18 @@ extern "system" fn read_blobs(
         Ok(blobs) => blobs,
         Err(hr) => return hr,
     };
-    let bytes = match layout(&blobs, out as usize) {
-        Ok(bytes) => bytes,
+    let (headers, total) = match layout_size(&blobs) {
+        Ok(sizes) => sizes,
         Err(hr) => return hr,
     };
-    if out.is_null() || size < bytes.len() {
+    if out.is_null() || size < total {
         return BUFFER_TOO_SMALL;
     }
-    // SAFETY: the buffer holds `size` bytes, checked above.
-    unsafe { out.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
+    // SAFETY: `out` is non-null and holds at least `total` bytes, checked above.
+    let dst = unsafe { std::slice::from_raw_parts_mut(out, total) };
+    if let Err(hr) = fill_layout(&blobs, out as usize, dst, headers) {
+        return hr;
+    }
     put(count, blobs.len() as u32)
 }
 
@@ -1530,13 +1674,22 @@ extern "system" fn write_blob(
         save_warning!("write_blob", "update_too_big", UPDATE_TOO_BIG);
         return UPDATE_TOO_BIG;
     }
+    let Some(slot) = update.can_set_blob(&name, size) else {
+        save_warning!("write_blob", "update_too_big", UPDATE_TOO_BIG);
+        return UPDATE_TOO_BIG;
+    };
     let data = if size == 0 {
         Vec::new()
     } else {
         // SAFETY: the title passes `size` bytes.
         unsafe { std::slice::from_raw_parts(data, size) }.to_vec()
     };
-    Arc::make_mut(update).changes.push((name, Some(data)));
+    let update = Arc::make_mut(update);
+    if slot < update.changes.len() {
+        update.changes[slot].1 = Some(data);
+    } else {
+        update.changes.push((name, Some(data)));
+    }
     S_OK
 }
 
@@ -1544,7 +1697,12 @@ extern "system" fn delete_blob(_: This, update: *mut Arc<Update>, name: *const c
     // SAFETY: as in `write_blob`.
     match (unsafe { update.as_mut() }, text(name)) {
         (Some(update), Some(name)) if !name.is_empty() => {
-            Arc::make_mut(update).changes.push((name, None));
+            let update = Arc::make_mut(update);
+            if let Some(entry) = update.changes.iter_mut().find(|(n, _)| *n == name) {
+                entry.1 = None;
+            } else {
+                update.changes.push((name, None));
+            }
             S_OK
         }
         _ => E_INVALIDARG,

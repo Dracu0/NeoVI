@@ -484,35 +484,111 @@ fn class_of(len: usize) -> Option<(usize, usize)> {
     (class < POOL_CLASSES).then_some((class, cap))
 }
 
-/// Blocks given back, by class (their addresses), and their bytes.
+/// Blocks given back, by class (their addresses), their bytes, and a simple
+/// recency clock per class so pressure trims and full-pool evictions drop the
+/// oldest (tie-breaking largest) cold class first.
 struct Pool {
     free: [Vec<usize>; POOL_CLASSES],
+    last_use: [u64; POOL_CLASSES],
+    tick: u64,
     bytes: usize,
 }
 
 impl Pool {
     const fn new() -> Pool {
-        Pool { free: [const { Vec::new() }; POOL_CLASSES], bytes: 0 }
+        Pool {
+            free: [const { Vec::new() }; POOL_CLASSES],
+            last_use: [0; POOL_CLASSES],
+            tick: 0,
+            bytes: 0,
+        }
+    }
+
+    fn touch(&mut self, class: usize) {
+        self.tick = self.tick.wrapping_add(1);
+        self.last_use[class] = self.tick;
+    }
+
+    fn cold_victim(&self, skip: Option<usize>) -> Option<usize> {
+        (0..POOL_CLASSES)
+            .filter(|&c| skip != Some(c) && !self.free[c].is_empty())
+            .min_by_key(|&c| (self.last_use[c], std::cmp::Reverse(c)))
     }
 
     /// A block of `class` given back before.
     fn take(&mut self, class: usize, cap: usize) -> Option<usize> {
         let at = self.free.get_mut(class)?.pop()?;
         self.bytes -= cap;
+        self.touch(class);
         Some(at)
     }
 
-    /// Keeps the block at `at` of `class` for a later buffer; false (the
-    /// caller frees it) when the pool holds [`POOL_BYTES`] already.
-    fn give(&mut self, class: usize, cap: usize, at: usize) -> bool {
-        if self.bytes + cap > POOL_BYTES {
-            return false;
+    /// Keeps the block at `at` of `class` for a later buffer, evicting the
+    /// oldest/largest cold classes first when at [`POOL_BYTES`]. Returns
+    /// whether `at` was kept and any evicted `(address, cap)` blocks that the
+    /// caller must deallocate strictly after releasing the pool lock.
+    fn give(&mut self, class: usize, cap: usize, at: usize) -> (bool, Vec<(usize, usize)>) {
+        if class >= POOL_CLASSES || cap > POOL_BYTES {
+            return (false, Vec::new());
         }
-        let Some(free) = self.free.get_mut(class) else { return false };
-        free.push(at);
+        let mut evicted = Vec::new();
+        if self.bytes + cap > POOL_BYTES {
+            // Only evict other classes if doing so can actually fit `cap`.
+            if self.free[class].len().saturating_add(1).saturating_mul(cap) > POOL_BYTES {
+                return (false, evicted);
+            }
+            while self.bytes + cap > POOL_BYTES {
+                let Some(victim) = self.cold_victim(Some(class)) else { break };
+                let Some(old_at) = self.free[victim].pop() else { break };
+                let old_cap = 1usize << (POOL_MIN_SHIFT + victim as u32);
+                self.bytes -= old_cap;
+                if self.free[victim].is_empty() && self.free[victim].capacity() > 64 {
+                    self.free[victim].shrink_to_fit();
+                }
+                evicted.push((old_at, old_cap));
+            }
+            if self.bytes + cap > POOL_BYTES {
+                return (false, evicted);
+            }
+        }
+        self.free[class].push(at);
         self.bytes += cap;
-        true
+        self.touch(class);
+        (true, evicted)
     }
+
+    /// Evicts oldest/largest cold blocks until `self.bytes <= target_bytes`,
+    /// returning `(address, cap)` blocks to deallocate outside the pool lock.
+    fn trim_to(&mut self, target_bytes: usize) -> Vec<(usize, usize)> {
+        let mut evicted = Vec::new();
+        while self.bytes > target_bytes {
+            let Some(victim) = self.cold_victim(None) else { break };
+            let Some(old_at) = self.free[victim].pop() else { break };
+            let old_cap = 1usize << (POOL_MIN_SHIFT + victim as u32);
+            self.bytes -= old_cap;
+            if self.free[victim].is_empty() {
+                self.free[victim].shrink_to_fit();
+            }
+            evicted.push((old_at, old_cap));
+        }
+        evicted
+    }
+}
+
+fn dealloc_blocks(blocks: Vec<(usize, usize)>) {
+    for (at, cap) in blocks {
+        let layout = std::alloc::Layout::from_size_align(cap, MEMORY_ALIGN).expect("a class's layout");
+        // SAFETY: every block returned by `Pool` was allocated by
+        // `Memory::for_read` with this layout and is freed once outside `POOL`.
+        unsafe { std::alloc::dealloc(at as *mut u8, layout) };
+    }
+}
+
+/// Releases cached mip read-buffer blocks down to `target_bytes`, evicting
+/// oldest/largest cold classes first and deallocating strictly outside `POOL`.
+pub(crate) fn trim_read_pool(target_bytes: usize) {
+    let evicted = POOL.lock().unwrap_or_else(|e| e.into_inner()).trim_to(target_bytes);
+    dealloc_blocks(evicted);
 }
 
 static POOL: Mutex<Pool> = Mutex::new(Pool::new());
@@ -589,17 +665,23 @@ impl Memory {
 impl Drop for Memory {
     fn drop(&mut self) {
         // No request holds the bytes any more (this was the last reference):
-        // a pooled block goes back for a later buffer.
-        if self.pooled
+        // a pooled block goes back for a later buffer. Any evicted cold blocks
+        // (and this block if not kept) are deallocated strictly outside `POOL`.
+        let (kept, evicted) = if self.pooled
             && let Some((class, cap)) = class_of(self.len)
-            && POOL.lock().unwrap_or_else(|e| e.into_inner()).give(class, cap, self.at as usize)
         {
-            return;
+            let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+            pool.give(class, cap, self.at as usize)
+        } else {
+            (false, Vec::new())
+        };
+        dealloc_blocks(evicted);
+        if !kept {
+            let layout = std::alloc::Layout::from_size_align(self.cap, MEMORY_ALIGN).expect("a buffer's layout");
+            // SAFETY: the block `for_read` or `zeroed` allocated with this layout,
+            // freed only here.
+            unsafe { std::alloc::dealloc(self.at, layout) };
         }
-        let layout = std::alloc::Layout::from_size_align(self.cap, MEMORY_ALIGN).expect("a buffer's layout");
-        // SAFETY: the block `for_read` or `zeroed` allocated with this layout,
-        // freed only here.
-        unsafe { std::alloc::dealloc(self.at, layout) };
     }
 }
 
@@ -862,6 +944,20 @@ fn mip_record(m: &mut Mips, handle: u64) -> Result<&mut Record, usize> {
 fn free(m: &mut Mips, handle: u64) {
     let Some((index, _)) = parts(handle) else { return };
     let Some(slot) = m.slots.get_mut(index as usize) else { return };
+    if let Some(r) = slot.record.as_ref() {
+        for c in &r.changes {
+            if !c.found
+                && let Some(h) = &c.hosted
+            {
+                cancel_ahead(h);
+            }
+        }
+        if r.shown_name.is_none()
+            && let Some((_, _, h)) = &r.shown
+        {
+            cancel_ahead(h);
+        }
+    }
     slot.record = None;
     slot.generation = slot.generation.wrapping_add(1).max(1);
     m.free.push_back(index);
@@ -1302,6 +1398,9 @@ pub fn landed(into: Destination, ok: bool) {
             return Some((b, Work::Change { id, shape, hosted, new, cpu, image, origin }));
         }
         // (Nothing to detile: the change goes on without it.)
+        if b.failed {
+            r.cpu_slices.clear();
+        }
         r.changes[pos].open -= 1;
         pending = advance_ready(&mut m.store, handle, r);
         None
@@ -1371,13 +1470,14 @@ pub fn landed(into: Destination, ok: bool) {
             queue([upload]);
         }
         queue(d.gpu);
+        let Some(pos) = r.changes.iter().position(|c| c.id == id) else { return };
         for (slice, image) in d.cpu {
             r.cpu_slices.insert(slice, image);
         }
         if r.range.cpu_read && r.cpu_image.is_none() {
             r.cpu_image = cpu_image_of(r, &shape);
         }
-        let Some(c) = r.changes.iter_mut().find(|c| c.id == id) else { return };
+        let c = &mut r.changes[pos];
         record_pieces(c, new, shape.layout().slices, d.done);
         c.hashes.extend(d.hashes.into_iter().map(|(piece, hash)| (piece, (hash, origin.0, origin.1))));
         c.open -= 1;
@@ -1478,7 +1578,36 @@ fn texture_maker() -> Option<&'static Ahead<TextureJob>> {
 /// Maximum workers in the [`made_ahead`] mip texture pre-creation pool.
 const AHEAD_MAX_WORKERS: usize = 4;
 /// Places held in the queue of the workers that make textures ahead.
-const AHEAD_PLACES: usize = 16384;
+const AHEAD_PLACES: usize = 4_096;
+
+/// Leaf cancellation map for `Hosted` identities currently queued in
+/// `larp-mips-ahead` (lock order: always after `MIPS`, never held across
+/// driver calls). Entries live only from enqueue in [`made_ahead`] until
+/// pop in [`make_early`], so raw `Arc` pointers cannot be reused while present.
+static AHEAD_INFLIGHT: Mutex<BTreeMap<usize, bool>> = Mutex::new(BTreeMap::new());
+static AHEAD_QUEUED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn cancel_ahead(hosted: &Arc<Hosted>) {
+    if AHEAD_QUEUED.load(Relaxed) == 0 {
+        return;
+    }
+    let key = Arc::as_ptr(hosted) as usize;
+    if let Some(cancelled) = AHEAD_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&key) {
+        *cancelled = true;
+    }
+}
+
+fn take_ahead_cancelled(hosted: &Arc<Hosted>) -> bool {
+    let key = Arc::as_ptr(hosted) as usize;
+    let mut inflight = AHEAD_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+    match inflight.remove(&key) {
+        Some(cancelled) => {
+            AHEAD_QUEUED.fetch_sub(1, Relaxed);
+            cancelled
+        }
+        None => false,
+    }
+}
 
 type AheadQueue = Arc<crate::work_queue::WorkQueue<Arc<Hosted>>>;
 
@@ -1518,12 +1647,20 @@ fn made_ahead(hosted: &Arc<Hosted>) {
     if hosted.made().is_some() || hosted.unmade() || !hosted.give_early() {
         return;
     }
+    let key = Arc::as_ptr(hosted) as usize;
+    {
+        AHEAD_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner()).insert(key, false);
+        AHEAD_QUEUED.fetch_add(1, Relaxed);
+    }
     let given = match ahead_pool() {
         Some(pool) if pool.push(hosted.clone()) => Given::Queued,
         Some(_) => Given::Full,
         None => Given::Stopped,
     };
     if given != Given::Queued {
+        if AHEAD_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner()).remove(&key).is_some() {
+            AHEAD_QUEUED.fetch_sub(1, Relaxed);
+        }
         add(if given == Given::Full { EARLY_FULL } else { EARLY_NO_THREAD }, 1);
         hosted.not_given_early();
     }
@@ -1531,7 +1668,8 @@ fn made_ahead(hosted: &Arc<Hosted>) {
 
 fn make_early(hosted: Arc<Hosted>) {
     use crate::texevents::MadeEarly;
-    if Arc::strong_count(&hosted) <= 1 {
+    let cancelled = take_ahead_cancelled(&hosted);
+    if cancelled || Arc::strong_count(&hosted) <= 1 {
         add(EARLY_UNHELD, 1);
         hosted.early_dealt_with();
         return;
@@ -1949,8 +2087,17 @@ fn cpu_image_of(r: &mut Record, shape: &Shape) -> Option<CpuImage> {
         return None;
     }
     let m = layout.mips.first()?;
-    let slices = std::mem::take(&mut r.cpu_slices);
-    let bytes: Vec<u8> = slices.into_values().flatten().collect();
+    let mut slices = std::mem::take(&mut r.cpu_slices);
+    let bytes: Vec<u8> = if slices.len() == 1 {
+        slices.pop_first().map(|(_, s)| s).unwrap_or_default()
+    } else {
+        let total: usize = slices.values().map(Vec::len).sum();
+        let mut out = Vec::with_capacity(total);
+        for slice in slices.into_values() {
+            out.extend_from_slice(&slice);
+        }
+        out
+    };
     Some(CpuImage {
         bytes: bytes.into(),
         width: layout.desc.width,
@@ -2021,11 +2168,14 @@ fn confirm_allocations(mut pending: Option<Allocation>) {
             }
             if failed {
                 add(EARLY_PANICKED, 1);
-                if let Some(c) = r.changes.pop_front()
-                    && c.found && let Some(name) = c.name
-                {
-                    m.store.release(name, &job.hosted);
+                if let Some(c) = r.changes.pop_front() {
+                    if c.found && let Some(name) = c.name {
+                        m.store.release(name, &job.hosted);
+                    } else {
+                        cancel_ahead(&job.hosted);
+                    }
                 }
+                r.cpu_slices.clear();
                 rollback_target(r);
             }
             advance_ready(&mut m.store, job.handle, r)
@@ -2072,7 +2222,13 @@ fn advance_until(
             // while failing to detile any of the requested new levels.
             let no_new = !drop_only && !c.done.iter().any(|&(level, _)| (c.new.0..c.new.1).contains(&level));
             if gap || (drop_only && shown == Some(c.first)) || no_new {
-                r.changes.pop_front();
+                if let Some(dropped) = r.changes.pop_front()
+                    && !dropped.found
+                    && let Some(h) = &dropped.hosted
+                {
+                    cancel_ahead(h);
+                }
+                r.cpu_slices.clear();
                 rollback_target(r);
                 continue;
             }
@@ -2089,7 +2245,12 @@ fn advance_until(
                     && (c.first >= layout.desc.mips
                         || missing_pieces(shape, c.new, &c.done) != 0)
                 {
-                    r.changes.pop_front();
+                    if let Some(dropped) = r.changes.pop_front()
+                        && let Some(h) = &dropped.hosted
+                    {
+                        cancel_ahead(h);
+                    }
+                    r.cpu_slices.clear();
                     rollback_target(r);
                     continue;
                 }
@@ -2101,6 +2262,7 @@ fn advance_until(
         }
         let Some(c) = r.changes.pop_front() else { break };
         if !complete(store, handle, r, c, &mut show) {
+            r.cpu_slices.clear();
             rollback_target(r);
         }
     }
@@ -2212,6 +2374,7 @@ fn complete(
     // must not displace the complete source for later retained copies.
     // Preserve the initial 2D fallback when only some pieces are present.
     if (three_d || r.shown_whole) && (!whole || c.first >= layout.desc.mips) {
+        cancel_ahead(&hosted);
         return false;
     }
     let mut ops = Vec::new();
@@ -2397,17 +2560,26 @@ impl Store {
     /// is kept. The card is queried once a frame. The ceiling is enforced
     /// at every keep because a frame can release tens of textures.
     fn trim(&mut self) {
-        if self.kept.is_empty() {
+        if self.kept.is_empty() && self.going.is_empty() {
             return;
         }
         let frame = crate::frame::current();
-        if self.looked == Some(frame) {
+        if !self.going.is_empty() {
+            let finished = crate::host::finished();
+            self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
+            if self.going.is_empty() && self.going.capacity() > 64 {
+                self.going.shrink_to_fit();
+            }
+        }
+        if self.kept.is_empty() {
+            return;
+        }
+        let recheck = crate::cardmem::under_pressure() && self.kept_bytes > 0;
+        if self.looked == Some(frame) && !recheck {
             self.trim_to_limit(frame);
             return;
         }
         self.looked = Some(frame);
-        let finished = crate::host::finished();
-        self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
         let Some(f) = crate::cardmem::figures() else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
             self.limit = 0;
@@ -2916,9 +3088,6 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     let key = crate::resource::placed_desc_key(&l.desc);
     let shape = crate::texevents::handle_shape(&key, 0);
     let hosted = shape.as_deref().and_then(Hosted::for_loaded);
-    if let Some(ref h) = hosted {
-        made_ahead(h);
-    }
     let texture = l.texture;
     let bytes: &[u8] = if l.memory == 0 || l.size == 0 {
         &[]
@@ -2968,14 +3137,17 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         && has_bytes
     {
         let loading = record.loaded.as_mut().expect("new loaded record");
-        record.shown = Some((0, shape.clone(), hosted.clone()));
         if let Some(snapshot) = Snapshot::reserve(bytes) {
+            record.shown = Some((0, shape.clone(), hosted.clone()));
             let landing = Arc::new(Landing::default());
             loading.landing = Some(landing.clone());
             job = Some(LoadedDetile { texture, shape: shape.clone(), hosted: hosted.clone(), snapshot, landing });
         } else {
             add(FALLBACK, 1);
             (upload, loading.readback) = loaded_detile(texture, shape, hosted, bytes);
+            if upload.is_some() && !matches!(loading.readback, Readback::Unavailable) {
+                record.shown = Some((0, shape.clone(), hosted.clone()));
+            }
         }
     } else {
         premise(PLACE, || {
@@ -2993,11 +3165,11 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         {
             if job.is_some() {
                 crate::texevents::handle_shows(handle, key, 0, shape, hosted);
-            } else {
+            } else if let Some(upload) = upload {
                 // The entry and the inline detile's ops publish together.
                 let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
                 crate::texevents::handle_shows(handle, key, 0, shape, hosted.clone());
-                queued.extend(upload.into_iter().chain([Op::Shows { handle, hosted }]));
+                queued.extend([upload, Op::Shows { handle, hosted }]);
             }
         }
         handle
@@ -3114,9 +3286,20 @@ fn publish_loaded_detile(handle: u64, hosted: &Arc<Hosted>, upload: Option<Op>, 
             && let Some(loading) = r.loaded.as_mut()
             && loading.landing.is_some()
         {
+            let has_upload = upload.is_some() && !matches!(readback, Readback::Unavailable);
             loading.readback = readback;
             loading.landing = None;
-            queue(upload.into_iter().chain([Op::Shows { handle, hosted: hosted.clone() }]));
+            if let Some(upload) = upload
+                && has_upload
+            {
+                queue([upload, Op::Shows { handle, hosted: hosted.clone() }]);
+            } else {
+                cancel_ahead(hosted);
+                if loading.objects == 0 {
+                    r.shown = None;
+                    crate::texevents::handle_released(handle);
+                }
+            }
         }
     });
 }
@@ -4408,8 +4591,8 @@ mod read_pool_tests {
     fn blocks_given_back_are_taken_again_by_their_class_up_to_the_cap() {
         let mut pool = Pool::new();
         assert_eq!(pool.take(3, 32 << 10), None);
-        assert!(pool.give(3, 32 << 10, 0x1000));
-        assert!(pool.give(3, 32 << 10, 0x2000));
+        assert_eq!(pool.give(3, 32 << 10, 0x1000), (true, vec![]));
+        assert_eq!(pool.give(3, 32 << 10, 0x2000), (true, vec![]));
         assert_eq!(pool.bytes, 64 << 10);
         // Another class has none.
         assert_eq!(pool.take(4, 64 << 10), None);
@@ -4417,12 +4600,21 @@ mod read_pool_tests {
         assert_eq!(pool.take(3, 32 << 10), Some(0x1000));
         assert_eq!(pool.take(3, 32 << 10), None);
         assert_eq!(pool.bytes, 0);
-        // Past the cap, the caller frees the block.
+        // Past the cap, an incoming active class evicts the oldest/largest cold class.
         let big = POOL_BYTES / 2;
-        assert!(pool.give(15, big, 0x10_0000));
-        assert!(pool.give(15, big, 0x20_0000));
-        assert!(!pool.give(0, 4096, 0x3000));
+        assert_eq!(pool.give(14, big, 0x10_0000), (true, vec![]));
+        assert_eq!(pool.give(14, big, 0x20_0000), (true, vec![]));
+        assert_eq!(pool.give(14, big, 0x30_0000), (false, vec![]));
         assert_eq!(pool.bytes, POOL_BYTES);
+        let (kept, evicted) = pool.give(0, 4096, 0x3000);
+        assert!(kept);
+        assert_eq!(evicted, vec![(0x20_0000, big)]);
+        assert_eq!(pool.bytes, big + 4096);
+        let trimmed = pool.trim_to(4096);
+        assert_eq!(trimmed, vec![(0x10_0000, big)]);
+        assert_eq!(pool.bytes, 4096);
+        assert_eq!(pool.trim_to(0), vec![(0x3000, 4096)]);
+        assert_eq!(pool.bytes, 0);
     }
 
     /// A buffer's bytes outlive the map's reference while a request holds

@@ -16,7 +16,10 @@ use std::time::Instant;
 const MAGIC: &[u8; 8] = b"VKTABLE1";
 const CALLS: u32 = 65_536;
 const MAX_BYTES: usize = 32 << 20;
+const MAX_LANES: usize = 1024;
 const INDEX_BITS: u32 = 0x03ff_0000;
+
+static REQUEST: OnceLock<Option<Recorder>> = OnceLock::new();
 
 struct Recorder {
     path: PathBuf,
@@ -80,14 +83,22 @@ impl Batch {
         slots: u32,
         decoded: &[u32],
     ) -> bool {
-        if self.bytes.len() + 28 + 4 * (words.len() + decoded.len()) + 32 > MAX_BYTES {
+        let extra = 28 + 4 * (words.len() + decoded.len()) + 32;
+        let needed = self.bytes.len().saturating_add(extra);
+        if needed > MAX_BYTES {
             return false;
         }
+        let tid = thread::current().id();
+        if !self.lanes.contains_key(&tid) && self.lanes.len() >= MAX_LANES {
+            return false;
+        }
+        // Cap allocation growth at MAX_BYTES so Vec doubling never overshoots.
+        if self.bytes.capacity() < needed {
+            let target = self.bytes.capacity().saturating_mul(2).max(needed).min(MAX_BYTES);
+            self.bytes.reserve_exact(target - self.bytes.len());
+        }
         let next = self.lanes.len() as u32;
-        let (lane, ordinal) = self
-            .lanes
-            .entry(thread::current().id())
-            .or_insert((next, 0));
+        let (lane, ordinal) = self.lanes.entry(tid).or_insert((next, 0));
         for v in [self.calls, *lane, *ordinal] {
             self.bytes.extend(v.to_le_bytes());
         }
@@ -109,6 +120,24 @@ impl Batch {
     }
 }
 
+/// Drops any incomplete replay capture buffer so up to 32 MiB is not kept
+/// pinned if `CALLS` is never reached.
+pub fn reset() {
+    let Some(Some(r)) = REQUEST.get() else { return };
+    let mut pending = r.batch.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(batch) = pending.take()
+        && batch.calls < CALLS
+    {
+        tracing::warn!(
+            calls = batch.calls,
+            target = CALLS,
+            "table replay capture reset before completion"
+        );
+    }
+    r.seen
+        .store(u64::from(r.after) + u64::from(CALLS), Relaxed);
+}
+
 pub(super) fn record(
     header: Layout,
     persistent: bool,
@@ -116,7 +145,6 @@ pub(super) fn record(
     slots: u32,
     decoded: &[u32],
 ) {
-    static REQUEST: OnceLock<Option<Recorder>> = OnceLock::new();
     let Some(r) = REQUEST.get_or_init(Recorder::request) else {
         return;
     };
@@ -136,7 +164,8 @@ pub(super) fn record(
     };
     if !batch.append(header, persistent, words, slots, decoded) {
         *pending = None;
-        tracing::warn!("table replay exceeded 32 MiB, no trace written");
+        r.seen.store(limit, Relaxed);
+        tracing::warn!("table replay exceeded cap (32 MiB or {MAX_LANES} threads), no trace written");
         return;
     }
     if batch.calls != CALLS {

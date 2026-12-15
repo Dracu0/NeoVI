@@ -613,7 +613,8 @@ pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File
         // The CRT's own checks and answer (EINVAL, or nothing to read).
         return read(buffer, size, count, stream);
     }
-    const CHUNK: usize = 1 << 20;
+    // Keep per-thread TLS scratch bounded to 256 KiB (avoiding multi-MiB idle retention).
+    const CHUNK: usize = 256 << 10;
     thread_local! {
         static BESIDE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }

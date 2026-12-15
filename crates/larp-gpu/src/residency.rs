@@ -24,6 +24,29 @@ use windows::core::Interface;
 // already be visible to an earlier list, so its writer waits on the CPU.
 // Placed resources stay under their heap's existing residency policy.
 
+/// Maximum idle paging fences retained in [`Paging::free`].
+const MAX_FREE_FENCES: usize = 32;
+
+#[derive(Default)]
+struct WaitedQueues {
+    keys: [usize; 4],
+    len: u8,
+}
+
+impl WaitedQueues {
+    fn contains(&self, key: usize) -> bool {
+        self.keys[..self.len as usize].contains(&key)
+    }
+
+    fn insert(&mut self, key: usize) {
+        let len = self.len as usize;
+        if len < self.keys.len() && !self.keys[..len].contains(&key) {
+            self.keys[len] = key;
+            self.len += 1;
+        }
+    }
+}
+
 struct PagingFence {
     fence: ID3D12Fence,
     value: u64,
@@ -35,7 +58,7 @@ struct Pending {
     resource: ID3D12Resource,
     fence: ID3D12Fence,
     value: u64,
-    waited: Vec<usize>,
+    waited: WaitedQueues,
 }
 
 struct Paging {
@@ -97,7 +120,17 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
     };
     // Creation and enqueue can enter the driver. Keep them out of the lock
     // used by queue submission. The caller has yet to publish the texture.
-    let free = paging().free.pop();
+    let (free, retired, excess_fences) = {
+        let mut p = paging();
+        let mut retired = Vec::new();
+        let mut excess_fences = Vec::new();
+        if p.free.is_empty() && !p.pending.is_empty() {
+            prune(&mut p, &mut retired, &mut excess_fences);
+        }
+        (p.free.pop(), retired, excess_fences)
+    };
+    drop(retired);
+    drop(excess_fences);
     let mut f = match free {
         Some(f) => f,
         // SAFETY: a plain creation.
@@ -115,7 +148,14 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
     let asked = unsafe { paging_device.EnqueueMakeResident(D3D12_RESIDENCY_FLAG_NONE, &[Some(pageable)], &f.fence, value) };
     let mut p = paging();
     if let Err(e) = asked {
-        p.free.push(f);
+        let excess = if p.free.len() < MAX_FREE_FENCES {
+            p.free.push(f);
+            None
+        } else {
+            Some(f)
+        };
+        drop(p);
+        drop(excess);
         ASYNC_COUNTS[1].fetch_add(1, Ordering::Relaxed);
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Ordering::Relaxed) {
@@ -128,7 +168,7 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
         resource: resource.clone(),
         fence: f.fence,
         value,
-        waited: Vec::new(),
+        waited: WaitedQueues::default(),
     });
     PENDING.store(p.pending.len() as u64, Ordering::Release);
     ASYNC_COUNTS[0].fetch_add(1, Ordering::Relaxed);
@@ -136,23 +176,55 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
 }
 
 /// Takes the entries whose fence came out of the table, their fences back
-/// for the next enqueues.
-fn prune(p: &mut Paging, retired: &mut Vec<ID3D12Resource>) {
+/// for the next enqueues (capped at [`MAX_FREE_FENCES`]).
+fn prune(
+    p: &mut Paging,
+    retired: &mut Vec<ID3D12Resource>,
+    excess_fences: &mut Vec<ID3D12Fence>,
+) {
     let mut i = 0;
     while i < p.pending.len() {
         // SAFETY: a plain query (`u64::MAX` once the device is removed).
         if unsafe { p.pending[i].fence.GetCompletedValue() } >= p.pending[i].value {
             let done = p.pending.swap_remove(i);
             retired.push(done.resource);
-            p.free.push(PagingFence {
-                fence: done.fence,
-                value: done.value,
-            });
+            if p.free.len() < MAX_FREE_FENCES {
+                p.free.push(PagingFence {
+                    fence: done.fence,
+                    value: done.value,
+                });
+            } else {
+                excess_fences.push(done.fence);
+            }
         } else {
             i += 1;
         }
     }
+    if p.free.len() > MAX_FREE_FENCES {
+        excess_fences.extend(p.free.drain(MAX_FREE_FENCES..).map(|f| f.fence));
+    }
     PENDING.store(p.pending.len() as u64, Ordering::Release);
+}
+
+/// Reclaims completed asynchronous paging entries and trims excess idle paging
+/// fences, dropping COM objects strictly outside the paging lock.
+pub(crate) fn prune_idle() {
+    let mut retired = Vec::new();
+    let mut excess_fences = Vec::new();
+    {
+        let mut p = paging();
+        if !p.pending.is_empty() {
+            prune(&mut p, &mut retired, &mut excess_fences);
+        }
+        if p.free.len() > MAX_FREE_FENCES {
+            excess_fences.extend(p.free.drain(MAX_FREE_FENCES..).map(|f| f.fence));
+        }
+        if p.pending.is_empty() && p.pending.capacity() > 64 {
+            p.pending.shrink_to_fit();
+        }
+    }
+    drop(retired);
+    drop(excess_fences);
 }
 
 /// Submit a host command list batch behind pending texture paging work.
@@ -171,23 +243,24 @@ fn gate(queue: &ID3D12CommandQueue) {
         return;
     }
     let mut retired = Vec::new(); // Release COM references outside the paging lock.
+    let mut excess_fences = Vec::new();
     let key = queue.as_raw() as usize;
     let mut p = paging();
-    prune(&mut p, &mut retired);
-    let mut fallback = Vec::new();
+    prune(&mut p, &mut retired, &mut excess_fences);
+    let mut fallback: Option<Vec<(ID3D12Fence, u64)>> = None;
     for e in &mut p.pending {
-        if e.waited.contains(&key) {
+        if e.waited.contains(key) {
             continue;
         }
         // SAFETY: our queue and a fence of ours.
         match unsafe { queue.Wait(&e.fence, e.value) } {
             Ok(()) => {
-                e.waited.push(key);
+                e.waited.insert(key);
                 ASYNC_COUNTS[3].fetch_add(1, Ordering::Relaxed);
             }
             Err(err) => {
                 // Never submit a reference to memory that is still being paged in.
-                fallback.push((e.fence.clone(), e.value));
+                fallback.get_or_insert_with(Vec::new).push((e.fence.clone(), e.value));
                 static SAID: AtomicBool = AtomicBool::new(false);
                 if !SAID.swap(true, Ordering::Relaxed) {
                     tracing::warn!(error = %err, "residency: a queue could not be told to wait for a texture's residency (said once)");
@@ -196,8 +269,12 @@ fn gate(queue: &ID3D12CommandQueue) {
         }
     }
     drop(p);
-    for (fence, value) in fallback {
-        wait_for(&fence, value);
+    drop(retired);
+    drop(excess_fences);
+    if let Some(fallback) = fallback {
+        for (fence, value) in fallback {
+            wait_for(&fence, value);
+        }
     }
 }
 
@@ -209,15 +286,18 @@ pub(crate) fn settle(resource: &ID3D12Resource) {
         return;
     }
     let mut retired = Vec::new();
+    let mut excess_fences = Vec::new();
     let key = resource.as_raw() as usize;
     let wait = {
         let mut p = paging();
-        prune(&mut p, &mut retired);
+        prune(&mut p, &mut retired, &mut excess_fences);
         p.pending
             .iter()
             .find(|e| e.resource.as_raw() as usize == key)
             .map(|e| (e.fence.clone(), e.value))
     };
+    drop(retired);
+    drop(excess_fences);
     if let Some((fence, value)) = wait {
         ASYNC_COUNTS[2].fetch_add(1, Ordering::Relaxed);
         let _zone = larp_tracy::zone!("residency: a view waits for its texture");
@@ -568,6 +648,19 @@ mod tests {
         Priority, counts, enabled_for_dedicated_vram, flag_setting, for_texture_flags, set_heap,
         set_resource,
     };
+
+    #[test]
+    fn waited_queues_tracks_four_inline_without_duplicates() {
+        let mut waited = super::WaitedQueues::default();
+        for key in [10, 20, 10, 30, 40] {
+            waited.insert(key);
+        }
+        assert_eq!(waited.len, 4);
+        assert!(waited.contains(10) && waited.contains(20) && waited.contains(30) && waited.contains(40));
+        waited.insert(50);
+        assert_eq!(waited.len, 4);
+        assert!(!waited.contains(50));
+    }
 
     #[test]
     fn env_flag_parses_explicit_overrides() {

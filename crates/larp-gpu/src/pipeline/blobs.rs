@@ -25,7 +25,7 @@
 //!   insert or a removal and never over a disk call, and the count of
 //!   bytes queued ([`ByteGate`]), which a pipeline worker waits on, before
 //!   it takes the map, while the queue is full (at most 256 MiB, or an
-//!   eighth of the commit headroom); a title thread does not wait, and its
+//!   eighth of the commit and physical RAM headroom); a title thread does not wait, and its
 //!   blob is then not kept. What the queue holds
 //!   when the process is killed is lost and compiled again by the next run.
 //! - The host refuses a blob of another adapter, driver or vkd3d-proton
@@ -578,6 +578,27 @@ fn pass_over_if_on_disk(kind: &str, name: &str) -> bool {
     false
 }
 
+fn format_hex16<'a>(key: &[u8; 16], buf: &'a mut [u8; 32]) -> &'a str {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for (i, &b) in key.iter().enumerate() {
+        buf[2 * i] = HEX[(b >> 4) as usize];
+        buf[2 * i + 1] = HEX[(b & 0x0f) as usize];
+    }
+    // SAFETY: `HEX` contains only ASCII digits and lowercase `a..=f`.
+    unsafe { std::str::from_utf8_unchecked(buf) }
+}
+
+/// Like [`on_disk`], taking a decoded 16-byte pipeline blob name directly.
+pub(crate) fn on_disk_hex16(key: &[u8; 16]) -> bool {
+    let mut hex = [0u8; 32];
+    let name = format_hex16(key, &mut hex);
+    if QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| q.contains_key(name)) {
+        return true;
+    }
+    let Some(dir) = entries() else { return false };
+    disk_index(dir).contains(key)
+}
+
 /// Whether the entry named `name` is queued for the writer or on disk at
 /// its full header's length (a damaged one is found when it is read).
 pub(crate) fn on_disk(name: &str) -> bool {
@@ -601,6 +622,47 @@ enum Found {
     Damaged,
 }
 
+fn read_blob_file(path: &Path) -> Found {
+    use std::io::Read;
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Found::Absent,
+        Err(_) => return Found::Damaged,
+    };
+    let mut header = [0u8; HEADER];
+    if file.read_exact(&mut header).is_err() || &header[..8] != TAG {
+        return Found::Damaged;
+    }
+    let expected = u64::from_le_bytes(header[8..16].try_into().unwrap());
+    let Some(file_len) = file.metadata().ok().and_then(|m| m.len().checked_sub(HEADER as u64)) else {
+        return Found::Damaged;
+    };
+    if expected == 0 || expected != file_len {
+        return Found::Damaged;
+    }
+    let Ok(len) = usize::try_from(expected) else {
+        return Found::Damaged;
+    };
+    // SAFETY: `new_zeroed_slice` initializes every byte to 0, which is a valid `u8`.
+    let mut payload: Arc<[u8]> = unsafe { Arc::<[u8]>::new_zeroed_slice(len).assume_init() };
+    let buf = Arc::get_mut(&mut payload).expect("fresh Arc has unique ownership");
+    if file.read_exact(buf).is_err() {
+        return Found::Damaged;
+    }
+    let mut extra = [0u8; 1];
+    loop {
+        match file.read(&mut extra) {
+            Ok(0) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            _ => return Found::Damaged,
+        }
+    }
+    if header[16..HEADER] != blake3::hash(buf).as_bytes()[..16] {
+        return Found::Damaged;
+    }
+    Found::Blob(payload)
+}
+
 /// The entry named `name`: still in the writer's queue, or on disk.
 fn read(name: &str) -> Found {
     if let Some(blob) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|q| q.get(name)) {
@@ -609,13 +671,7 @@ fn read(name: &str) -> Found {
     let Some(dir) = entries() else { return Found::Absent };
     let _zone = larp_tracy::zone!("pipeline blob: read");
     let began = Instant::now();
-    let bytes = std::fs::read(path_of(dir, name));
-    let found = match bytes {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
-        Err(_) => Found::Damaged,
-        Ok(bytes) => validated_payload(&bytes)
-            .map_or(Found::Damaged, |payload| Found::Blob(Arc::from(payload))),
-    };
+    let found = read_blob_file(&path_of(dir, name));
     COUNTS.read.add(began.elapsed());
     found
 }
@@ -997,7 +1053,7 @@ impl ByteGate {
 static QUEUED_BYTES: ByteGate = ByteGate::new();
 
 /// The most bytes queued for the writers at once, and at least what an
-/// eighth of the commit headroom allows ([`queue_cap`]).
+/// eighth of the tighter commit/physical RAM headroom allows ([`queue_cap`]).
 const QUEUE_CAP: u64 = 256 << 20;
 const QUEUE_FLOOR: u64 = 16 << 20;
 
@@ -1026,9 +1082,9 @@ fn room_patience() -> Duration {
     if WAITS_FOR_ROOM.get() { ROOM_PATIENCE } else { Duration::ZERO }
 }
 
-/// What the writers' queue may hold: an eighth of the commit headroom
-/// (`crate::host::available_commit_headroom`), between [`QUEUE_FLOOR`] and
-/// [`QUEUE_CAP`]; the cap if the headroom is not known.
+/// What the writers' queue may hold: an eighth of the tighter of commit and
+/// physical RAM headroom (`super::make::avail_memory_headroom`), between
+/// [`QUEUE_FLOOR`] and [`QUEUE_CAP`]; the cap if the headroom is not known.
 fn queue_cap(headroom: Option<u64>) -> u64 {
     headroom.map_or(QUEUE_CAP, |h| (h / 8).clamp(QUEUE_FLOOR, QUEUE_CAP))
 }
@@ -1153,7 +1209,8 @@ fn invalidate_parent_dir(parent: &Path) {
 /// [`ROOM_PATIENCE`], none for a title thread) is not kept.
 fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
     let len = blob.len() as u64;
-    let cap = queue_cap(crate::host::available_commit_headroom());
+    let headroom = super::make::avail_memory_headroom().map(|(commit, phys)| commit.min(phys));
+    let cap = queue_cap(headroom);
     let patience = room_patience();
     let began = Instant::now();
     let room = QUEUED_BYTES.acquire(len, cap, patience);
@@ -1198,12 +1255,16 @@ fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
 /// which a replacement under the same name does not change.
 fn forget(name: &str, blob: &Arc<[u8]>) {
     QUEUED_BYTES.release(blob.len() as u64);
-    if let Some(queued) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
-        && queued
-            .get(name)
-            .is_some_and(|entry| Arc::ptr_eq(entry, blob))
     {
-        queued.remove(name);
+        let mut guard = QUEUED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(queued) = guard.as_mut() {
+            if queued.get(name).is_some_and(|entry| Arc::ptr_eq(entry, blob)) {
+                queued.remove(name);
+            }
+            if queued.is_empty() && queued.capacity() > 256 && !super::make::startup_active() {
+                *guard = None;
+            }
+        }
     }
     if COUNTS.queue.fetch_sub(1, AcqRel) == 1 {
         let (lock, done) = &FLUSH;
@@ -1485,12 +1546,24 @@ pub(super) fn report_cache_reuse(checkpoint: &'static str) {
     );
 }
 
+fn shrink_queued() {
+    let mut guard = QUEUED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(queued) = guard.as_mut() {
+        if queued.is_empty() {
+            *guard = None;
+        } else {
+            queued.shrink_to_fit();
+        }
+    }
+}
+
 /// Checkpoint a short startup even if the next sweep or normal exit
 /// never happens. The progress thread never waits for disk I/O.
 pub(super) fn startup_drained() {
     if metadata_pending() {
         request_save();
     }
+    shrink_queued();
     report_cache_reuse("startup");
 }
 
@@ -1866,6 +1939,37 @@ mod tests {
         std::fs::remove_dir(dir.join("00"))?;
         std::fs::remove_dir(dir)?;
         std::fs::remove_dir(root)
+    }
+
+    #[test]
+    fn read_blob_file_streams_exact_payload_and_rejects_bad_files() -> std::io::Result<()> {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_nanos();
+        let path = std::env::temp_dir().join(format!("larp-blob-stream-{}-{nonce}", std::process::id()));
+        assert!(matches!(read_blob_file(&path), Found::Absent));
+
+        let payload = b"streamed blob payload";
+        let mut bytes = header(payload).to_vec();
+        bytes.extend_from_slice(payload);
+        std::fs::write(&path, &bytes)?;
+        match read_blob_file(&path) {
+            Found::Blob(got) => assert_eq!(&*got, payload),
+            _ => panic!("expected valid blob"),
+        }
+
+        bytes.push(0);
+        std::fs::write(&path, &bytes)?;
+        assert!(matches!(read_blob_file(&path), Found::Damaged));
+
+        bytes.pop();
+        bytes[HEADER] ^= 1;
+        std::fs::write(&path, &bytes)?;
+        assert!(matches!(read_blob_file(&path), Found::Damaged));
+
+        let empty_header = header(&[]);
+        std::fs::write(&path, empty_header)?;
+        assert!(matches!(read_blob_file(&path), Found::Damaged));
+
+        std::fs::remove_file(&path)
     }
 
     const MIB: u64 = 1 << 20;

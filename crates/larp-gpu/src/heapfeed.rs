@@ -349,14 +349,88 @@ const SMALL_MAX: usize = 4096;
 const COALESCE_GAP: u64 = 2048;
 /// Maximum cached-RAM scratch buffered before forcing a flush to upload staging.
 const SCRATCH_CAP: usize = 4 << 20;
+/// Steady-state retained capacity for `Feed::scratch` after flushing.
+const FEED_SCRATCH_KEEP: usize = 512 << 10;
 /// Maximum cached-RAM scratch buffered per shard between submissions before
 /// falling back to the unlocked direct staging path for that piece.
 const SHARD_SCRATCH_CAP: usize = 1 << 20;
+/// Steady-state retained capacity for per-shard scratch buffers after draining.
+const SHARD_SCRATCH_KEEP: usize = 256 << 10;
+/// Steady-state retained element capacity for submit/flush batch `Vec`s.
+const BATCH_VEC_KEEP: usize = 4096;
+/// Steady-state retained byte capacity for `block_buf` buffers.
+const BLOCK_BUF_KEEP: usize = 65_536;
+/// Idle interval (ms) after which empty heapfeed scratch/batch buffers shrink to zero.
+const SCRATCH_IDLE_MS: u64 = 10_000;
 /// Maximum length of a single coalesced upload span (caps both `block_buf` and
 /// per-block upload staging allocation even under sparse 1-byte writes).
 const MAX_SPAN_BYTES: u64 = 256 << 10;
 /// Maximum total gap bytes bridged across one flush batch.
 const MAX_BRIDGED_GAP_BYTES: u64 = 1024 << 10;
+
+/// Last `crate::host::now_ms()` at which [`send`] drained queued heap work.
+static LAST_FEED_MS: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// Reusable submit-thread queue drained in [`send`].
+    static SPARE: std::cell::RefCell<Vec<Queued>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn shrink_empty_vec<T>(v: &mut Vec<T>, keep: usize) {
+    if v.is_empty() && v.capacity() > keep {
+        v.shrink_to(keep);
+    }
+}
+
+fn return_spare(mut queued: Vec<Queued>) {
+    queued.clear();
+    let keep = if crate::heaps::low_ram() { 0 } else { BATCH_VEC_KEEP };
+    if queued.capacity() > keep {
+        queued.shrink_to(keep);
+    }
+    SPARE.set(queued);
+}
+
+fn trim_feed_buffers(feed: &mut Feed, target_zero: bool) {
+    let batch_keep = if target_zero { 0 } else { BATCH_VEC_KEEP };
+    let scratch_keep = if target_zero { 0 } else { FEED_SCRATCH_KEEP };
+    let block_keep = if target_zero { 0 } else { BLOCK_BUF_KEEP };
+    shrink_empty_vec(&mut feed.queued, batch_keep);
+    shrink_empty_vec(&mut feed.pending_small, batch_keep);
+    shrink_empty_vec(&mut feed.coalesced_blocks, batch_keep);
+    shrink_empty_vec(&mut feed.scratch, scratch_keep);
+    if feed.pending_small.is_empty() && feed.block_buf.capacity() > block_keep {
+        feed.block_buf.clear();
+        feed.block_buf.shrink_to(block_keep);
+    }
+}
+
+fn trim_shard_buffers(shard: &mut Shard, target_zero: bool) {
+    let batch_keep = if target_zero { 0 } else { BATCH_VEC_KEEP };
+    let scratch_keep = if target_zero { 0 } else { SHARD_SCRATCH_KEEP };
+    shrink_empty_vec(&mut shard.queued, batch_keep);
+    shrink_empty_vec(&mut shard.pending_small, batch_keep);
+    shrink_empty_vec(&mut shard.scratch, scratch_keep);
+}
+
+fn trim_coalescer_buffers(sc: &mut SubmitCoalescer, target_zero: bool) {
+    let batch_keep = if target_zero { 0 } else { BATCH_VEC_KEEP };
+    let scratch_keep = if target_zero { 0 } else { SHARD_SCRATCH_KEEP };
+    let block_keep = if target_zero { 0 } else { BLOCK_BUF_KEEP };
+    shrink_empty_vec(&mut sc.writes, batch_keep);
+    shrink_empty_vec(&mut sc.overlap_writes, batch_keep);
+    shrink_empty_vec(&mut sc.blocks, batch_keep);
+    shrink_empty_vec(&mut sc.skip_ranges, batch_keep);
+    shrink_empty_vec(&mut sc.conflict_seqs, batch_keep);
+    shrink_empty_vec(&mut sc.queued_spans, batch_keep);
+    for buf in &mut sc.scratch_pool {
+        shrink_empty_vec(buf, scratch_keep);
+    }
+    if sc.block_buf.capacity() > block_keep {
+        sc.block_buf.clear();
+        sc.block_buf.shrink_to(block_keep);
+    }
+}
 
 fn coalesce_gap() -> u64 {
     static GAP: OnceLock<u64> = OnceLock::new();
@@ -808,20 +882,29 @@ fn feed() -> std::sync::MutexGuard<'static, Feed> {
 }
 
 /// Releases idle upload arenas of the feed, its shards ([`shards`]), and
-/// [`SUBMIT_COALESCE`], dropping the released resources outside all locks.
+/// [`SUBMIT_COALESCE`], shrinks over-allocated scratch/batch `Vec`s (down to
+/// zero when quiet or under [`crate::heaps::low_ram`]), and drops released
+/// resources outside all locks.
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
+    let low_ram = crate::heaps::low_ram();
+    let idle = now.saturating_sub(LAST_FEED_MS.load(Ordering::Relaxed)) >= SCRATCH_IDLE_MS;
+    let target_zero = low_ram || idle;
     let mut dropped = Vec::new();
     if let Ok(mut feed) = FEED.try_lock() {
         dropped.extend(feed.staging.trim(finished, now));
+        trim_feed_buffers(&mut feed, target_zero);
     }
     for shard in shards() {
         if let Ok(mut shard) = shard.try_lock() {
             dropped.extend(shard.staging.trim(finished, now));
+            trim_shard_buffers(&mut shard, target_zero);
         }
     }
     if let Ok(mut sc) = SUBMIT_COALESCE.try_lock() {
         dropped.extend(sc.staging.trim(finished, now));
+        trim_coalescer_buffers(&mut sc, target_zero);
     }
+    SPARE.with_borrow_mut(|v| shrink_empty_vec(v, if target_zero { 0 } else { BATCH_VEC_KEEP }));
     let released = dropped.len();
     drop(dropped);
     if released != 0 {
@@ -1042,24 +1125,18 @@ impl Feed {
             }
             self.push_queued(piece, block.start, block_len as u64);
         }
-        writes.clear();
-        if writes.capacity() > 65536 {
-            writes.shrink_to(65536);
-        }
+        clear_submit_batch(&mut writes);
         self.pending_small = writes;
         self.reset_pending_bounds();
-        blocks.clear();
-        if blocks.capacity() > 65536 {
-            blocks.shrink_to(65536);
-        }
+        clear_submit_batch(&mut blocks);
         self.coalesced_blocks = blocks;
         self.scratch.clear();
-        if self.scratch.capacity() > SCRATCH_CAP {
-            self.scratch.shrink_to(SCRATCH_CAP / 2);
+        if self.scratch.capacity() > FEED_SCRATCH_KEEP {
+            self.scratch.shrink_to(FEED_SCRATCH_KEEP);
         }
         if self.block_buf.capacity() > MAX_SPAN_BYTES as usize {
             self.block_buf.clear();
-            self.block_buf.shrink_to(65536);
+            self.block_buf.shrink_to(BLOCK_BUF_KEEP);
         }
         Ok(())
     }
@@ -1492,8 +1569,8 @@ impl GroupSequence {
 /// Apply the same retention limit whichever vector received the burst.
 fn clear_submit_batch<T>(batch: &mut Vec<T>) {
     batch.clear();
-    if batch.capacity() > 65_536 {
-        batch.shrink_to(65_536);
+    if batch.capacity() > BATCH_VEC_KEEP {
+        batch.shrink_to(BATCH_VEC_KEEP);
     }
 }
 
@@ -1837,8 +1914,8 @@ fn take_all(number: u64, feed_queued: &mut Vec<Queued>, sc: &mut SubmitCoalescer
             if !queued.is_empty() {
                 take_queued_pieces(queued, |x| (x.arena, x.pieces), |arena| staging.taken(arena, number));
                 feed_queued.extend(queued.drain(..));
-                if queued.capacity() > 4096 {
-                    queued.shrink_to(4096);
+                if queued.capacity() > BATCH_VEC_KEEP {
+                    queued.shrink_to(BATCH_VEC_KEEP);
                 }
                 sources += 1;
             }
@@ -1846,6 +1923,9 @@ fn take_all(number: u64, feed_queued: &mut Vec<Queued>, sc: &mut SubmitCoalescer
                 std::mem::swap(scratch, &mut sc.scratch_pool[idx]);
                 scratch.clear();
                 sc.writes.extend(pending_small.drain(..));
+                if pending_small.capacity() > BATCH_VEC_KEEP {
+                    pending_small.shrink_to(BATCH_VEC_KEEP);
+                }
                 small_min = small_min.min(*pending_min_at);
                 small_max = small_max.max(*pending_max_end);
                 *pending_min_at = u64::MAX;
@@ -3506,9 +3586,6 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     if !QUEUED.load(Ordering::Acquire) {
         return;
     }
-    thread_local! {
-        static SPARE: std::cell::RefCell<Vec<Queued>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
     let mut queued = SPARE.take();
     let mut made = None;
     let (mut guard, held) = loop {
@@ -3546,9 +3623,10 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
         drop(sc);
         drop(made);
         writers_done(generation);
-        SPARE.set(queued);
+        return_spare(queued);
         return;
     };
+    LAST_FEED_MS.store(crate::host::now_ms(), Ordering::Relaxed);
     if !sc.writes.is_empty() {
         let own_gen = CARDS_OWN_GEN.load(Ordering::Acquire);
         if sc.cards_own_gen != own_gen {
@@ -3650,13 +3728,13 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
         clear_submit_batch(writes);
         for buf in scratch_pool.iter_mut() {
             buf.clear();
-            if buf.capacity() > SHARD_SCRATCH_CAP {
-                buf.shrink_to(SHARD_SCRATCH_CAP / 2);
+            if buf.capacity() > SHARD_SCRATCH_KEEP {
+                buf.shrink_to(SHARD_SCRATCH_KEEP);
             }
         }
         if block_buf.capacity() > MAX_SPAN_BYTES as usize {
             block_buf.clear();
-            block_buf.shrink_to(65536);
+            block_buf.shrink_to(BLOCK_BUF_KEEP);
         }
         clear_submit_batch(blocks);
         clear_submit_batch(skip_ranges);
@@ -3666,7 +3744,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     drop(made);
     writers_done(generation);
     if queued.is_empty() {
-        SPARE.set(queued);
+        return_spare(queued);
         return;
     }
     if crate::cardzones::times() {
@@ -3713,7 +3791,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
             crate::host::retire(q.buffer);
         }
     }
-    SPARE.set(queued);
+    return_spare(queued);
 }
 
 #[cfg(test)]
@@ -4127,7 +4205,93 @@ mod coalesce_tests {
         clear_submit_batch(&mut overlap);
         assert_eq!(writes.capacity(), 16);
         assert!(overlap.is_empty());
-        assert_eq!(overlap.capacity(), 65_536);
+        assert_eq!(overlap.capacity(), BATCH_VEC_KEEP);
+    }
+
+    #[test]
+    fn trim_helpers_enforce_steady_state_caps_and_zero_on_idle() {
+        let mut feed = Feed {
+            heap: None,
+            before_fill: 0,
+            direct: 0,
+            queued: Vec::with_capacity(16_384),
+            pending_small: Vec::with_capacity(16_384),
+            pending_min_at: u64::MAX,
+            pending_max_end: 0,
+            coalesced_blocks: Vec::with_capacity(16_384),
+            scratch: Vec::with_capacity(2 << 20),
+            block_buf: vec![0u8; 128 << 10],
+            staging: Staging::new("test feed", |_, _| {}),
+            cards_own: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            regions: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            model: None,
+            #[cfg(feature = "diagnostics")]
+            follow: Follow::new(),
+        };
+        trim_feed_buffers(&mut feed, false);
+        assert_eq!(feed.queued.capacity(), BATCH_VEC_KEEP);
+        assert_eq!(feed.pending_small.capacity(), BATCH_VEC_KEEP);
+        assert_eq!(feed.coalesced_blocks.capacity(), BATCH_VEC_KEEP);
+        assert_eq!(feed.scratch.capacity(), FEED_SCRATCH_KEEP);
+        assert_eq!(feed.block_buf.capacity(), BLOCK_BUF_KEEP);
+
+        // Non-empty vectors must never be shrunk or cleared by idle trim.
+        feed.scratch.push(1);
+        feed.pending_small.push(SmallWrite { at: 0, scratch_off: 0, len: 1 });
+        feed.block_buf.resize(4096, 2);
+        trim_feed_buffers(&mut feed, true);
+        assert_eq!(feed.queued.capacity(), 0);
+        assert_eq!(feed.coalesced_blocks.capacity(), 0);
+        assert_eq!(feed.pending_small.len(), 1);
+        assert_eq!(feed.scratch.len(), 1);
+        assert_eq!(feed.block_buf.len(), 4096);
+
+        let mut shard = Shard {
+            staging: Staging::new("test shard", |_, _| {}),
+            queued: Vec::with_capacity(16_384),
+            pending_small: Vec::with_capacity(16_384),
+            scratch: Vec::with_capacity(1 << 20),
+            pending_min_at: u64::MAX,
+            pending_max_end: 0,
+            counts: [0; 2 * EVENTS + 6],
+        };
+        trim_shard_buffers(&mut shard, false);
+        assert_eq!(shard.queued.capacity(), BATCH_VEC_KEEP);
+        assert_eq!(shard.pending_small.capacity(), BATCH_VEC_KEEP);
+        assert_eq!(shard.scratch.capacity(), SHARD_SCRATCH_KEEP);
+        trim_shard_buffers(&mut shard, true);
+        assert_eq!(shard.queued.capacity(), 0);
+        assert_eq!(shard.pending_small.capacity(), 0);
+        assert_eq!(shard.scratch.capacity(), 0);
+
+        let mut sc = SubmitCoalescer {
+            staging: Staging::new("test sc", |_, _| {}),
+            writes: Vec::with_capacity(16_384),
+            overlap_writes: Vec::with_capacity(16_384),
+            scratch_pool: vec![Vec::with_capacity(1 << 20)],
+            blocks: Vec::with_capacity(16_384),
+            block_buf: vec![0u8; 256 << 10],
+            skip_ranges: Vec::with_capacity(16_384),
+            conflict_seqs: Vec::with_capacity(16_384),
+            queued_spans: Vec::with_capacity(16_384),
+            cards_own_gen: 0,
+            cards_own: None,
+        };
+        trim_coalescer_buffers(&mut sc, false);
+        assert_eq!(sc.writes.capacity(), BATCH_VEC_KEEP);
+        assert_eq!(sc.scratch_pool[0].capacity(), SHARD_SCRATCH_KEEP);
+        assert_eq!(sc.block_buf.capacity(), BLOCK_BUF_KEEP);
+        trim_coalescer_buffers(&mut sc, true);
+        assert_eq!(sc.writes.capacity(), 0);
+        assert_eq!(sc.overlap_writes.capacity(), 0);
+        assert_eq!(sc.blocks.capacity(), 0);
+        assert_eq!(sc.skip_ranges.capacity(), 0);
+        assert_eq!(sc.conflict_seqs.capacity(), 0);
+        assert_eq!(sc.queued_spans.capacity(), 0);
+        assert_eq!(sc.scratch_pool[0].capacity(), 0);
+        assert_eq!(sc.block_buf.capacity(), 0);
     }
 
     #[test]

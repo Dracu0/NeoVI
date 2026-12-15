@@ -326,26 +326,75 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
         == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format, b.SampleDesc.Count, b.SampleDesc.Quality, b.Flags)
 }
 
+fn prune_layouts(s: &mut State, placement: u64, live: &[(usize, usize)], frame: u64) -> Vec<Layout> {
+    // The layouts of placements before this one go, and of reservations
+    // the title freed: their heaps stay with what is still placed in
+    // them (returned to the caller to drop outside `STATE`).
+    let mut dead = Vec::new();
+    let mut i = 0;
+    while i < s.layouts.len() {
+        let keep = {
+            let l = &mut s.layouts[i];
+            s.reset.add(l, placement, frame);
+            l.placement == placement && live.contains(&l.range)
+        };
+        if keep {
+            i += 1;
+        } else {
+            dead.push(s.layouts.swap_remove(i));
+        }
+    }
+    RESET_AFTER.store(s.reset.after, Release);
+    s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
+    dead
+}
+
+/// Drops dead or superseded pool layouts (releasing their `ID3D12Heap`
+/// references strictly outside `STATE`) and deduplicates/compacts `released`
+/// view-key lists on surviving layouts. Called from `crate::host::sweep()`.
+pub(crate) fn sweep() {
+    let mut dead: Vec<Layout> = Vec::new();
+    {
+        let mut g = state();
+        let Some(s) = g.as_mut() else { return };
+        if !s.layouts.is_empty() || !s.refused.is_empty() {
+            let placement = crate::regions::pool_placements();
+            let live = crate::regions::pool_ranges();
+            let frame = crate::frame::current();
+            dead = prune_layouts(s, placement, &live, frame);
+        }
+        for layout in &mut s.layouts {
+            if layout.released.len() > 1 {
+                layout.released.sort_unstable();
+                layout.released.dedup();
+            }
+            if layout.released.is_empty() {
+                if layout.released.capacity() > 0 {
+                    layout.released.shrink_to_fit();
+                }
+            } else if layout.released.capacity() > layout.released.len().saturating_mul(2).max(64) {
+                layout.released.shrink_to_fit();
+            }
+        }
+    }
+    drop(dead);
+}
+
 fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
     let range = crate::regions::pool_range_of(address)?;
     if !crate::cardmem::share_pool() && !crate::cardmem::may_share_by_need() {
         return None;
     }
     let placement = crate::regions::pool_placements();
+    // Named binding declared before `g` so any dropped `ID3D12Heap`s drop
+    // strictly after `STATE` unlocks on every return path.
+    let mut _dead: Vec<Layout> = Vec::new();
     let mut g = state();
     let s = g.as_mut()?;
     if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
-        // The layouts of placements before this one go, and of reservations
-        // the title freed: their heaps stay with what is still placed in
-        // them.
         let live = crate::regions::pool_ranges();
         let frame = crate::frame::current();
-        s.layouts.retain_mut(|l| {
-            s.reset.add(l, placement, frame);
-            l.placement == placement && live.contains(&l.range)
-        });
-        RESET_AFTER.store(s.reset.after, Release);
-        s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
+        _dead = prune_layouts(s, placement, &live, frame);
         if s.refused.contains(&(range.0, range.1, placement)) {
             return None;
         }
@@ -1448,6 +1497,35 @@ mod reset_tests {
         reset.add(&mut active, 3, 12);
         assert!(reset.take(14, (60, 60)).is_none());
         assert_eq!(reset.take(15, (60, 60)), Some(HashSet::from([11, 22])));
+    }
+
+    #[test]
+    fn prune_layouts_returns_dead_layouts_and_preserves_reset_grace() {
+        let mut s = State::default();
+        s.layouts.push(layout(1, 11));
+        s.layouts.push(Layout {
+            range: (PAGE, 2 * PAGE),
+            placement: 2,
+            heaps: Vec::new(),
+            places: HashMap::new(),
+            released: vec![22, 22],
+        });
+        s.layouts.push(Layout {
+            range: (2 * PAGE, 3 * PAGE),
+            placement: 2,
+            heaps: Vec::new(),
+            places: HashMap::new(),
+            released: vec![33],
+        });
+        s.refused.push((0, PAGE, 1));
+        s.refused.push((PAGE, 2 * PAGE, 2));
+        let dead = prune_layouts(&mut s, 2, &[(PAGE, 2 * PAGE)], 10);
+        assert_eq!(dead.len(), 2);
+        assert_eq!(s.layouts.len(), 1);
+        assert_eq!(s.layouts[0].range, (PAGE, 2 * PAGE));
+        assert_eq!(s.refused, vec![(PAGE, 2 * PAGE, 2)]);
+        assert_eq!(s.reset.after, 13);
+        assert_eq!(s.reset.keys, HashSet::from([11]));
     }
 }
 

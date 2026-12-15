@@ -35,7 +35,7 @@
 //! with every piece free is released, but for one spare of each kind kept
 //! empty for the next buffers (uploads keep a bounded burst reserve): made and let go every frame, they would
 //! otherwise make and release a heap at the boundary. When memory use
-//! reaches the target on a tight-budget card, the sweep can release each
+//! reaches the target on any card, the sweep can release each
 //! idle card spare. Past the budget, it shortens the wait on any card.
 //! A heap's number stays
 //! its own while it lives (pieces name it); a released
@@ -104,6 +104,9 @@ pub(crate) enum Kind {
 /// How many [`Kind`]s there are.
 const KINDS: usize = 5;
 const CARD_KINDS: [Kind; 2] = [Kind::Card, Kind::CardTilesFixed];
+const HOST_KINDS: [Kind; 2] = [Kind::ReadBack, Kind::Shared];
+/// Idle retention window for empty `ReadBack` and `Shared` spare heaps when RAM is healthy.
+const HOST_SPARE_IDLE_MS: u64 = 12_000;
 
 /// A heap's size on a card with under [`SMALL_CARD`] of its own memory. A
 /// heap goes back only when every piece of it is free, and the buffers a
@@ -191,7 +194,7 @@ struct Heap {
     free: BTreeMap<u64, u64>,
     /// Their bytes.
     free_bytes: u64,
-    /// When a DEFAULT or upload heap became completely free, cleared on reuse.
+    /// When a heap became completely free, cleared on reuse.
     empty_since: Option<u64>,
 }
 
@@ -355,46 +358,67 @@ fn trim_upload(empty: usize, since: Option<u64>, now: u64, limit: usize, newest:
     match limit {
         0 => true,
         1 => !newest || since.is_none_or(|t| now.saturating_sub(t) >= UPLOAD_IDLE_MS),
-        _ => empty > 2 && since.is_some_and(|t| now.saturating_sub(t) >= UPLOAD_IDLE_MS),
+        _ => empty > 1 && since.is_some_and(|t| now.saturating_sub(t) >= UPLOAD_IDLE_MS),
     }
 }
 
-/// Trim one cold spare per tick. Under moderate RAM pressure only the
-/// newest warm spare survives, and under critical pressure none do.
+fn trim_host_spare(ram: bool, empty: bool, empty_since: Option<u64>, now: u64, excess: bool) -> bool {
+    empty && (ram || excess || empty_since.is_some_and(|since| now.saturating_sub(since) >= HOST_SPARE_IDLE_MS))
+}
+
+/// Trim one cold upload spare per tick (or all under critical pressure),
+/// plus idle/excess `ReadBack` and `Shared` spares (none under low RAM).
 /// Freeing a heap can enter the driver, so release after unlocking the table.
 pub(crate) fn second() {
     let headroom = crate::pipeline::avail_memory_headroom();
     let ram = ram_pressure(low_ram(), headroom);
     LOW_RAM.store(ram, Ordering::Relaxed);
-    if ram {
-        crate::pager::reclaim_kept();
-    }
+    crate::pager::reclaim_idle(ram);
     let video = crate::host::host().and_then(|h| h.video_memory());
     let limit = upload_spares(ram, headroom, video, UPLOAD_SPARES.load(Ordering::Relaxed));
     UPLOAD_SPARES.store(limit, Ordering::Relaxed);
     crate::detile_gpu::trim_idle();
     crate::cardzones::trim_idle();
+    crate::ownedslab::trim_idle();
     let pressure = limit < UPLOAD_LIMIT;
-    if !pressure && !crate::perf_flags::upload_heap_retain() {
-        return;
-    }
+    let trim_uploads = pressure || crate::perf_flags::upload_heap_retain();
     let now = crate::host::now_ms();
     let mut retired = Vec::new();
     {
         let mut pools = pools();
-        let pool = &mut pools[Kind::Upload as usize];
-        let empties = pool.heaps.iter().enumerate().filter_map(|(i, h)| {
-            h.as_ref().filter(|h| h.empty()).map(|h| (i, h.empty_since))
-        });
-        let empty = empties.clone().count();
-        let newest = empties.max_by_key(|&(_, since)| since).map(|(i, _)| i);
-        for (i, slot) in pool.heaps.iter_mut().enumerate() {
-            if slot.as_ref().is_some_and(|h| h.empty() && trim_upload(empty, h.empty_since, now, limit, newest == Some(i))) {
-                if let Some(heap) = slot.take() {
-                    retired.push((Kind::Upload, heap));
+        if trim_uploads {
+            let pool = &mut pools[Kind::Upload as usize];
+            let empties = pool.heaps.iter().enumerate().filter_map(|(i, h)| {
+                h.as_ref().filter(|h| h.empty()).map(|h| (i, h.empty_since))
+            });
+            let empty = empties.clone().count();
+            let newest = empties.max_by_key(|&(_, since)| since).map(|(i, _)| i);
+            for (i, slot) in pool.heaps.iter_mut().enumerate() {
+                if slot.as_ref().is_some_and(|h| h.empty() && trim_upload(empty, h.empty_since, now, limit, newest == Some(i))) {
+                    if let Some(heap) = slot.take() {
+                        retired.push((Kind::Upload, heap));
+                    }
+                    if !pressure {
+                        break;
+                    }
                 }
-                if !pressure {
-                    break;
+            }
+        }
+        for kind in HOST_KINDS {
+            let pool = &mut pools[kind as usize];
+            let newest = pool
+                .heaps
+                .iter()
+                .enumerate()
+                .filter_map(|(i, h)| h.as_ref().filter(|h| h.empty()).map(|h| (i, h.empty_since)))
+                .max_by_key(|&(_, since)| since)
+                .map(|(i, _)| i);
+            for (i, slot) in pool.heaps.iter_mut().enumerate() {
+                let excess = newest.is_some() && newest != Some(i);
+                if slot.as_ref().is_some_and(|h| trim_host_spare(ram, h.empty(), h.empty_since, now, excess))
+                    && let Some(heap) = slot.take()
+                {
+                    retired.push((kind, heap));
                 }
             }
         }
@@ -691,9 +715,7 @@ fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
         if !h.empty() {
             return;
         }
-        if kind.on_card() || kind == Kind::Upload {
-            h.empty_since = Some(crate::host::now_ms());
-        }
+        h.empty_since = Some(crate::host::now_ms());
         let mut others = pool.heaps.iter().enumerate().filter_map(|(i, h)| {
             (i != heap && h.as_ref().is_some_and(Heap::empty)).then_some(i)
         });
@@ -719,10 +741,10 @@ fn release(kind: Kind, released: Option<Heap>) {
     }
 }
 
-fn card_spare_idle_ms(f: crate::cardmem::Figures, tight: bool) -> Option<u64> {
+fn card_spare_idle_ms(f: crate::cardmem::Figures) -> Option<u64> {
     if f.over_budget() {
         Some(OVER_BUDGET_IDLE_MS)
-    } else if tight && f.budget != 0 && f.used >= f.target() {
+    } else if f.budget != 0 && f.used >= f.target() {
         Some(SPARE_IDLE_MS)
     } else {
         None
@@ -740,7 +762,7 @@ fn trim_card_spare(growth: Growth, empty: bool, empty_since: Option<u64>, now: u
 /// either gets the heap and clears its age or searches for another one.
 pub(crate) fn trim_idle_card_spare() {
     let Some(f) = crate::cardmem::figures() else { return };
-    let Some(idle_ms) = card_spare_idle_ms(f, crate::cardmem::tight_budget()) else { return };
+    let Some(idle_ms) = card_spare_idle_ms(f) else { return };
     let now = crate::host::now_ms();
     let released = {
         let mut pools = pools();
@@ -845,7 +867,8 @@ mod tests {
     fn upload_bursts_hold_spares_only_while_useful() {
         assert!(!trim_upload(3, Some(20), UPLOAD_IDLE_MS + 19, UPLOAD_LIMIT, false));
         assert!(trim_upload(3, Some(20), UPLOAD_IDLE_MS + 20, UPLOAD_LIMIT, false));
-        assert!(!trim_upload(2, Some(20), UPLOAD_IDLE_MS + 20, UPLOAD_LIMIT, false));
+        assert!(trim_upload(2, Some(20), UPLOAD_IDLE_MS + 20, UPLOAD_LIMIT, false));
+        assert!(!trim_upload(1, Some(20), UPLOAD_IDLE_MS + 20, UPLOAD_LIMIT, false));
         assert!(trim_upload(1, Some(20), 20, 0, true));
         assert!(trim_upload(2, Some(20), 20, 1, false));
         assert!(!trim_upload(2, Some(20), 20, 1, true));
@@ -904,17 +927,27 @@ mod tests {
     }
 
     #[test]
+    fn host_spares_trim_under_low_ram_excess_or_idle_timeout() {
+        assert!(!trim_host_spare(true, false, Some(0), HOST_SPARE_IDLE_MS, true));
+        assert!(trim_host_spare(true, true, Some(100), 100, false));
+        assert!(trim_host_spare(true, true, None, 100, false));
+        assert!(trim_host_spare(false, true, Some(100), 100, true));
+        assert!(!trim_host_spare(false, true, None, HOST_SPARE_IDLE_MS, false));
+        assert!(!trim_host_spare(false, true, Some(100), 100 + HOST_SPARE_IDLE_MS - 1, false));
+        assert!(trim_host_spare(false, true, Some(100), 100 + HOST_SPARE_IDLE_MS, false));
+    }
+
+    #[test]
     fn only_over_budget_cards_use_the_short_spare_timeout() {
         use crate::cardmem::Figures;
-        for (budget, tight) in [(7_u64 << 30, true), (16 << 30, false)] {
+        for budget in [7_u64 << 30, 16 << 30] {
             let f = Figures { budget, system: budget, used: 0 };
-            let normal = tight.then_some(SPARE_IDLE_MS);
-            assert_eq!(card_spare_idle_ms(Figures { used: f.target() - 1, ..f }, tight), None);
-            assert_eq!(card_spare_idle_ms(Figures { used: f.target(), ..f }, tight), normal);
-            assert_eq!(card_spare_idle_ms(Figures { used: budget, ..f }, tight), normal);
-            assert_eq!(card_spare_idle_ms(Figures { used: budget + 1, ..f }, tight), Some(OVER_BUDGET_IDLE_MS));
+            assert_eq!(card_spare_idle_ms(Figures { used: f.target() - 1, ..f }), None);
+            assert_eq!(card_spare_idle_ms(Figures { used: f.target(), ..f }), Some(SPARE_IDLE_MS));
+            assert_eq!(card_spare_idle_ms(Figures { used: budget, ..f }), Some(SPARE_IDLE_MS));
+            assert_eq!(card_spare_idle_ms(Figures { used: budget + 1, ..f }), Some(OVER_BUDGET_IDLE_MS));
         }
-        assert_eq!(card_spare_idle_ms(Figures { budget: 0, system: 0, used: 1 }, true), None);
+        assert_eq!(card_spare_idle_ms(Figures { budget: 0, system: 0, used: 1 }), None);
     }
 
     #[test]

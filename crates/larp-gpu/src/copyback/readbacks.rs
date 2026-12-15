@@ -409,6 +409,64 @@ pub(crate) fn released(start: usize) -> bool {
     true
 }
 
+fn trim_finished<T>(buffers: &mut Vec<(T, u64)>, finished: u64, keep: usize, out: &mut Vec<T>) {
+    let mut kept_idle = 0usize;
+    let mut i = 0;
+    while i < buffers.len() {
+        if buffers[i].1 <= finished {
+            if kept_idle < keep {
+                kept_idle += 1;
+                i += 1;
+            } else {
+                out.push(buffers.swap_remove(i).0);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    if buffers.is_empty() && buffers.capacity() > 0 {
+        buffers.shrink_to_fit();
+    }
+}
+
+/// Releases finished per-object read-back buffers with `used <= finished`
+/// beyond 1 warm buffer (0 under [`crate::heaps::low_ram`]), dropping COM
+/// buffers strictly outside all locks.
+pub(crate) fn trim_idle(finished: u64) {
+    if !ANY.load(Ordering::Acquire) {
+        return;
+    }
+    let keep = usize::from(!crate::heaps::low_ram());
+    let live: Vec<Arc<Readback>> = objects().values().cloned().collect();
+    let mut dropped = Vec::new();
+    for rb in live {
+        let mut buffers = rb.buffers.lock().unwrap_or_else(|e| e.into_inner());
+        trim_finished(&mut buffers, finished, keep, &mut dropped);
+    }
+    drop(dropped);
+}
+
+#[cfg(test)]
+#[test]
+fn trim_finished_keeps_in_flight_and_configured_warm_buffers() {
+    let mut buffers = vec![("a", 5), ("b", 12), ("c", 8), ("d", 10)];
+    let mut dropped = Vec::new();
+    trim_finished(&mut buffers, 10, 1, &mut dropped);
+    assert_eq!(dropped, vec!["c", "d"]);
+    assert_eq!(buffers, vec![("a", 5), ("b", 12)]);
+
+    dropped.clear();
+    trim_finished(&mut buffers, 10, 0, &mut dropped);
+    assert_eq!(dropped, vec!["a"]);
+    assert_eq!(buffers, vec![("b", 12)]);
+
+    dropped.clear();
+    trim_finished(&mut buffers, 12, 0, &mut dropped);
+    assert_eq!(dropped, vec!["b"]);
+    assert!(buffers.is_empty());
+    assert_eq!(buffers.capacity(), 0);
+}
+
 // ----- The copies -----
 
 /// The guest-address ranges one list declared written in a card copy.

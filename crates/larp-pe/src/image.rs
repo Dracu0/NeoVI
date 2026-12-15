@@ -121,6 +121,8 @@ impl CodeViewInfo {
 
 /// Upper bound on TLS callbacks we are willing to walk (defends against garbage).
 const MAX_TLS_CALLBACKS: usize = 1024;
+/// Upper bound on import / delay-import descriptors we are willing to walk (defends against garbage).
+const MAX_IMPORT_DESCRIPTORS: usize = 4096;
 
 impl ImageInfo {
     /// Parses a complete PE32+ x86-64 image from its file bytes.
@@ -259,14 +261,25 @@ fn parse_imports(
     size_of_image: u32,
 ) -> Result<Vec<ImportModule>, PeError> {
     let mut modules = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut count = 0usize;
     let mut descriptors = table.descriptors()?;
     while let Some(desc) = descriptors.next()? {
+        count += 1;
+        if count > MAX_IMPORT_DESCRIPTORS {
+            return Err(PeError::Malformed(format!(
+                "more than {MAX_IMPORT_DESCRIPTORS} import descriptors"
+            )));
+        }
         let iat_rva = desc.first_thunk.get(LE);
         // Prefer the unbound name table; fall back to the IAT for old linkers.
         let int_rva = match desc.original_first_thunk.get(LE) {
             0 => iat_rva,
             rva => rva,
         };
+        if !seen.insert((int_rva, iat_rva)) {
+            continue;
+        }
         modules.push(ImportModule {
             dll: utf8(table.name(desc.name.get(LE))?),
             entries: entries(table.thunks(int_rva)?, iat_rva, size_of_image, |t| {
@@ -285,13 +298,26 @@ fn parse_delay_imports(
         return Ok(Vec::new());
     };
     let mut modules = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut count = 0usize;
     let mut descriptors = table.descriptors()?;
     while let Some(desc) = descriptors.next()? {
+        count += 1;
+        if count > MAX_IMPORT_DESCRIPTORS {
+            return Err(PeError::Malformed(format!(
+                "more than {MAX_IMPORT_DESCRIPTORS} delay-import descriptors"
+            )));
+        }
+        let int_rva = desc.import_name_table_rva.get(LE);
+        let iat_rva = desc.import_address_table_rva.get(LE);
+        if !seen.insert((int_rva, iat_rva)) {
+            continue;
+        }
         modules.push(ImportModule {
             dll: utf8(table.name(desc.dll_name_rva.get(LE))?),
             entries: entries(
-                table.thunks(desc.import_name_table_rva.get(LE))?,
-                desc.import_address_table_rva.get(LE),
+                table.thunks(int_rva)?,
+                iat_rva,
                 size_of_image,
                 |t| table.import::<ImageNtHeaders64>(t),
             )?,

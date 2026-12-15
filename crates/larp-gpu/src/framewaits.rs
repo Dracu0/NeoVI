@@ -168,6 +168,8 @@ static FENCES: Mutex<Fences> = Mutex::new(Fences { pending: Vec::new(), sums: Ve
 /// released, or moved only by a list's write into its memory) is dropped
 /// from the pending ones here.
 const PENDING_MOST: usize = 4096;
+/// Distinct fences retained in [`Fences::sums`] between reports.
+const SUMS_MOST: usize = 4096;
 
 /// The title called a queue's `Signal` of `fence` to `value`.
 pub(crate) fn signalled(fence: usize, value: u64) {
@@ -195,6 +197,9 @@ pub(crate) fn reached(fence: usize, value: u64) {
         }
         let us = since.elapsed().as_micros() as u64;
         let at = sums.iter().position(|s| s.0 == fence).unwrap_or_else(|| {
+            if sums.len() >= SUMS_MOST {
+                sums.drain(..SUMS_MOST / 2);
+            }
             sums.push((fence, [0; 3]));
             sums.len() - 1
         });

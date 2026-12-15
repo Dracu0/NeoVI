@@ -69,6 +69,7 @@ pub fn toggle() {
         Size::Off => {
             *held = None;
             sampler::clear();
+            cpu::clear();
             super::hide_corner();
         }
         Size::Simple | Size::Full => {
@@ -159,14 +160,11 @@ fn thread_sample_matches_the_process_id_and_stays_within_its_record() {
 
 type CpuPercentages = (f32, f32, Option<f32>);
 
-/// CPU use over the last second or more: this process's and the whole PC's,
-/// in percent of all the PC's logical processors, and the busiest thread of
-/// this process, in percent of one processor (near 100% that thread is what
-/// holds the frame rate back). `None` until two readings a second apart.
-/// The thread percentage needs at least one thread common to both readings.
-fn cpu_percent() -> Option<CpuPercentages> {
+mod cpu {
     use std::sync::Mutex;
     use std::time::Instant;
+
+    use super::CpuPercentages;
 
     /// One reading: when, this process's kernel + user time, and the PC's
     /// idle and kernel + user time (all in 100 ns units).
@@ -177,9 +175,32 @@ fn cpu_percent() -> Option<CpuPercentages> {
         idle: u64,
         total: u64,
     }
+
     /// The last reading, the figures of the last full second, and each
     /// thread's kernel + user time at the last reading.
-    static LAST: Mutex<(Option<Reading>, Option<CpuPercentages>, Vec<(u32, u64)>)> = Mutex::new((None, None, Vec::new()));
+    static LAST: Mutex<(Option<Reading>, Option<CpuPercentages>, Vec<(u32, u64)>)> =
+        Mutex::new((None, None, Vec::new()));
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    static BUF: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+    /// Releases the thread snapshot scratch buffer and cached thread list when
+    /// the overlay is hidden.
+    pub(super) fn clear() {
+        {
+            let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            last.0 = None;
+            last.1 = None;
+            last.2.clear();
+            last.2.shrink_to_fit();
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        {
+            let mut buf = BUF.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            buf.clear();
+            buf.shrink_to_fit();
+        }
+    }
 
     /// Each thread of this process: its id and kernel + user time (100 ns units).
     /// Uses `NtQuerySystemInformation(SystemProcessInformation)` directly instead
@@ -203,7 +224,6 @@ fn cpu_percent() -> Option<CpuPercentages> {
 
         const SYSTEM_PROCESS_INFORMATION: u32 = 5;
         const STATUS_INFO_LENGTH_MISMATCH: i32 = -1073741820; // 0xC0000004
-        static BUF: Mutex<Vec<u8>> = Mutex::new(Vec::new());
         let mut buf = BUF.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if buf.len() < 256 * 1024 {
             buf.resize(256 * 1024, 0);
@@ -222,7 +242,7 @@ fn cpu_percent() -> Option<CpuPercentages> {
             if st >= 0 {
                 // SAFETY: plain process ID query.
                 let me = unsafe { GetCurrentProcessId() };
-                return process_threads(&buf[..ret_len as usize], me);
+                return super::process_threads(&buf[..ret_len as usize], me);
             }
             if st == STATUS_INFO_LENGTH_MISMATCH {
                 let next_len = (ret_len as usize).max(buf.len() * 2).min(32 * 1024 * 1024);
@@ -264,34 +284,45 @@ fn cpu_percent() -> Option<CpuPercentages> {
         None
     }
 
-    let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let now = read()?;
-    match last.0 {
-        Some(before) if now.at.duration_since(before.at).as_secs_f32() >= 1.0 => {
-            let total = now.total.saturating_sub(before.total);
-            let wall = now.at.duration_since(before.at).as_secs_f64() * 1e7;
-            let threads = threads();
-            if total > 0 {
-                let busy = total.saturating_sub(now.idle.saturating_sub(before.idle));
-                let process = now.process.saturating_sub(before.process);
-                let pct = |part: u64| (part as f64 * 100.0 / total as f64).clamp(0.0, 100.0) as f32;
-                let busiest = threads
-                    .iter()
-                    .filter_map(|&(id, t)| last.2.iter().find(|p| p.0 == id).map(|p| t.saturating_sub(p.1)))
-                    .max();
-                let one_core = busiest.map(|t| (t as f64 * 100.0 / wall).clamp(0.0, 100.0) as f32);
-                last.1 = Some((pct(process), pct(busy), one_core));
+    /// CPU use over the last second or more: this process's and the whole PC's,
+    /// in percent of all the PC's logical processors, and the busiest thread of
+    /// this process, in percent of one processor (near 100% that thread is what
+    /// holds the frame rate back). `None` until two readings a second apart.
+    /// The thread percentage needs at least one thread common to both readings.
+    pub(super) fn percent() -> Option<CpuPercentages> {
+        let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = read()?;
+        match last.0 {
+            Some(before) if now.at.duration_since(before.at).as_secs_f32() >= 1.0 => {
+                let total = now.total.saturating_sub(before.total);
+                let wall = now.at.duration_since(before.at).as_secs_f64() * 1e7;
+                let threads = threads();
+                if total > 0 {
+                    let busy = total.saturating_sub(now.idle.saturating_sub(before.idle));
+                    let process = now.process.saturating_sub(before.process);
+                    let pct = |part: u64| (part as f64 * 100.0 / total as f64).clamp(0.0, 100.0) as f32;
+                    let busiest = threads
+                        .iter()
+                        .filter_map(|&(id, t)| last.2.iter().find(|p| p.0 == id).map(|p| t.saturating_sub(p.1)))
+                        .max();
+                    let one_core = busiest.map(|t| (t as f64 * 100.0 / wall).clamp(0.0, 100.0) as f32);
+                    last.1 = Some((pct(process), pct(busy), one_core));
+                }
+                last.0 = Some(now);
+                last.2 = threads;
             }
-            last.0 = Some(now);
-            last.2 = threads;
+            Some(_) => {}
+            None => {
+                last.0 = Some(now);
+                last.2 = threads();
+            }
         }
-        Some(_) => {}
-        None => {
-            last.0 = Some(now);
-            last.2 = threads();
-        }
+        last.1
     }
-    last.1
+}
+
+fn cpu_percent() -> Option<CpuPercentages> {
+    cpu::percent()
 }
 
 pub(crate) use sampler::frame;

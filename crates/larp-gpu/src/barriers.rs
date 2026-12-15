@@ -1242,7 +1242,11 @@ impl Read {
     fn texture(&mut self, r: &TextureRecord) {
         use windows::core::Interface;
         let resource = r.resource as crate::object::This;
-        let Some((copy, twin)) = (!resource.is_null()).then(|| crate::resource::host_side(resource)).flatten() else {
+        let touches_twin = is_uav_layout(r.layout[0]) || is_uav_layout(r.layout[1]);
+        let Some((copy, twin)) = (!resource.is_null())
+            .then(|| crate::resource::host_side_if_uav(resource, touches_twin))
+            .flatten()
+        else {
             self.refused += 1;
             return;
         };

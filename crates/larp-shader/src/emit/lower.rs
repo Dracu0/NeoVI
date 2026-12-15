@@ -1729,6 +1729,118 @@ pub(super) fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
     branch_regions(st, false)
 }
 
+/// Immediate post-dominator tree over `0..n` with virtual exit `n` via
+/// Cooper-Harvey-Kennedy on the reversed CFG, encoded as Euler tour `(tin, tout)`
+/// plus `exit_reach`. For `exit_reach[d]`, `b` post-dominates `d` iff
+/// `exit_reach[b] && tin[b] <= tin[d] && tout[d] <= tout[b]`.
+fn postdom_euler(succ: &[([usize; 2], u8)]) -> (Vec<bool>, Vec<u32>, Vec<u32>) {
+    let n = succ.len();
+    let exit = n;
+    let total = n + 1;
+    let mut rpreds: Vec<Vec<usize>> = vec![Vec::new(); total];
+    for (b, &(ts, cnt)) in succ.iter().enumerate() {
+        if cnt == 0 {
+            rpreds[exit].push(b);
+        } else {
+            for &t in &ts[..cnt as usize] {
+                rpreds[t].push(b);
+            }
+        }
+    }
+    let mut exit_reach = vec![false; total];
+    let mut post = Vec::with_capacity(total);
+    let mut dfs: Vec<(usize, usize)> = Vec::new();
+    exit_reach[exit] = true;
+    dfs.push((exit, 0));
+    while let Some((u, idx)) = dfs.last_mut() {
+        let u = *u;
+        if *idx < rpreds[u].len() {
+            let p = rpreds[u][*idx];
+            *idx += 1;
+            if !exit_reach[p] {
+                exit_reach[p] = true;
+                dfs.push((p, 0));
+            }
+        } else {
+            post.push(u);
+            dfs.pop();
+        }
+    }
+    post.reverse();
+    let mut rpo_idx = vec![usize::MAX; total];
+    for (i, &u) in post.iter().enumerate() {
+        rpo_idx[u] = i;
+    }
+    let mut ipdom = vec![usize::MAX; total];
+    ipdom[exit] = exit;
+    let intersect = |mut a: usize, mut b: usize, ipdom: &[usize], rpo_idx: &[usize]| -> usize {
+        while a != b {
+            while rpo_idx[a] > rpo_idx[b] {
+                a = ipdom[a];
+            }
+            while rpo_idx[b] > rpo_idx[a] {
+                b = ipdom[b];
+            }
+        }
+        a
+    };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in &post[1..] {
+            let (ts, cnt) = succ[b];
+            let mut new_id = usize::MAX;
+            if cnt == 0 {
+                new_id = exit;
+            } else {
+                for &t in &ts[..cnt as usize] {
+                    if exit_reach[t] && ipdom[t] != usize::MAX {
+                        new_id = if new_id == usize::MAX {
+                            t
+                        } else {
+                            intersect(new_id, t, &ipdom, &rpo_idx)
+                        };
+                    }
+                }
+            }
+            if new_id != usize::MAX && new_id != ipdom[b] {
+                ipdom[b] = new_id;
+                changed = true;
+            }
+        }
+    }
+    let mut first_child = vec![usize::MAX; total];
+    let mut next_sibling = vec![usize::MAX; total];
+    for &u in &post[1..] {
+        let p = ipdom[u];
+        next_sibling[u] = first_child[p];
+        first_child[p] = u;
+    }
+    let mut tin = vec![u32::MAX; total];
+    let mut tout = vec![0u32; total];
+    let mut timer = 0u32;
+    let mut tour: Vec<(usize, bool)> = Vec::with_capacity(total);
+    tour.push((exit, false));
+    while let Some((u, exiting)) = tour.pop() {
+        if exiting {
+            tout[u] = timer;
+            continue;
+        }
+        tin[u] = timer;
+        timer += 1;
+        tour.push((u, true));
+        let mut c = first_child[u];
+        while c != usize::MAX {
+            tour.push((c, false));
+            c = next_sibling[c];
+        }
+    }
+    exit_reach.truncate(n);
+    tin.truncate(n);
+    tout.truncate(n);
+    (exit_reach, tin, tout)
+}
+
 /// [`lane_regions`]; with `every`, of every branch (a wave-wide or uniform one too).
 pub(super) fn branch_regions(st: &Structured, every: bool) -> Option<Vec<(usize, Vec<bool>)>> {
     let n = st.exits.len();
@@ -1753,43 +1865,20 @@ pub(super) fn branch_regions(st: &Structured, every: bool) -> Option<Vec<(usize,
     if branches.is_empty() {
         return Some(Vec::new());
     }
-    // post-dominators (flat bitset: n * words u64s, zero allocations inside fixed-point loop)
-    let words = n.div_ceil(64);
-    let mut pdom = vec![u64::MAX; n * words];
-    for b in 0..n {
-        if succ[b].1 == 0 {
-            let row = &mut pdom[b * words..(b + 1) * words];
-            row.fill(0);
-            row[b / 64] = 1u64 << (b % 64);
+    let (exit_reach, tin, tout) = postdom_euler(&succ);
+    let postdoms = |d: usize, b: usize| -> bool {
+        if !exit_reach[d] {
+            // Matches the all-ones fixed point when `d` cannot reach any `End`.
+            true
+        } else {
+            exit_reach[b] && tin[b] <= tin[d] && tout[d] <= tout[b]
         }
-    }
-    let mut scratch = vec![0u64; words];
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for b in (0..n).rev() {
-            let (ts, cnt) = succ[b];
-            if cnt == 0 {
-                continue;
-            }
-            let t0 = ts[0] * words;
-            scratch.copy_from_slice(&pdom[t0..t0 + words]);
-            if cnt == 2 {
-                let t1 = ts[1] * words;
-                for w in 0..words {
-                    scratch[w] &= pdom[t1 + w];
-                }
-            }
-            scratch[b / 64] |= 1u64 << (b % 64);
-            let row = &mut pdom[b * words..(b + 1) * words];
-            if row != scratch.as_slice() {
-                row.copy_from_slice(&scratch);
-                changed = true;
-            }
-        }
-    }
+    };
     let own = CONSOLE_BRANCHES.get();
     let mut preds: Vec<Vec<usize>> = Vec::new();
+    let mut before: Vec<bool> = Vec::new();
+    let mut after: Vec<bool> = Vec::new();
+    let mut reach_stack: Vec<usize> = Vec::new();
     let mut regions = Vec::with_capacity(branches.len());
     let mut stack: Vec<usize> = Vec::new();
     for d in branches {
@@ -1799,9 +1888,8 @@ pub(super) fn branch_regions(st: &Structured, every: bool) -> Option<Vec<(usize,
         stack.clear();
         let (ds, dcnt) = succ[d];
         stack.extend_from_slice(&ds[..dcnt as usize]);
-        let d_row = d * words;
         while let Some(b) = stack.pop() {
-            if seen[b] || !(own && b == d) && (pdom[d_row + b / 64] >> (b % 64)) & 1 == 1 {
+            if seen[b] || !(own && b == d) && postdoms(d, b) {
                 continue;
             }
             seen[b] = true;
@@ -1830,13 +1918,20 @@ pub(super) fn branch_regions(st: &Structured, every: bool) -> Option<Vec<(usize,
                         }
                     }
                 }
+                before.resize(n, false);
+                after.resize(n, false);
             }
             seen[d] = true;
-            let reach = |from: usize, inside: Option<&[bool]>, back: bool| {
-                let mut r = vec![false; n];
-                let mut stack = vec![from];
+            let fill_reach = |out: &mut [bool],
+                              stack: &mut Vec<usize>,
+                              from: usize,
+                              inside: Option<&[bool]>,
+                              back: bool| {
+                out.fill(false);
+                stack.clear();
+                stack.push(from);
                 while let Some(b) = stack.pop() {
-                    if std::mem::replace(&mut r[b], true) || inside.is_some_and(|i| !i[b]) {
+                    if std::mem::replace(&mut out[b], true) || inside.is_some_and(|i| !i[b]) {
                         continue;
                     }
                     if back {
@@ -1846,20 +1941,23 @@ pub(super) fn branch_regions(st: &Structured, every: bool) -> Option<Vec<(usize,
                         stack.extend_from_slice(&bs[..bcnt as usize]);
                     }
                 }
-                r
             };
             let LaneExit::Branch { taken, not_taken, .. } = e else { unreachable!() };
             let sides = match st.wave_any.get(d).copied().flatten() {
-                Some(true) => vec![taken],
-                Some(false) => vec![not_taken],
-                None => vec![taken, not_taken],
+                Some(true) => [taken, 0],
+                Some(false) => [not_taken, 0],
+                None => [taken, not_taken],
             };
-            let before = reach(d, None, true);
-            for side in sides {
-                if seen[side] && reach(side, Some(&seen), false)[d] {
-                    continue; // the wave's side is the loop itself
+            let n_sides = usize::from(st.wave_any.get(d).copied().flatten().is_none()) + 1;
+            fill_reach(&mut before, &mut reach_stack, d, None, true);
+            for &side in &sides[..n_sides] {
+                if seen[side] {
+                    fill_reach(&mut after, &mut reach_stack, side, Some(&seen), false);
+                    if after[d] {
+                        continue; // the wave's side is the loop itself
+                    }
                 }
-                let after = reach(side, None, false);
+                fill_reach(&mut after, &mut reach_stack, side, None, false);
                 for b in 0..n {
                     seen[b] |= after[b] && before[b];
                 }
@@ -1947,77 +2045,59 @@ pub(super) fn quad_blocks(st: &Structured) -> Option<Vec<bool>> {
             || st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_) | Atom::Quad(_) | Atom::QuadLive(_)))
     };
     let kill = |when: Bool| st.bools.support(when).iter().any(|a| matches!(a, Atom::QuadLive(_)));
-    let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut succ: Vec<([usize; 2], u8)> = vec![([0, 0], 0); n];
     for (b, e) in st.exits.iter().enumerate() {
         match *e {
-            LaneExit::Jump(t) => succ[b].push(t),
+            LaneExit::Jump(t) => succ[b] = ([t, 0], 1),
             // (the way out of a kill: the side the lanes of a quad without a live lane take)
             LaneExit::Branch { when, taken, not_taken } if by_quad(b, when) && kill(when) => {
                 let leaves = |t: usize| matches!(st.exits[t], LaneExit::End);
                 match (leaves(taken), leaves(not_taken)) {
-                    (true, false) => succ[b].push(not_taken),
-                    (false, true) => succ[b].push(taken),
-                    _ => succ[b].extend([taken, not_taken]),
+                    (true, false) => succ[b] = ([not_taken, 0], 1),
+                    (false, true) => succ[b] = ([taken, 0], 1),
+                    _ => succ[b] = ([taken, not_taken], 2),
                 }
             }
-            LaneExit::Branch { taken, not_taken, .. } => succ[b].extend([taken, not_taken]),
+            LaneExit::Branch { taken, not_taken, .. } => succ[b] = ([taken, not_taken], 2),
             LaneExit::End => {}
             LaneExit::Indirect => return None,
         }
     }
-    // post-dominators (flat bitset; a virtual exit after every End)
-    let words = n.div_ceil(64);
-    let mut pdom = vec![u64::MAX; n * words];
-    for b in 0..n {
-        if succ[b].is_empty() {
-            let row = &mut pdom[b * words..(b + 1) * words];
-            row.fill(0);
+    let (exit_reach, tin, tout) = postdom_euler(&succ);
+    let postdoms = |d: usize, b: usize| -> bool {
+        if !exit_reach[d] {
+            // Matches the all-ones fixed point when `d` cannot reach any `End`.
+            true
+        } else {
+            exit_reach[b] && tin[b] <= tin[d] && tout[d] <= tout[b]
         }
-        pdom[b * words + b / 64] |= 1u64 << (b % 64);
-    }
-    let mut scratch = vec![0u64; words];
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for b in (0..n).rev().filter(|&b| !succ[b].is_empty()) {
-            scratch.fill(u64::MAX);
-            for &t in &succ[b] {
-                let t_row = t * words;
-                for w in 0..words {
-                    scratch[w] &= pdom[t_row + w];
-                }
-            }
-            scratch[b / 64] |= 1u64 << (b % 64);
-            let row = &mut pdom[b * words..(b + 1) * words];
-            if row != scratch.as_slice() {
-                row.copy_from_slice(&scratch);
-                changed = true;
-            }
-        }
-    }
+    };
     let mut whole = vec![true; n];
+    let mut seen_gen = vec![0u32; n];
+    let mut stamp = 0u32;
     let mut stack = Vec::new();
     for (d, e) in st.exits.iter().enumerate() {
         let LaneExit::Branch { when, .. } = *e else { continue };
         if by_quad(d, when) {
             continue;
         }
+        if stamp == u32::MAX {
+            seen_gen.fill(0);
+            stamp = 0;
+        }
+        stamp += 1;
         // the blocks reachable from the branch that do not post-dominate it
-        let mut seen = vec![false; n];
         stack.clear();
-        stack.extend_from_slice(&succ[d]);
-        let d_row = d * words;
+        let (ds, dcnt) = succ[d];
+        stack.extend_from_slice(&ds[..dcnt as usize]);
         while let Some(b) = stack.pop() {
-            if seen[b] || (pdom[d_row + b / 64] >> (b % 64)) & 1 == 1 {
+            if seen_gen[b] == stamp || postdoms(d, b) {
                 continue;
             }
-            seen[b] = true;
-            stack.extend(succ[b].iter().copied());
-        }
-        for (b, &is_seen) in seen.iter().enumerate() {
-            if is_seen {
-                whole[b] = false;
-            }
+            seen_gen[b] = stamp;
+            whole[b] = false;
+            let (bs, bcnt) = succ[b];
+            stack.extend_from_slice(&bs[..bcnt as usize]);
         }
     }
     Some(whole)
@@ -5208,11 +5288,31 @@ impl<'a> Lower<'a> {
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        let Lower {
+            mut s,
+            linked_vertices,
+            half_views,
+            half_accesses,
+            lds_counts,
+            constant_reads,
+            slot_entries,
+            raw_uav_shift_base,
+            samplers,
+            mesh_class,
+            f16_sites,
+            ..
+        } = self;
+        let half_views = half_views.into_iter().collect();
+        let constant_reads = constant_reads
+            .into_iter()
+            .map(|((slot, dword), (end, computed))| (slot, dword, end, computed))
+            .collect();
+        let slot_views = slot_entries.into_iter().collect();
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
-            if LINK_PIXEL.get() && self.s.pixel {
+            if LINK_PIXEL.get() && s.pixel {
                 let mut next = 0;
-                let map: Vec<_> = self.s.inputs.iter_mut().map(|input| {
+                let map: Vec<_> = s.inputs.iter_mut().map(|input| {
                     if input.kind == 0 {
                         input.cols = 8 - input.usage.leading_zeros() as u8;
                     }
@@ -5220,18 +5320,19 @@ impl<'a> Lower<'a> {
                     next += u32::from(input.cols != 0);
                     (id, input.cols)
                 }).collect();
-                self.s.m.remap_pixel_inputs(&map)
+                s.m.remap_pixel_inputs(&map)
                     .ok_or_else(|| unsupported(0, "mesh link would remove a pixel input read"))?;
-                self.s.inputs.retain(|input| input.cols != 0);
+                s.inputs.retain(|input| input.cols != 0);
             }
-            if !self.linked_vertices.is_empty() {
-                for (e, &(_, cols)) in self.s.outputs.iter_mut().zip(&self.linked_vertices) {
+            if !linked_vertices.is_empty() {
+                for (e, &(_, cols)) in s.outputs.iter_mut().zip(&linked_vertices) {
                     e.cols = cols;
                     e.usage &= (1 << cols) - 1;
                 }
-                self.s.outputs.retain(|e| e.cols != 0);
+                s.outputs.retain(|e| e.cols != 0);
             }
-            self.s.finish()
+            drop(linked_vertices);
+            s.finish()
         };
         Ok(Lowered {
             loop_barriers,
@@ -5241,25 +5342,25 @@ impl<'a> Lower<'a> {
             root_cbvs,
             root_srvs,
             root_uavs,
-            half_views: std::mem::take(&mut self.half_views).into_iter().collect(),
-            half_accesses: self.half_accesses,
-            lds_meetings: self.lds_counts,
-            constant_reads: self.constant_reads.iter().map(|(&(slot, dword), &(end, computed))| (slot, dword, end, computed)).collect(),
-            slot_views: std::mem::take(&mut self.slot_entries).into_iter().collect(),
+            half_views,
+            half_accesses,
+            lds_meetings: lds_counts,
+            constant_reads,
+            slot_views,
             promoted_cbvs,
             promoted_srvs,
             promoted_table_srvs,
             promoted_bundle,
             promoted_samplers,
             promoted_table_uavs,
-            raw_uav_shift_base: self.raw_uav_shift_base,
+            raw_uav_shift_base,
             packed_shifts,
             dxil,
             user_data,
-            samplers: self.samplers,
-            mesh_class: self.mesh_class,
+            samplers,
+            mesh_class,
             mesh_shape,
-            f16_sites: std::mem::take(&mut self.f16_sites),
+            f16_sites,
         })
     }
 

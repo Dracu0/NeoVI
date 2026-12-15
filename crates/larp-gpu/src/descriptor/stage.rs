@@ -122,7 +122,7 @@
 //! [`ways`]); so does one whose bytes a list cannot name so, and one read
 //! by a stage whose program takes its entry as a slot alone, made at a bind.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed};
 use std::sync::atomic::{Ordering::Release, Ordering::SeqCst};
@@ -228,7 +228,17 @@ pub(super) fn use_region(
         framed: (0..slots).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect(),
     });
     if made.is_err() {
-        tracing::warn!("staged views: a second shader-visible view heap, the lists of its tables name single slots, not staged views");
+        let (live_lists, ended_waiting) = {
+            let order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+            (order.live.len(), order.ended.len())
+        };
+        let slots_handed_out = REGION.get().map_or(0, |r| r.next.load(Relaxed));
+        tracing::warn!(
+            live_lists,
+            ended_waiting,
+            slots_handed_out,
+            "staged views: a second shader-visible view heap, the lists of its tables name single slots, not staged views"
+        );
     }
 }
 
@@ -398,10 +408,15 @@ unsafe impl Send for FrameSet {}
 // SAFETY: as above.
 unsafe impl Sync for FrameSet {}
 
+const RESOURCE_SET_THRESHOLD: usize = 16;
+
 #[derive(Default)]
 struct SetInner {
     slots: Vec<u32>,
     resources: Vec<ID3D12Resource>,
+    /// Populated once `resources.len() > RESOURCE_SET_THRESHOLD` so dedup
+    /// stays O(1) without allocating a hash table for small sets.
+    resource_ptrs: Option<HashSet<usize, BuildHasherDefault<KeyHasher>>>,
     /// Contiguous `(start, end, slot)` entries for cache-friendly scanning in
     /// [`changed`] without chasing `Arc<Framed>` pointers.
     ranges: Vec<(u64, u64, u32)>,
@@ -461,10 +476,27 @@ impl FrameSet {
         heap.owner[slot as usize].store(self.serial, Release);
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.slots.push(slot);
-        if let Some(resource) = resource
-            && !inner.resources.iter().any(|r| r.as_raw() == resource.as_raw())
-        {
-            inner.resources.push(resource);
+        if let Some(resource) = resource {
+            let raw = resource.as_raw() as usize;
+            let is_new = if let Some(seen) = inner.resource_ptrs.as_mut() {
+                seen.insert(raw)
+            } else if inner.resources.iter().any(|r| r.as_raw() as usize == raw) {
+                false
+            } else if inner.resources.len() >= RESOURCE_SET_THRESHOLD {
+                let mut seen: HashSet<usize, BuildHasherDefault<KeyHasher>> =
+                    HashSet::with_capacity_and_hasher(inner.resources.len() + 1, BuildHasherDefault::default());
+                for r in &inner.resources {
+                    seen.insert(r.as_raw() as usize);
+                }
+                seen.insert(raw);
+                inner.resource_ptrs = Some(seen);
+                true
+            } else {
+                true
+            };
+            if is_new {
+                inner.resources.push(resource);
+            }
         }
         inner.ranges.push((range.0, range.1, slot));
         inner.framed.push(framed.clone());
@@ -522,25 +554,37 @@ pub(crate) struct Framed {
 struct Order {
     /// The last serial given (0: none yet).
     serial: u64,
-    /// The serials of the live lists.
-    live: BTreeSet<u64>,
+    /// The serials of the live lists, mapped to `(frame, begun_at)` for stall diagnostics.
+    live: BTreeMap<u64, (u64, std::time::Instant)>,
     /// What ended, with its stamp (`serial` when it ended), in the order of
     /// the stamps.
     ended: VecDeque<(u64, Ended)>,
+    /// Next backlog threshold that triggers a stall warning (resets once backlog drains).
+    next_warn_len: usize,
+    last_warn: Option<std::time::Instant>,
 }
 
-static ORDER: Mutex<Order> = Mutex::new(Order { serial: 0, live: BTreeSet::new(), ended: VecDeque::new() });
+static ORDER: Mutex<Order> = Mutex::new(Order {
+    serial: 0,
+    live: BTreeMap::new(),
+    ended: VecDeque::new(),
+    next_warn_len: WAITING_MOST,
+    last_warn: None,
+});
 
 impl Order {
     /// What may be given back now: what ended with a stamp below every
     /// live list's serial (no list that could have found it is live).
     fn ready(&mut self) -> Vec<Ended> {
-        let oldest = self.live.first().copied().unwrap_or(u64::MAX);
+        let oldest = self.live.first_key_value().map(|(&s, _)| s).unwrap_or(u64::MAX);
         let mut ready = Vec::new();
         while self.ended.front().is_some_and(|(stamp, _)| *stamp < oldest) {
             if let Some((_, ended)) = self.ended.pop_front() {
                 ready.push(ended);
             }
+        }
+        if self.ended.capacity() > 4_096 && self.ended.capacity() > self.ended.len().saturating_mul(4) {
+            self.ended.shrink_to(self.ended.len().saturating_mul(2).max(1_024));
         }
         ready
     }
@@ -561,7 +605,7 @@ unsafe impl Send for Ended {}
 impl Drop for Ended {
     fn drop(&mut self) {
         let Ended::Set(inner) = self else { return };
-        let SetInner { slots, resources, framed, ranges: _ } = std::mem::take(inner);
+        let SetInner { slots, resources, resource_ptrs: _, framed, ranges: _ } = std::mem::take(inner);
         SETS[2].fetch_add(1, Relaxed);
         SETS[3].fetch_add(slots.len() as u64, Relaxed);
         if let Some(heap) = heap()
@@ -599,7 +643,7 @@ fn retire_all(ended: impl IntoIterator<Item = Ended>) {
     if iter.peek().is_none() {
         return;
     }
-    let ready = {
+    let (ready, warn) = {
         let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
         let stamp = order.serial;
         for ended in iter {
@@ -610,22 +654,66 @@ fn retire_all(ended: impl IntoIterator<Item = Ended>) {
             order.ended.push_back((stamp, ended));
         }
         let ready = order.ready();
-        // (A list that stays live holds back everything that ends after
-        // it: said once.)
-        if order.ended.len() > WAITING_MOST {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            let age = order.serial - order.live.first().copied().unwrap_or(order.serial);
-            ONCE.call_once(|| {
-                tracing::warn!(
-                    waiting = order.ended.len(),
-                    lists = age,
-                    "staged views: ended views and sets wait for a list made live that many lists ago, their slots \
-                     are not given back while it is live"
-                )
-            });
-        }
-        ready
+        // A list that stays live holds back everything that ends after it;
+        // report the blocking serial and age when backlog grows or persists.
+        let warn = if order.ended.len() > WAITING_MOST {
+            let should_warn = order.ended.len() > order.next_warn_len
+                || order
+                    .last_warn
+                    .is_some_and(|t| t.elapsed() >= std::time::Duration::from_secs(5));
+            if should_warn {
+                let now_t = std::time::Instant::now();
+                order.next_warn_len = order.ended.len().saturating_mul(2);
+                order.last_warn = Some(now_t);
+                let oldest_entry = order
+                    .live
+                    .first_key_value()
+                    .map(|(&s, &(frame, begun))| (s, frame, now_t.saturating_duration_since(begun).as_millis() as u64));
+                Some((
+                    order.ended.len(),
+                    order.live.len(),
+                    order.ended.front().map(|(s, _)| *s),
+                    order.serial,
+                    oldest_entry,
+                ))
+            } else {
+                None
+            }
+        } else {
+            if order.next_warn_len != WAITING_MOST && order.ended.len() <= WAITING_MOST / 2 {
+                order.next_warn_len = WAITING_MOST;
+                order.last_warn = None;
+            }
+            None
+        };
+        (ready, warn)
     };
+    if let Some((waiting, live_count, oldest_stamp, serial, oldest_entry)) = warn {
+        if let Some((oldest_serial, frame, age_ms)) = oldest_entry {
+            let lists = serial.saturating_sub(oldest_serial);
+            let frames_old = crate::frame::current().saturating_sub(frame);
+            tracing::warn!(
+                waiting,
+                live_count,
+                oldest_serial,
+                oldest_stamp = ?oldest_stamp,
+                lists,
+                frame,
+                frames_old,
+                age_ms,
+                "staged views: ended views and sets wait for a stalled live list; their slots are not given back \
+                 while it is live"
+            );
+        } else {
+            tracing::warn!(
+                waiting,
+                live_count,
+                oldest_stamp = ?oldest_stamp,
+                serial,
+                "staged views: ended views and sets remain queued with no older live list"
+            );
+        }
+    }
     drop(ready);
 }
 
@@ -647,11 +735,13 @@ impl Live {
     /// place among the live lists taken under the same lock.
     pub(crate) fn begin(&mut self) -> u64 {
         if self.0 == 0 {
+            let frame = crate::frame::current();
+            let begun = std::time::Instant::now();
             let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
             order.serial += 1;
             self.0 = order.serial;
             let serial = self.0;
-            order.live.insert(serial);
+            order.live.insert(serial, (frame, begun));
         }
         self.0
     }
@@ -978,7 +1068,9 @@ pub(crate) struct Kept {
     /// copy whose texture `staged` holds already, and no more: a view whose
     /// host side has a twin (an unordered view of a depth texture, whose
     /// host view is of the twin) keeps none, and its uses find it again.
-    texture: Option<super::host::TextureUse>,
+    /// Boxed so buffer and null `Kept` entries do not pay for `TextureUse`'s
+    /// embedded `Option<View>` inline.
+    texture: Option<Box<super::host::TextureUse>>,
     /// It views a texture (`super::host::is_texture_view`), found at its
     /// making: a bind asks it of every entry it takes.
     is_texture: bool,
@@ -1583,7 +1675,7 @@ impl Taken {
     /// kept that ([`Kept::texture`]).
     pub(crate) fn texture(&self) -> Option<&super::host::TextureUse> {
         match &self.shows {
-            Shows::Kept(k) => live_ref(*k).texture.as_ref(),
+            Shows::Kept(k) => live_ref(*k).texture.as_deref(),
             Shows::Framed(_) => None,
         }
     }
@@ -1938,6 +2030,7 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
                 count(N::FallbackMade);
                 let taken = Taken::framed(Arc::as_ptr(&framed), Found::Fallback, true);
                 m.fallback.insert(key, framed);
+                m.fallback_in = m.framed_in;
                 Got::Staged(taken)
             }
             Err(got) => got,
@@ -2138,7 +2231,7 @@ fn make_kept(view: View, key: u64) -> Result<(Arc<Kept>, u64), Got> {
         stamp,
         met: AtomicBool::new(false),
         resolved,
-        texture,
+        texture: texture.map(Box::new),
         used: AtomicU64::new(0),
     });
     Ok((kept, mip_stamp))
@@ -2225,6 +2318,8 @@ struct Mine {
     /// The views of per-frame memory it made at a bind since it began
     /// `set`, by record words.
     fallback: Map<Arc<Framed>>,
+    /// The frame in which `fallback` was last populated.
+    fallback_in: u64,
     /// The views it made in `set`.
     made: usize,
     /// The graphics heap's runs (`crate::regions::graphics_heap`), as of
@@ -2233,28 +2328,56 @@ struct Mine {
     heap_told: u64,
 }
 
-static MINES: Mutex<Vec<Arc<Mutex<Mine>>>> = Mutex::new(Vec::new());
+static MINES: Mutex<Vec<Weak<Mutex<Mine>>>> = Mutex::new(Vec::new());
+
+struct MineGuard(Arc<Mutex<Mine>>);
+
+impl Drop for MineGuard {
+    fn drop(&mut self) {
+        let slots = {
+            let mut mine = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut mine.slots)
+        };
+        if !slots.is_empty()
+            && let Some(heap) = heap()
+        {
+            heap.free.lock().unwrap_or_else(|e| e.into_inner()).extend(slots);
+        }
+        // `Mine::set` retires via `FrameSet::drop` once the last Arc drops
+        // (either here or after a concurrent `sweep()` drops its upgrade).
+        let me = Arc::as_ptr(&self.0);
+        MINES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|m| m.strong_count() > 0 && !std::ptr::eq(m.as_ptr(), me));
+    }
+}
 
 thread_local! {
-    static MINE: Arc<Mutex<Mine>> = {
+    static MINE: MineGuard = {
         let mine = Arc::new(Mutex::new(Mine {
             slots: Vec::new(),
             set: FrameSet::new(),
             framed_in: 0,
             fallback: Map::default(),
+            fallback_in: 0,
             made: 0,
             heap: Vec::new(),
             heap_told: u64::MAX,
         }));
-        MINES.lock().unwrap_or_else(|e| e.into_inner()).push(mine.clone());
-        mine
+        {
+            let mut mines = MINES.lock().unwrap_or_else(|e| e.into_inner());
+            mines.retain(|m| m.strong_count() > 0);
+            mines.push(Arc::downgrade(&mine));
+        }
+        MineGuard(mine)
     };
 }
 
 /// `f` with the calling thread's own locked (by that thread, and by the
 /// submitting thread's sweep, which only tries).
 fn with_mine<R>(f: impl FnOnce(&mut Mine) -> R) -> R {
-    MINE.with(|m| f(&mut m.lock().unwrap_or_else(|e| e.into_inner())))
+    MINE.with(|m| f(&mut m.0.lock().unwrap_or_else(|e| e.into_inner())))
 }
 
 impl Mine {
@@ -2565,11 +2688,33 @@ pub(crate) fn sweep() {
         return;
     }
     // Threads that make views of per-frame memory no more: their sets end.
-    let mines: Vec<Arc<Mutex<Mine>>> = MINES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    // Prune exited threads' weak entries and reclaim oversized empty fallback maps.
+    let mines: Vec<Arc<Mutex<Mine>>> = {
+        let mut list = MINES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut live = Vec::with_capacity(list.len());
+        list.retain(|weak| {
+            if let Some(mine) = weak.upgrade() {
+                live.push(mine);
+                true
+            } else {
+                false
+            }
+        });
+        if list.capacity() > 64 && list.len().saturating_mul(4) < list.capacity() {
+            list.shrink_to_fit();
+        }
+        live
+    };
     for mine in mines {
         let Ok(mut mine) = mine.try_lock() else { continue };
         if frame >= mine.framed_in + 4 * SWEEP_FRAMES {
             mine.next_set(frame);
+        }
+        if frame >= mine.fallback_in + 4 * SWEEP_FRAMES
+            && mine.fallback.is_empty()
+            && mine.fallback.capacity() > 64
+        {
+            mine.fallback.shrink_to_fit();
         }
     }
 }
@@ -2914,7 +3059,7 @@ pub(crate) fn line(frames: f64) {
     );
     let (waiting, live, oldest, serial) = {
         let order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
-        (order.ended.len(), order.live.len(), order.live.first().copied(), order.serial)
+        (order.ended.len(), order.live.len(), order.live.first_key_value().map(|(&s, _)| s), order.serial)
     };
     let oldest = oldest.map_or_else(|| "none".to_owned(), |first| format!("made live {} lists ago", serial - first));
     static SERIAL_SEEN: AtomicU64 = AtomicU64::new(0);

@@ -43,6 +43,10 @@ pub(crate) struct Written {
     pages: BTreeMap<usize, u64>,
     marks: BTreeMap<usize, u64>,
     notes: u64,
+    /// Minimum mark for every chunk in this shard after a shard-wide
+    /// eviction (`>= 4 GiB`), ensuring chunks not yet present in `marks`
+    /// still advance past any copy's previously verified mark.
+    floor: u64,
 }
 
 impl Written {
@@ -52,6 +56,7 @@ impl Written {
             pages: BTreeMap::new(),
             marks: BTreeMap::new(),
             notes: 0,
+            floor: 0,
         }
     }
 
@@ -77,6 +82,65 @@ impl Written {
         }
     }
 
+    /// Removes tracked pages in `[full_first, full_last)` and conservatively
+    /// advances chunk marks overlapping `[touch_first, touch_last)` (never
+    /// resetting them to `0`) so a remapped VA cannot spuriously skip a dirty
+    /// upload.
+    pub(crate) fn evict_range(
+        &mut self,
+        full_first: usize,
+        full_last: usize,
+        touch_first: usize,
+        touch_last: usize,
+    ) {
+        self.evict_marked(full_first, full_last, touch_first, touch_last, mode() != 0);
+    }
+
+    fn evict_marked(
+        &mut self,
+        full_first: usize,
+        full_last: usize,
+        touch_first: usize,
+        touch_last: usize,
+        mark: bool,
+    ) {
+        if full_first < full_last {
+            let keys: Vec<usize> = self
+                .pages
+                .range(full_first..full_last)
+                .map(|(&p, _)| p)
+                .collect();
+            for p in keys {
+                self.pages.remove(&p);
+            }
+        }
+        if touch_first < touch_last && mark {
+            let first_chunk = touch_first / CHUNK_PAGES;
+            let last_chunk = (touch_last - 1) / CHUNK_PAGES;
+            for chunk in first_chunk..=last_chunk {
+                self.notes += 1;
+                self.marks.insert(chunk, self.notes);
+            }
+        }
+    }
+
+    /// Shard-wide variant of [`Self::evict_range`] for ranges spanning at
+    /// least all journal stripes (`>= 4 GiB`).
+    pub(crate) fn evict_range_wide(&mut self, full_first: usize, full_last: usize) {
+        self.evict_wide_marked(full_first, full_last, mode() != 0);
+    }
+
+    fn evict_wide_marked(&mut self, full_first: usize, full_last: usize, mark: bool) {
+        if full_first < full_last {
+            self.pages.retain(|&p, _| !(full_first <= p && p < full_last));
+        }
+        if mark {
+            self.marks.clear();
+            self.notes += 1;
+            self.floor = self.notes;
+        }
+    }
+
     fn note(&mut self, page: usize, asking: u64, mark: bool) -> Option<u64> {
         if mark {
             self.notes += 1;
@@ -95,8 +159,21 @@ impl Written {
         out: &mut Vec<(usize, u64)>,
     ) {
         if let Some(marks) = marks {
-            let chunks = first / CHUNK_PAGES..last.div_ceil(CHUNK_PAGES);
-            marks.extend(self.marks.range(chunks).map(|(&c, &m)| (c, m)));
+            let first_chunk = first / CHUNK_PAGES;
+            let last_chunk = last.div_ceil(CHUNK_PAGES);
+            if self.floor == 0 {
+                marks.extend(self.marks.range(first_chunk..last_chunk).map(|(&c, &m)| (c, m)));
+            } else {
+                let mut iter = self.marks.range(first_chunk..last_chunk).peekable();
+                for c in first_chunk..last_chunk {
+                    let m = if iter.peek().is_some_and(|&(&k, _)| k == c) {
+                        (*iter.next().unwrap().1).max(self.floor)
+                    } else {
+                        self.floor
+                    };
+                    marks.push((c, m));
+                }
+            }
         }
         out.extend(self.pages.range(first..last).map(|(&p, &w)| (p, w)));
     }
@@ -387,5 +464,42 @@ mod tests {
         w.extend_noted(0, 32, Some(&mut marks), &mut noted);
         assert_eq!(marks, [(0, 3)]);
         assert_eq!(w.get(&33), Some(&9), "read as the map it holds");
+    }
+
+    #[test]
+    fn evict_removes_full_pages_and_conservatively_advances_marks() {
+        let mut r = Rig::new(0, 64);
+        r.refresh(0, 63, true);
+        r.write(3);
+        r.refresh(0, 63, true);
+        assert_eq!(r.refresh(0, 63, true), (vec![], 64));
+
+        // Evict full page 3 and partially touch page 33 (chunk 1 had mark 0).
+        r.written.evict_marked(3, 4, 3, 4, true);
+        r.written.evict_marked(34, 34, 33, 34, true);
+        assert_eq!(r.written.get(&3), None);
+        let mut marks = Vec::new();
+        let mut noted = Vec::new();
+        r.written.extend_noted(0, 64, Some(&mut marks), &mut noted);
+        assert!(noted.is_empty());
+        assert_eq!(marks.len(), 2);
+        assert!(marks[0].1 > 1, "chunk 0 mark must advance past prior mark 1");
+        assert!(marks[1].1 > 0, "chunk 1 mark must become non-zero");
+
+        let c = Chunks::new(&mut r.verified, 0..64, &marks);
+        assert!(!c.unchanged(&(0..32)));
+        assert!(!c.unchanged(&(32..64)));
+
+        // Re-verify, then exercise shard-wide eviction floor.
+        r.refresh(0, 63, true);
+        assert_eq!(r.refresh(0, 63, true), (vec![], 64));
+        r.written.evict_wide_marked(0, 64, true);
+        marks.clear();
+        noted.clear();
+        r.written.extend_noted(0, 64, Some(&mut marks), &mut noted);
+        assert_eq!(marks.len(), 2);
+        let c_wide = Chunks::new(&mut r.verified, 0..64, &marks);
+        assert!(!c_wide.unchanged(&(0..32)));
+        assert!(!c_wide.unchanged(&(32..64)));
     }
 }

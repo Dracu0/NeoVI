@@ -93,6 +93,32 @@ struct GitHubRelease {
 }
 
 #[derive(Deserialize)]
+struct GitHubReleaseSummary {
+    tag_name: String,
+    draft: bool,
+    prerelease: bool,
+    name: Option<String>,
+    #[serde(default)]
+    html_url: String,
+    #[serde(default)]
+    assets: Vec<GitHubAsset>,
+}
+
+impl From<GitHubReleaseSummary> for GitHubRelease {
+    fn from(summary: GitHubReleaseSummary) -> Self {
+        Self {
+            tag_name: summary.tag_name,
+            draft: summary.draft,
+            prerelease: summary.prerelease,
+            name: summary.name,
+            body: None,
+            html_url: summary.html_url,
+            assets: summary.assets,
+        }
+    }
+}
+
+#[derive(Deserialize)]
 struct GitHubAsset {
     name: String,
     browser_download_url: String,
@@ -266,8 +292,7 @@ fn cleanup_backup(path: &Path) {
     if let Ok(meta) = fs::symlink_metadata(path)
         && meta.is_file()
         && meta.len() <= MAX_RELEASE_MEMBER
-        && let Ok(bytes) = fs::read(path)
-        && history::launcher_backup(&bytes)
+        && history::launcher_backup(path)
     {
         let _ = fs::remove_file(path);
     }
@@ -478,7 +503,9 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
 #[cfg(test)]
 fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(Option<Vec<u8>>, bool)> {
     let package = install::unpack(archive_file, None)?;
-    install::apply(package, install_dir, None, |_| Ok(()))
+    let launcher = package.launcher_bytes()?;
+    let installed_neovi = install::apply(package, install_dir, None, |_| Ok(()))?;
+    Ok((launcher, installed_neovi))
 }
 
 // Claim either shutdown or the file transaction under one lock. A separate
@@ -542,7 +569,7 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
     let download = |info: &UpdateInfo| -> Result<install::Package> {
         let temp = download_verified_zip(app, &client, info, &install_dir)?;
         let archive = temp.reopen().context("Reopening downloaded update archive")?;
-        install::unpack(archive, version)
+        install::unpack_in(archive, version, Some(&install_dir))
     };
     let package = download(&info)?;
 
@@ -558,7 +585,7 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
         // The configured folder might have changed during a long download.
         install::rollback_root(base, &current_exe, core_exe)?;
     }
-    let (_, installed_neovi_exe) = install::apply(package, &install_dir, Some(&current_exe), |target| {
+    let installed_neovi_exe = install::apply(package, &install_dir, Some(&current_exe), |target| {
         emit_progress(
             app,
             "restarting",

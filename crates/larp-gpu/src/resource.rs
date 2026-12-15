@@ -494,6 +494,35 @@ pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 4] =
 pub(crate) static PLANES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Lazily creates the depth+UAV [`Twin`] (`colour`, `through`, `plane`) on
+/// first UAV view or UAV barrier use instead of eagerly inside [`hosted`].
+/// Serialized under `make_lock` and cached write-once in `Hosted::twin`.
+fn ensure_twin(
+    this: This,
+    host: &std::sync::Arc<HostTexture>,
+) -> Option<std::sync::Arc<Twin>> {
+    let r = resource(this);
+    if let Some(twin) = r.host.twin.get() {
+        return twin.clone();
+    }
+    if r.desc.dimension == BUFFER || r.desc.flags & 6 != 6 {
+        return None;
+    }
+    let _guard = r.host.make_lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(twin) = r.host.twin.get() {
+        return twin.clone();
+    }
+    let twin = twin_texture(&r.desc, &host.texture);
+    tracing::debug!(
+        resource = ?this,
+        desc = ?r.desc,
+        twin = twin.is_some(),
+        "depth textures: lazy colour twin initialized on first UAV use"
+    );
+    let _ = r.host.twin.set(twin.clone());
+    twin
+}
+
 /// The twin's texture, for the unordered access views of `this`.
 pub(crate) fn twin_resource<'a>(
     this: This,
@@ -501,14 +530,13 @@ pub(crate) fn twin_resource<'a>(
     if this.is_null() {
         return None;
     }
-    let (_, twin) = hosted(this, true)?;
+    let host = hosted(this, true)?;
+    let twin = ensure_twin(this, &host)?;
     #[cfg(feature = "diagnostics")]
-    if let Some(t) = &twin {
-        t.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-    // SAFETY: as in `host_resource`: the twin lives as long as the host
-    // copy, which a depth texture keeps until the title releases it.
-    twin.map(|t| unsafe { &*std::ptr::from_ref(&t.colour.texture) })
+    twin.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
+    // SAFETY: as in `host_resource`: once lazily initialized in `Hosted::twin`,
+    // the twin lives until the title releases the depth texture.
+    Some(unsafe { &*std::ptr::from_ref(&twin.colour.texture) })
 }
 
 /// The texture of the twin of the depth plane of `this`, a depth texture
@@ -519,8 +547,8 @@ pub(crate) fn twin_plane_resource<'a>(
     if this.is_null() {
         return None;
     }
-    let (_, twin) = hosted(this, true)?;
-    let twin = twin?;
+    let host = hosted(this, true)?;
+    let twin = ensure_twin(this, &host)?;
     #[cfg(feature = "diagnostics")]
     if twin.plane.is_some() {
         twin.asked[1].store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1425,6 +1453,87 @@ struct Layouts {
 /// texture shaders also write, the colour twin.
 pub(crate) type Made = (std::sync::Arc<HostTexture>, Option<std::sync::Arc<Twin>>);
 
+/// Storage for a title texture's backing [`HostTexture`].
+///
+/// Non-placed resources stay write-once (`once`) for lock-free hot reads.
+/// Placed texture shells in [`PLACED_TEXTURES`] use `placed` so idle backing
+/// VRAM can be evicted and lazily re-materialized without ever dropping the
+/// `Resource` shell (keeping raw un-`AddRef`'d pointers valid).
+struct MadeSlot {
+    once: std::sync::OnceLock<std::sync::Arc<HostTexture>>,
+    placed: std::sync::RwLock<Option<std::sync::Arc<HostTexture>>>,
+}
+
+impl MadeSlot {
+    fn new() -> Self {
+        Self {
+            once: std::sync::OnceLock::new(),
+            placed: std::sync::RwLock::new(None),
+        }
+    }
+
+    fn get(
+        &self,
+        placed: bool,
+        last_used: &std::sync::atomic::AtomicU64,
+        touch: bool,
+    ) -> Option<std::sync::Arc<HostTexture>> {
+        if placed {
+            let guard = self.placed.read().unwrap_or_else(|e| e.into_inner());
+            let host = guard.clone()?;
+            if touch {
+                touch_last_used(last_used);
+            }
+            Some(host)
+        } else {
+            self.once.get().cloned()
+        }
+    }
+
+    fn set(&self, placed: bool, host: std::sync::Arc<HostTexture>) {
+        if placed {
+            *self.placed.write().unwrap_or_else(|e| e.into_inner()) = Some(host);
+        } else {
+            let _ = self.once.set(host);
+        }
+    }
+
+    fn take_mut(&mut self) -> Option<std::sync::Arc<HostTexture>> {
+        self.once
+            .take()
+            .or_else(|| self.placed.get_mut().unwrap_or_else(|e| e.into_inner()).take())
+    }
+}
+
+#[inline]
+fn touch_last_used(slot: &std::sync::atomic::AtomicU64) {
+    let now = crate::frame::current();
+    if slot.load(std::sync::atomic::Ordering::Relaxed) != now {
+        slot.store(now, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Idle frame thresholds before an unreferenced placed texture's backing VRAM
+/// is evicted (normal vs under `cardmem::under_pressure()`).
+const PLACED_EVICT_IDLE_FRAMES: u64 = 180;
+const PLACED_EVICT_IDLE_PRESSURE_FRAMES: u64 = 30;
+
+fn should_evict_placed_backing(
+    now_frame: u64,
+    last_used_frame: u64,
+    idle_threshold: u64,
+    has_made: bool,
+    fills_from_title: bool,
+    host_written: bool,
+    locked: bool,
+) -> bool {
+    has_made
+        && fills_from_title
+        && !host_written
+        && !locked
+        && now_frame.saturating_sub(last_used_frame) >= idle_threshold
+}
+
 /// A title texture's host side. The host copy is made when something first
 /// uses the texture, not when the title creates it: the title
 /// had created 3,871 textures (9.2 GB on the host) before its world's first
@@ -1432,11 +1541,21 @@ pub(crate) type Made = (std::sync::Arc<HostTexture>, Option<std::sync::Arc<Twin>
 /// with 12 GB. A title texture is memory the title has either way; its host
 /// copy is the card's.
 struct Hosted {
-    /// The host copy (and twin) once made (write-once; lock-free reads).
-    /// Taken out again only when the title releases the resource.
-    made: std::sync::OnceLock<Made>,
-    /// Serializes one-time creation of `made` (never acquired on hot steady-state reads).
+    /// The host copy once made (`OnceLock` for non-placed resources, evictable
+    /// `RwLock<Option<_>>` for `PLACED_TEXTURES` shells).
+    made: MadeSlot,
+    /// Lock-free mirror of whether `made` currently holds a host copy.
+    has_made: std::sync::atomic::AtomicBool,
+    /// Lazily allocated depth+UAV twin (`S3-07`): initialized on first UAV
+    /// view or UAV barrier use instead of eagerly inside [`hosted`].
+    twin: std::sync::OnceLock<Option<std::sync::Arc<Twin>>>,
+    /// Serializes creation of `made` and `twin` (never acquired on steady-state reads).
     make_lock: std::sync::Mutex<()>,
+    /// Last frame a placed texture shell's host copy was accessed via [`hosted`].
+    last_used_frame: std::sync::atomic::AtomicU64,
+    /// Set when an evicted placed texture's host copy had been fed by title
+    /// events so re-materialization re-runs `texevents::object_made`.
+    evicted_fed: std::sync::atomic::AtomicBool,
     /// The layout (a `D3D12_BARRIER_LAYOUT`; for a creation with a legacy
     /// state, the layout of that state) and clear value the title created
     /// the texture with.
@@ -1698,7 +1817,7 @@ pub(crate) fn cast_at(
     // table's lock is let go: the title releases a texture only after the
     // lists that name it ran, and rewrites the views placed at it.
     match hosted(written, true) {
-        Some((copy, _)) if copy.casts().contains(&format) => Some(Ok((written, copy))),
+        Some(copy) if copy.casts().contains(&format) => Some(Ok((written, copy))),
         _ => Some(Err(Left::NotCastable)),
     }
 }
@@ -1773,26 +1892,32 @@ pub(crate) fn host_waits(this: This) -> bool {
     let r = resource(this);
     r.desc.dimension != BUFFER
         && !r.host.refused.load(std::sync::atomic::Ordering::Relaxed)
-        && r.host.made.get().is_none()
+        && !r.host.has_made.load(std::sync::atomic::Ordering::Acquire)
 }
 
-/// The host side of title texture `this`: made now if it is not there and
-/// `make` says so. `None` for buffers and for textures the host refuses.
-fn hosted(this: This, make: bool) -> Option<Made> {
-    use std::sync::atomic::Ordering::Relaxed;
+/// The host copy of title texture `this`: made now if it is not there and
+/// `make` says so (depth+UAV twins are initialized lazily via [`ensure_twin`]).
+/// `None` for buffers and for textures the host refuses.
+fn hosted(this: This, make: bool) -> Option<std::sync::Arc<HostTexture>> {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
     let r = resource(this);
     if r.desc.dimension == BUFFER {
         return None;
     }
-    if let Some(m) = r.host.made.get() {
-        return Some(m.clone());
+    let placed = r.host.placed.load(Acquire);
+    if r.host.has_made.load(Acquire)
+        && let Some(h) = r.host.made.get(placed, &r.host.last_used_frame, make)
+    {
+        return Some(h);
     }
     if !make || r.host.refused.load(Relaxed) {
         return None;
     }
     let _guard = r.host.make_lock.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(m) = r.host.made.get() {
-        return Some(m.clone());
+    if r.host.has_made.load(Acquire)
+        && let Some(h) = r.host.made.get(placed, &r.host.last_used_frame, true)
+    {
+        return Some(h);
     }
     if r.host.refused.load(Relaxed) {
         return None;
@@ -1809,7 +1934,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     // A title's object at an address may be a member of the alias
     // pool, placed in its heap (`crate::poolheap`).
     let at = match r.backing {
-        Backing::Address(at) if !r.host.placed.load(Relaxed) => at as usize,
+        Backing::Address(at) if !placed => at as usize,
         _ => 0,
     };
     let Some((texture, casts, pooled)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at, None) else {
@@ -1828,16 +1953,13 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             crate::object::title_name(this).map(|n| format!(" \"{n}\"")).unwrap_or_default()
         )
     });
-    let twin = twin_texture(&r.desc, &texture);
-    // One line per depth texture with unordered access: its address is
-    // the one target dumps and the captured frame's list of commands
-    // name.
+    // Depth+UAV twins are allocated lazily on first UAV view/barrier use
+    // (`ensure_twin`) rather than eagerly here.
     if r.desc.flags & 6 == 6 {
         tracing::debug!(
             resource = ?this,
             desc = ?r.desc,
-            twin = twin.is_some(),
-            "depth textures: one with unordered access made"
+            "depth textures: one with unordered access made (twin deferred until UAV use)"
         );
     }
     let mut host = HostTexture::new(texture, layout);
@@ -1856,16 +1978,119 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     // now (what its last event left there), ahead of the next
     // submission, and fed from then on. Under the lock: a thread that
     // asks for the host copy finds it fed once its upload is queued.
-    // So is one the host writes that the title wrote by a lock.
-    if r.host.evented.load(Relaxed) || r.host.locked.load(Relaxed) {
+    // So is one the host writes that the title wrote by a lock, or an
+    // evicted placed texture that had been fed before.
+    let evicted_fed = r.host.evicted_fed.swap(false, Relaxed);
+    if r.host.evented.load(Relaxed) || r.host.locked.load(Relaxed) || evicted_fed {
         crate::texevents::object_made(this, &host);
     }
-    let made: Made = (host, twin);
-    let _ = r.host.made.set(made.clone());
+    r.host.made.set(placed, host.clone());
+    r.host.has_made.store(true, Release);
+    if placed {
+        r.host.last_used_frame.store(crate::frame::current(), Relaxed);
+    }
+    drop(_guard);
     // Slots the title wrote with views of it while it had no host copy
     // are made before the next submission runs.
     crate::descriptor::texture_made(this as usize);
-    Some(made)
+    Some(host)
+}
+
+/// Evicts backing VRAM (`HostTexture`) from idle, unreferenced placed texture
+/// shells in [`PLACED_TEXTURES`] while keeping every `Resource` shell alive
+/// forever so raw un-`AddRef`'d pointers (and `texture_at_cache` TLS entries)
+/// remain valid (`S3-01`). Cleared shells re-materialize lazily in [`hosted`].
+pub(crate) fn evict_idle_placed_textures() {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+    let candidates: Vec<usize> = PLACED_TEXTURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .copied()
+        .collect();
+    if candidates.is_empty() {
+        return;
+    }
+    let now_frame = crate::frame::current();
+    let idle_threshold = if crate::cardmem::under_pressure() {
+        PLACED_EVICT_IDLE_PRESSURE_FRAMES
+    } else {
+        PLACED_EVICT_IDLE_FRAMES
+    };
+    let mut evicted_hosts: Vec<std::sync::Arc<HostTexture>> = Vec::new();
+    let mut evicted_ids: Vec<usize> = Vec::new();
+    let mut evicted_bytes = 0u64;
+    for ptr in candidates {
+        let this = ptr as This;
+        let r = resource(this);
+        if !r.host.placed.load(Acquire) {
+            continue;
+        }
+        if !should_evict_placed_backing(
+            now_frame,
+            r.host.last_used_frame.load(Relaxed),
+            idle_threshold,
+            r.host.has_made.load(Acquire),
+            fills(&r.desc),
+            r.host.host_written.load(Relaxed),
+            r.host.locked.load(Relaxed),
+        ) {
+            continue;
+        }
+        let Ok(_make_guard) = r.host.make_lock.try_lock() else {
+            continue;
+        };
+        if r.host.twin.get().is_some_and(Option::is_some) {
+            continue;
+        }
+        let mut slot = r.host.made.placed.write().unwrap_or_else(|e| e.into_inner());
+        let still_idle = should_evict_placed_backing(
+            now_frame,
+            r.host.last_used_frame.load(Relaxed),
+            idle_threshold,
+            slot.is_some(),
+            fills(&r.desc),
+            r.host.host_written.load(Relaxed),
+            r.host.locked.load(Relaxed),
+        );
+        if !still_idle {
+            continue;
+        }
+        let can_evict = slot.as_ref().is_some_and(|host| {
+            std::sync::Arc::strong_count(host) == 1 && crate::host::references(&host.texture) == 1
+        });
+        if !can_evict {
+            continue;
+        }
+        let Some(host) = slot.take() else {
+            continue;
+        };
+        if host.fed() {
+            r.host.evicted_fed.store(true, Relaxed);
+        }
+        r.host.has_made.store(false, Release);
+        drop(slot);
+        drop(_make_guard);
+        evicted_bytes = evicted_bytes.saturating_add(host.bytes);
+        evicted_hosts.push(host);
+        evicted_ids.push(ptr);
+    }
+    if evicted_hosts.is_empty() {
+        return;
+    }
+    let count = evicted_hosts.len();
+    for ptr in evicted_ids {
+        crate::texture::forget_through_if_idle(ptr);
+    }
+    for host in evicted_hosts {
+        crate::host::retire(host);
+    }
+    tracing::debug!(
+        count,
+        mib = format_args!("{:.1}", evicted_bytes as f64 / (1 << 20) as f64),
+        idle_threshold,
+        "placed textures: evicted idle backing VRAM while keeping shells alive"
+    );
 }
 
 /// A statement of the title's said the memory of texture `resource` written
@@ -1892,7 +2117,7 @@ pub(crate) fn host_made<'a>(
     if this.is_null() {
         return None;
     }
-    let (host, _) = hosted(this, false)?;
+    let host = hosted(this, false)?;
     // SAFETY: as in `host_resource`.
     Some(unsafe { &*std::ptr::from_ref(&host.texture) })
 }
@@ -1981,7 +2206,9 @@ pub(crate) fn census() -> Census {
         let r = unsafe { &*(at as *const Resource) };
         let start = r.data() as usize;
         let place = usize::from(!(matches!(r.backing, Backing::Address(_)) && pool.iter().any(|&(s, e)| s <= start && start < e)));
-        let made = r.host.made.get();
+        let placed = r.host.placed.load(std::sync::atomic::Ordering::Acquire);
+        let host = r.host.made.get(placed, &r.host.last_used_frame, false);
+        let twin = r.host.twin.get().and_then(Clone::clone);
         if place == 0 {
             let kind = match r.desc.flags {
                 f if f & 2 != 0 => 0,
@@ -1990,15 +2217,14 @@ pub(crate) fn census() -> Census {
                 _ => 3,
             };
             let title = footprint(&r.desc).map_or(0, |f| f.size) as usize;
-            c.pool_all.push((start, start + title, made.map_or(0, |(host, _)| host.bytes), kind));
+            c.pool_all.push((start, start + title, host.as_ref().map_or(0, |h| h.bytes), kind));
         }
-        match made {
-            Some((host, twin)) => {
+        match host {
+            Some(host) => {
                 let kind = if host.filled { 4 } else { 0 };
                 count[kind] += 1;
                 count[kind + 1] += host.bytes + twin.as_ref().map_or(0, |t| t.colour.bytes);
                 count[7] += twin.as_ref().map_or(0, |t| t.colour.bytes);
-                let placed = r.host.placed.load(Relaxed);
                 if placed {
                     count[6] += 1;
                 }
@@ -2086,9 +2312,9 @@ pub(crate) fn census() -> Census {
         let in_pool = matches!(r.backing, Backing::Address(_)) && pool.iter().any(|&(s, e)| s <= start && start < e);
         let twin = r
             .host
-            .made
+            .twin
             .get()
-            .and_then(|(_, t)| t.as_ref().map(|t| t.colour.bytes + t.plane.as_ref().map_or(0, |p| p.bytes)));
+            .and_then(|t| t.as_ref().map(|t| t.colour.bytes + t.plane.as_ref().map_or(0, |p| p.bytes)));
         c.largest.push((
             bytes,
             format!(
@@ -2361,9 +2587,10 @@ pub(crate) fn host_resource<'a>(
     if this.is_null() {
         return None;
     }
-    let (host, _) = hosted(this, true)?;
-    // SAFETY: the resource holds the host copy until the title releases it
-    // (lists and slots that name the texture hold it past that).
+    let host = hosted(this, true)?;
+    // SAFETY: non-placed resources keep the host copy until the title releases
+    // them; placed shells only evict idle backings (`host::references == 1`
+    // and `last_used_frame` updated above) and lists/slots hold them past that.
     Some(unsafe { &*std::ptr::from_ref(&host.texture) })
 }
 
@@ -2372,7 +2599,7 @@ pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     if this.is_null() {
         return None;
     }
-    hosted(this, true).map(|made| made.0)
+    hosted(this, true)
 }
 
 /// Keeps a title texture referenced until dropped.
@@ -2404,14 +2631,30 @@ pub(crate) fn held_texture(address: usize) -> Option<Held> {
     (all.contains(&address) && unsafe { object::add_ref_alive(this) }).then(|| Held(this))
 }
 
-/// A title texture's host copy and twin, made now if this is its first use,
-/// in one ask ([`hosted`]): what a use passes down to the steps that need
-/// either. Asking is a use.
+/// A title texture's host copy and twin, made now if this is its first use.
+///
+/// Lazily ensures the depth+UAV twin so callers that may emit UAV barriers
+/// (notably `crate::barriers::Read::texture`) cannot miss `twin_in` on the
+/// first `DEPTH -> UNORDERED_ACCESS` transition before a UAV descriptor is
+/// materialized. Non-UAV callers should prefer [`host_copy`] or
+/// [`host_side_if_uav`].
 pub(crate) fn host_side(this: This) -> Option<Made> {
+    host_side_if_uav(this, true)
+}
+
+/// Same as [`host_side`], but only allocates the lazy depth+UAV twin when
+/// `need_twin` is true (otherwise returns an already-allocated twin if any).
+pub(crate) fn host_side_if_uav(this: This, need_twin: bool) -> Option<Made> {
     if this.is_null() {
         return None;
     }
-    hosted(this, true)
+    let host = hosted(this, true)?;
+    let twin = if need_twin {
+        ensure_twin(this, &host)
+    } else {
+        resource(this).host.twin.get().and_then(Clone::clone)
+    };
+    Some((host, twin))
 }
 
 /// Whether the host wrote texture `this` by a copy or resolve
@@ -2433,7 +2676,18 @@ pub(crate) fn host_copy_fed(this: This) -> Option<bool> {
     if this.is_null() {
         return None;
     }
-    resource(this).host.made.get().map(|(h, _)| h.fed())
+    let r = resource(this);
+    if !r.host.has_made.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
+    r.host
+        .made
+        .get(
+            r.host.placed.load(std::sync::atomic::Ordering::Acquire),
+            &r.host.last_used_frame,
+            false,
+        )
+        .map(|h| h.fed())
 }
 
 /// A title texture's host copy if it is made, without making it.
@@ -2441,7 +2695,7 @@ pub(crate) fn host_copy_made(this: This) -> Option<std::sync::Arc<HostTexture>> 
     if this.is_null() {
         return None;
     }
-    hosted(this, false).map(|made| made.0)
+    hosted(this, false)
 }
 
 /// Whether `this` is one of our resources (a pointer the title hands back).
@@ -2876,8 +3130,12 @@ fn new_resource(
         heap_flags,
         backing,
         host: Hosted {
-            made: std::sync::OnceLock::new(),
+            made: MadeSlot::new(),
+            has_made: std::sync::atomic::AtomicBool::new(false),
+            twin: std::sync::OnceLock::new(),
             make_lock: std::sync::Mutex::new(()),
+            last_used_frame: std::sync::atomic::AtomicU64::new(crate::frame::current()),
+            evicted_fed: std::sync::atomic::AtomicBool::new(false),
             layout,
             // SAFETY: the title passes a whole clear value (the format,
             // then color or depth and stencil: 5 words) or null.
@@ -2950,7 +3208,9 @@ impl Drop for Resource {
             Backing::Address(at) => Some(at as usize),
             _ => None,
         };
-        let made = &mut self.host.made;
+        let made_host = self.host.made.take_mut();
+        let made_twin = self.host.twin.take().flatten();
+        let mut made = (made_host.is_some() || made_twin.is_some()).then_some((made_host, made_twin));
         release_host_resources(
             this,
             pool_at,
@@ -2958,8 +3218,11 @@ impl Drop for Resource {
             crate::descriptor::forget,
             || made.take(),
             |made| {
+                let (host, twin) = made;
                 #[cfg(feature = "diagnostics")]
-                if std::sync::Arc::strong_count(&made.0) > 1 {
+                if let Some(ref host) = host
+                    && std::sync::Arc::strong_count(host) > 1
+                {
                     // Before lists held their textures, this freed a texture that
                     // lists not yet run still named (a GPU page fault).
                     static OUTLIVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2975,8 +3238,9 @@ impl Drop for Resource {
                 }
                 // A running submission may still read the host copy (and a depth
                 // texture's colour twin).
-                let (host, twin) = made;
-                crate::host::retire(host);
+                if let Some(host) = host {
+                    crate::host::retire(host);
+                }
                 if let Some(twin) = twin {
                     crate::host::retire(twin);
                 }
@@ -3280,7 +3544,8 @@ fn at_handle(
     };
     let resource = new_resource(desc, DEFAULT, 0, Backing::Handle(handle), COMMON, clear, &[]);
     let host = std::sync::Arc::new(HostTexture::at_handle(texture, rest));
-    let _ = resource.host.made.set((host, None));
+    let _ = resource.host.made.once.set(host);
+    resource.host.has_made.store(true, std::sync::atomic::Ordering::Release);
     resource.host.host_written.store(true, std::sync::atomic::Ordering::Relaxed);
     // (Refused, the object is dropped here, and names the handle no more.)
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
@@ -3313,7 +3578,11 @@ pub(crate) struct AtAddress {
 pub(crate) fn textures_at(address: u64) -> Vec<AtAddress> {
     let at = |this: This, placed: bool| {
         let r = resource(this);
-        let host = r.host.made.get().map(|(h, _)| h.clone());
+        let host = r.host.made.get(
+            r.host.placed.load(std::sync::atomic::Ordering::Acquire),
+            &r.host.last_used_frame,
+            false,
+        );
         AtAddress { resource: this, placed, desc: r.desc, host }
     };
     // Kept for the run ([`PLACED_TEXTURES`]).
@@ -3361,7 +3630,15 @@ pub(crate) fn describe_at(address: u64, viewed: Option<This>) -> String {
         let r = resource(this);
         let d = &r.desc;
         // (Not asked through `hosted`: looking is no use.)
-        let fed = r.host.made.get().map(|(h, _)| h.fed());
+        let fed = r
+            .host
+            .made
+            .get(
+                r.host.placed.load(std::sync::atomic::Ordering::Acquire),
+                &r.host.last_used_frame,
+                false,
+            )
+            .map(|h| h.fed());
         let host = match fed {
             None => "none",
             Some(true) => "fed",
@@ -3644,12 +3921,12 @@ fn texture_at_table(address: u64, desc: &[u32; 14]) -> Option<This> {
     if made != S_OK {
         return None;
     }
-    map.insert((address, *desc), out as usize);
-    crate::texture::placed_in_host_written(address, desc);
     resource(out)
         .host
         .placed
-        .store(true, std::sync::atomic::Ordering::Relaxed);
+        .store(true, std::sync::atomic::Ordering::Release);
+    map.insert((address, *desc), out as usize);
+    crate::texture::placed_in_host_written(address, desc);
     // Views placed at the memory of the title's own object there show what
     // that object's events put there: so does this texture's host copy.
     if fills(&d) {
@@ -4598,6 +4875,20 @@ mod release_order_tests {
         assert_eq!(resource_release(out), 0);
         assert!(!textures().contains(&ptr));
         assert!(!TARGETS_AT.lock().unwrap().contains_key(&address));
+    }
+
+    #[test]
+    fn should_evict_placed_backing_enforces_idle_and_ownership_guards() {
+        assert!(should_evict_placed_backing(200, 20, 180, true, true, false, false));
+        assert!(!should_evict_placed_backing(199, 20, 180, true, true, false, false));
+        assert!(should_evict_placed_backing(50, 20, 30, true, true, false, false));
+        assert!(!should_evict_placed_backing(49, 20, 30, true, true, false, false));
+        assert!(!should_evict_placed_backing(500, 0, 180, false, true, false, false));
+        assert!(!should_evict_placed_backing(500, 0, 180, true, false, false, false));
+        assert!(!should_evict_placed_backing(500, 0, 180, true, true, true, false));
+        assert!(!should_evict_placed_backing(500, 0, 180, true, true, false, true));
+        // Saturating subtraction protects against frame counter ordering edge cases.
+        assert!(!should_evict_placed_backing(10, 50, 30, true, true, false, false));
     }
 }
 

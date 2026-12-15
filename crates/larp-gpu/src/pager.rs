@@ -108,6 +108,16 @@ const WARM_CAP_NORMAL: u64 = 512 << 20;
 const WARM_CAP_LOW: u64 = 128 << 20;
 /// Warm pool cap when system commit headroom drops below [`HEADROOM_CRITICAL`].
 const WARM_CAP_CRITICAL: u64 = 0;
+/// Idle age after which committed warm-pool blocks are reclaimed down to [`WARM_IDLE_TARGET`].
+const WARM_IDLE_MS: u64 = 15_000;
+/// Warm-pool byte target retained after healthy idle aging.
+const WARM_IDLE_TARGET: u64 = 64 << 20;
+/// Maximum blocks reclaimed per 1 s tick during healthy idle aging.
+const WARM_IDLE_BATCH: usize = 32;
+/// Maximum blocks reclaimed per 1 s tick under low-RAM pressure (target 0).
+const WARM_LOW_RAM_BATCH: usize = 128;
+/// Minimum capacity above which sparse warm-pool metadata collections shrink.
+const WARM_SHRINK_MIN_CAP: usize = 64;
 const HEADROOM_LOW: u64 = 6 << 30;
 const HEADROOM_CRITICAL: u64 = 3 << 30;
 const HEADROOM_REFRESH: Duration = Duration::from_millis(250);
@@ -209,6 +219,7 @@ struct WarmNode {
     page: u32,
     order: u8,
     committed: u32,
+    returned_ms: u64,
     age_prev: u32,
     age_next: u32,
     ord_prev: u32,
@@ -295,6 +306,10 @@ impl WarmPool {
     }
 
     fn push(&mut self, page: u32, order: usize, committed: u32) -> bool {
+        self.push_at(page, order, committed, crate::host::now_ms())
+    }
+
+    fn push_at(&mut self, page: u32, order: usize, committed: u32, returned_ms: u64) -> bool {
         let Some(order_u8) = u8::try_from(order).ok().filter(|_| order <= MAX_ORDER) else {
             return false;
         };
@@ -340,6 +355,7 @@ impl WarmPool {
             page,
             order: order_u8,
             committed,
+            returned_ms,
             age_prev,
             age_next: WARM_NONE,
             ord_prev,
@@ -446,6 +462,75 @@ impl WarmPool {
                 break;
             }
         }
+        self.shrink_if_sparse();
+    }
+
+    fn evict_idle(
+        &mut self,
+        now_ms: u64,
+        max_idle_ms: u64,
+        target_bytes: u64,
+        max_blocks: usize,
+        pending: &mut Vec<PendingDecommit>,
+    ) {
+        let mut evicted = 0usize;
+        while evicted < max_blocks && self.bytes > target_bytes {
+            let head = self.age_head;
+            if head == WARM_NONE {
+                break;
+            }
+            if max_idle_ms > 0
+                && now_ms.saturating_sub(self.nodes[head as usize].returned_ms) < max_idle_ms
+            {
+                break;
+            }
+            if !self.evict_oldest(pending) {
+                break;
+            }
+            evicted += 1;
+        }
+        self.shrink_if_sparse();
+    }
+
+    fn shrink_if_sparse(&mut self) {
+        if self.len == 0 {
+            self.nodes.clear();
+            self.free_indices.clear();
+            self.by_exact.clear();
+            if self.nodes.capacity() > WARM_SHRINK_MIN_CAP {
+                self.nodes.shrink_to_fit();
+            }
+            if self.free_indices.capacity() > WARM_SHRINK_MIN_CAP {
+                self.free_indices.shrink_to_fit();
+            }
+            if self.by_exact.capacity() > WARM_SHRINK_MIN_CAP {
+                self.by_exact.shrink_to_fit();
+            }
+            return;
+        }
+        if self.by_exact.capacity() > WARM_SHRINK_MIN_CAP
+            && self.by_exact.len().saturating_mul(4) < self.by_exact.capacity()
+        {
+            self.by_exact.shrink_to_fit();
+        }
+        if self.nodes.len() > WARM_SHRINK_MIN_CAP
+            && self.len.saturating_mul(4) < self.nodes.len()
+        {
+            self.compact_nodes();
+        }
+    }
+
+    fn compact_nodes(&mut self) {
+        let mut rebuilt = WarmPool::new();
+        rebuilt.nodes.reserve(self.len);
+        let mut cur = self.age_head;
+        while cur != WARM_NONE {
+            let n = self.nodes[cur as usize];
+            let ok = rebuilt.push_at(n.page, usize::from(n.order), n.committed, n.returned_ms);
+            debug_assert!(ok);
+            cur = n.age_next;
+        }
+        *self = rebuilt;
     }
 
     fn drain_all(&mut self, pending: &mut Vec<PendingDecommit>) -> u64 {
@@ -469,6 +554,7 @@ impl WarmPool {
         self.by_exact.clear();
         self.bytes = 0;
         self.len = 0;
+        self.shrink_if_sparse();
         drained
     }
 
@@ -1151,6 +1237,26 @@ pub(crate) fn reclaim_kept() {
     finish_decommits(batch);
 }
 
+/// Called every second by [`crate::heaps::second`]. Never waits behind a
+/// streaming hand-out, and decommits outside `STATE`.
+pub(crate) fn reclaim_idle(low_ram: bool) {
+    let now = crate::host::now_ms();
+    let batch = {
+        let Ok(mut guard) = STATE.try_lock() else {
+            return;
+        };
+        guard.as_mut().and_then(|st| {
+            if low_ram {
+                st.warm.evict_idle(now, 0, 0, WARM_LOW_RAM_BATCH, &mut st.pending_decommits);
+            } else {
+                st.warm.evict_idle(now, WARM_IDLE_MS, WARM_IDLE_TARGET, WARM_IDLE_BATCH, &mut st.pending_decommits);
+            }
+            st.take_pending()
+        })
+    };
+    finish_decommits(batch);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TakePage {
     Page { page: u32, from_warm: bool },
@@ -1201,6 +1307,7 @@ impl State {
                 break;
             }
         }
+        self.warm.shrink_if_sparse();
     }
 
     fn drain_warm_to_pending(&mut self) {
@@ -1480,6 +1587,7 @@ impl State {
         // holding the pieces lock cannot observe a decommitted/reused block (clancy 50eb1f7).
         crate::pieces::released(address, PAGE << b.order);
         crate::rt::released(address, PAGE << b.order);
+        crate::watch::evict_range(address, PAGE << b.order);
         self.blocks.remove(&page);
         let full_committed = self.absorb_pending_tail(page, b.order as usize, b.committed);
         self.give_with_cap(page, b.order as usize, full_committed, warm_cap);
@@ -1613,6 +1721,7 @@ impl State {
         // publishing free slots (LarpCity #6285; matches `unblock` above).
         crate::pieces::released(address, (n as usize) << 12);
         crate::rt::released(address, (n as usize) << 12);
+        crate::watch::evict_range(address, (n as usize) << 12);
         s.used &= !mask;
         if s.used != 0 {
             self.set_small(page, s);
@@ -3306,6 +3415,68 @@ mod tests {
         assert!(pool.is_empty());
         assert_eq!(pool.bytes(), 0);
         assert_eq!(pending.len(), 3);
+    }
+
+    #[test]
+    fn warm_pool_evicts_only_aged_blocks_down_to_target_and_shrinks_after_drain() {
+        let mut pool = WarmPool::new();
+        for p in 0..100u32 {
+            assert!(pool.push_at(p, 7, 1 + p, 1_000 + u64::from(p)));
+        }
+        let old_nodes_cap = pool.nodes.capacity();
+        assert!(old_nodes_cap > WARM_SHRINK_MIN_CAP);
+        assert!(pool.by_exact.capacity() > WARM_SHRINK_MIN_CAP);
+        let mut pending = Vec::new();
+
+        // Not old enough yet: nothing evicted.
+        pool.evict_idle(1_000 + WARM_IDLE_MS - 1, WARM_IDLE_MS, 0, WARM_IDLE_BATCH, &mut pending);
+        assert!(pending.is_empty());
+        assert_eq!(pool.len, 100);
+
+        // At age boundary, respect batch limit and stop once head is fresh.
+        pool.evict_idle(1_000 + WARM_IDLE_MS + 10, WARM_IDLE_MS, 0, WARM_IDLE_BATCH, &mut pending);
+        assert_eq!(pending.len(), 11);
+        assert_eq!(pool.len, 89);
+        pool.assert_invariants();
+
+        // Respect target_bytes even when all remaining blocks are old.
+        let target: u64 = (20..100u32).map(|p| u64::from(1 + p) * PAGE as u64).sum();
+        pool.evict_idle(100_000, WARM_IDLE_MS, target, WARM_LOW_RAM_BATCH, &mut pending);
+        assert_eq!(pool.bytes(), target);
+        assert_eq!(pool.len, 80);
+        pool.assert_invariants();
+
+        // Full eviction shrinks metadata vectors back down.
+        pool.evict_idle(100_000, 0, 0, WARM_LOW_RAM_BATCH, &mut pending);
+        assert!(pool.is_empty());
+        assert_eq!(pool.nodes.capacity(), 0);
+        assert_eq!(pool.free_indices.capacity(), 0);
+        assert!(pool.by_exact.capacity() <= WARM_SHRINK_MIN_CAP);
+        pool.assert_invariants();
+    }
+
+    #[test]
+    fn warm_pool_compacts_sparse_nodes_preserving_order_and_invariants() {
+        let mut pool = WarmPool::new();
+        for p in 0..128u32 {
+            let committed = 1 + (p % 4);
+            assert!(pool.push_at(p, 2, committed, 10 + u64::from(p)));
+        }
+        let mut pending = Vec::new();
+        pool.evict_idle(10_000, 0, 0, 110, &mut pending);
+        assert_eq!(pool.len, 18);
+        assert_eq!(pool.nodes.len(), 18);
+        assert!(pool.free_indices.is_empty());
+        pool.assert_invariants();
+        let mut rest = Vec::new();
+        pool.drain_all(&mut rest);
+        assert_eq!(
+            rest.iter().map(|p| p.page).collect::<Vec<_>>(),
+            (110..128u32).collect::<Vec<_>>()
+        );
+        assert!(pool.nodes.capacity() <= WARM_SHRINK_MIN_CAP);
+        assert_eq!(pool.free_indices.capacity(), 0);
+        assert!(pool.by_exact.capacity() <= WARM_SHRINK_MIN_CAP);
     }
 
     #[test]

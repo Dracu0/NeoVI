@@ -39,6 +39,7 @@ pub(super) fn response_text(response: reqwest::blocking::Response, limit: u64) -
 }
 
 fn fetch<T: DeserializeOwned>(source: Source, suffix: &str) -> Result<T> {
+    const MAX_METADATA_BYTES: u64 = 8 * 1024 * 1024;
     let client = http_client(Duration::from_secs(20))?;
     let request = client
         .get(format!("{}{suffix}", source.api()))
@@ -53,8 +54,21 @@ fn fetch<T: DeserializeOwned>(source: Source, suffix: &str) -> Result<T> {
         "{name} returned HTTP {}",
         response.status()
     );
-    serde_json::from_str(&response_text(response, 8 * 1024 * 1024)?)
-        .with_context(|| format!("Parsing {name} release metadata"))
+    ensure!(
+        allowed_update_url(response.url().as_str()),
+        "Unexpected release host"
+    );
+    if let Some(len) = response.content_length() {
+        ensure!(
+            len <= MAX_METADATA_BYTES,
+            "Release response exceeds size limit"
+        );
+    }
+    let mut limited = response.take(MAX_METADATA_BYTES + 1);
+    let value: T = serde_json::from_reader(std::io::BufReader::new(&mut limited))
+        .with_context(|| format!("Parsing {name} release metadata"))?;
+    ensure!(limited.limit() > 0, "Release response exceeds size limit");
+    Ok(value)
 }
 
 fn info(source: Source, release: GitHubRelease, requested: Option<&str>) -> Result<UpdateInfo> {
@@ -145,8 +159,9 @@ fn eligible_for(source: Source, releases: Vec<GitHubRelease>, current: &str) -> 
     let mut versions = std::collections::BTreeMap::new();
     for release in releases {
         if let Ok(version) = rollback_version_below(&release.tag_name, current)
-            && let Ok(info) = info(source, release, None)
+            && let Ok(mut info) = info(source, release, None)
         {
+            info.notes.clear();
             versions.entry(version).or_insert(info);
         }
     }
@@ -159,7 +174,11 @@ fn eligible(source: Source, releases: Vec<GitHubRelease>) -> Vec<UpdateInfo> {
 
 fn list(source: Source) -> Result<Vec<UpdateInfo>> {
     let suffix = "?per_page=100";
-    Ok(eligible(source, fetch(source, suffix)?))
+    let summaries: Vec<GitHubReleaseSummary> = fetch(source, suffix)?;
+    Ok(eligible(
+        source,
+        summaries.into_iter().map(Into::into).collect(),
+    ))
 }
 
 pub fn previous_releases() -> Result<Vec<UpdateInfo>> {
@@ -175,72 +194,78 @@ fn valid_build_id(id: &[u8]) -> bool {
         && id[27] == b';'
 }
 
-// The checksum authenticates the ZIP against the release metadata. Check the
-// actual payload as well to catch mislabelled or mixed release artifacts.
-fn build_stamp(exe: &[u8]) -> Result<&[u8]> {
-    ensure!(exe.starts_with(b"MZ"), "Not a NeoVI executable");
-    let mut stamp = None;
-    for (offset, _) in exe.iter().enumerate().filter(|(_, b)| **b == b'N') {
-        let Some(id) = exe[offset..]
-            .strip_prefix(b"NEOVI-BUILD-ID:")
-            .and_then(|tail| tail.get(..28))
-        else {
-            continue;
-        };
-        if valid_build_id(id) {
-            ensure!(
-                stamp.is_none_or(|prev| prev == id),
-                "Conflicting NeoVI build IDs"
-            );
-            stamp = Some(id);
-        }
-    }
-    stamp.context("Missing NeoVI build ID")
-}
-
-/// Streams a PE executable to read its single `NEOVI-BUILD-ID:<id>;` stamp
-/// without buffering the entire binary in memory.
-pub(crate) fn file_build_id(path: &std::path::Path) -> Option<String> {
-    use std::io::Read;
+// The checksum authenticates the ZIP against the release metadata. Stream the
+// actual payload in 64 KiB chunks with overlap carry to catch mislabelled or
+// mixed release artifacts without buffering entire executables in RAM.
+fn scan_exe(mut reader: impl Read, extra: Option<&[u8]>) -> Result<([u8; 28], bool)> {
     const PREFIX: &[u8] = b"NEOVI-BUILD-ID:";
     const STAMP_LEN: usize = PREFIX.len() + 28;
-    let mut file = std::fs::File::open(path).ok()?;
+    let extra_len = extra.map_or(0, <[u8]>::len);
+    let carry_max = STAMP_LEN.max(extra_len).saturating_sub(1);
     let mut buf = vec![0u8; 64 * 1024];
     let mut carry = 0usize;
     let mut checked_mz = false;
-    let mut found: Option<[u8; 27]> = None;
+    let mut found: Option<[u8; 28]> = None;
+    let mut found_extra = extra.is_none();
     loop {
-        let n = file.read(&mut buf[carry..]).ok()?;
+        let n = reader.read(&mut buf[carry..])?;
         if n == 0 {
             break;
         }
         let end = carry + n;
         if !checked_mz {
-            if end < 2 || &buf[..2] != b"MZ" {
-                return None;
+            if end >= 2 {
+                ensure!(&buf[..2] == b"MZ", "Not a NeoVI executable");
+                checked_mz = true;
+            } else {
+                carry = end;
+                continue;
             }
-            checked_mz = true;
         }
         let mut i = 0usize;
         while i + STAMP_LEN <= end {
             if buf[i] == b'N' && buf[i..].starts_with(PREFIX) {
                 let id = &buf[i + PREFIX.len()..i + STAMP_LEN];
                 if valid_build_id(id) {
-                    let body: [u8; 27] = id[..27].try_into().ok()?;
-                    if found.is_some_and(|prev| prev != body) {
-                        return None;
-                    }
-                    found = Some(body);
+                    let id: [u8; 28] = id.try_into().unwrap();
+                    ensure!(
+                        found.is_none_or(|prev| prev == id),
+                        "Conflicting NeoVI build IDs"
+                    );
+                    found = Some(id);
                     i += STAMP_LEN;
                     continue;
                 }
             }
             i += 1;
         }
-        carry = end.min(STAMP_LEN - 1);
+        if !found_extra
+            && let Some(needle) = extra
+            && !needle.is_empty()
+            && end >= needle.len()
+        {
+            let first = needle[0];
+            for pos in 0..=end - needle.len() {
+                if buf[pos] == first && buf[pos..].starts_with(needle) {
+                    found_extra = true;
+                    break;
+                }
+            }
+        }
+        carry = end.min(carry_max);
         buf.copy_within(end - carry..end, 0);
     }
-    found.and_then(|bytes| std::str::from_utf8(&bytes).ok().map(str::to_owned))
+    ensure!(checked_mz, "Not a NeoVI executable");
+    let stamp = found.context("Missing NeoVI build ID")?;
+    Ok((stamp, found_extra))
+}
+
+/// Streams a PE executable to read its single `NEOVI-BUILD-ID:<id>;` stamp
+/// without buffering the entire binary in memory.
+pub(crate) fn file_build_id(path: &std::path::Path) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let (stamp, _) = scan_exe(file, None).ok()?;
+    std::str::from_utf8(&stamp[..27]).ok().map(str::to_owned)
 }
 
 pub(crate) fn is_release_build_id(id: &str) -> bool {
@@ -253,35 +278,48 @@ pub(crate) fn is_release_build_id(id: &str) -> bool {
 
 // A suffix alone does not prove this is a self-update artifact. The runner
 // also carries a build ID, so require the launcher's config filename as well.
-pub(super) fn launcher_backup(bytes: &[u8]) -> bool {
+pub(super) fn launcher_backup(path: &Path) -> bool {
     const CONFIG: &[u8] = b"launcher-config.json";
-    build_stamp(bytes).is_ok() && bytes.windows(CONFIG.len()).any(|word| word == CONFIG)
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    scan_exe(file, Some(CONFIG)).is_ok_and(|(_, has_config)| has_config)
 }
 
-pub(super) fn verify_pair(tag: &str, core: &[u8], launcher: &[u8]) -> Result<()> {
+pub(super) fn verify_pair_readers(
+    tag: &str,
+    core: impl Read,
+    launcher: impl Read,
+) -> Result<()> {
     verify_pair_for(tag, CURRENT_VERSION, core, launcher)
 }
 
-fn verify_pair_for(tag: &str, current: &str, core: &[u8], launcher: &[u8]) -> Result<()> {
+fn verify_pair_for(
+    tag: &str,
+    current: &str,
+    core: impl Read,
+    launcher: impl Read,
+) -> Result<()> {
     let version = rollback_version_below(tag, current)?;
-    ensure!(
-        build_stamp(core)? == build_stamp(launcher)?,
-        "Launcher and runner builds do not match"
-    );
+    let (core_stamp, _) = scan_exe(core, None)?;
     // Tauri writes both file and product versions in VS_FIXEDFILEINFO.
     // Include its resource key and padding to avoid matching a stray DWORD.
     let ms =
         u32::from(u16::try_from(version.major)?) << 16 | u32::from(u16::try_from(version.minor)?);
     let ls = u32::from(u16::try_from(version.patch)?) << 16;
-    let fixed: Vec<u8> = [0xfeef04bd, 0x10000, ms, ls, ms, ls]
-        .into_iter()
-        .flat_map(u32::to_le_bytes)
-        .collect();
-    let key = b"V\0S\0_\0V\0E\0R\0S\0I\0O\0N\0_\0I\0N\0F\0O\0\0\0\0\0";
+    const KEY: &[u8] = b"V\0S\0_\0V\0E\0R\0S\0I\0O\0N\0_\0I\0N\0F\0O\0\0\0\0\0";
+    let mut needle = Vec::with_capacity(KEY.len() + 24);
+    needle.extend_from_slice(KEY);
+    for word in [0xfeef04bd_u32, 0x10000, ms, ls, ms, ls] {
+        needle.extend_from_slice(&word.to_le_bytes());
+    }
+    let (launcher_stamp, has_version) = scan_exe(launcher, Some(&needle))?;
     ensure!(
-        launcher.iter().enumerate().any(|(i, byte)| *byte == 0xbd
-            && launcher[..i].ends_with(key)
-            && launcher[i..].starts_with(&fixed)),
+        core_stamp == launcher_stamp,
+        "Launcher and runner builds do not match"
+    );
+    ensure!(
+        has_version,
         "Downloaded launcher does not report version {tag}"
     );
     Ok(())
@@ -338,12 +376,15 @@ mod tests {
         ]
         .map(|tag| fixture(source, tag))
         .into();
+        input[0].body = Some("Full release notes".into());
         input[4].draft = true;
         input[5].prerelease = true;
         input[6].assets.pop();
         input[7].assets.remove(0);
+        let listed = eligible_for(source, input, "0.6.0");
+        assert!(listed.iter().all(|i| i.notes.is_empty()));
         assert_eq!(
-            eligible_for(source, input, "0.6.0")
+            listed
                 .into_iter()
                 .map(|i| i.latest_version)
                 .collect::<Vec<_>>(),
@@ -382,11 +423,24 @@ mod tests {
         for word in [0xfeef04bdu32, 0x10000, 5, 0, 5, 0] {
             exe.extend(word.to_le_bytes());
         }
-        verify_pair_for("v0.5.0", "0.6.0", core, &exe).unwrap();
-        assert!(verify_pair_for("v0.5.1", "0.6.0", core, &exe).is_err());
+        verify_pair_for("v0.5.0", "0.6.0", core.as_slice(), exe.as_slice()).unwrap();
+        assert!(verify_pair_for("v0.5.1", "0.6.0", core.as_slice(), exe.as_slice()).is_err());
         exe[20] = b'f';
-        assert!(verify_pair_for("v0.5.0", "0.6.0", core, &exe).is_err());
-        assert!(build_stamp(b"MZ...NEOVI-BUILD-ID:dev;").is_err());
+        assert!(verify_pair_for("v0.5.0", "0.6.0", core.as_slice(), exe.as_slice()).is_err());
+        assert!(scan_exe(b"MZ...NEOVI-BUILD-ID:dev;".as_slice(), None).is_err());
+    }
+
+    #[test]
+    fn launcher_backup_streams_markers_across_chunk_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("neovi-launcher.exe.old");
+        let mut bytes = vec![0u8; 64 * 1024 - 10];
+        bytes[..2].copy_from_slice(b"MZ");
+        bytes.extend_from_slice(b"NEOVI-BUILD-ID:e60fe511e791-20261214232847;");
+        bytes.resize(bytes.len() + 64 * 1024 - 10, 0);
+        bytes.extend_from_slice(b"launcher-config.json");
+        fs::write(&path, &bytes).unwrap();
+        assert!(launcher_backup(&path));
     }
 
     #[test]

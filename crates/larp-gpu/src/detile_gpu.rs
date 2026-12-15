@@ -63,6 +63,7 @@ struct Scratch<T> {
 const SCRATCH_ARENAS_MAX: usize = 4;
 const SCRATCH_ARENAS_TIGHT: usize = 3;
 const SCRATCH_IDLE_MS: u64 = 10_000;
+const SCRATCH_IDLE_TIGHT_MS: u64 = 3_000;
 
 struct ScratchPool<T> {
     arenas: Vec<Arc<Scratch<T>>>,
@@ -168,18 +169,23 @@ fn output_buffer_in<T: Clone>(
         return Some((arena.buffer.clone(), 0, arena));
     }
     // 4. Pool is at its limit (or another thread is growing it). Only share an
-    //    older-frame in-flight arena while it is under half full so nearly-full
-    //    arenas drain on the next GPU fence instead of being perpetually
-    //    re-pinned by small mips.
+    //    older-frame in-flight arena while it is under half full and within a
+    //    1-frame gap without advancing its frame stamp, so older arenas drain
+    //    on the next GPU fence instead of being perpetually re-pinned.
     for arena in &pool.arenas {
-        let at = if Arc::strong_count(arena) == 1 {
-            0
-        } else {
-            arena.used.load(Ordering::Relaxed)
-        };
+        if Arc::strong_count(arena) == 1 {
+            arena.used.store(len, Ordering::Relaxed);
+            arena.frame.store(frame, Ordering::Relaxed);
+            arena.idle_since.store(0, Ordering::Relaxed);
+            return Some((arena.buffer.clone(), 0, arena.clone()));
+        }
+        let arena_frame = arena.frame.load(Ordering::Relaxed);
+        if frame.saturating_sub(arena_frame) > 1 {
+            continue;
+        }
+        let at = arena.used.load(Ordering::Relaxed);
         if at < SCRATCH_BYTES / 2 && at + len <= SCRATCH_BYTES {
             arena.used.store(at + len, Ordering::Relaxed);
-            arena.frame.store(frame, Ordering::Relaxed);
             arena.idle_since.store(0, Ordering::Relaxed);
             return Some((arena.buffer.clone(), at, arena.clone()));
         }
@@ -188,13 +194,20 @@ fn output_buffer_in<T: Clone>(
 }
 
 /// Releases idle scratch arenas beyond the warm reserve (or all idle arenas
-/// when VRAM is over budget). Called periodically off the hot streaming path.
+/// when VRAM is past `target()` or over budget). Called periodically off the
+/// hot streaming path.
 pub(crate) fn trim_idle() {
     let figures = crate::cardmem::figures();
+    let over_target = figures.is_some_and(|f| f.budget != 0 && f.used > f.target());
     let over_budget = figures.is_some_and(|f| f.over_budget());
     let limit = current_arena_limit();
-    let keep = if over_budget { 0 } else { 1 };
-    let dropped = trim_idle_in(&SCRATCH, crate::host::now_ms(), limit, keep, SCRATCH_IDLE_MS);
+    let keep = if over_target || over_budget { 0 } else { 1 };
+    let idle_ms = if crate::cardmem::tight_budget() {
+        SCRATCH_IDLE_TIGHT_MS
+    } else {
+        SCRATCH_IDLE_MS
+    };
+    let dropped = trim_idle_in(&SCRATCH, crate::host::now_ms(), limit, keep, idle_ms);
     drop(dropped);
 }
 
@@ -694,9 +707,14 @@ mod tests {
         assert!(Arc::ptr_eq(&frame2.2, &frame2_b.2));
         assert_eq!(frame2_b.1, 256 << 10);
         // Frame 3 arrives with both arenas in flight at limit=2: arena 0 is >=50%
-        // full so it is NOT re-pinned; arena 1 is <50% full so frame 3 may share it.
+        // full so it is NOT re-pinned; arena 1 is <50% full and within a 1-frame
+        // gap so frame 3 may share it without advancing its frame stamp.
         let frame3 = output_buffer_in(&pool, 512 << 10, 3, 2, |_| panic!("at limit")).unwrap();
         assert!(Arc::ptr_eq(&frame2.2, &frame3.2));
+        assert_eq!(frame2.2.frame.load(Ordering::Relaxed), 2);
+        // Frame 4 is past a 1-frame gap from arena 1 (frame 2), so it must NOT
+        // re-pin arena 1 while frame 1 is still holding arena 0.
+        assert!(output_buffer_in(&pool, 512 << 10, 4, 2, |_| panic!("at limit")).is_none());
         // Once frame 1 retires, arena 0 resets cleanly to offset 0.
         drop(frame1);
         let reused = output_buffer_in(&pool, 1 << 20, 4, 2, |_| panic!("reuse idle")).unwrap();

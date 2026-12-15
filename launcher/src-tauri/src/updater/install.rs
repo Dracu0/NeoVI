@@ -2,20 +2,76 @@
 //! until the new launcher starts successfully, including a separate running exe.
 use super::*;
 
-pub(super) struct Package {
-    entries: Vec<(PathBuf, Vec<u8>)>,
-    launcher: Option<Vec<u8>>,
-    neovi: bool,
+#[derive(Clone, Copy)]
+struct FileStamp {
+    len: u64,
+    sha256: [u8; 32],
 }
 
+pub(super) struct StagedFile {
+    file: NamedTempFile,
+    stamp: FileStamp,
+}
+
+pub(super) struct Package {
+    entries: Vec<(PathBuf, StagedFile)>,
+    launcher: Option<StagedFile>,
+    neovi: bool,
+    staging_root: Option<PathBuf>,
+    // Declared last so every staged file handle closes before removing the directory.
+    _staging: tempfile::TempDir,
+}
+
+#[cfg(test)]
+impl Package {
+    pub(super) fn launcher_bytes(&self) -> Result<Option<Vec<u8>>> {
+        self.launcher
+            .as_ref()
+            .map(|launcher| fs::read(launcher.file.path()).map_err(Into::into))
+            .transpose()
+    }
+}
+
+#[cfg(test)]
 pub(super) fn unpack(archive_file: File, rollback: Option<&str>) -> Result<Package> {
+    unpack_in(archive_file, rollback, None)
+}
+
+pub(super) fn unpack_in(
+    archive_file: File,
+    rollback: Option<&str>,
+    staging_root: Option<&Path>,
+) -> Result<Package> {
+    let (staging, recorded_root) = match staging_root {
+        Some(root) => match tempfile::Builder::new()
+            .prefix(".neovi-unpack-")
+            .tempdir_in(root)
+        {
+            Ok(dir) => (dir, Some(root.to_owned())),
+            Err(_) => (
+                tempfile::Builder::new()
+                    .prefix(".neovi-unpack-")
+                    .tempdir()
+                    .context("Creating update staging directory")?,
+                None,
+            ),
+        },
+        None => (
+            tempfile::Builder::new()
+                .prefix(".neovi-unpack-")
+                .tempdir()
+                .context("Creating update staging directory")?,
+            None,
+        ),
+    };
     let mut archive = ZipArchive::new(archive_file).context("Opening downloaded ZIP archive")?;
-    let mut entries: Vec<(PathBuf, Vec<u8>)> = Vec::new();
-    let mut launcher_bytes: Option<Vec<u8>> = None;
+    let mut entries: Vec<(PathBuf, StagedFile)> = Vec::new();
+    let mut launcher_file: Option<StagedFile> = None;
     let mut installed_neovi_exe = false;
 
     let mut paths = std::collections::HashSet::new();
     let mut remaining = MAX_RELEASE_ZIP;
+    let mut buf = vec![0u8; 64 * 1024];
     for i in 0..archive.len() {
         let mut member = archive.by_index(i).context("Reading ZIP entry")?;
         if member.is_dir() {
@@ -29,40 +85,69 @@ pub(super) fn unpack(archive_file: File, rollback: Option<&str>) -> Result<Packa
             "Duplicate release entry {}",
             rel.display()
         );
+        let member_limit = MAX_RELEASE_MEMBER.min(remaining);
+        let declared_size = member.size();
         ensure!(
-            member.size() <= MAX_RELEASE_MEMBER.min(remaining),
+            declared_size <= member_limit,
             "Archive member {} exceeds size limit",
             rel.display()
         );
-        let mut bytes = Vec::with_capacity(member.size().min(MAX_RELEASE_MEMBER) as usize);
-        member
-            .by_ref()
-            .take(MAX_RELEASE_MEMBER.min(remaining) + 1)
-            .read_to_end(&mut bytes)
-            .with_context(|| format!("Extracting {}", rel.display()))?;
+        let mut file = NamedTempFile::new_in(staging.path())
+            .with_context(|| format!("Staging {}", rel.display()))?;
+        let mut hasher = Sha256::new();
+        let mut written = 0u64;
+        let mut limited = member.by_ref().take(member_limit + 1);
+        loop {
+            let n = limited
+                .read(&mut buf)
+                .with_context(|| format!("Extracting {}", rel.display()))?;
+            if n == 0 {
+                break;
+            }
+            written += n as u64;
+            ensure!(
+                written <= member_limit,
+                "Archive member {} exceeded size limit",
+                rel.display()
+            );
+            hasher.update(&buf[..n]);
+            file.write_all(&buf[..n])
+                .with_context(|| format!("Writing {}", rel.display()))?;
+        }
         ensure!(
-            bytes.len() as u64 == member.size(),
+            written == declared_size,
             "Archive member {} exceeded size limit",
             rel.display()
         );
-        remaining -= bytes.len() as u64;
+        file.flush()
+            .and_then(|()| file.as_file().sync_all())
+            .with_context(|| format!("Syncing {}", rel.display()))?;
+        let sha256: [u8; 32] = hasher.finalize().into();
+        let staged = StagedFile {
+            file,
+            stamp: FileStamp {
+                len: written,
+                sha256,
+            },
+        };
+        remaining -= written;
         if rel == Path::new("neovi.exe")
             || rel == Path::new("larp.exe")
             || rel == Path::new("neovi-launcher.exe")
         {
             ensure!(
-                !bytes.is_empty(),
+                written > 0,
                 "Empty executable in update: {}",
                 rel.display()
             );
         }
         if rel == Path::new("neovi-launcher.exe") {
-            launcher_bytes = Some(bytes);
+            launcher_file = Some(staged);
         } else {
             if rel == Path::new("neovi.exe") {
                 installed_neovi_exe = true;
             }
-            entries.push((rel, bytes));
+            entries.push((rel, staged));
         }
     }
 
@@ -71,7 +156,7 @@ pub(super) fn unpack(archive_file: File, rollback: Option<&str>) -> Result<Packa
         "Downloaded release archive is missing the core executable"
     );
     ensure!(
-        !installed_neovi_exe || launcher_bytes.is_some(),
+        !installed_neovi_exe || launcher_file.is_some(),
         "Downloaded NeoVI release is missing neovi-launcher.exe"
     );
 
@@ -89,15 +174,26 @@ pub(super) fn unpack(archive_file: File, rollback: Option<&str>) -> Result<Packa
             installed_neovi_exe && !paths.contains("larp.exe") && !paths.contains("vodka.exe"),
             "This release predates paired NeoVI builds"
         );
-        let launcher = launcher_bytes
-            .as_deref()
+        let launcher = launcher_file
+            .as_ref()
             .context("Rollback requires a launcher")?;
-        history::verify_pair(tag, &entries[0].1, launcher)?;
+        let core_reader = entries[0]
+            .1
+            .file
+            .reopen()
+            .context("Reopening staged core executable")?;
+        let launcher_reader = launcher
+            .file
+            .reopen()
+            .context("Reopening staged launcher executable")?;
+        history::verify_pair_readers(tag, core_reader, launcher_reader)?;
     }
     Ok(Package {
         entries,
-        launcher: launcher_bytes,
+        launcher: launcher_file,
         neovi: installed_neovi_exe,
+        staging_root: recorded_root,
+        _staging: staging,
     })
 }
 
@@ -132,14 +228,14 @@ fn metadata(path: &Path) -> Result<Option<fs::Metadata>> {
     }
 }
 
-struct Change<'a> {
+struct Change {
     dest: PathBuf,
     original: Option<PathBuf>,
-    // Borrow the already unpacked package. None until persist_noclobber succeeds.
-    published: Option<&'a [u8]>,
+    // Expected size and SHA-256 of the bytes we installed. None until persist_noclobber succeeds.
+    published: Option<FileStamp>,
 }
 
-impl Change<'_> {
+impl Change {
     fn undo(&self) -> Result<()> {
         let restore = || -> Result<()> {
             if let Some(original) = &self.original {
@@ -168,21 +264,26 @@ impl Change<'_> {
         move_to_vacant(&self.dest, &path)?;
         let result = (|| -> Result<()> {
             ensure!(
-                metadata(&path)?.is_some_and(|m| m.is_file() && m.len() == expected.len() as u64),
+                metadata(&path)?.is_some_and(|m| m.is_file() && m.len() == expected.len),
                 "Installed file changed during update"
             );
             let mut file = File::open(&path)?;
-            let mut buf = [0; 16384];
-            for part in expected.chunks(buf.len()) {
-                file.read_exact(&mut buf[..part.len()])?;
-                ensure!(
-                    &buf[..part.len()] == part,
-                    "Installed file changed during update"
-                );
+            let mut hasher = Sha256::new();
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut seen = 0u64;
+            loop {
+                let n = file.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                seen += n as u64;
+                ensure!(seen <= expected.len, "Installed file grew during update");
+                hasher.update(&buf[..n]);
             }
+            let digest: [u8; 32] = hasher.finalize().into();
             ensure!(
-                file.read(&mut buf)? == 0,
-                "Installed file grew during update"
+                seen == expected.len && digest == expected.sha256,
+                "Installed file changed during update"
             );
             restore()
         })();
@@ -222,20 +323,67 @@ fn move_to_vacant(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-struct Journal<'a> {
+struct Journal {
     backups: tempfile::TempDir,
-    changed: Vec<Change<'a>>,
+    changed: Vec<Change>,
     created: Vec<PathBuf>,
 }
 
-fn stage(dest: &Path, bytes: &[u8]) -> Result<NamedTempFile> {
+fn stage_copy(dest: &Path, src: &StagedFile) -> Result<NamedTempFile> {
+    let mut file = NamedTempFile::new_in(dest.parent().context("Missing update directory")?)
+        .with_context(|| format!("Staging {}", dest.display()))?;
+    let mut input = src
+        .file
+        .reopen()
+        .with_context(|| format!("Reopening staged {}", dest.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut written = 0u64;
+    loop {
+        let n = input
+            .read(&mut buf)
+            .with_context(|| format!("Reading staged {}", dest.display()))?;
+        if n == 0 {
+            break;
+        }
+        written += n as u64;
+        ensure!(
+            written <= src.stamp.len,
+            "Staged file grew while copying {}",
+            dest.display()
+        );
+        hasher.update(&buf[..n]);
+        file.write_all(&buf[..n])
+            .with_context(|| format!("Writing {}", dest.display()))?;
+    }
+    let digest: [u8; 32] = hasher.finalize().into();
+    ensure!(
+        written == src.stamp.len && digest == src.stamp.sha256,
+        "Staged file changed while copying {}",
+        dest.display()
+    );
+    file.flush()
+        .and_then(|()| file.as_file().sync_all())
+        .with_context(|| format!("Writing {}", dest.display()))?;
+    Ok(file)
+}
+
+#[cfg(test)]
+fn stage(dest: &Path, bytes: &[u8]) -> Result<(NamedTempFile, FileStamp)> {
     let mut file = NamedTempFile::new_in(dest.parent().context("Missing update directory")?)
         .with_context(|| format!("Staging {}", dest.display()))?;
     file.write_all(bytes)
         .and_then(|()| file.flush())
         .and_then(|()| file.as_file().sync_all())
         .with_context(|| format!("Writing {}", dest.display()))?;
-    Ok(file)
+    let sha256: [u8; 32] = Sha256::digest(bytes).into();
+    Ok((
+        file,
+        FileStamp {
+            len: bytes.len() as u64,
+            sha256,
+        },
+    ))
 }
 
 // A failed self-restore must survive the next launcher's .old cleanup.
@@ -267,7 +415,7 @@ fn retain_launcher(original: &Path, backups: &Path) -> Result<PathBuf> {
     Ok(recovery)
 }
 
-impl<'a> Journal<'a> {
+impl Journal {
     fn ensure_parent(&mut self, root: &Path, rel: &Path) -> Result<()> {
         let mut dir = root.to_owned();
         for part in rel.parent().context("Missing update path")?.components() {
@@ -309,7 +457,7 @@ impl<'a> Journal<'a> {
         &mut self,
         dest: &Path,
         staging: NamedTempFile,
-        bytes: &'a [u8],
+        stamp: FileStamp,
         running: bool,
     ) -> Result<()> {
         let original = self.save(dest, running)?;
@@ -317,7 +465,7 @@ impl<'a> Journal<'a> {
         self.changed.push(Change {
             dest: dest.to_owned(),
             original,
-            published: installed.is_ok().then_some(bytes),
+            published: installed.is_ok().then_some(stamp),
         });
         installed.map_err(|e| anyhow!("Installing {}: {}", dest.display(), e.error))?;
         Ok(())
@@ -369,14 +517,12 @@ impl<'a> Journal<'a> {
         )
     }
 
-    fn retire_shaders(&mut self, root: &Path, package: &Package) -> Result<()> {
+    fn retire_shaders(
+        &mut self,
+        root: &Path,
+        incoming: &std::collections::HashSet<String>,
+    ) -> Result<()> {
         let existing = root.join("shader-replace");
-        let incoming: std::collections::HashSet<_> = package
-            .entries
-            .iter()
-            .filter(|(path, _)| path.parent() == Some(Path::new("shader-replace")))
-            .filter_map(|(path, _)| path.file_name()?.to_str().map(str::to_ascii_lowercase))
-            .collect();
         if incoming.is_empty() || metadata(&existing)?.is_none() {
             return Ok(());
         }
@@ -452,7 +598,15 @@ pub(super) fn apply(
     root: &Path,
     current: Option<&Path>,
     launch: impl FnOnce(&Path) -> Result<()>,
-) -> Result<(Option<Vec<u8>>, bool)> {
+) -> Result<bool> {
+    let Package {
+        entries,
+        launcher,
+        neovi,
+        staging_root,
+        _staging,
+    } = package;
+    let same_root = staging_root.as_deref() == Some(root);
     let mut journal = Journal {
         backups: tempfile::Builder::new()
             .prefix(".neovi-restore-")
@@ -461,33 +615,57 @@ pub(super) fn apply(
         created: Vec::new(),
     };
     let result = (|| -> Result<()> {
+        let incoming_shaders: std::collections::HashSet<String> = entries
+            .iter()
+            .filter(|(path, _)| path.parent() == Some(Path::new("shader-replace")))
+            .filter_map(|(path, _)| path.file_name()?.to_str().map(str::to_ascii_lowercase))
+            .collect();
         // Finish every fallible write (including a separate launcher volume)
         // before moving any original. Only the renames need rolling back.
-        let mut staged = Vec::with_capacity(package.entries.len());
-        for (rel, bytes) in &package.entries {
-            journal.ensure_parent(root, rel)?;
+        let mut staged = Vec::with_capacity(entries.len());
+        for (rel, entry) in entries {
+            journal.ensure_parent(root, &rel)?;
             let dest = root.join(rel);
-            staged.push((stage(&dest, bytes)?, dest, bytes));
+            let file = if same_root {
+                entry.file
+            } else {
+                stage_copy(&dest, &entry)?
+            };
+            staged.push((file, dest, entry.stamp));
         }
         let canonical = root.join("neovi-launcher.exe");
         let mut launchers = Vec::new();
         let mut target = current;
-        if let (Some(current), Some(bytes)) = (current, &package.launcher) {
+        if let (Some(current), Some(launcher)) = (current, launcher) {
+            let stamp = launcher.stamp;
             if canonical != current
                 && fs::canonicalize(&canonical).ok() != Some(fs::canonicalize(current)?)
             {
-                launchers.push((stage(&canonical, bytes)?, canonical.as_path(), bytes, false));
+                let curr_file = stage_copy(current, &launcher)?;
+                let canon_file = if same_root {
+                    launcher.file
+                } else {
+                    stage_copy(&canonical, &launcher)?
+                };
+                launchers.push((canon_file, canonical.as_path(), stamp, false));
+                launchers.push((curr_file, current, stamp, true));
+            } else {
+                let curr_file = if same_root && canonical == current {
+                    launcher.file
+                } else {
+                    stage_copy(current, &launcher)?
+                };
+                launchers.push((curr_file, current, stamp, true));
             }
-            launchers.push((stage(current, bytes)?, current, bytes, true));
             target = Some(&canonical);
         }
 
-        for (file, dest, bytes) in staged {
-            journal.replace(&dest, file, bytes, false)?;
+        for (file, dest, stamp) in staged {
+            journal.replace(&dest, file, stamp, false)?;
         }
-        journal.retire_shaders(root, &package)?;
-        for (file, dest, bytes, running) in launchers {
-            journal.replace(dest, file, bytes, running)?;
+        journal.retire_shaders(root, &incoming_shaders)?;
+        for (file, dest, stamp, running) in launchers {
+            journal.replace(dest, file, stamp, running)?;
         }
         if let Some(target) = target {
             launch(target)?;
@@ -497,25 +675,46 @@ pub(super) fn apply(
     if let Err(error) = result {
         return Err(journal.restore(error));
     }
-    Ok((package.launcher, package.neovi))
+    Ok(neovi)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn staged_from_bytes(dir: &Path, bytes: &[u8]) -> StagedFile {
+        let mut file = NamedTempFile::new_in(dir).unwrap();
+        file.write_all(bytes).unwrap();
+        file.flush().unwrap();
+        let sha256: [u8; 32] = Sha256::digest(bytes).into();
+        StagedFile {
+            file,
+            stamp: FileStamp {
+                len: bytes.len() as u64,
+                sha256,
+            },
+        }
+    }
+
     fn package() -> Package {
+        let staging = tempfile::tempdir().unwrap();
+        let dir = staging.path();
         Package {
             entries: vec![
-                ("neovi.exe".into(), b"new core".to_vec()),
-                ("scripts/get-runtimes.ps1".into(), b"new script".to_vec()),
+                ("neovi.exe".into(), staged_from_bytes(dir, b"new core")),
+                (
+                    "scripts/get-runtimes.ps1".into(),
+                    staged_from_bytes(dir, b"new script"),
+                ),
                 (
                     "shader-replace/0123456789abcdef.pixel.dxil".into(),
-                    b"new shader".to_vec(),
+                    staged_from_bytes(dir, b"new shader"),
                 ),
             ],
-            launcher: Some(b"new launcher".to_vec()),
+            launcher: Some(staged_from_bytes(dir, b"new launcher")),
             neovi: true,
+            staging_root: None,
+            _staging: staging,
         }
     }
 
@@ -607,9 +806,9 @@ mod tests {
 
         let pkg = unpack(write_zip(false), Some("v0.1.0")).unwrap();
         assert!(pkg.neovi);
-        assert_eq!(pkg.launcher.as_deref(), Some(launcher.as_slice()));
+        assert_eq!(pkg.launcher_bytes().unwrap().as_deref(), Some(launcher.as_slice()));
         assert_eq!(pkg.entries[0].0, Path::new("neovi.exe"));
-        assert_eq!(pkg.entries[0].1, core);
+        assert_eq!(fs::read(pkg.entries[0].1.file.path()).unwrap(), core);
 
         let err = unpack(write_zip(true), Some("v0.1.0")).err().unwrap();
         assert!(err.to_string().contains("predates paired NeoVI builds"));
@@ -676,9 +875,9 @@ mod tests {
             changed: Vec::new(),
             created: Vec::new(),
         };
-        let staged = stage(&dest, b"new").unwrap();
+        let (staged, stamp) = stage(&dest, b"new").unwrap();
         fs::rename(staged.path(), dir.path().join("moved")).unwrap();
-        let err = journal.replace(&dest, staged, b"new", false).unwrap_err();
+        let err = journal.replace(&dest, staged, stamp, false).unwrap_err();
         assert!(!dest.exists());
         assert!(journal.restore(err).to_string().contains("Installing"));
         assert_eq!(fs::read(dest).unwrap(), b"original");
@@ -927,7 +1126,7 @@ mod tests {
         fs::write(&config, b"preserve me").unwrap();
         apply(package, root, Some(&current), |target| {
             ensure!(target == current, "Wrong restart path");
-            history::verify_pair(&tag, &fs::read(&core)?, &fs::read(target)?)
+            history::verify_pair_readers(&tag, File::open(&core)?, File::open(target)?)
         })
         .unwrap();
         assert_eq!(fs::read(&config).unwrap(), b"preserve me");

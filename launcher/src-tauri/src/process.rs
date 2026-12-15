@@ -3,7 +3,11 @@ use std::{
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -705,23 +709,91 @@ fn progress(text: &str) -> Option<(u64, u64)> {
     None
 }
 
-fn read_lines(stream: impl Read, source: &'static str, output: mpsc::Sender<Line>) {
+const MAX_OUTPUT_LINE_BYTES: usize = 64 * 1024;
+const OUTPUT_CHANNEL_CAPACITY: usize = 4096;
+
+/// Reads up to `limit` bytes of one `\n`-terminated line into `out`, draining
+/// any remaining bytes on an overlong line up to `\n` (or EOF) without buffering.
+fn read_bounded_line(
+    reader: &mut impl BufRead,
+    out: &mut Vec<u8>,
+    limit: usize,
+) -> std::io::Result<Option<bool>> {
+    out.clear();
+    let mut read_any = false;
+    let mut truncated = false;
+    loop {
+        let available = match reader.fill_buf() {
+            Ok([]) => return Ok(read_any.then_some(truncated)),
+            Ok(buf) => buf,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        read_any = true;
+        if let Some(newline) = available.iter().position(|&b| b == b'\n') {
+            let chunk = &available[..newline + 1];
+            if !truncated {
+                let keep = limit.saturating_sub(out.len());
+                if chunk.len() <= keep {
+                    out.extend_from_slice(chunk);
+                } else {
+                    let content = chunk.strip_suffix(b"\n").unwrap_or(chunk);
+                    let content = content.strip_suffix(b"\r").unwrap_or(content);
+                    if content.len() <= keep {
+                        out.extend_from_slice(content);
+                    } else {
+                        out.extend_from_slice(&content[..keep]);
+                        truncated = true;
+                    }
+                }
+            }
+            reader.consume(newline + 1);
+            return Ok(Some(truncated));
+        }
+        let len = available.len();
+        if !truncated {
+            let keep = limit.saturating_sub(out.len());
+            if len <= keep {
+                out.extend_from_slice(available);
+            } else {
+                out.extend_from_slice(&available[..keep]);
+                truncated = true;
+            }
+        }
+        reader.consume(len);
+    }
+}
+
+fn read_lines(
+    stream: impl Read,
+    source: &'static str,
+    output: mpsc::SyncSender<Line>,
+    dropped: Arc<AtomicU64>,
+) {
     let mut reader = BufReader::new(stream);
     let mut bytes = Vec::new();
     loop {
-        bytes.clear();
-        match reader.read_until(b'\n', &mut bytes) {
-            Ok(0) => break,
-            Ok(_) => {
-                let text = String::from_utf8_lossy(&bytes)
+        match read_bounded_line(&mut reader, &mut bytes, MAX_OUTPUT_LINE_BYTES) {
+            Ok(None) => break,
+            Ok(Some(truncated)) => {
+                let mut text = String::from_utf8_lossy(&bytes)
                     .trim_end_matches(['\n', '\r'])
                     .to_owned();
-                if output.send(Line { source, text }).is_err() {
-                    break;
+                if truncated {
+                    text.push_str(" [truncated]");
+                }
+                match output.try_send(Line { source, text }) {
+                    Ok(()) => {}
+                    // Never block on the channel: keep draining the OS pipe so the
+                    // child cannot deadlock on WriteFile when the UI falls behind.
+                    Err(mpsc::TrySendError::Full(_)) => {
+                        dropped.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(mpsc::TrySendError::Disconnected(_)) => break,
                 }
             }
             Err(error) => {
-                let _ = output.send(Line {
+                let _ = output.try_send(Line {
                     source,
                     text: format!("Reading process output: {error}"),
                 });
@@ -1191,15 +1263,20 @@ impl Runner {
         } else if !output.status.message.starts_with("Translating") {
             output.message("Preparing shaders");
         }
-        let (send, receive) = mpsc::channel();
+        let (send, receive) = mpsc::sync_channel(OUTPUT_CHANNEL_CAPACITY);
         let error_send = send.clone();
-        thread::spawn(move || read_lines(stdout, "stdout", send));
-        thread::spawn(move || read_lines(stderr, "stderr", error_send));
+        let dropped = Arc::new(AtomicU64::new(0));
+        let stdout_dropped = Arc::clone(&dropped);
+        let stderr_dropped = Arc::clone(&dropped);
+        thread::spawn(move || read_lines(stdout, "stdout", send, stdout_dropped));
+        thread::spawn(move || read_lines(stderr, "stderr", error_send, stderr_dropped));
         let mut unknown_prepare = false;
         let mut diagnostics = Diagnostics::default();
         let mut exit = None;
         let mut disconnected = false;
         let mut exited_at = None;
+        let mut last_drop_report = Instant::now();
+        let mut pending_dropped = 0u64;
         while exit.is_none() || !disconnected {
             let mut lines = Vec::new();
             match receive.recv_timeout(Duration::from_millis(60)) {
@@ -1232,8 +1309,18 @@ impl Runner {
                     }
                 }
             }
+            pending_dropped += dropped.swap(0, Ordering::Relaxed);
             if !lines.is_empty() {
                 output.lines(&lines);
+            }
+            if pending_dropped > 0
+                && (disconnected || last_drop_report.elapsed() >= Duration::from_secs(2))
+            {
+                output.note(format!(
+                    "Output buffer full: dropped {pending_dropped} log line(s) to keep the process running."
+                ));
+                pending_dropped = 0;
+                last_drop_report = Instant::now();
             }
             if let Some(message) = update {
                 output.message(message);
@@ -1257,6 +1344,12 @@ impl Runner {
             if disconnected && exit.is_none() {
                 thread::sleep(Duration::from_millis(60));
             }
+        }
+        pending_dropped += dropped.swap(0, Ordering::Relaxed);
+        if pending_dropped > 0 {
+            output.note(format!(
+                "Output buffer full: dropped {pending_dropped} log line(s) to keep the process running."
+            ));
         }
         self.active.lock().unwrap().child = None;
         Ok(RunReport {
@@ -1524,12 +1617,41 @@ mod tests {
 
     fn diagnostics(stderr: &[&str]) -> Diagnostics {
         let mut diagnostics = Diagnostics::default();
-        let (send, receive) = mpsc::channel();
-        read_lines(stderr.join("\r\n").as_bytes(), "stderr", send);
+        let (send, receive) = mpsc::sync_channel(OUTPUT_CHANNEL_CAPACITY);
+        let dropped = Arc::new(AtomicU64::new(0));
+        read_lines(stderr.join("\r\n").as_bytes(), "stderr", send, dropped);
         for line in receive {
             diagnostics.observe(&line, &line.text.to_ascii_lowercase());
         }
         diagnostics
+    }
+
+    #[test]
+    fn read_lines_truncates_overlong_lines_and_drops_when_channel_is_full() {
+        let mut data = vec![b'x'; MAX_OUTPUT_LINE_BYTES + 128];
+        data.extend_from_slice(b"\nsecond\nthird\n");
+        let (send, receive) = mpsc::sync_channel(1);
+        let dropped = Arc::new(AtomicU64::new(0));
+        read_lines(data.as_slice(), "stdout", send, Arc::clone(&dropped));
+        let first = receive.try_recv().unwrap();
+        assert_eq!(
+            first.text.len(),
+            MAX_OUTPUT_LINE_BYTES + " [truncated]".len()
+        );
+        assert!(first.text.ends_with(" [truncated]"));
+        assert_eq!(dropped.load(Ordering::Relaxed), 2);
+        assert!(matches!(receive.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+
+        let mut drained = vec![b'y'; MAX_OUTPUT_LINE_BYTES + 50];
+        drained.extend_from_slice(b"\nnext\n");
+        let (send, receive) = mpsc::sync_channel(4);
+        let dropped = Arc::new(AtomicU64::new(0));
+        read_lines(drained.as_slice(), "stdout", send, Arc::clone(&dropped));
+        let lines: Vec<_> = receive.into_iter().map(|line| line.text).collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].ends_with(" [truncated]"));
+        assert_eq!(lines[1], "next");
+        assert_eq!(dropped.load(Ordering::Relaxed), 0);
     }
 
     fn recovery(kind: Kind, code: i32, stderr: &[&str]) -> Option<StartupError> {

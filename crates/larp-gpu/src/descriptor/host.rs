@@ -24,6 +24,9 @@ pub(crate) struct HostHeap {
     shadow: Option<ViewShadow>,
     /// The heap's first shader-visible handle (`GetGPUDescriptorHandleForHeapStart`).
     gpu: u64,
+    /// Total byte span of the shader-visible heap (`size * step`), used to remove
+    /// this heap's exact entry from [`GPU_RANGES`] on drop.
+    gpu_bytes: u64,
     step: u32,
     /// Slots mirroring the title's.
     count: u32,
@@ -56,7 +59,9 @@ pub(crate) struct HostHeap {
     /// index heaps directly, so a slot the title has not rewritten since it
     /// released the resource may still be read, and a freed host resource
     /// read there is a GPU page fault (the console reads stale memory).
-    kept: Vec<Mutex<Option<ID3D12Resource>>>,
+    /// Allocated lazily in [`KEPT_PAGE`]-slot pages so untouched slots cost no
+    /// per-slot `Mutex<Option<ID3D12Resource>>` memory upfront.
+    kept: KeptSlots,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset), packed as a bitset (1 = taken, 0 = free).
     next: Mutex<DynamicSlots>,
@@ -175,13 +180,16 @@ fn publish_mirror_key(
     }
 }
 
+/// Maximum idle capacity retained by `HostHeap::changed` after draining.
+const CHANGED_KEEP_CAPACITY: usize = 4_096;
+
 /// Drains `changed` into a `Vec` while retaining the hash table allocation
 /// across frames (capped so a one-off burst does not keep an unbounded table).
 fn drain_buffer_changes(changed: &Mutex<std::collections::HashSet<u32>>) -> Vec<u32> {
     let mut guard = changed.lock().unwrap_or_else(|e| e.into_inner());
     let out: Vec<u32> = guard.drain().collect();
-    if guard.capacity() > 65_536 {
-        guard.shrink_to(65_536);
+    if guard.capacity() > CHANGED_KEEP_CAPACITY {
+        guard.shrink_to(CHANGED_KEEP_CAPACITY);
     }
     out
 }
@@ -568,12 +576,12 @@ impl HostHeap {
         };
         // Bundle allocation assumes that a published view heap can copy every
         // slot. Refuse it before registration if we cannot provide legal sources.
-        let shadow = ViewShadow::for_heap(sampler, step, || {
-            // SAFETY: same type and size as the visible heap, CPU-only.
+        let shadow = ViewShadow::for_heap(sampler, step, size, |null_count| {
+            // SAFETY: CPU-only CBV/SRV/UAV descriptor heap backing the null range.
             unsafe {
                 host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: kind,
-                    NumDescriptors: size,
+                    NumDescriptors: null_count,
                     Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
                     NodeMask: 0,
                 })
@@ -584,9 +592,10 @@ impl HostHeap {
         tracing::debug!(count, sampler, "host descriptor heap: made");
         // SAFETY: a live shader-visible heap.
         let gpu = unsafe { heap.GetGPUDescriptorHandleForHeapStart().ptr };
+        let gpu_bytes = u64::from(size) * u64::from(step);
         GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((
             gpu,
-            u64::from(size) * u64::from(step),
+            gpu_bytes,
             u64::from(step),
             sampler,
         ));
@@ -635,6 +644,7 @@ impl HostHeap {
             cpu,
             shadow,
             gpu,
+            gpu_bytes,
             step,
             count,
             dynamic,
@@ -655,7 +665,7 @@ impl HostHeap {
             sampler_made: (0..if sampler { count } else { 0 })
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
-            kept: (0..kept_len).map(|_| Mutex::new(None)).collect(),
+            kept: KeptSlots::new(kept_len as usize),
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
             // the report's, `crate::loopreport`.)
@@ -687,7 +697,7 @@ impl HostHeap {
             let shifts = h.shifts.as_ref().map(|s| s.1.clone());
             super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + SINGLES, STAGED, shifts, shadow);
             #[cfg(feature = "diagnostics")]
-            crate::shows::heap(h.cpu, shadow.cpu, h.step, [dynamic_base, dynamic_base + SINGLES, slots_end]);
+            crate::shows::heap(h.cpu, 0, h.step, [dynamic_base, dynamic_base + SINGLES, slots_end]);
             #[cfg(feature = "diagnostics")]
             crate::loopreport::show(&h, dynamic_base);
         }
@@ -726,9 +736,6 @@ impl HostHeap {
             while done < total {
                 let n = BLOCK.min(total - done);
                 host.device.CopyDescriptorsSimple(n, self.cpu(done), start, kind);
-                if let Some(shadow) = &self.shadow {
-                    host.device.CopyDescriptorsSimple(n, shadow.at(done), start, kind);
-                }
                 done += n;
             }
         }
@@ -1284,7 +1291,7 @@ impl DynamicSlots {
         end: usize,
         base: usize,
         kept_bits: &[std::sync::atomic::AtomicU64],
-        kept: &[Mutex<Option<T>>],
+        kept: &KeptSlots<T>,
     ) -> Vec<T> {
         use std::sync::atomic::Ordering::{Acquire, AcqRel};
         let mut old = Vec::new();
@@ -1300,8 +1307,9 @@ impl DynamicSlots {
                 while set != 0 {
                     let bit = set.trailing_zeros() as usize;
                     set &= set - 1;
-                    let slot = &kept[base + w * 64 + bit];
-                    if let Some(resource) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    if let Some(slot) = kept.get(base + w * 64 + bit)
+                        && let Some(resource) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+                    {
                         old.push(resource);
                     }
                 }
@@ -1309,6 +1317,16 @@ impl DynamicSlots {
             pos = w * 64 + hi;
         }
         old
+    }
+}
+
+impl Drop for HostHeap {
+    fn drop(&mut self) {
+        let key = (self.gpu, self.gpu_bytes, u64::from(self.step), self.sampler);
+        let mut ranges = GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = ranges.iter().position(|&r| r == key) {
+            ranges.swap_remove(pos);
+        }
     }
 }
 
@@ -1422,9 +1440,11 @@ impl HostHeap {
         let Some((buffer, from, len)) = crate::heapfeed::card_buffer() else {
             return None;
         };
-        *tried = true;
         let len = len.min(larp_shader::emit::CONSTANTS_REACH);
-        self.raw_at(self.dynamic_base, &buffer, 0, len);
+        if !self.try_raw_at(self.dynamic_base, &buffer, 0, len) {
+            return None;
+        }
+        *tried = true;
         tracing::debug!(
             "heap view: a raw view of {from:#x}+{len:#x} of the title's graphics heap fed in the card's memory at \
              view heap slot {}; tables' constants there are read through it by offset",
@@ -1629,15 +1649,22 @@ impl HostHeap {
         if let Some(slot) = self.sampler_made.get(index as usize) {
             slot.store(0, std::sync::atomic::Ordering::Relaxed);
         }
-        let at = self.write_cpu(index);
-        let (stand_in, shape) = match view_at(key as u32, (key >> 32) as u32) {
-            Some(view) => neutral_for(&view, at),
-            None => {
-                null_view(at);
-                (None, 2)
+        let (stand_in, shape) = match self.try_write_cpu(index) {
+            Some(at) => {
+                let out = match view_at(key as u32, (key >> 32) as u32) {
+                    Some(view) => neutral_for(&view, at),
+                    None => {
+                        null_view(at);
+                        (None, 2)
+                    }
+                };
+                self.publish_slot(index);
+                out
             }
+            // Shadow page allocation only fails for a never-written page, whose
+            // visible slots are already null from `fill_null`.
+            None => (None, 2),
         };
-        self.publish_slot(index);
         self.set_shift(index, 0);
         self.set_slot_shape(index, shape);
         self.keep(index, stand_in);
@@ -1798,20 +1825,22 @@ impl HostHeap {
             }
             self.null_sampler(index);
             self.set_slot_shape(index, 0);
-        } else if let Some(old) = old {
-            // The title object can already be gone. Use the recorded slot
-            // class, never its former resource pointer, to choose the null.
-            let shape = write_null(old, self.write_cpu(index), |_| was_buffer);
+        } else if let Some(at) = self.try_write_cpu(index) {
+            let shape = if let Some(old) = old {
+                // The title object can already be gone. Use the recorded slot
+                // class, never its former resource pointer, to choose the null.
+                write_null(old, at, |_| was_buffer)
+            } else if was_buffer {
+                null_buffer_view(at);
+                11
+            } else {
+                null_view(at);
+                2
+            };
             self.publish_slot(index);
             self.set_slot_shape(index, shape);
-        } else if was_buffer {
-            null_buffer_view(self.write_cpu(index));
-            self.publish_slot(index);
-            self.set_slot_shape(index, 11);
         } else {
-            null_view(self.write_cpu(index));
-            self.publish_slot(index);
-            self.set_slot_shape(index, 2);
+            self.set_slot_shape(index, if was_buffer { 11 } else { 2 });
         }
         self.set_shift(index, 0);
         #[cfg(feature = "diagnostics")]
@@ -1838,7 +1867,9 @@ impl HostHeap {
             crate::nullviews::clear();
             crate::nullviews::path(crate::nullviews::PATH_LIST);
         }
-        let at = self.write_cpu(index);
+        let Some(at) = self.try_write_cpu(index) else {
+            return Err(UploadUnavailable);
+        };
         let kept = make_shaped(view, at)?;
         let (stand_in, fallback_shape) = if kept.is_none() {
             neutral_for(view, at)
@@ -1868,7 +1899,9 @@ impl HostHeap {
             crate::nullviews::clear();
             crate::nullviews::path(crate::nullviews::PATH_LIST);
         }
-        let at = self.write_cpu(index);
+        let Some(at) = self.try_write_cpu(index) else {
+            return Err(UploadUnavailable);
+        };
         let kept = make_raw_uav(view, at)?;
         let (stand_in, fallback_shape) = if kept.is_none() {
             neutral_for(view, at)
@@ -1891,7 +1924,12 @@ impl HostHeap {
     /// Makes slot `index` (as [`HostHeap::make_held`]) a null view of the
     /// kind `view` is.
     pub(crate) fn make_null_for(&self, index: u32, view: &View) {
-        let shape = null_for_shaped(view, self.write_cpu(index));
+        let Some(at) = self.try_write_cpu(index) else {
+            self.set_shift(index, 0);
+            self.set_slot_shape(index, 0);
+            return;
+        };
+        let shape = null_for_shaped(view, at);
         self.publish_slot(index);
         self.set_shift(index, 0);
         self.set_slot_shape(index, shape);
@@ -1926,7 +1964,12 @@ impl HostHeap {
         if let Some(resource) = &resource {
             crate::host::shown_after_let_go(resource, index, "kept by the slot");
         }
-        if let Some(slot) = self.kept.get(index as usize) {
+        let slot = if resource.is_some() {
+            self.kept.get_or_init(index as usize)
+        } else {
+            self.kept.get(index as usize)
+        };
+        if let Some(slot) = slot {
             let has = resource.is_some();
             let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
             // A mip range can change without replacing the resource. The
@@ -1954,7 +1997,7 @@ impl HostHeap {
         use windows::core::Interface;
         #[cfg(feature = "diagnostics")]
         crate::host::shown_after_let_go(resource, index, "kept by the slot");
-        if let Some(slot) = self.kept.get(index as usize) {
+        if let Some(slot) = self.kept.get_or_init(index as usize) {
             let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
             if kept.as_ref().is_some_and(|k| k.as_raw() == resource.as_raw()) {
                 self.mark_kept_dynamic(index, true);
@@ -1975,7 +2018,12 @@ impl HostHeap {
     /// size, whose reads past it return zeros instead of reaching whatever
     /// the host placed after the buffer.
     pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
-        let Some(host) = host() else { return };
+        let _ = self.try_raw_at(index, buffer, offset, len);
+    }
+
+    fn try_raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) -> bool {
+        let Some(host) = host() else { return false };
+        let Some(at) = self.try_write_cpu(index) else { return false };
         let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
@@ -1990,18 +2038,21 @@ impl HostHeap {
                 },
             },
         };
-        crate::byteviews::srv(&host.device, buffer, &desc, 4, self.write_cpu(index));
+        crate::byteviews::srv(&host.device, buffer, &desc, 4, at);
         self.publish_slot(index);
         self.set_shift(index, 0);
         self.set_slot_shape(index, 11);
         self.keep_shown(index, buffer);
+        true
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
     /// zeros.
     pub(crate) fn null_raw_at(&self, index: u32) {
-        null_buffer_view(self.write_cpu(index));
-        self.publish_slot(index);
+        if let Some(at) = self.try_write_cpu(index) {
+            null_buffer_view(at);
+            self.publish_slot(index);
+        }
         self.set_shift(index, 0);
         self.set_slot_shape(index, 11);
         self.keep(index, None);
@@ -2086,13 +2137,15 @@ impl HostHeap {
             Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
             Anonymous: anon,
         };
-        // SAFETY: a slot of our heap; a null resource is allowed with a desc.
-        unsafe {
-            host.device
-                .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), self.write_cpu(index))
-        };
-        self.publish_slot(index);
-        crate::shows::wrote(self.cpu(index), None, "null");
+        if let Some(at) = self.try_write_cpu(index) {
+            // SAFETY: a slot of our heap; a null resource is allowed with a desc.
+            unsafe {
+                host.device
+                    .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
+            };
+            self.publish_slot(index);
+            crate::shows::wrote(self.cpu(index), None, "null");
+        }
         self.set_shift(index, 0);
         self.set_slot_shape(index, shape);
         self.keep(index, None);
@@ -2138,17 +2191,19 @@ impl HostHeap {
             let dim = shape_uav_dimension(base);
             (null_uav_desc(Some(dim.0 as u32)), uav_dimension_shape(dim))
         };
-        // SAFETY: a slot of our heap; a null resource is allowed with a desc.
-        unsafe {
-            host.device.CreateUnorderedAccessView(
-                None::<&ID3D12Resource>,
-                None::<&ID3D12Resource>,
-                Some(&desc),
-                self.write_cpu(index),
-            )
-        };
-        self.publish_slot(index);
-        crate::shows::wrote(self.cpu(index), None, "null");
+        if let Some(at) = self.try_write_cpu(index) {
+            // SAFETY: a slot of our heap; a null resource is allowed with a desc.
+            unsafe {
+                host.device.CreateUnorderedAccessView(
+                    None::<&ID3D12Resource>,
+                    None::<&ID3D12Resource>,
+                    Some(&desc),
+                    at,
+                )
+            };
+            self.publish_slot(index);
+            crate::shows::wrote(self.cpu(index), None, "null");
+        }
         self.set_shift(index, 0);
         self.set_slot_shape(index, recorded_shape);
         self.keep(index, None);
@@ -2159,11 +2214,13 @@ impl HostHeap {
     pub(crate) fn copy_slot(&self, to: u32, from: u32) {
         let Some(host) = host() else { return };
         let Some(shadow) = &self.shadow else { return };
-        // SAFETY: the dynamic destination is distinct from the source. Publish
-        // from the copied CPU slot so it can itself be a later source.
+        let Some(dst) = shadow.write_at(to) else { return };
+        let src = shadow.source_at(from);
+        // SAFETY: the dynamic destination is distinct from the source. Both
+        // live in non-shader-visible CPU shadow heaps (or the null CPU heap).
         unsafe {
             host.device.CopyDescriptorsSimple(
-                1, shadow.at(to), shadow.at(from), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                1, dst, src, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
             );
         }
         self.publish_slot(to);
@@ -2183,26 +2240,35 @@ impl HostHeap {
         let Some(host) = host() else { return };
         let mut src_handles = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 64];
         let mut src_sizes = [1u32; 64];
-        for (chunk_idx, chunk) in from_slots.chunks(64).enumerate() {
-            let dst_base = first + (chunk_idx * 64) as u32;
-            let n = chunk.len();
+        let mut offset = 0usize;
+        while offset < from_slots.len() {
+            let dst_base = first + offset as u32;
+            let n = bundle_chunk_len(dst_base, from_slots.len() - offset);
+            let chunk = &from_slots[offset..offset + n];
+            let Some(dst_start) = shadow.write_at(dst_base) else { return };
             let mut ranges = 0usize;
+            let mut prev_src: Option<(u32, Option<u32>)> = None;
             for (k, &from) in chunk.iter().enumerate() {
-                if k > 0 && chunk[k - 1].checked_add(1) == Some(from) {
+                let (src_handle, src_page) = shadow.copy_source(from);
+                let prev_len = if ranges > 0 { src_sizes[ranges - 1] } else { 0 };
+                if can_merge_src_run(prev_src, from, src_page, prev_len, shadow.null_len()) {
                     src_sizes[ranges - 1] += 1;
                 } else {
-                    src_handles[ranges] = shadow.at(from);
+                    src_handles[ranges] = src_handle;
                     src_sizes[ranges] = 1;
                     ranges += 1;
                 }
+                prev_src = Some((from, src_page));
                 let to = dst_base + k as u32;
                 self.set_shift(to, u32::from(self.slot_shift(from)));
                 self.set_slot_shape(to, self.slot_shape(from));
             }
-            let dst_start = shadow.at(dst_base);
             let dst_count = n as u32;
-            // SAFETY: the new dynamic run is disjoint from the source slots.
-            // Both copies read only CPU descriptors, including chained copies.
+            // SAFETY:
+            // - `dst_start..dst_start + dst_count` lies wholly within one allocated CPU-only shadow page.
+            // - Each source range lies wholly within either one allocated CPU-only shadow page or `null_heap`.
+            // - The new dynamic run is disjoint from the source slots.
+            // - Both copies read only non-shader-visible CPU descriptors.
             unsafe {
                 host.device.CopyDescriptors(
                     1,
@@ -2217,6 +2283,7 @@ impl HostHeap {
                     dst_count, self.cpu(dst_base), dst_start, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                 );
             }
+            offset += n;
         }
     }
 
@@ -2226,6 +2293,7 @@ impl HostHeap {
     /// reaching whatever the host placed after the buffer.
     pub(crate) fn raw_uav_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
         let Some(host) = host() else { return };
+        let Some(at) = self.try_write_cpu(index) else { return };
         let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
@@ -2246,7 +2314,7 @@ impl HostHeap {
                 buffer,
                 None::<&ID3D12Resource>,
                 Some(&desc),
-                self.write_cpu(index),
+                at,
             );
             crate::shows::wrote(self.cpu(index), Some(buffer), "as a root view's raw buffer view")
         };
@@ -2274,17 +2342,19 @@ impl HostHeap {
                 },
             },
         };
-        // SAFETY: a slot of our heap; a null resource is allowed with a desc.
-        unsafe {
-            host.device.CreateUnorderedAccessView(
-                None::<&ID3D12Resource>,
-                None::<&ID3D12Resource>,
-                Some(&desc),
-                self.write_cpu(index),
-            )
-        };
-        self.publish_slot(index);
-        crate::shows::wrote(self.cpu(index), None, "null");
+        if let Some(at) = self.try_write_cpu(index) {
+            // SAFETY: a slot of our heap; a null resource is allowed with a desc.
+            unsafe {
+                host.device.CreateUnorderedAccessView(
+                    None::<&ID3D12Resource>,
+                    None::<&ID3D12Resource>,
+                    Some(&desc),
+                    at,
+                )
+            };
+            self.publish_slot(index);
+            crate::shows::wrote(self.cpu(index), None, "null");
+        }
     }
 
     /// The shader-visible handle of slot `index`.
@@ -2301,14 +2371,17 @@ impl HostHeap {
     }
 
     #[inline]
-    fn write_cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
-        self.shadow.as_ref().map_or_else(|| self.cpu(index), |shadow| shadow.at(index))
+    fn try_write_cpu(&self, index: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+        match &self.shadow {
+            Some(shadow) => shadow.write_at(index),
+            None => Some(self.cpu(index)),
+        }
     }
 
     #[inline]
     fn publish_slot(&self, index: u32) {
         if let Some(shadow) = &self.shadow {
-            publish_view_descriptor(self.cpu(index), shadow.at(index));
+            publish_view_descriptor(self.cpu(index), shadow.source_at(index));
         }
     }
 
@@ -2347,7 +2420,9 @@ impl HostHeap {
                 View::ConsoleSampler(words) => crate::mip_bias::adjust_console(words),
                 _ => continue,
             };
-            let at = self.write_cpu(index);
+            let Some(at) = self.try_write_cpu(index) else {
+                continue;
+            };
             // SAFETY: slot `index` of our sampler heap is synchronized via `self.made`.
             unsafe { host.device.CreateSampler(&desc, at) };
             self.publish_slot(index);
@@ -2534,7 +2609,7 @@ impl HostHeap {
                             use windows::core::Interface;
                             let mut first = Vec::new();
                             let mut n = 0;
-                            for (i, k) in self.kept.iter().enumerate() {
+                            for (i, k) in self.kept.iter_allocated() {
                                 if i != index as usize
                                     && k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|k| k.as_raw() == texture.as_raw())
                                 {
@@ -2674,7 +2749,17 @@ impl HostHeap {
                 n::clear();
                 n::path(if for_draw { n::PATH_DRAW } else { n::PATH_WRITTEN });
             }
-            let at = self.write_cpu(index);
+            let Some(at) = self.try_write_cpu(index) else {
+                if judged.is_some() {
+                    crate::texevents::unshown(handle);
+                }
+                publish_mirror_key(&mut made, ready, &self.changed, index, Err(UploadUnavailable));
+                drop(made);
+                if by == By::HeapPass {
+                    return Mirrored::Resolved(None);
+                }
+                return Mirrored::Resolved(Some(view));
+            };
             // With the bytes a raw buffer view begins early by.
             let kept = if later {
                 None
@@ -3197,32 +3282,253 @@ impl<B> Shifts<B> {
     }
 }
 
-/// CPU handles are valid for the lifetime of the owning heap. Staging keeps
-/// its own COM reference alongside the visible heap and the shift table.
-#[derive(Clone)]
-pub(super) struct ViewShadow {
+/// Slots per lazily allocated [`KeptSlots`] page (`4,096 * 16 B = 64 KiB` per touched page).
+const KEPT_PAGE: usize = 1 << 12;
+
+/// Sparse paged storage for `HostHeap::kept`, avoiding upfront allocation of
+/// 737K–1.83M `Mutex<Option<ID3D12Resource>>` slots on view heaps.
+struct KeptSlots<T = ID3D12Resource> {
+    len: usize,
+    pages: Box<[std::sync::OnceLock<Box<[Mutex<Option<T>>]>>]>,
+}
+
+impl<T> KeptSlots<T> {
+    fn new(len: usize) -> Self {
+        let pages = (0..len.div_ceil(KEPT_PAGE))
+            .map(|_| std::sync::OnceLock::new())
+            .collect();
+        Self { len, pages }
+    }
+
+    #[inline]
+    fn get(&self, index: usize) -> Option<&Mutex<Option<T>>> {
+        if index >= self.len {
+            return None;
+        }
+        self.pages.get(index / KEPT_PAGE)?.get()?.get(index % KEPT_PAGE)
+    }
+
+    #[inline]
+    fn get_or_init(&self, index: usize) -> Option<&Mutex<Option<T>>> {
+        if index >= self.len {
+            return None;
+        }
+        let page_idx = index / KEPT_PAGE;
+        let slot_idx = index % KEPT_PAGE;
+        let page_len = KEPT_PAGE.min(self.len - page_idx * KEPT_PAGE);
+        let page = self
+            .pages
+            .get(page_idx)?
+            .get_or_init(|| (0..page_len).map(|_| Mutex::new(None)).collect());
+        page.get(slot_idx)
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn iter_allocated(&self) -> impl Iterator<Item = (usize, &Mutex<Option<T>>)> {
+        self.pages.iter().enumerate().flat_map(|(p, cell)| {
+            cell.get()
+                .into_iter()
+                .flat_map(move |page| page.iter().enumerate().map(move |(i, slot)| (p * KEPT_PAGE + i, slot)))
+        })
+    }
+}
+
+/// Descriptors per lazily allocated non-shader-visible [`ViewShadow`] page
+/// (`16,384` descriptors = `512 KiB` at 32 B/slot, `1 MiB` at 64 B/slot).
+const SHADOW_PAGE: u32 = 1 << 14;
+/// Size of the shared immutable null source heap (matches `copy_bundle`'s chunk size).
+const SHADOW_NULL_RUN: u32 = 64;
+
+#[inline]
+fn bundle_chunk_len(dst_base: u32, remaining: usize) -> usize {
+    let dst_page_rem = (SHADOW_PAGE - (dst_base % SHADOW_PAGE)) as usize;
+    remaining.min(SHADOW_NULL_RUN as usize).min(dst_page_rem)
+}
+
+#[inline]
+fn can_merge_src_run(
+    prev: Option<(u32, Option<u32>)>,
+    from: u32,
+    src_page: Option<u32>,
+    prev_len: u32,
+    null_len: u32,
+) -> bool {
+    match prev {
+        Some((prev_from, Some(pp))) if src_page == Some(pp) => prev_from.checked_add(1) == Some(from),
+        Some((_, None)) if src_page.is_none() => prev_len < null_len,
+        _ => false,
+    }
+}
+
+struct ShadowPage {
     _heap: ID3D12DescriptorHeap,
     cpu: usize,
+}
+// SAFETY: D3D12 descriptor heaps are free-threaded and their CPU start pointer is immutable.
+unsafe impl Send for ShadowPage {}
+// SAFETY: as above.
+unsafe impl Sync for ShadowPage {}
+
+struct ViewShadowInner {
+    _null_heap: ID3D12DescriptorHeap,
+    null_cpu: usize,
+    null_len: u32,
     step: usize,
+    size: u32,
+    pages: Box<[std::sync::OnceLock<ShadowPage>]>,
+    init_lock: Mutex<()>,
+}
+// SAFETY: D3D12 descriptor heaps are free-threaded and CPU handle pointers stay valid for `ViewShadowInner`'s lifetime.
+unsafe impl Send for ViewShadowInner {}
+// SAFETY: as above.
+unsafe impl Sync for ViewShadowInner {}
+
+/// Paged non-shader-visible CPU descriptor shadow backing a view heap.
+/// Cloning shares the same lazily allocated pages and immutable null heap,
+/// keeping staging and the owning `HostHeap` in lockstep without allocating
+/// 1M–2M CPU descriptors upfront.
+#[derive(Clone)]
+pub(super) struct ViewShadow {
+    inner: std::sync::Arc<ViewShadowInner>,
 }
 
 impl ViewShadow {
     fn for_heap(
         sampler: bool,
         step: u32,
-        create: impl FnOnce() -> windows::core::Result<ID3D12DescriptorHeap>,
+        size: u32,
+        create: impl FnOnce(u32) -> windows::core::Result<ID3D12DescriptorHeap>,
     ) -> windows::core::Result<Option<Self>> {
         if sampler {
             return Ok(None);
         }
-        let heap = create()?;
+        let null_len = size.clamp(1, SHADOW_NULL_RUN);
+        let null_heap = create(null_len)?;
         // SAFETY: the returned shadow owns this CPU-only heap.
-        let cpu = unsafe { heap.GetCPUDescriptorHandleForHeapStart().ptr };
-        Ok(Some(Self { _heap: heap, cpu, step: step as usize }))
+        let null_cpu = unsafe { null_heap.GetCPUDescriptorHandleForHeapStart().ptr };
+        if let Some(host) = host() {
+            let step_usize = step as usize;
+            null_view(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: null_cpu });
+            let mut filled = 1u32;
+            while filled < null_len {
+                let n = filled.min(null_len - filled);
+                // SAFETY: `null_heap` is a live non-shader-visible CBV/SRV/UAV heap of `null_len` slots.
+                unsafe {
+                    host.device.CopyDescriptorsSimple(
+                        n,
+                        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: null_cpu + filled as usize * step_usize },
+                        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: null_cpu },
+                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    );
+                }
+                filled += n;
+            }
+        }
+        let page_count = (size as usize).div_ceil(SHADOW_PAGE as usize);
+        let pages = (0..page_count).map(|_| std::sync::OnceLock::new()).collect();
+        Ok(Some(Self {
+            inner: std::sync::Arc::new(ViewShadowInner {
+                _null_heap: null_heap,
+                null_cpu,
+                null_len,
+                step: step as usize,
+                size,
+                pages,
+                init_lock: Mutex::new(()),
+            }),
+        }))
     }
 
-    fn at(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
-        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.cpu + index as usize * self.step }
+    #[inline]
+    fn null_len(&self) -> u32 {
+        self.inner.null_len
+    }
+
+    fn create_page(&self, page_idx: usize) -> Option<ShadowPage> {
+        let host = host()?;
+        let start = (page_idx as u32).checked_mul(SHADOW_PAGE)?;
+        let count = SHADOW_PAGE.min(self.inner.size.saturating_sub(start));
+        if count == 0 {
+            return None;
+        }
+        // SAFETY: non-shader-visible CPU-only CBV/SRV/UAV descriptor heap matching the visible heap's type.
+        let heap: ID3D12DescriptorHeap = unsafe {
+            host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: count,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            })
+        }
+        .inspect_err(|e| tracing::warn!(error = %e, page = page_idx, count, "host view shadow page: not made"))
+        .ok()?;
+        // SAFETY: `heap` is live and `self.inner.null_cpu` is a live non-shader-visible null descriptor.
+        let cpu = unsafe {
+            let cpu = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            let step = self.inner.step;
+            host.device.CopyDescriptorsSimple(
+                1,
+                D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu },
+                D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.inner.null_cpu },
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            );
+            let mut filled = 1u32;
+            while filled < count {
+                let n = filled.min(count - filled);
+                host.device.CopyDescriptorsSimple(
+                    n,
+                    D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu + filled as usize * step },
+                    D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu },
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                );
+                filled += n;
+            }
+            cpu
+        };
+        Some(ShadowPage { _heap: heap, cpu })
+    }
+
+    fn write_at(&self, index: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+        if index >= self.inner.size {
+            return None;
+        }
+        let page_idx = (index / SHADOW_PAGE) as usize;
+        let slot_idx = (index % SHADOW_PAGE) as usize;
+        let page = if let Some(page) = self.inner.pages.get(page_idx)?.get() {
+            page
+        } else {
+            let _guard = self.inner.init_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(page) = self.inner.pages[page_idx].get() {
+                page
+            } else {
+                let created = self.create_page(page_idx)?;
+                let _ = self.inner.pages[page_idx].set(created);
+                self.inner.pages[page_idx].get()?
+            }
+        };
+        Some(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: page.cpu + slot_idx * self.inner.step })
+    }
+
+    /// Returns a legal non-shader-visible CPU copy source for `index` without
+    /// allocating untouched pages (`None` page means the shared null heap).
+    #[inline]
+    fn copy_source(&self, index: u32) -> (D3D12_CPU_DESCRIPTOR_HANDLE, Option<u32>) {
+        if index < self.inner.size {
+            let page_idx = index / SHADOW_PAGE;
+            if let Some(page) = self.inner.pages.get(page_idx as usize).and_then(|p| p.get()) {
+                let slot_idx = (index % SHADOW_PAGE) as usize;
+                return (
+                    D3D12_CPU_DESCRIPTOR_HANDLE { ptr: page.cpu + slot_idx * self.inner.step },
+                    Some(page_idx),
+                );
+            }
+        }
+        (D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.inner.null_cpu }, None)
+    }
+
+    #[inline]
+    fn source_at(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        self.copy_source(index).0
     }
 }
 
@@ -3236,7 +3542,7 @@ pub(super) struct StagedTarget<'a> {
 
 impl StagedTarget<'_> {
     fn publish(self, shape: u8) {
-        publish_view_descriptor(self.visible, self.shadow.at(self.index));
+        publish_view_descriptor(self.visible, self.shadow.source_at(self.index));
         write_slot_shape(self.shifts, self.index, shape);
     }
 }
@@ -4303,7 +4609,7 @@ pub(super) fn make_resolved(
     at: StagedTarget<'_>,
     range: Option<(u64, u64)>,
 ) -> MakeResult<(Kept, u32, Option<super::stage::Resolved>)> {
-    let write_at = at.shadow.at(at.index);
+    let Some(write_at) = at.shadow.write_at(at.index) else { return Ok(None) };
     let Some((kept, shift, shape, found)) = make_inner(view, write_at)? else { return Ok(None) };
     let resolved = if let (Some((start, end)), Some((shadow, base, width))) = (range, found)
         && let Some((address, len)) = buffer_range(view)
@@ -4914,7 +5220,7 @@ fn null_for_shaped(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> u8 {
 /// cannot make: unordered access (to a buffer or a 2D texture) or a shader
 /// view. Writes to it are dropped, reads give zeros.
 pub(super) fn null_for(view: &View, at: StagedTarget<'_>) {
-    let write_at = at.shadow.at(at.index);
+    let Some(write_at) = at.shadow.write_at(at.index) else { return };
     let shape = null_for_shaped(view, write_at);
     #[cfg(test)]
     if let Some((_, dim)) = LAST_NULL_UAV.get() {
@@ -4926,7 +5232,7 @@ pub(super) fn null_for(view: &View, at: StagedTarget<'_>) {
 /// [`null_for`] for a slot whose title object may already have been freed:
 /// the host resource the slot still holds says whether its view is a buffer.
 pub(super) fn null_for_retired(view: &View, at: StagedTarget<'_>, resource: &ID3D12Resource) {
-    let write_at = at.shadow.at(at.index);
+    let Some(write_at) = at.shadow.write_at(at.index) else { return };
     let shape = write_null(view, write_at, |_| {
         // SAFETY: the staging slot retains this host reference through the descriptor write.
         unsafe { resource.GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER }
@@ -5143,10 +5449,37 @@ mod tests {
 
     #[test]
     fn view_heap_refuses_missing_cpu_copy_sources_but_samplers_need_none() {
-        let result = ViewShadow::for_heap(false, 32, || Err(windows::Win32::Foundation::E_OUTOFMEMORY.into()));
+        let result = ViewShadow::for_heap(false, 32, PORTABLE_VIEWS, |count| {
+            assert_eq!(count, SHADOW_NULL_RUN);
+            Err(windows::Win32::Foundation::E_OUTOFMEMORY.into())
+        });
         assert!(matches!(result, Err(e) if e.code() == windows::Win32::Foundation::E_OUTOFMEMORY));
-        let sampler = ViewShadow::for_heap(true, 16, || panic!("sampler requested a view shadow"));
+        let sampler = ViewShadow::for_heap(true, 16, SAMPLERS, |_| panic!("sampler requested a view shadow"));
         assert!(matches!(sampler, Ok(None)));
+    }
+
+    #[test]
+    fn shadow_bundle_splits_destination_and_source_page_boundaries() {
+        assert_eq!(bundle_chunk_len(SHADOW_PAGE - 5, 64), 5);
+        assert_eq!(bundle_chunk_len(0, 100), SHADOW_NULL_RUN as usize);
+        assert_eq!(bundle_chunk_len(SHADOW_PAGE, 12), 12);
+
+        // Consecutive slots inside the same allocated page merge.
+        assert!(can_merge_src_run(Some((10, Some(0))), 11, Some(0), 1, SHADOW_NULL_RUN));
+        // Consecutive slots crossing a shadow page boundary do not merge.
+        assert!(!can_merge_src_run(
+            Some((SHADOW_PAGE - 1, Some(0))),
+            SHADOW_PAGE,
+            Some(1),
+            1,
+            SHADOW_NULL_RUN,
+        ));
+        // Allocated and unallocated slots never merge.
+        assert!(!can_merge_src_run(Some((10, Some(0))), 11, None, 1, SHADOW_NULL_RUN));
+        assert!(!can_merge_src_run(Some((10, None)), 11, Some(0), 1, SHADOW_NULL_RUN));
+        // Unallocated slots share the null heap up to `null_len`.
+        assert!(can_merge_src_run(Some((10, None)), 500, None, 63, SHADOW_NULL_RUN));
+        assert!(!can_merge_src_run(Some((10, None)), 500, None, 64, SHADOW_NULL_RUN));
     }
 
     #[cfg(windows)]
@@ -5180,7 +5513,7 @@ mod tests {
             assert!(host.buffer_changes().is_empty());
             let sends = shadow::owned_sends(0);
             assert_eq!(sends.len(), 1);
-            let shown = host.kept[slot as usize].lock().unwrap().clone().unwrap();
+            let shown = host.kept.get(slot as usize).unwrap().lock().unwrap().clone().unwrap();
             assert_eq!(shown, sends[0].copy.buffer);
             host.mirror_for_heap_pass(slot, handle);
             assert!(!shadow::owned_sends_waiting());
@@ -5320,12 +5653,15 @@ mod tests {
         let mut slots = DynamicSlots::new(66, 0);
         slots.set_range(63, 1);
         slots.set_range(65, 1);
-        let kept: Vec<_> = (0..67).map(|i| Mutex::new(Some(i))).collect();
+        let kept = KeptSlots::new(67);
+        for i in 0..67 {
+            *kept.get_or_init(i).unwrap().lock().unwrap() = Some(i);
+        }
         let bits = [AtomicU64::new(1 << 63), AtomicU64::new(0b11)];
         assert_eq!(slots.take_kept(63, 66, 1, &bits, &kept), [64, 66]);
         assert_eq!(slots.clear_range_count(63, 66), 2);
         assert_eq!(bits[1].load(Relaxed), 1);
-        assert_eq!(*kept[65].lock().unwrap(), Some(65));
+        assert_eq!(*kept.get(65).unwrap().lock().unwrap(), Some(65));
         assert!(slots.take_kept(63, 66, 1, &bits, &kept).is_empty());
     }
 
@@ -5418,6 +5754,17 @@ mod tests {
     }
 
     #[test]
+    fn kept_slots_allocate_pages_lazily_and_ignore_out_of_bounds() {
+        let kept = KeptSlots::<u32>::new(KEPT_PAGE + 5);
+        assert!(kept.get(0).is_none());
+        assert!(kept.get(KEPT_PAGE).is_none());
+        assert!(kept.get_or_init(KEPT_PAGE + 5).is_none());
+        *kept.get_or_init(KEPT_PAGE + 2).unwrap().lock().unwrap() = Some(77);
+        assert!(kept.get(0).is_none());
+        assert_eq!(*kept.get(KEPT_PAGE + 2).unwrap().lock().unwrap(), Some(77));
+    }
+
+    #[test]
     fn drain_buffer_changes_retains_capacity_and_caps_spikes() {
         let changed = Mutex::new(HashSet::new());
         for i in 0..32u32 {
@@ -5427,6 +5774,12 @@ mod tests {
         assert_eq!(drained.len(), 32);
         assert!(changed.lock().unwrap().is_empty());
         assert!(changed.lock().unwrap().capacity() >= 32);
+
+        let mut spike = HashSet::with_capacity(65_536);
+        spike.insert(1);
+        let spiked = Mutex::new(spike);
+        assert_eq!(drain_buffer_changes(&spiked), [1]);
+        assert!(spiked.lock().unwrap().capacity() <= CHANGED_KEEP_CAPACITY * 2);
     }
 
     #[test]

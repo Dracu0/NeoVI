@@ -1179,16 +1179,32 @@ pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
 /// [`early_out_continuation`]) has no mark and goes. Branches that turn out [`unfit`] are
 /// put back, until none is. `None` if no branch is left out.
 fn strip(p: &Program, mut which: Vec<(usize, usize)>) -> Option<Program> {
+    let mut blocks: Vec<Block> = Vec::new();
     loop {
         if which.is_empty() {
             return None;
         }
-        let mut blocks = p.blocks.clone();
+        // Reuse outer and per-block Vec capacities across retries, and never
+        // clone `phis` or `preds` since both are cleared before relinking.
+        blocks.truncate(p.blocks.len());
+        for (dst, src) in blocks.iter_mut().zip(&p.blocks) {
+            dst.offset = src.offset;
+            dst.insts.clone_from(&src.insts);
+            dst.phis.clear();
+            dst.preds.clear();
+            dst.exit = src.exit;
+        }
+        for src in p.blocks.iter().skip(blocks.len()) {
+            blocks.push(Block {
+                offset: src.offset,
+                preds: Vec::new(),
+                phis: Vec::new(),
+                insts: src.insts.clone(),
+                exit: src.exit,
+            });
+        }
         for &(b, next) in &which {
             leave_out(p, &mut blocks, b, next);
-        }
-        for block in &mut blocks {
-            block.phis.clear();
         }
         link(&mut blocks);
         split_irreducible(&mut blocks).ok()?;
@@ -1206,6 +1222,7 @@ fn strip(p: &Program, mut which: Vec<(usize, usize)>) -> Option<Program> {
         if which.len() == before {
             return None;
         }
+        blocks = stripped.blocks;
     }
 }
 

@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -92,11 +92,50 @@ impl Cache {
             let _ = std::fs::remove_file(&tmp);
             // Windows can refuse replacement while another writer's result
             // is open for reading. Only identical contents settle that race.
-            if !std::fs::read(&path).is_ok_and(|bytes| bytes == output) {
+            if !file_matches(&path, output) {
                 return Err(error.into());
             }
         }
         Ok(())
+    }
+}
+
+fn file_matches(path: &Path, expected: &[u8]) -> bool {
+    const CHUNK: usize = 64 * 1024;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() != expected.len() as u64 {
+        return false;
+    }
+    if !expected.is_empty() {
+        let mut buf = vec![0u8; expected.len().min(CHUNK)];
+        for chunk in expected.chunks(CHUNK) {
+            let mut filled = 0;
+            while filled < chunk.len() {
+                match file.read(&mut buf[filled..chunk.len()]) {
+                    Ok(0) => return false,
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => return false,
+                }
+            }
+            if &buf[..chunk.len()] != chunk {
+                return false;
+            }
+        }
+    }
+    let mut extra = [0u8; 1];
+    loop {
+        match file.read(&mut extra) {
+            Ok(0) => return true,
+            Ok(_) => return false,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
     }
 }
 

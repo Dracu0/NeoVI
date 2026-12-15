@@ -4,12 +4,12 @@
 use std::{
     collections::{HashMap, HashSet},
     env, fs,
-    io::{self, Read},
+    io::{self, BufReader, Read},
     path::{Component, Path, PathBuf},
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::config::Config;
@@ -472,63 +472,250 @@ fn read_optional(path: &Path, limit: u64) -> Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-fn verify_proxy(dir: &Path, path: &Path) -> Result<()> {
-    // The Windows installer only tracks names, which outlive a replacement DLL.
-    // Identify the actual adapter via its bootstrap export lookup and environment
-    // flag (VISE adapters/xinput1_4/proxy.cpp), without executing it.
-    let bytes = read_optional(path, 16 * 1024 * 1024)?.context("VISE proxy is missing")?;
-    let bootstrap = b"vise_core_bootstrap\0";
+#[derive(Default)]
+struct OptionalString(Option<String>);
+
+impl<'de> Deserialize<'de> for OptionalString {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct OptStrVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for OptStrVisitor {
+            type Value = OptionalString;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+
+            fn visit_str<E: serde::de::Error>(
+                self,
+                v: &str,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(OptionalString(Some(v.to_owned())))
+            }
+
+            fn visit_string<E: serde::de::Error>(
+                self,
+                v: String,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(OptionalString(Some(v)))
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(OptionalString(None))
+            }
+
+            fn visit_none<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(OptionalString(None))
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> std::result::Result<Self::Value, E> {
+                Ok(OptionalString(None))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> std::result::Result<Self::Value, E> {
+                Ok(OptionalString(None))
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> std::result::Result<Self::Value, E> {
+                Ok(OptionalString(None))
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> std::result::Result<Self::Value, E> {
+                Ok(OptionalString(None))
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(OptionalString(None))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(OptionalString(None))
+            }
+        }
+
+        deserializer.deserialize_any(OptStrVisitor)
+    }
+}
+
+#[derive(Deserialize)]
+struct InstallerManifest {
+    #[serde(default)]
+    schema: OptionalString,
+    #[serde(default)]
+    installed_files: Option<Vec<OptionalString>>,
+}
+
+#[derive(Deserialize)]
+struct ManageManifestFile {
+    #[serde(default)]
+    path: OptionalString,
+    #[serde(default)]
+    sha256: OptionalString,
+}
+
+#[derive(Deserialize)]
+struct ManageManifest {
+    #[serde(default)]
+    schema: OptionalString,
+    #[serde(default)]
+    files: Option<Vec<ManageManifestFile>>,
+}
+
+fn open_optional_limited(path: &Path, limit: u64) -> Result<Option<std::io::Take<fs::File>>> {
+    let Some(meta) = metadata(path)? else {
+        return Ok(None);
+    };
+    ensure!(
+        meta.is_file() && meta.len() <= limit,
+        "Invalid or oversized {}",
+        path.display()
+    );
+    Ok(Some(fs::File::open(path)?.take(limit + 1)))
+}
+
+fn contains_marker(haystack: &[u8], needle: &[u8]) -> bool {
+    if haystack.len() < needle.len() || needle.is_empty() {
+        return false;
+    }
+    let first = needle[0];
+    for i in 0..=haystack.len() - needle.len() {
+        if haystack[i] == first && haystack[i..].starts_with(needle) {
+            return true;
+        }
+    }
+    false
+}
+
+fn scan_proxy(path: &Path) -> Result<String> {
+    const MAX_PROXY_BYTES: u64 = 16 * 1024 * 1024;
+    const BOOTSTRAP: &[u8] = b"vise_core_bootstrap\0";
+    let meta = metadata(path)?.context("VISE proxy is missing")?;
+    ensure!(
+        meta.is_file() && meta.len() <= MAX_PROXY_BYTES,
+        "Invalid or oversized {}",
+        path.display()
+    );
     let flag: Vec<u8> = "VISE_XINPUT_NO_BOOTSTRAP\0"
         .encode_utf16()
         .flat_map(u16::to_le_bytes)
         .collect();
+    let carry_max = BOOTSTRAP.len().max(flag.len()).saturating_sub(1);
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut carry = 0usize;
+    let mut total = 0u64;
+    let mut checked_mz = false;
+    let mut has_bootstrap = false;
+    let mut has_flag = false;
+    loop {
+        let n = file.read(&mut buf[carry..])?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        ensure!(total <= MAX_PROXY_BYTES, "Oversized {}", path.display());
+        hasher.update(&buf[carry..carry + n]);
+        let end = carry + n;
+        if !checked_mz {
+            if end >= 2 {
+                ensure!(
+                    &buf[..2] == b"MZ",
+                    "Cannot verify {} as the VISE proxy. It was left untouched.",
+                    path.display()
+                );
+                checked_mz = true;
+            } else {
+                carry = end;
+                continue;
+            }
+        }
+        if !has_bootstrap {
+            has_bootstrap = contains_marker(&buf[..end], BOOTSTRAP);
+        }
+        if !has_flag {
+            has_flag = contains_marker(&buf[..end], &flag);
+        }
+        carry = end.min(carry_max);
+        buf.copy_within(end - carry..end, 0);
+    }
     ensure!(
-        bytes.starts_with(b"MZ")
-            && bytes.windows(bootstrap.len()).any(|s| s == bootstrap)
-            && bytes.windows(flag.len()).any(|s| s == flag),
+        checked_mz && has_bootstrap && has_flag,
         "Cannot verify {} as the VISE proxy. It was left untouched.",
         path.display()
     );
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn verify_proxy(dir: &Path, path: &Path) -> Result<()> {
+    // The Windows installer only tracks names, which outlive a replacement DLL.
+    // Identify the actual adapter via its bootstrap export lookup and environment
+    // flag (VISE adapters/xinput1_4/proxy.cpp), without executing it.
+    const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+    let digest = scan_proxy(path)?;
     for (file, schema) in [
         (".vise-install-manifest.json", "vise.installer_manifest.v1"),
         (".vise-manage-manifest.json", "vise.manage-manifest.v1"),
         (".vise-stage-manifest.json", "vise.stage-manifest.v1"),
     ] {
-        let Some(json) = read_optional(&dir.join(file), 4 * 1024 * 1024)? else {
+        let manifest_path = dir.join(file);
+        let Some(mut limited) = open_optional_limited(&manifest_path, MAX_MANIFEST_BYTES)? else {
             continue;
         };
-        let manifest: serde_json::Value =
-            serde_json::from_slice(&json).with_context(|| format!("Reading {file}"))?;
-        ensure!(
-            manifest["schema"] == schema,
-            "Unexpected VISE manifest format in {file}"
-        );
         if schema == "vise.installer_manifest.v1" {
-            let tracked = manifest["installed_files"]
-                .as_array()
+            let manifest: InstallerManifest = serde_json::from_reader(BufReader::new(&mut limited))
+                .with_context(|| format!("Reading {file}"))?;
+            ensure!(limited.limit() > 0, "Oversized {}", manifest_path.display());
+            ensure!(
+                manifest.schema.0.as_deref() == Some(schema),
+                "Unexpected VISE manifest format in {file}"
+            );
+            let tracked = manifest
+                .installed_files
                 .context("Missing VISE installer file list")?;
             ensure!(
                 tracked
                     .iter()
-                    .any(|p| p.as_str().is_some_and(|p| p.eq_ignore_ascii_case(PROXY))),
+                    .filter_map(|p| p.0.as_deref())
+                    .any(|p| p.eq_ignore_ascii_case(PROXY)),
                 "The VISE installer does not claim this proxy"
             );
             continue;
         }
-        let files = manifest["files"]
-            .as_array()
-            .context("Missing VISE file list")?;
+        let manifest: ManageManifest = serde_json::from_reader(BufReader::new(&mut limited))
+            .with_context(|| format!("Reading {file}"))?;
+        ensure!(limited.limit() > 0, "Oversized {}", manifest_path.display());
+        ensure!(
+            manifest.schema.0.as_deref() == Some(schema),
+            "Unexpected VISE manifest format in {file}"
+        );
+        let files = manifest.files.context("Missing VISE file list")?;
         let expected = files
             .iter()
             .find(|entry| {
-                entry["path"]
-                    .as_str()
+                entry
+                    .path
+                    .0
+                    .as_deref()
                     .is_some_and(|p| p.eq_ignore_ascii_case(PROXY))
             })
-            .and_then(|entry| entry["sha256"].as_str())
+            .and_then(|entry| entry.sha256.0.as_deref())
             .context("Missing VISE proxy hash")?;
         ensure!(
-            expected.eq_ignore_ascii_case(&format!("{:x}", Sha256::digest(&bytes))),
+            expected.eq_ignore_ascii_case(&digest),
             "VISE proxy differs from {file}"
         );
     }
@@ -1180,6 +1367,25 @@ mod tests {
         fs::write(&live, bytes)?;
         assert!(set_vise_enabled(&f.config, false).is_err());
         assert!(live.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn scan_proxy_streams_markers_and_digest_across_chunk_boundary() -> Result<()> {
+        let f = Fixture::new();
+        let path = f.root.join(PROXY);
+        let mut bytes = vec![0u8; 64 * 1024 - 10];
+        bytes[..2].copy_from_slice(b"MZ");
+        bytes.extend_from_slice(b"vise_core_bootstrap\0");
+        bytes.resize(bytes.len() + 64 * 1024 - 30, 0);
+        bytes.extend(
+            "VISE_XINPUT_NO_BOOTSTRAP\0"
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes),
+        );
+        fs::write(&path, &bytes)?;
+        let expected = format!("{:x}", Sha256::digest(&bytes));
+        assert_eq!(scan_proxy(&path)?, expected);
         Ok(())
     }
 

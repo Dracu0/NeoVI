@@ -11,7 +11,8 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::cell::{RefCell, UnsafeCell};
-use std::collections::{HashMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
@@ -149,27 +150,6 @@ impl QueueAccounting {
         }
         term.outstanding += 1;
         Some(WorkGuard(Some(Arc::clone(self))))
-    }
-
-    fn wait_delay(&self, deadline: Instant) -> bool {
-        let mut term = lock(&self.term);
-        while !term.terminated {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                return false;
-            };
-            if remaining.is_zero() {
-                return false;
-            }
-            let (guard, result) = self
-                .term_cv
-                .wait_timeout(term, remaining)
-                .unwrap_or_else(|e| e.into_inner());
-            term = guard;
-            if result.timed_out() {
-                return term.terminated;
-            }
-        }
-        true
     }
 
     fn take_ready_termination_callbacks(
@@ -386,64 +366,317 @@ impl Port {
     }
 }
 
-/// The thread pool behind thread-pool ports: idle workers are reused, and a
-/// new one starts whenever more tasks wait than workers idle, so a callback
-/// that blocks on another never starves it. Workers stay for reuse.
+const POOL_CORE_MIN: usize = 2;
+const POOL_MAX_HARD_CAP: usize = 32;
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn pool_max_workers() -> usize {
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
+        cpus.saturating_mul(2).clamp(POOL_CORE_MIN, POOL_MAX_HARD_CAP)
+    })
+}
+
+struct PoolState {
+    queue: VecDeque<ScheduledTask>,
+    /// Workers currently blocked in `ready.wait` / `wait_timeout`.
+    idle: usize,
+    /// Pending `notify_one()` signals (`<= idle`) not yet consumed by a worker.
+    notified: usize,
+    /// Newly spawned workers that have not yet entered the worker loop.
+    spawning: usize,
+    /// Total live workers (including `spawning`).
+    workers: usize,
+}
+
+impl PoolState {
+    const fn new() -> Self {
+        Self {
+            queue: VecDeque::new(),
+            idle: 0,
+            notified: 0,
+            spawning: 0,
+            workers: 0,
+        }
+    }
+}
+
+/// The thread pool behind thread-pool ports: idle workers are reused,
+/// a new one starts only when queued work exceeds idle+spawning workers up
+/// to `pool_max_workers()`, and excess workers above `POOL_CORE_MIN` exit
+/// after `POOL_IDLE_TIMEOUT` of inactivity.
 struct Pool {
-    /// Queued tasks and the number of idle workers.
-    state: Mutex<(VecDeque<ScheduledTask>, usize)>,
+    state: Mutex<PoolState>,
     ready: Condvar,
 }
 
 static POOL: Pool = Pool {
-    state: Mutex::new((VecDeque::new(), 0)),
+    state: Mutex::new(PoolState::new()),
     ready: Condvar::new(),
 };
 
 impl Pool {
     fn submit(&'static self, task: ScheduledTask) -> Result<(), ScheduledTask> {
+        self.submit_with_cap(task, pool_max_workers(), || {
+            std::thread::Builder::new()
+                .spawn(move || {
+                    larp_tracy::thread_name("xasync: worker");
+                    super::placement::title_thread();
+                    self.work(POOL_CORE_MIN, POOL_IDLE_TIMEOUT);
+                })
+                .map(drop)
+        })
+    }
+
+    fn submit_with_cap(
+        &self,
+        task: ScheduledTask,
+        max_workers: usize,
+        spawn: impl FnOnce() -> std::io::Result<()>,
+    ) -> Result<(), ScheduledTask> {
         let mut state = lock(&self.state);
         if task.is_canceled() {
             return Err(task);
         }
-        if state.0.len() >= state.1 {
+        let next_pending = state.queue.len() + 1;
+        let available = state.idle + state.spawning;
+        if next_pending > available && state.workers < max_workers {
             // Refuse before enqueueing on launch failure. A completion can
             // still use complete_call's inline fallback.
-            let worker = std::thread::Builder::new().spawn(move || {
-                larp_tracy::thread_name("xasync: worker");
-                super::placement::title_thread();
-                self.work()
-            });
-            if worker.is_err() {
+            if spawn().is_err() {
                 return Err(task);
             }
-        } else {
+            state.workers += 1;
+            state.spawning += 1;
+        } else if next_pending > state.spawning + state.notified && state.idle > state.notified {
+            state.notified += 1;
             self.ready.notify_one();
         }
-        state.0.push_back(task);
+        state.queue.push_back(task);
         Ok(())
     }
 
     fn drain_for(&self, accounting: &Arc<QueueAccounting>) -> Vec<ScheduledTask> {
         let mut state = lock(&self.state);
-        drain_queue_tasks(&mut state.0, accounting)
+        drain_queue_tasks(&mut state.queue, accounting)
     }
 
-    fn work(&self) {
-        let mut state = lock(&self.state);
-        loop {
-            while state.0.is_empty() {
-                state.1 += 1;
-                state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
-                state.1 -= 1;
+    fn work(&self, core_min: usize, idle_timeout: Duration) {
+        struct WorkerExit<'a> {
+            pool: &'a Pool,
+            active: bool,
+            spawning: bool,
+        }
+        impl Drop for WorkerExit<'_> {
+            fn drop(&mut self) {
+                if !self.active {
+                    return;
+                }
+                let mut state = lock(&self.pool.state);
+                if self.spawning {
+                    state.spawning = state.spawning.saturating_sub(1);
+                }
+                state.workers = state.workers.saturating_sub(1);
             }
-            let task = state.0.pop_front();
-            drop(state);
-            if let Some(task) = task {
+        }
+
+        let mut exit = WorkerExit {
+            pool: self,
+            active: true,
+            spawning: true,
+        };
+        let mut state = lock(&self.state);
+        state.spawning = state.spawning.saturating_sub(1);
+        exit.spawning = false;
+        loop {
+            if let Some(task) = state.queue.pop_front() {
+                if state.queue.len() > state.spawning + state.notified
+                    && state.idle > state.notified
+                {
+                    state.notified += 1;
+                    self.ready.notify_one();
+                }
+                drop(state);
                 let canceled = task.is_canceled();
                 task.run(canceled);
+                state = lock(&self.state);
+                continue;
             }
-            state = lock(&self.state);
+            if state.workers > core_min {
+                state.idle += 1;
+                let (mut guard, result) = self
+                    .ready
+                    .wait_timeout(state, idle_timeout)
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.idle -= 1;
+                guard.notified = if result.timed_out() {
+                    guard.notified.min(guard.idle)
+                } else {
+                    guard.notified.saturating_sub(1).min(guard.idle)
+                };
+                state = guard;
+                if result.timed_out() && state.queue.is_empty() && state.workers > core_min {
+                    state.workers -= 1;
+                    exit.active = false;
+                    return;
+                }
+            } else {
+                state.idle += 1;
+                state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
+                state.idle -= 1;
+                state.notified = state.notified.saturating_sub(1).min(state.idle);
+            }
+        }
+    }
+}
+
+struct Delayed {
+    deadline: Instant,
+    seq: u64,
+    queue: Arc<Queue>,
+    port: u32,
+    scheduled: ScheduledTask,
+}
+
+impl PartialEq for Delayed {
+    fn eq(&self, other: &Self) -> bool {
+        self.deadline == other.deadline && self.seq == other.seq
+    }
+}
+
+impl Eq for Delayed {}
+
+impl PartialOrd for Delayed {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Delayed {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.deadline
+            .cmp(&other.deadline)
+            .then_with(|| self.seq.cmp(&other.seq))
+    }
+}
+
+struct TimerState {
+    heap: BinaryHeap<Reverse<Delayed>>,
+    next_seq: u64,
+    started: bool,
+}
+
+/// Single shared timer wheel/heap replacing per-delayed-callback detached OS
+/// threads. Ready entries are dispatched through `background_or_inline` so a
+/// blocking callback cannot stall other timers.
+struct Timer {
+    state: Mutex<TimerState>,
+    ready: Condvar,
+}
+
+static TIMER: LazyLock<Timer> = LazyLock::new(|| Timer {
+    state: Mutex::new(TimerState {
+        heap: BinaryHeap::new(),
+        next_seq: 0,
+        started: false,
+    }),
+    ready: Condvar::new(),
+});
+
+impl Timer {
+    fn schedule(
+        &'static self,
+        deadline: Instant,
+        queue: Arc<Queue>,
+        port: u32,
+        scheduled: ScheduledTask,
+    ) -> Result<(), ScheduledTask> {
+        let mut state = lock(&self.state);
+        if queue.is_terminated() {
+            return Err(scheduled);
+        }
+        if !state.started {
+            let spawned = std::thread::Builder::new()
+                .name("xasync: timer".into())
+                .spawn(move || self.run());
+            if spawned.is_err() {
+                return Err(scheduled);
+            }
+            state.started = true;
+        }
+        let earlier = state
+            .heap
+            .peek()
+            .is_none_or(|Reverse(head)| deadline < head.deadline);
+        let seq = state.next_seq;
+        state.next_seq = state.next_seq.wrapping_add(1);
+        state.heap.push(Reverse(Delayed {
+            deadline,
+            seq,
+            queue,
+            port,
+            scheduled,
+        }));
+        drop(state);
+        if earlier {
+            self.ready.notify_one();
+        }
+        Ok(())
+    }
+
+    fn drain_for(&self, accounting: &Arc<QueueAccounting>) -> Vec<ScheduledTask> {
+        let mut state = lock(&self.state);
+        if state.heap.is_empty() {
+            return Vec::new();
+        }
+        let mut removed = Vec::new();
+        let mut kept = BinaryHeap::with_capacity(state.heap.len());
+        while let Some(entry) = state.heap.pop() {
+            if entry.0.scheduled.belongs_to(accounting) {
+                removed.push(entry.0.scheduled);
+            } else {
+                kept.push(entry);
+            }
+        }
+        state.heap = kept;
+        if state.heap.is_empty() && state.heap.capacity() > 64 {
+            state.heap.shrink_to_fit();
+        }
+        removed
+    }
+
+    fn run(&self) {
+        larp_tracy::thread_name("xasync: timer");
+        loop {
+            let due = {
+                let mut state = lock(&self.state);
+                loop {
+                    let Some(Reverse(head)) = state.heap.peek() else {
+                        state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
+                        continue;
+                    };
+                    let now = Instant::now();
+                    if head.deadline <= now {
+                        break state.heap.pop().map(|Reverse(entry)| entry);
+                    }
+                    let remaining = head.deadline - now;
+                    state = self
+                        .ready
+                        .wait_timeout(state, remaining)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                }
+            };
+            let Some(entry) = due else { continue };
+            background_or_inline(Box::new(move || {
+                super::placement::title_thread();
+                if entry.queue.is_terminated() {
+                    entry.scheduled.run(true);
+                } else if let Err(scheduled) = entry.queue.deliver(entry.port, entry.scheduled) {
+                    scheduled.run(true);
+                }
+            }));
         }
     }
 }
@@ -516,15 +749,14 @@ impl Queue {
         } else {
             let queue = self.clone();
             let deadline = Instant::now() + Duration::from_millis(delay_ms.into());
-            std::thread::spawn(move || {
-                // (It delivers: the title's monitor callbacks, and an immediate port's task.)
-                super::placement::title_thread();
-                if queue.accounting.wait_delay(deadline) {
+            if let Err(scheduled) = TIMER.schedule(deadline, queue, port, scheduled) {
+                if self.is_terminated() {
                     scheduled.run(true);
-                } else if let Err(scheduled) = queue.deliver(port, scheduled) {
-                    scheduled.run(true);
+                } else {
+                    drop(scheduled);
+                    return E_FAIL;
                 }
-            });
+            }
         }
         S_OK
     }
@@ -565,6 +797,7 @@ impl Queue {
         if uses_pool {
             pending.extend(POOL.drain_for(&self.accounting));
         }
+        pending.extend(TIMER.drain_for(&self.accounting));
         pending
     }
 }
@@ -992,7 +1225,7 @@ impl Call {
 
     fn cleanup(&self) -> Option<Arc<Queue>> {
         self.provider(OP_CLEANUP, 0, std::ptr::null_mut());
-        lock(&CALLS).remove(&(self.block.0.get() as usize));
+        remove_call(&mut lock(&CALLS), self.block.0.get() as usize);
         lock(&self.state).queue.take()
     }
 }
@@ -1000,6 +1233,20 @@ impl Call {
 /// Both addresses identify the same call until consumption. The private
 /// address remains registered through the last provider's cleanup.
 static CALLS: LazyLock<Mutex<HashMap<usize, Arc<Call>>>> = LazyLock::new(Default::default);
+
+fn remove_call(calls: &mut HashMap<usize, Arc<Call>>, key: usize) -> Option<Arc<Call>> {
+    let removed = calls.remove(&key);
+    if removed.is_some() {
+        let cap = calls.capacity();
+        let len = calls.len();
+        if len == 0 && cap >= 256 {
+            calls.shrink_to_fit();
+        } else if cap >= 4096 && len.saturating_mul(4) < cap {
+            calls.shrink_to(len.saturating_mul(2).max(256));
+        }
+    }
+    removed
+}
 
 fn call(block: *mut AsyncBlock) -> Option<Arc<Call>> {
     lock(&CALLS).get(&(block as usize)).cloned()
@@ -1238,7 +1485,7 @@ impl Call {
         let mut calls = lock(&CALLS);
         let mut state = lock(&self.state);
         if release_now {
-            calls.remove(&self.caller);
+            remove_call(&mut calls, self.caller);
         }
         for block in [self.block.0.get(), self.caller as *mut AsyncBlock] {
             let (status, size) = words(block);
@@ -1363,7 +1610,7 @@ pub fn XAsyncGetResult(
     }
     // Consumption frees the caller for reuse even if an outer DoWork is
     // still active. Its eventual cleanup knows only the private address.
-    lock(&CALLS).remove(&call.caller);
+    remove_call(&mut lock(&CALLS), call.caller);
     call.exit_provider();
     hr
 }
@@ -2234,6 +2481,134 @@ mod tests {
             completer.join().unwrap();
             assert_eq!(hr, terminal, "round {round}: wait=true must never return E_PENDING");
         }
+        XTaskQueueCloseHandle(q);
+    }
+
+    #[test]
+    fn pool_avoids_overspawn_respects_cap_and_reclaims_idle_workers() {
+        let max = pool_max_workers();
+        assert!((POOL_CORE_MIN..=POOL_MAX_HARD_CAP).contains(&max));
+
+        let accounting = QueueAccounting::new();
+        let make_task = || {
+            let work = accounting.try_acquire_work().unwrap();
+            ScheduledTask {
+                task: Task {
+                    context: 0,
+                    callback: TaskCallback::Background(Box::new(|| {})),
+                },
+                work,
+            }
+        };
+
+        let pool = Pool {
+            state: Mutex::new(PoolState::new()),
+            ready: Condvar::new(),
+        };
+        let spawned = AtomicUsize::new(0);
+        // Simulate 1 idle worker already sleeping: first task notifies, no spawn.
+        lock(&pool.state).workers = 1;
+        lock(&pool.state).idle = 1;
+        assert!(pool.submit_with_cap(make_task(), 2, || {
+            spawned.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }).is_ok());
+        assert_eq!(spawned.load(Ordering::Relaxed), 0);
+        assert_eq!(lock(&pool.state).notified, 1);
+
+        // Second queued task with only 1 idle worker spawns 1 worker, hitting cap 2.
+        assert!(pool.submit_with_cap(make_task(), 2, || {
+            spawned.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }).is_ok());
+        assert_eq!(spawned.load(Ordering::Relaxed), 1);
+
+        // Third queued task respects cap 2 and queues without spawning.
+        assert!(pool.submit_with_cap(make_task(), 2, || {
+            spawned.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }).is_ok());
+        assert_eq!(spawned.load(Ordering::Relaxed), 1);
+        assert_eq!(lock(&pool.state).queue.len(), 3);
+        let _ = pool.drain_for(&accounting);
+
+        // Excess worker above core_min exits promptly after idle timeout.
+        let idle_pool = Arc::new(Pool {
+            state: Mutex::new(PoolState::new()),
+            ready: Condvar::new(),
+        });
+        {
+            let mut st = lock(&idle_pool.state);
+            st.workers = 2;
+            st.spawning = 1;
+        }
+        let worker_pool = Arc::clone(&idle_pool);
+        let handle = std::thread::spawn(move || {
+            worker_pool.work(1, Duration::from_millis(30));
+        });
+        handle.join().unwrap();
+        assert_eq!(lock(&idle_pool.state).workers, 1);
+    }
+
+    #[test]
+    fn shared_timer_fires_multiple_delayed_callbacks_in_deadline_order() {
+        struct Record {
+            order: Mutex<Vec<usize>>,
+            done: Condvar,
+        }
+        extern "system" fn push_id(ctx: *mut c_void, canceled: bool) {
+            assert!(!canceled);
+            // SAFETY: `ctx` encodes a leaked pointer to `(Arc<Record>, usize)`.
+            let entry = unsafe { Box::from_raw(ctx.cast::<(Arc<Record>, usize)>()) };
+            let mut order = lock(&entry.0.order);
+            order.push(entry.1);
+            if order.len() == 2 {
+                entry.0.done.notify_all();
+            }
+        }
+        let q = manual_queue();
+        let rec = Arc::new(Record {
+            order: Mutex::new(Vec::new()),
+            done: Condvar::new(),
+        });
+        let late = Box::into_raw(Box::new((Arc::clone(&rec), 2usize))).cast();
+        let early = Box::into_raw(Box::new((Arc::clone(&rec), 1usize))).cast();
+        assert_eq!(XTaskQueueSubmitDelayedCallback(q, WORK, 80, late, Some(push_id)), S_OK);
+        assert_eq!(XTaskQueueSubmitDelayedCallback(q, WORK, 15, early, Some(push_id)), S_OK);
+        assert!(XTaskQueueDispatch(q, WORK, 2_000));
+        assert!(XTaskQueueDispatch(q, WORK, 2_000));
+        let (order, _) = rec
+            .done
+            .wait_timeout_while(lock(&rec.order), Duration::from_secs(2), |v| v.len() < 2)
+            .unwrap_or_else(|e| e.into_inner());
+        assert_eq!(*order, [1, 2]);
+        XTaskQueueCloseHandle(q);
+    }
+
+    #[test]
+    fn calls_table_shrinks_when_empty_and_keeps_active_entries() {
+        let mut calls: HashMap<usize, Arc<Call>> = HashMap::with_capacity(512);
+        assert!(calls.capacity() >= 512);
+        let q = manual_queue();
+        let mut block = AsyncBlock {
+            queue: q,
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        };
+        extern "system" fn noop(_: u32, _: *const ProviderData) -> HRESULT {
+            S_OK
+        }
+        let call = register(&mut block, std::ptr::null_mut(), std::ptr::null(), Registration::Background(noop)).unwrap();
+        // Occupied block still rejects duplicate registration with E_INVALIDARG.
+        assert!(matches!(
+            register(&mut block, std::ptr::null_mut(), std::ptr::null(), Registration::Background(noop)),
+            Err(E_INVALIDARG)
+        ));
+        XAsyncCancel(&mut block);
+        calls.insert(1, call);
+        assert!(remove_call(&mut calls, 1).is_some());
+        assert!(calls.is_empty() && calls.capacity() < 256);
         XTaskQueueCloseHandle(q);
     }
 }

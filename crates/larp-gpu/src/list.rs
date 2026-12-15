@@ -326,6 +326,20 @@ const IDLE_TRIM_PRESSURE: usize = 24;
 const SPARE_STATES_TRIM_NORMAL: usize = 32;
 const SPARE_STATES_TRIM_PRESSURE: usize = 8;
 
+fn split_caps(lens: [usize; 2], total_cap: usize) -> [usize; 2] {
+    if lens[0] + lens[1] <= total_cap {
+        return lens;
+    }
+    let half = total_cap / 2;
+    if lens[0] <= half {
+        [lens[0], (total_cap - lens[0]).min(lens[1])]
+    } else if lens[1] <= half {
+        [(total_cap - lens[1]).min(lens[0]), lens[1]]
+    } else {
+        [total_cap - half, half]
+    }
+}
+
 /// Trims idle host lists and cleared draw states outside their locks, keeping
 /// the hottest LIFO tail entries. Called from `host::sweep()`.
 pub(crate) fn trim_idle() {
@@ -347,17 +361,19 @@ pub(crate) fn trim_idle() {
         if total <= idle_cap {
             Vec::new()
         } else {
-            let caps = thin::split_caps_pub(lens, idle_cap);
+            let caps = split_caps(lens, idle_cap);
             let mut dropped = Vec::with_capacity(total - idle_cap);
+            let mut freed_bytes = 0u64;
             for (pool, cap) in idle.0.iter_mut().zip(caps) {
                 if pool.len() > cap {
                     let excess = pool.len() - cap;
                     for item in pool.drain(..excess) {
-                        idle.1 = idle.1.saturating_sub(item.1);
+                        freed_bytes = freed_bytes.saturating_add(item.1);
                         dropped.push(item);
                     }
                 }
             }
+            idle.1 = idle.1.saturating_sub(freed_bytes);
             if idle.0[0].len() + idle.0[1].len() < IDLE_MOST.0 {
                 IDLE_FULL.store(false, std::sync::atomic::Ordering::Release);
             }

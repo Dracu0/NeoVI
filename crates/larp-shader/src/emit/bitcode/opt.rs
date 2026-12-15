@@ -1197,40 +1197,98 @@ impl Module {
         }
     }
 
-    /// Computes exact cross-block `live_in`, `live_out`, per-block `peak_in_blk`,
+    /// Computes exact cross-block `live_in`, per-block `peak_in_blk`,
     /// and overall peak live scalar/handle count.
     fn compute_liveness_info(
         &self,
         tree: &Tree,
-    ) -> (Vec<u32>, usize, Vec<u64>, Vec<u64>, Vec<usize>, usize) {
+    ) -> (Vec<u32>, usize, Vec<u64>, Vec<usize>, usize) {
         let effects = self.effects();
-        self.compute_liveness_info_with(tree, &effects)
+        self.compute_liveness_info_with(tree, &effects, true)
+    }
+
+    fn fill_block_live_out(
+        &self,
+        b: usize,
+        cross_idx: &[u32],
+        words: usize,
+        live_in: &[u64],
+        out: &mut [u64],
+        tmp: &mut [u64],
+    ) {
+        out.fill(0);
+        if words == 0 {
+            return;
+        }
+        let mut succ_buf = [0usize; 2];
+        let n_succ = match self.blocks[b].term {
+            Some(Term::Br(t)) => {
+                succ_buf[0] = t;
+                1
+            }
+            Some(Term::CondBr(_, t, f)) => {
+                succ_buf[0] = t;
+                succ_buf[1] = f;
+                if t == f { 1 } else { 2 }
+            }
+            _ => 0,
+        };
+        for &s in &succ_buf[..n_succ] {
+            let sb = s * words;
+            tmp.copy_from_slice(&live_in[sb..sb + words]);
+            for &p in &self.blocks[s].phis {
+                let ci = cross_idx[p as usize];
+                if ci != u32::MAX {
+                    tmp[(ci as usize) / 64] &= !(1u64 << (ci & 63));
+                }
+            }
+            for w in 0..words {
+                out[w] |= tmp[w];
+            }
+            for &p in &self.blocks[s].phis {
+                if let Op::Phi(incoming) = &self.insts[p as usize].op {
+                    for &(v, from) in incoming {
+                        if from == b
+                            && let V::Inst(u) = v
+                        {
+                            let uci = cross_idx[u as usize];
+                            if uci != u32::MAX {
+                                out[(uci as usize) / 64] |= 1u64 << (uci & 63);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn compute_liveness_info_with(
         &self,
         tree: &Tree,
         effects: &[Effect],
-    ) -> (Vec<u32>, usize, Vec<u64>, Vec<u64>, Vec<usize>, usize) {
+        compute_peak: bool,
+    ) -> (Vec<u32>, usize, Vec<u64>, Vec<usize>, usize) {
         let nb = self.blocks.len();
         let ni = self.insts.len();
-        let mut def_blk = vec![usize::MAX; ni];
+        let mut def_blk = vec![u32::MAX; ni];
         for &b in &tree.order {
+            let b32 = b as u32;
             for &id in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
                 if self.is_counted_scalar(id) {
-                    def_blk[id as usize] = b;
+                    def_blk[id as usize] = b32;
                 }
             }
         }
         let mut cross_idx = vec![u32::MAX; ni];
         let mut n_cross = 0u32;
         let mut mark_cross = |id: u32| {
-            if def_blk[id as usize] != usize::MAX && cross_idx[id as usize] == u32::MAX {
+            if def_blk[id as usize] != u32::MAX && cross_idx[id as usize] == u32::MAX {
                 cross_idx[id as usize] = n_cross;
                 n_cross += 1;
             }
         };
         for &b in &tree.order {
+            let b32 = b as u32;
             for &p in &self.blocks[b].phis {
                 mark_cross(p);
                 if let Op::Phi(incoming) = &self.insts[p as usize].op {
@@ -1244,139 +1302,185 @@ impl Module {
             for &id in &self.blocks[b].body {
                 for_each_operand(&self.insts[id as usize].op, |v| {
                     if let V::Inst(u) = v
-                        && def_blk[u as usize] != b
+                        && def_blk[u as usize] != b32
                     {
                         mark_cross(u);
                     }
                 });
             }
             if let Some(Term::CondBr(V::Inst(u), _, _)) = self.blocks[b].term
-                && def_blk[u as usize] != b
+                && def_blk[u as usize] != b32
             {
                 mark_cross(u);
             }
         }
 
         let words = (n_cross as usize).div_ceil(64);
-        let mut blk_use = vec![0u64; nb * words];
-        let mut blk_def = vec![0u64; nb * words];
-        let mut blk_phi_def = vec![0u64; nb * words];
-        let mut phi_edges: FxHashMap<(usize, usize), Vec<u32>> = FxHashMap::default();
+        let mut live_in = vec![0u64; nb * words];
         if words > 0 {
-            for &b in &tree.order {
-                let base = b * words;
-                for &p in &self.blocks[b].phis {
-                    let ci = cross_idx[p as usize];
-                    if ci != u32::MAX {
-                        blk_phi_def[base + (ci as usize) / 64] |= 1u64 << (ci & 63);
+            // Strip wide bitsets so `blk_use`/`blk_def`/`blk_phi_def` stay
+            // bounded while `live_in` is held once (and `live_out` never is).
+            const STRIP_WORDS: usize = 64;
+            let s_cap = words.min(STRIP_WORDS);
+            let mut blk_use = vec![0u64; nb * s_cap];
+            let mut blk_def = vec![0u64; nb * s_cap];
+            let mut blk_phi_def = vec![0u64; nb * s_cap];
+            let mut s_in = if words > STRIP_WORDS {
+                vec![0u64; nb * s_cap]
+            } else {
+                Vec::new()
+            };
+            let mut new_out = vec![0u64; s_cap];
+            let mut phi_edges: FxHashMap<(usize, usize), Vec<u32>> = FxHashMap::default();
+            let mut w0 = 0usize;
+            while w0 < words {
+                let w1 = (w0 + STRIP_WORDS).min(words);
+                let sw = w1 - w0;
+                let lo = w0 * 64;
+                let hi = w1 * 64;
+                blk_use[..nb * sw].fill(0);
+                blk_def[..nb * sw].fill(0);
+                blk_phi_def[..nb * sw].fill(0);
+                phi_edges.clear();
+                for &b in &tree.order {
+                    let base = b * sw;
+                    for &p in &self.blocks[b].phis {
+                        let ci = cross_idx[p as usize];
+                        if ci != u32::MAX && (ci as usize) >= lo && (ci as usize) < hi {
+                            let li = (ci as usize) - lo;
+                            blk_phi_def[base + li / 64] |= 1u64 << (li & 63);
+                        }
+                        if let Op::Phi(incoming) = &self.insts[p as usize].op {
+                            for &(v, from) in incoming {
+                                if let V::Inst(u) = v {
+                                    let uci = cross_idx[u as usize];
+                                    if uci != u32::MAX
+                                        && (uci as usize) >= lo
+                                        && (uci as usize) < hi
+                                    {
+                                        phi_edges
+                                            .entry((from, b))
+                                            .or_default()
+                                            .push(((uci as usize) - lo) as u32);
+                                    }
+                                }
+                            }
+                        }
                     }
-                    if let Op::Phi(incoming) = &self.insts[p as usize].op {
-                        for &(v, from) in incoming {
+                    for &id in &self.blocks[b].body {
+                        for_each_operand(&self.insts[id as usize].op, |v| {
                             if let V::Inst(u) = v {
                                 let uci = cross_idx[u as usize];
-                                if uci != u32::MAX {
-                                    phi_edges.entry((from, b)).or_default().push(uci);
+                                if uci != u32::MAX
+                                    && (uci as usize) >= lo
+                                    && (uci as usize) < hi
+                                {
+                                    let li = (uci as usize) - lo;
+                                    let lw = li / 64;
+                                    let bit = 1u64 << (li & 63);
+                                    if (blk_def[base + lw] | blk_phi_def[base + lw]) & bit == 0 {
+                                        blk_use[base + lw] |= bit;
+                                    }
                                 }
+                            }
+                        });
+                        let ci = cross_idx[id as usize];
+                        if ci != u32::MAX && (ci as usize) >= lo && (ci as usize) < hi {
+                            let li = (ci as usize) - lo;
+                            blk_def[base + li / 64] |= 1u64 << (li & 63);
+                        }
+                    }
+                    if let Some(Term::CondBr(V::Inst(u), _, _)) = self.blocks[b].term {
+                        let uci = cross_idx[u as usize];
+                        if uci != u32::MAX && (uci as usize) >= lo && (uci as usize) < hi {
+                            let li = (uci as usize) - lo;
+                            let lw = li / 64;
+                            let bit = 1u64 << (li & 63);
+                            if (blk_def[base + lw] | blk_phi_def[base + lw]) & bit == 0 {
+                                blk_use[base + lw] |= bit;
                             }
                         }
                     }
                 }
-                for &id in &self.blocks[b].body {
-                    for_each_operand(&self.insts[id as usize].op, |v| {
-                        if let V::Inst(u) = v {
-                            let uci = cross_idx[u as usize];
-                            if uci != u32::MAX {
-                                let w = (uci as usize) / 64;
-                                let bit = 1u64 << (uci & 63);
-                                if (blk_def[base + w] | blk_phi_def[base + w]) & bit == 0 {
-                                    blk_use[base + w] |= bit;
+                let cur_in: &mut [u64] = if words > STRIP_WORDS {
+                    s_in[..nb * sw].fill(0);
+                    &mut s_in[..nb * sw]
+                } else {
+                    &mut live_in[..nb * sw]
+                };
+                for _ in 0..16 {
+                    let mut changed = false;
+                    for &b in tree.order.iter().rev() {
+                        new_out[..sw].fill(0);
+                        let mut succ_buf = [0usize; 2];
+                        let n_succ = match self.blocks[b].term {
+                            Some(Term::Br(t)) => {
+                                succ_buf[0] = t;
+                                1
+                            }
+                            Some(Term::CondBr(_, t, f)) => {
+                                succ_buf[0] = t;
+                                succ_buf[1] = f;
+                                if t == f { 1 } else { 2 }
+                            }
+                            _ => 0,
+                        };
+                        for &s in &succ_buf[..n_succ] {
+                            let sb = s * sw;
+                            for w in 0..sw {
+                                new_out[w] |= cur_in[sb + w] & !blk_phi_def[sb + w];
+                            }
+                            if let Some(edge_vals) = phi_edges.get(&(b, s)) {
+                                for &li in edge_vals {
+                                    new_out[(li as usize) / 64] |= 1u64 << (li & 63);
                                 }
                             }
                         }
-                    });
-                    let ci = cross_idx[id as usize];
-                    if ci != u32::MAX {
-                        blk_def[base + (ci as usize) / 64] |= 1u64 << (ci & 63);
-                    }
-                }
-                if let Some(Term::CondBr(V::Inst(u), _, _)) = self.blocks[b].term {
-                    let uci = cross_idx[u as usize];
-                    if uci != u32::MAX {
-                        let w = (uci as usize) / 64;
-                        let bit = 1u64 << (uci & 63);
-                        if (blk_def[base + w] | blk_phi_def[base + w]) & bit == 0 {
-                            blk_use[base + w] |= bit;
+                        let bb = b * sw;
+                        for w in 0..sw {
+                            let o = new_out[w];
+                            let i_val =
+                                blk_use[bb + w] | (o & !blk_def[bb + w]) | blk_phi_def[bb + w];
+                            if i_val != cur_in[bb + w] {
+                                cur_in[bb + w] = i_val;
+                                changed = true;
+                            }
                         }
                     }
+                    if !changed {
+                        break;
+                    }
                 }
+                if words > STRIP_WORDS {
+                    for b in 0..nb {
+                        live_in[b * words + w0..b * words + w1]
+                            .copy_from_slice(&s_in[b * sw..(b + 1) * sw]);
+                    }
+                }
+                w0 = w1;
             }
         }
 
-        let mut live_in = vec![0u64; nb * words];
-        let mut live_out = vec![0u64; nb * words];
-        if words > 0 {
-            let mut new_out = vec![0u64; words];
-            for _ in 0..16 {
-                let mut changed = false;
-                for &b in tree.order.iter().rev() {
-                    new_out.fill(0);
-                    let mut succ_buf = [0usize; 2];
-                    let n_succ = match self.blocks[b].term {
-                        Some(Term::Br(t)) => {
-                            succ_buf[0] = t;
-                            1
-                        }
-                        Some(Term::CondBr(_, t, f)) => {
-                            succ_buf[0] = t;
-                            succ_buf[1] = f;
-                            if t == f { 1 } else { 2 }
-                        }
-                        _ => 0,
-                    };
-                    for &s in &succ_buf[..n_succ] {
-                        let sb = s * words;
-                        for w in 0..words {
-                            new_out[w] |= live_in[sb + w] & !blk_phi_def[sb + w];
-                        }
-                        if let Some(edge_vals) = phi_edges.get(&(b, s)) {
-                            for &uci in edge_vals {
-                                new_out[(uci as usize) / 64] |= 1u64 << (uci & 63);
-                            }
-                        }
-                    }
-                    let bb = b * words;
-                    for w in 0..words {
-                        let o = new_out[w];
-                        let i_val = blk_use[bb + w] | (o & !blk_def[bb + w]) | blk_phi_def[bb + w];
-                        if o != live_out[bb + w] || i_val != live_in[bb + w] {
-                            live_out[bb + w] = o;
-                            live_in[bb + w] = i_val;
-                            changed = true;
-                        }
-                    }
-                }
-                if !changed {
-                    break;
-                }
-            }
+        if !compute_peak {
+            return (cross_idx, words, live_in, Vec::new(), 0);
         }
 
         let mut peak = 0usize;
         let mut peak_in_blk = vec![0usize; nb];
         let mut live_cross = vec![0u64; words];
+        let mut tmp_out = vec![0u64; words];
         let mut live_local: FxHashSet<u32> = FxHashSet::default();
         for &b in &tree.order {
             let mut cross_cnt = 0usize;
             if words > 0 {
-                let bb = b * words;
-                for w in 0..words {
-                    live_cross[w] = live_out[bb + w];
-                    cross_cnt += live_cross[w].count_ones() as usize;
+                self.fill_block_live_out(b, &cross_idx, words, &live_in, &mut live_cross, &mut tmp_out);
+                for &w in &live_cross {
+                    cross_cnt += w.count_ones() as usize;
                 }
             }
             live_local.clear();
             if let Some(Term::CondBr(V::Inst(u), _, _)) = self.blocks[b].term
-                && def_blk[u as usize] != usize::MAX
+                && def_blk[u as usize] != u32::MAX
             {
                 let ci = cross_idx[u as usize];
                 if ci != u32::MAX {
@@ -1393,7 +1497,7 @@ impl Module {
             let mut b_peak = cross_cnt + live_local.len();
             for &id in self.blocks[b].body.iter().rev() {
                 let mut was_live = false;
-                if def_blk[id as usize] != usize::MAX {
+                if def_blk[id as usize] != u32::MAX {
                     let ci = cross_idx[id as usize];
                     if ci != u32::MAX {
                         let w = (ci as usize) / 64;
@@ -1412,7 +1516,7 @@ impl Module {
                 }
                 for_each_operand(&self.insts[id as usize].op, |v| {
                     if let V::Inst(u) = v
-                        && def_blk[u as usize] != usize::MAX
+                        && def_blk[u as usize] != u32::MAX
                     {
                         let ci = cross_idx[u as usize];
                         if ci != u32::MAX {
@@ -1432,7 +1536,7 @@ impl Module {
             peak_in_blk[b] = b_peak;
             peak = peak.max(b_peak);
         }
-        (cross_idx, words, live_in, live_out, peak_in_blk, peak)
+        (cross_idx, words, live_in, peak_in_blk, peak)
     }
 
     /// Register-lifetime compression:
@@ -1447,8 +1551,8 @@ impl Module {
         const REMAT_THRESHOLD: usize = 64;
         let tree = self.dominator_tree();
         let effects = self.effects();
-        let (mut cross_idx, mut words, mut live_in, mut live_out, mut peak_in_blk, mut cur_peak) =
-            self.compute_liveness_info_with(&tree, &effects);
+        let (mut cross_idx, mut words, mut live_in, mut peak_in_blk, mut cur_peak) =
+            self.compute_liveness_info_with(&tree, &effects, true);
         if cur_peak < SINK_THRESHOLD {
             return;
         }
@@ -1458,8 +1562,12 @@ impl Module {
         // Phase 1: Cross-block zero-cost code sinking (up to 4 passes for chains).
         for _ in 0..4 {
             if liveness_dirty {
-                (cross_idx, words, live_in, live_out, peak_in_blk, cur_peak) =
-                    self.compute_liveness_info_with(&tree, &effects);
+                // Free the old liveness matrices before allocating the next set.
+                drop(std::mem::take(&mut cross_idx));
+                drop(std::mem::take(&mut live_in));
+                drop(std::mem::take(&mut peak_in_blk));
+                (cross_idx, words, live_in, peak_in_blk, cur_peak) =
+                    self.compute_liveness_info_with(&tree, &effects, true);
                 liveness_dirty = false;
             }
             let nb = self.blocks.len();
@@ -1567,8 +1675,11 @@ impl Module {
         // Phase 2: Selective rematerialization of cheap ops across high-pressure blocks.
         for _ in 0..2 {
             if liveness_dirty {
-                (cross_idx, words, live_in, live_out, peak_in_blk, cur_peak) =
-                    self.compute_liveness_info_with(&tree, &effects);
+                drop(std::mem::take(&mut cross_idx));
+                drop(std::mem::take(&mut live_in));
+                drop(std::mem::take(&mut peak_in_blk));
+                (cross_idx, words, live_in, peak_in_blk, cur_peak) =
+                    self.compute_liveness_info_with(&tree, &effects, true);
                 liveness_dirty = false;
             }
             if cur_peak < REMAT_THRESHOLD || words == 0 {
@@ -1577,8 +1688,10 @@ impl Module {
             let ni = self.insts.len();
             let nb = self.blocks.len();
             let mut used_in_phi = vec![false; ni];
-            let mut use_blocks: Vec<Vec<usize>> = vec![Vec::new(); ni];
+            let mut last_blk = vec![u32::MAX; ni];
+            let mut use_cnt = vec![0u32; ni];
             for &b in &tree.order {
+                let b32 = b as u32;
                 for &p in &self.blocks[b].phis {
                     if let Op::Phi(incoming) = &self.insts[p as usize].op {
                         for &(v, _) in incoming {
@@ -1591,20 +1704,59 @@ impl Module {
                 for &id in &self.blocks[b].body {
                     for_each_operand(&self.insts[id as usize].op, |v| {
                         if let V::Inst(u) = v {
-                            let blks = &mut use_blocks[u as usize];
-                            if blks.last() != Some(&b) {
-                                blks.push(b);
+                            let ui = u as usize;
+                            if last_blk[ui] != b32 {
+                                last_blk[ui] = b32;
+                                use_cnt[ui] += 1;
                             }
                         }
                     });
                 }
                 if let Some(Term::CondBr(V::Inst(u), _, _)) = self.blocks[b].term {
-                    let blks = &mut use_blocks[u as usize];
-                    if blks.last() != Some(&b) {
-                        blks.push(b);
+                    let ui = u as usize;
+                    if last_blk[ui] != b32 {
+                        last_blk[ui] = b32;
+                        use_cnt[ui] += 1;
                     }
                 }
             }
+            let mut use_offsets = Vec::with_capacity(ni + 1);
+            let mut total_uses = 0usize;
+            for c in use_cnt {
+                use_offsets.push(total_uses);
+                total_uses += c as usize;
+            }
+            use_offsets.push(total_uses);
+            let mut use_data = vec![0u32; total_uses];
+            let mut cursor = use_offsets[..ni].to_vec();
+            last_blk.fill(u32::MAX);
+            for &b in &tree.order {
+                let b32 = b as u32;
+                for &id in &self.blocks[b].body {
+                    for_each_operand(&self.insts[id as usize].op, |v| {
+                        if let V::Inst(u) = v {
+                            let ui = u as usize;
+                            if last_blk[ui] != b32 {
+                                last_blk[ui] = b32;
+                                let p = cursor[ui];
+                                use_data[p] = b32;
+                                cursor[ui] = p + 1;
+                            }
+                        }
+                    });
+                }
+                if let Some(Term::CondBr(V::Inst(u), _, _)) = self.blocks[b].term {
+                    let ui = u as usize;
+                    if last_blk[ui] != b32 {
+                        last_blk[ui] = b32;
+                        let p = cursor[ui];
+                        use_data[p] = b32;
+                        cursor[ui] = p + 1;
+                    }
+                }
+            }
+            drop(last_blk);
+            drop(cursor);
 
             let mut remat_prefix: Vec<Vec<u32>> = vec![Vec::new(); nb];
             let mut per_blk_repl: FxHashMap<(usize, u32), V> = FxHashMap::default();
@@ -1619,8 +1771,13 @@ impl Module {
                     }
                     let is_tiny = self.is_remat_zero_or_one_cycle(&effects, id);
                     let max_clones = if is_tiny { 48 } else { 12 };
-                    let ubs = &use_blocks[id as usize];
-                    let other_ubs: Vec<usize> = ubs.iter().copied().filter(|&ub| ub != b).collect();
+                    let ubs = &use_data[use_offsets[id as usize]..use_offsets[id as usize + 1]];
+                    let other_ubs: Vec<usize> = ubs
+                        .iter()
+                        .copied()
+                        .map(|ub| ub as usize)
+                        .filter(|&ub| ub != b)
+                        .collect();
                     if other_ubs.is_empty() || other_ubs.len() > max_clones {
                         continue;
                     }
@@ -1711,14 +1868,29 @@ impl Module {
         if mode != SinkRematMode::CrossBlockRematAndIntraBlock {
             return;
         }
+        drop(peak_in_blk);
         if liveness_dirty {
-            (cross_idx, words, _, live_out, _, _) =
-                self.compute_liveness_info_with(&tree, &effects);
+            drop(std::mem::take(&mut cross_idx));
+            drop(std::mem::take(&mut live_in));
+            (cross_idx, words, live_in, _, _) =
+                self.compute_liveness_info_with(&tree, &effects, false);
         }
+        let mut live_out_b = vec![0u64; words];
+        let mut live_out_tmp = vec![0u64; words];
         let mut in_suffix: FxHashSet<u32> = FxHashSet::default();
         for &b in &tree.order {
             if self.blocks[b].body.len() < 12 {
                 continue;
+            }
+            if words > 0 {
+                self.fill_block_live_out(
+                    b,
+                    &cross_idx,
+                    words,
+                    &live_in,
+                    &mut live_out_b,
+                    &mut live_out_tmp,
+                );
             }
             let mut body = std::mem::take(&mut self.blocks[b].body);
             let term_use = match self.blocks[b].term {
@@ -1753,7 +1925,7 @@ impl Module {
                             let used_after = term_use == Some(id)
                                 || (words > 0
                                     && cross_idx[id as usize] != u32::MAX
-                                    && (live_out[b * words + (cross_idx[id as usize] as usize) / 64]
+                                    && (live_out_b[(cross_idx[id as usize] as usize) / 64]
                                         & (1u64 << (cross_idx[id as usize] & 63)))
                                         != 0);
                             used_after.then_some(body.len())
@@ -1778,7 +1950,7 @@ impl Module {
                                     || (words > 0
                                         && (u as usize) < cross_idx.len()
                                         && cross_idx[u as usize] != u32::MAX
-                                        && (live_out[b * words + (cross_idx[u as usize] as usize) / 64]
+                                        && (live_out_b[(cross_idx[u as usize] as usize) / 64]
                                             & (1u64 << (cross_idx[u as usize] & 63)))
                                             != 0)
                                     || in_suffix.contains(&u);
@@ -1810,7 +1982,7 @@ impl Module {
             return 0;
         }
         let tree = self.dominator_tree();
-        self.compute_liveness_info(&tree).5
+        self.compute_liveness_info(&tree).4
     }
 
     /// Counts distinct descriptor-invariant `createHandleFromHeap` expressions
@@ -6374,7 +6546,7 @@ impl Module {
         let Const::Aggregate(fields) = &self.consts[*bind as usize].1 else {
             return false;
         };
-        let [lower, upper, space, kind] = fields.as_slice() else {
+        let [lower, upper, space, kind] = fields.as_ref() else {
             return false;
         };
         let Some((32, slot)) = self.int_k(V::Const(*lower)) else {
@@ -6495,7 +6667,7 @@ impl Module {
         let Const::Aggregate(fields) = &self.consts[*bind as usize].1 else {
             return false;
         };
-        let [lower, upper, space, kind] = fields.as_slice() else {
+        let [lower, upper, space, kind] = fields.as_ref() else {
             return false;
         };
         let Some((32, slot)) = self.int_k(V::Const(*lower)) else {
@@ -7833,26 +8005,63 @@ impl Module {
             let tree = self.dominator_tree();
             let effects = self.effects();
             let nb = self.blocks.len();
-            let mut use_sites: Vec<Vec<(usize, Option<u32>)>> = vec![Vec::new(); self.insts.len()];
+            let ni = self.insts.len();
+            let mut use_cnt = vec![0u32; ni];
             for &b in &tree.order {
                 for &p in &self.blocks[b].phis {
                     for_each_operand(&self.insts[p as usize].op, |v| {
                         if let V::Inst(u) = v {
-                            use_sites[u as usize].push((b, Some(p)));
+                            use_cnt[u as usize] += 1;
                         }
                     });
                 }
                 for &id in &self.blocks[b].body {
                     for_each_operand(&self.insts[id as usize].op, |v| {
                         if let V::Inst(u) = v {
-                            use_sites[u as usize].push((b, Some(id)));
+                            use_cnt[u as usize] += 1;
                         }
                     });
                 }
                 if let Some(Term::CondBr(V::Inst(u), _, _)) = self.blocks[b].term {
-                    use_sites[u as usize].push((b, None));
+                    use_cnt[u as usize] += 1;
                 }
             }
+            let mut use_offsets = Vec::with_capacity(ni + 1);
+            let mut total_uses = 0usize;
+            for c in use_cnt {
+                use_offsets.push(total_uses);
+                total_uses += c as usize;
+            }
+            use_offsets.push(total_uses);
+            let mut use_data = vec![(0u32, u32::MAX); total_uses];
+            let mut cursor = use_offsets[..ni].to_vec();
+            for &b in &tree.order {
+                let b32 = b as u32;
+                for &p in &self.blocks[b].phis {
+                    for_each_operand(&self.insts[p as usize].op, |v| {
+                        if let V::Inst(u) = v {
+                            let idx = cursor[u as usize];
+                            use_data[idx] = (b32, p);
+                            cursor[u as usize] = idx + 1;
+                        }
+                    });
+                }
+                for &id in &self.blocks[b].body {
+                    for_each_operand(&self.insts[id as usize].op, |v| {
+                        if let V::Inst(u) = v {
+                            let idx = cursor[u as usize];
+                            use_data[idx] = (b32, id);
+                            cursor[u as usize] = idx + 1;
+                        }
+                    });
+                }
+                if let Some(Term::CondBr(V::Inst(u), _, _)) = self.blocks[b].term {
+                    let idx = cursor[u as usize];
+                    use_data[idx] = (b32, u32::MAX);
+                    cursor[u as usize] = idx + 1;
+                }
+            }
+            drop(cursor);
 
             let collect_region = |start: usize,
                                   entry: usize,
@@ -8059,7 +8268,9 @@ impl Module {
                     let mut in_j2 = false;
                     let mut in_entry = false;
                     let mut bad_use = false;
-                    for &(ub, uinst) in &use_sites[m as usize] {
+                    for &(ub, uinst) in &use_data[use_offsets[m as usize]..use_offsets[m as usize + 1]] {
+                        let ub = ub as usize;
+                        let uinst = (uinst != u32::MAX).then_some(uinst);
                         if ub == join1 {
                             if let Some(ui) = uinst {
                                 if let Some(&pl) = placement.get(&ui) {
@@ -8979,6 +9190,41 @@ impl Module {
                 blk.phis.clear();
             }
         }
+        // Release dead op heap buffers (`Call`, `Phi`, `Gep`) immediately, while
+        // preserving ops reachable from `class_inputs` or `mds` (`strict_fp_insts`).
+        let has_ext_roots = !self.class_inputs.is_empty()
+            || self
+                .mds
+                .iter()
+                .any(|md| matches!(md, MdDef::Value(_, V::Inst(_))));
+        if has_ext_roots {
+            let mut keep_op = live;
+            work.clear();
+            for &v in &self.class_inputs {
+                mark(&mut keep_op, &mut work, v);
+            }
+            for md in &self.mds {
+                if let MdDef::Value(_, v) = *md {
+                    mark(&mut keep_op, &mut work, v);
+                }
+            }
+            while let Some(i) = work.pop() {
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    mark(&mut keep_op, &mut work, v)
+                });
+            }
+            for (i, inst) in self.insts.iter_mut().enumerate() {
+                if !keep_op[i] {
+                    inst.op = Op::Extract(V::Const(0), 0);
+                }
+            }
+        } else {
+            for (i, inst) in self.insts.iter_mut().enumerate() {
+                if !live[i] {
+                    inst.op = Op::Extract(V::Const(0), 0);
+                }
+            }
+        }
         reached
     }
 
@@ -9364,7 +9610,7 @@ impl Module {
 
     fn relieve_pressure(&mut self, remat: bool, schedule: bool) {
         let tree = self.dominator_tree();
-        let (_, _, _, _, peaks, _) = self.compute_liveness_info(&tree);
+        let (_, _, _, peaks, _) = self.compute_liveness_info(&tree);
         let observation = AdaObservation::current();
         let pressure = observation.is_some_and(AdaObservation::pressure);
         let latency = observation.is_some_and(|o| {
@@ -10729,8 +10975,9 @@ impl Module {
         }
         let mut clamp_sites: Vec<(usize, u32, V)> = Vec::new();
         if !rsqrt_cands.is_empty() {
-            let mut users_of: Vec<Vec<u32>> = vec![Vec::new(); self.insts.len()];
-            let mut cond_used: Vec<bool> = vec![false; self.insts.len()];
+            let ni = self.insts.len();
+            let mut user_cnt = vec![0u32; ni];
+            let mut cond_used: Vec<bool> = vec![false; ni];
             for (b, blk) in self.blocks.iter().enumerate() {
                 if !reached[b] {
                     continue;
@@ -10738,7 +10985,7 @@ impl Module {
                 for &id in blk.phis.iter().chain(&blk.body) {
                     for_each_operand(&self.insts[id as usize].op, |v| {
                         if let V::Inst(u) = v {
-                            users_of[u as usize].push(id);
+                            user_cnt[u as usize] += 1;
                         }
                     });
                 }
@@ -10746,11 +10993,36 @@ impl Module {
                     cond_used[u as usize] = true;
                 }
             }
+            let mut user_offsets = Vec::with_capacity(ni + 1);
+            let mut total_users = 0usize;
+            for c in user_cnt {
+                user_offsets.push(total_users);
+                total_users += c as usize;
+            }
+            user_offsets.push(total_users);
+            let mut user_data = vec![0u32; total_users];
+            let mut cursor = user_offsets[..ni].to_vec();
+            for (b, blk) in self.blocks.iter().enumerate() {
+                if !reached[b] {
+                    continue;
+                }
+                for &id in blk.phis.iter().chain(&blk.body) {
+                    for_each_operand(&self.insts[id as usize].op, |v| {
+                        if let V::Inst(u) = v {
+                            let idx = cursor[u as usize];
+                            user_data[idx] = id;
+                            cursor[u as usize] = idx + 1;
+                        }
+                    });
+                }
+            }
+            drop(cursor);
             for (b, r_id, dot, terms) in rsqrt_cands {
                 if cond_used[r_id as usize] {
                     continue;
                 }
-                let r_users = &users_of[r_id as usize];
+                let r_users =
+                    &user_data[user_offsets[r_id as usize]..user_offsets[r_id as usize + 1]];
                 if r_users.is_empty() {
                     continue;
                 }
@@ -12317,12 +12589,12 @@ impl Module {
 
     /// Checks that `rlf_v`, after replacing `dx.op.waveReadLaneFirst(118, arg)`
     /// calls inside `hdr` with `arg`, is structurally equal to loop-invariant `inv_v`.
-    fn strip_rlf_eq(&self, in_hdr: &[bool], rlf_v: V, inv_v: V, depth: u8) -> bool {
+    fn strip_rlf_eq(&self, in_hdr: &[u32], stamp: u32, rlf_v: V, inv_v: V, depth: u8) -> bool {
         if depth > 16 {
             return false;
         }
         if let Some(arg) = self.wave_rlf_arg(rlf_v) {
-            return self.strip_rlf_eq(in_hdr, arg, inv_v, depth + 1);
+            return self.strip_rlf_eq(in_hdr, stamp, arg, inv_v, depth + 1);
         }
         if let V::Inst(ri) = rlf_v
             && let Op::Select(_, t, f) = &self.insts[ri as usize].op
@@ -12333,55 +12605,55 @@ impl Module {
             } else {
                 *t
             };
-            return self.strip_rlf_eq(in_hdr, inner, inv_v, depth + 1);
+            return self.strip_rlf_eq(in_hdr, stamp, inner, inv_v, depth + 1);
         }
         if let (Some(ka), Some(kb)) = (self.int_k(rlf_v), self.int_k(inv_v)) {
             return ka == kb;
         }
         if let V::Inst(ri) = rlf_v
-            && !in_hdr[ri as usize]
+            && in_hdr[ri as usize] != stamp
         {
             return rlf_v == inv_v;
         }
         let (V::Inst(ri), V::Inst(ii)) = (rlf_v, inv_v) else {
             return rlf_v == inv_v;
         };
-        if in_hdr[ii as usize] {
+        if in_hdr[ii as usize] == stamp {
             return false;
         }
         match (&self.insts[ri as usize].op, &self.insts[ii as usize].op) {
             (Op::Cast(ca, xa), Op::Cast(cb, xb)) => {
-                ca == cb && self.strip_rlf_eq(in_hdr, *xa, *xb, depth + 1)
+                ca == cb && self.strip_rlf_eq(in_hdr, stamp, *xa, *xb, depth + 1)
             }
             (Op::Extract(xa, ia), Op::Extract(xb, ib)) => {
-                ia == ib && self.strip_rlf_eq(in_hdr, *xa, *xb, depth + 1)
+                ia == ib && self.strip_rlf_eq(in_hdr, stamp, *xa, *xb, depth + 1)
             }
             (Op::Bin(oa, la, ra), Op::Bin(ob, lb, rb)) if oa == ob => {
-                let direct = self.strip_rlf_eq(in_hdr, *la, *lb, depth + 1)
-                    && self.strip_rlf_eq(in_hdr, *ra, *rb, depth + 1);
+                let direct = self.strip_rlf_eq(in_hdr, stamp, *la, *lb, depth + 1)
+                    && self.strip_rlf_eq(in_hdr, stamp, *ra, *rb, depth + 1);
                 if direct {
                     return true;
                 }
                 matches!(oa, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
-                    && self.strip_rlf_eq(in_hdr, *la, *rb, depth + 1)
-                    && self.strip_rlf_eq(in_hdr, *ra, *lb, depth + 1)
+                    && self.strip_rlf_eq(in_hdr, stamp, *la, *rb, depth + 1)
+                    && self.strip_rlf_eq(in_hdr, stamp, *ra, *lb, depth + 1)
             }
             (Op::Cmp(pa, la, ra), Op::Cmp(pb, lb, rb)) if pa == pb => {
-                let direct = self.strip_rlf_eq(in_hdr, *la, *lb, depth + 1)
-                    && self.strip_rlf_eq(in_hdr, *ra, *rb, depth + 1);
+                let direct = self.strip_rlf_eq(in_hdr, stamp, *la, *lb, depth + 1)
+                    && self.strip_rlf_eq(in_hdr, stamp, *ra, *rb, depth + 1);
                 if direct {
                     return true;
                 }
                 matches!(
                     *pa,
                     pred::EQ | pred::NE | pred::OEQ | pred::ONE | pred::UEQ | pred::UNE
-                ) && self.strip_rlf_eq(in_hdr, *la, *rb, depth + 1)
-                    && self.strip_rlf_eq(in_hdr, *ra, *lb, depth + 1)
+                ) && self.strip_rlf_eq(in_hdr, stamp, *la, *rb, depth + 1)
+                    && self.strip_rlf_eq(in_hdr, stamp, *ra, *lb, depth + 1)
             }
             (Op::Select(ca, ta, fa), Op::Select(cb, tb, fb)) => {
-                self.strip_rlf_eq(in_hdr, *ca, *cb, depth + 1)
-                    && self.strip_rlf_eq(in_hdr, *ta, *tb, depth + 1)
-                    && self.strip_rlf_eq(in_hdr, *fa, *fb, depth + 1)
+                self.strip_rlf_eq(in_hdr, stamp, *ca, *cb, depth + 1)
+                    && self.strip_rlf_eq(in_hdr, stamp, *ta, *tb, depth + 1)
+                    && self.strip_rlf_eq(in_hdr, stamp, *fa, *fb, depth + 1)
             }
             _ => false,
         }
@@ -12478,6 +12750,16 @@ impl Module {
         let uses = self.instruction_uses();
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut any = false;
+        let ni = self.insts.len();
+        let mut in_hdr_gen: Vec<u32> = Vec::new();
+        let mut is_upd_gen: Vec<u32> = Vec::new();
+        let mut hoist_gen: Vec<u32> = Vec::new();
+        let mut ext_uses: Vec<u32> = Vec::new();
+        let mut hdr_stamp = 0u32;
+        let mut conjs: Vec<V> = Vec::new();
+        let mut neg_conjs: Vec<V> = Vec::new();
+        let mut mc_conjs: Vec<V> = Vec::new();
+        let mut stack: Vec<V> = Vec::new();
 
         for hdr in 1..n_blocks {
             if preds[hdr].len() != 2 {
@@ -12519,9 +12801,21 @@ impl Module {
                 continue;
             }
 
-            let mut in_hdr = vec![false; self.insts.len()];
+            if in_hdr_gen.is_empty() {
+                in_hdr_gen.resize(ni, 0);
+                is_upd_gen.resize(ni, 0);
+                hoist_gen.resize(ni, 0);
+                ext_uses.resize(ni, 0);
+            }
+            if hdr_stamp == u32::MAX {
+                in_hdr_gen.fill(0);
+                is_upd_gen.fill(0);
+                hoist_gen.fill(0);
+                hdr_stamp = 0;
+            }
+            hdr_stamp += 1;
             for &id in self.blocks[hdr].phis.iter().chain(&self.blocks[hdr].body) {
-                in_hdr[id as usize] = true;
+                in_hdr_gen[id as usize] = hdr_stamp;
             }
 
             let two_arm = |phi_id: u32| -> Option<(V, V)> {
@@ -12551,7 +12845,7 @@ impl Module {
                 };
                 if let Some((w, 0)) = self.int_k(pre_v)
                     && let V::Inst(next_id) = back_v
-                    && in_hdr[next_id as usize]
+                    && in_hdr_gen[next_id as usize] == hdr_stamp
                     && let Op::Bin(Bin::Add, a, b) = self.insts[next_id as usize].op
                     && ((a == V::Inst(phi_id) && self.int_k(b) == Some((w, 1)))
                         || (b == V::Inst(phi_id) && self.int_k(a) == Some((w, 1))))
@@ -12571,7 +12865,7 @@ impl Module {
                     phis_ok = false;
                     break;
                 };
-                if !in_hdr[upd_id as usize] || sel_f != V::Inst(phi_id) {
+                if in_hdr_gen[upd_id as usize] != hdr_stamp || sel_f != V::Inst(phi_id) {
                     phis_ok = false;
                     break;
                 }
@@ -12638,7 +12932,7 @@ impl Module {
                     }
                 }
             };
-            let mut conjs = Vec::new();
+            conjs.clear();
             let mut branch_ok = false;
             match self.insts[cond_id as usize].op {
                 Op::Bin(Bin::And, ca, cb) if cont_on_true => {
@@ -12651,7 +12945,7 @@ impl Module {
                     };
                     if let (Some(no_match), Some(mc)) = (no_match, match_cond) {
                         self.flatten_bool_and(mc, &mut conjs, 0);
-                        let mut neg_conjs = Vec::new();
+                        neg_conjs.clear();
                         if self.collect_negated_conjuncts(no_match, &mut neg_conjs, 0)
                             && conjs.len() == neg_conjs.len()
                             && conjs.iter().all(|c| neg_conjs.contains(c))
@@ -12672,7 +12966,7 @@ impl Module {
                     if let Some(pm) = pos_match {
                         self.flatten_bool_and(pm, &mut conjs, 0);
                         if let Some(mc) = match_cond {
-                            let mut mc_conjs = Vec::new();
+                            mc_conjs.clear();
                             self.flatten_bool_and(mc, &mut mc_conjs, 0);
                             branch_ok = conjs.len() == mc_conjs.len()
                                 && conjs.iter().all(|c| mc_conjs.contains(c))
@@ -12693,10 +12987,10 @@ impl Module {
                 let Op::Cmp(pred::EQ, lhs, rhs) = self.insts[cid as usize].op else {
                     return false;
                 };
-                let inv_lhs = !matches!(lhs, V::Inst(i) if in_hdr[i as usize]);
-                let inv_rhs = !matches!(rhs, V::Inst(i) if in_hdr[i as usize]);
-                (inv_rhs && self.strip_rlf_eq(&in_hdr, lhs, rhs, 0))
-                    || (inv_lhs && self.strip_rlf_eq(&in_hdr, rhs, lhs, 0))
+                let inv_lhs = !matches!(lhs, V::Inst(i) if in_hdr_gen[i as usize] == hdr_stamp);
+                let inv_rhs = !matches!(rhs, V::Inst(i) if in_hdr_gen[i as usize] == hdr_stamp);
+                (inv_rhs && self.strip_rlf_eq(&in_hdr_gen, hdr_stamp, lhs, rhs, 0))
+                    || (inv_lhs && self.strip_rlf_eq(&in_hdr_gen, hdr_stamp, rhs, lhs, 0))
             });
             if !conjuncts_ok {
                 continue;
@@ -12708,30 +13002,28 @@ impl Module {
                 continue;
             }
 
-            let mut is_upd = vec![false; self.insts.len()];
-            let mut roots = Vec::new();
+            stack.clear();
             for &(_, upd_id) in &acc_phis {
-                is_upd[upd_id as usize] = true;
+                is_upd_gen[upd_id as usize] = hdr_stamp;
                 let Op::Select(_, val_m, _) = self.insts[upd_id as usize].op else {
                     unreachable!();
                 };
-                roots.push(val_m);
+                stack.push(val_m);
             }
-            let mut ext_uses = vec![0u32; self.insts.len()];
             for &id in self.blocks[hdr].phis.iter().chain(&self.blocks[hdr].body) {
                 ext_uses[id as usize] = uses[id as usize];
             }
             for &id in self.blocks[hdr].phis.iter().chain(&self.blocks[hdr].body) {
                 for_each_operand(&self.insts[id as usize].op, |v| {
                     if let V::Inst(u) = v
-                        && in_hdr[u as usize]
+                        && in_hdr_gen[u as usize] == hdr_stamp
                     {
                         ext_uses[u as usize] -= 1;
                     }
                 });
             }
             if let Term::CondBr(V::Inst(c), _, _) = self.blocks[hdr].term.unwrap()
-                && in_hdr[c as usize]
+                && in_hdr_gen[c as usize] == hdr_stamp
             {
                 ext_uses[c as usize] -= 1;
             }
@@ -12744,27 +13036,25 @@ impl Module {
                 continue;
             }
             for &id in &self.blocks[hdr].body {
-                if !is_upd[id as usize] && ext_uses[id as usize] > 0 {
-                    roots.push(V::Inst(id));
+                if is_upd_gen[id as usize] != hdr_stamp && ext_uses[id as usize] > 0 {
+                    stack.push(V::Inst(id));
                 }
             }
 
-            let mut hoist_mark = vec![false; self.insts.len()];
-            let mut stack = roots;
             let mut payload_ok = true;
             while let Some(v) = stack.pop() {
                 let V::Inst(id) = v else { continue };
-                if !in_hdr[id as usize] || hoist_mark[id as usize] {
+                if in_hdr_gen[id as usize] != hdr_stamp || hoist_gen[id as usize] == hdr_stamp {
                     continue;
                 }
                 if matches!(self.insts[id as usize].op, Op::Phi(..))
-                    || is_upd[id as usize]
+                    || is_upd_gen[id as usize] == hdr_stamp
                     || matches!(self.class(&effects, id), Effect::Lanes | Effect::Writes)
                 {
                     payload_ok = false;
                     break;
                 }
-                hoist_mark[id as usize] = true;
+                hoist_gen[id as usize] = hdr_stamp;
                 for_each_operand(&self.insts[id as usize].op, |op| stack.push(op));
             }
             if !payload_ok {
@@ -12775,7 +13065,7 @@ impl Module {
                 .body
                 .iter()
                 .copied()
-                .filter(|&id| hoist_mark[id as usize])
+                .filter(|&id| hoist_gen[id as usize] == hdr_stamp)
                 .collect();
             self.blocks[pre].body.extend(hoisted);
             for &(_, upd_id) in &acc_phis {
@@ -12953,6 +13243,13 @@ impl Module {
         }
 
         let mut matches = Vec::new();
+        let mut visited_gen: Vec<u32> = Vec::new();
+        let mut escape_gen: Vec<u32> = Vec::new();
+        let mut internal_gen: Vec<u32> = Vec::new();
+        let mut internal_uses: Vec<u32> = Vec::new();
+        let mut scan_stamp = 0u32;
+        let mut region: Vec<usize> = Vec::new();
+        let mut stack: Vec<usize> = Vec::new();
         for hdr in 0..n {
             if tree.preds.get(hdr).is_none_or(|p| p.len() != 2) {
                 continue;
@@ -13182,42 +13479,55 @@ impl Module {
             if !is_u(handle) || !is_u(base) || !is_u(count) {
                 continue;
             }
+            if visited_gen.is_empty() {
+                visited_gen.resize(n, 0);
+                escape_gen.resize(n, 0);
+                internal_gen.resize(self.insts.len(), 0);
+                internal_uses.resize(self.insts.len(), 0);
+            }
+            if scan_stamp == u32::MAX {
+                visited_gen.fill(0);
+                escape_gen.fill(0);
+                internal_gen.fill(0);
+                scan_stamp = 0;
+            }
+            scan_stamp += 1;
             let pre_uniform = {
                 let mut ok = pre_blk == 0 || tree.idom[pre_blk] != usize::MAX;
                 if ok && pre_blk != 0 {
-                    let mut visited = vec![false; n];
-                    let mut region = Vec::new();
-                    let mut stack = vec![pre_blk];
-                    visited[pre_blk] = true;
+                    region.clear();
+                    stack.clear();
+                    stack.push(pre_blk);
+                    visited_gen[pre_blk] = scan_stamp;
                     region.push(pre_blk);
                     while let Some(x) = stack.pop() {
                         if x == 0 {
                             continue;
                         }
                         for &p in &tree.preds[x] {
-                            if !visited[p] {
-                                visited[p] = true;
+                            if visited_gen[p] != scan_stamp {
+                                visited_gen[p] = scan_stamp;
                                 region.push(p);
                                 stack.push(p);
                             }
                         }
                     }
-                    if !visited[0] {
+                    if visited_gen[0] != scan_stamp {
                         ok = false;
                     } else {
-                        let mut can_escape = vec![false; n];
                         let mut changed_esc = true;
                         while changed_esc {
                             changed_esc = false;
                             for &u in &region {
-                                if u == pre_blk || can_escape[u] {
+                                if u == pre_blk || escape_gen[u] == scan_stamp {
                                     continue;
                                 }
                                 let escapes = successors(self.blocks[u].term).iter().any(|&s| {
-                                    !visited[s] || (s != pre_blk && can_escape[s])
+                                    visited_gen[s] != scan_stamp
+                                        || (s != pre_blk && escape_gen[s] == scan_stamp)
                                 });
                                 if escapes {
-                                    can_escape[u] = true;
+                                    escape_gen[u] = scan_stamp;
                                     changed_esc = true;
                                 }
                             }
@@ -13228,7 +13538,10 @@ impl Module {
                             }
                             if let Some(Term::CondBr(c, t, f)) = self.blocks[x].term
                                 && !is_u(c)
-                                && (!visited[t] || !visited[f] || can_escape[t] || can_escape[f])
+                                && (visited_gen[t] != scan_stamp
+                                    || visited_gen[f] != scan_stamp
+                                    || escape_gen[t] == scan_stamp
+                                    || escape_gen[f] == scan_stamp)
                             {
                                 ok = false;
                                 break;
@@ -13250,24 +13563,40 @@ impl Module {
             if in_loop(handle) || in_loop(base) || in_loop(count) || in_loop(tid) {
                 continue;
             }
-            let mut internal_uses = vec![0u32; self.insts.len()];
             for b in [hdr, latch_blk] {
                 for &id in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
                     for_each_operand(&self.insts[id as usize].op, |v| {
                         if let V::Inst(u) = v {
-                            internal_uses[u as usize] += 1;
+                            let ui = u as usize;
+                            if internal_gen[ui] != scan_stamp {
+                                internal_gen[ui] = scan_stamp;
+                                internal_uses[ui] = 1;
+                            } else {
+                                internal_uses[ui] += 1;
+                            }
                         }
                     });
                 }
                 if let Some(Term::CondBr(V::Inst(c), _, _)) = self.blocks[b].term {
-                    internal_uses[c as usize] += 1;
+                    let ci = c as usize;
+                    if internal_gen[ci] != scan_stamp {
+                        internal_gen[ci] = scan_stamp;
+                        internal_uses[ci] = 1;
+                    } else {
+                        internal_uses[ci] += 1;
+                    }
                 }
             }
             let mut leaks = false;
             for b in [hdr, latch_blk] {
                 for &id in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
                     let allowed_extra = u32::from(id == match_id);
-                    if uses[id as usize] > internal_uses[id as usize] + allowed_extra {
+                    let int_u = if internal_gen[id as usize] == scan_stamp {
+                        internal_uses[id as usize]
+                    } else {
+                        0
+                    };
+                    if uses[id as usize] > int_u + allowed_extra {
                         leaks = true;
                         break;
                     }
@@ -13785,86 +14114,128 @@ impl Module {
         }
         let nb = self.blocks.len();
         let reached = self.reached();
-        let exit = nb;
-        let words = (nb + 1).div_ceil(64);
-        let bit_get = |bits: &[u64], idx: usize| (bits[idx / 64] >> (idx % 64)) & 1 != 0;
-        let bit_set = |bits: &mut [u64], idx: usize| bits[idx / 64] |= 1u64 << (idx % 64);
-
-        let mut rpreds: Vec<Vec<usize>> = vec![Vec::new(); nb + 1];
-        for (b, blk) in self.blocks.iter().enumerate() {
-            if !reached[b] {
-                continue;
-            }
-            let succs = successors(blk.term);
-            if succs.is_empty() {
-                rpreds[exit].push(b);
-            } else {
-                for &s in &*succs {
-                    if s < nb && reached[s] {
-                        rpreds[s].push(b);
-                    }
-                }
-            }
-        }
-        let mut exit_reach = vec![false; nb + 1];
-        let mut stack = vec![exit];
-        exit_reach[exit] = true;
-        while let Some(cur) = stack.pop() {
-            for &p in &rpreds[cur] {
-                if !exit_reach[p] {
-                    exit_reach[p] = true;
-                    stack.push(p);
-                }
-            }
-        }
-
-        let mut pdom = vec![!0u64; (nb + 1) * words];
-        pdom[exit * words..(exit + 1) * words].fill(0);
-        bit_set(&mut pdom[exit * words..(exit + 1) * words], exit);
-        let mut tmp = vec![0u64; words];
-        loop {
-            let mut changed = false;
-            for b in (0..nb).rev() {
-                if !exit_reach[b] {
+        let (exit_reach, tin, tout) = {
+            let exit = nb;
+            let total = nb + 1;
+            let mut rpreds: Vec<Vec<usize>> = vec![Vec::new(); total];
+            for (b, blk) in self.blocks.iter().enumerate() {
+                if !reached[b] {
                     continue;
                 }
-                let succs = successors(self.blocks[b].term);
-                let mut first = true;
+                let succs = successors(blk.term);
                 if succs.is_empty() {
-                    tmp.copy_from_slice(&pdom[exit * words..(exit + 1) * words]);
-                    first = false;
+                    rpreds[exit].push(b);
                 } else {
                     for &s in &*succs {
-                        if s < nb && exit_reach[s] {
-                            let s_row = &pdom[s * words..(s + 1) * words];
-                            if first {
-                                tmp.copy_from_slice(s_row);
-                                first = false;
-                            } else {
-                                for k in 0..words {
-                                    tmp[k] &= s_row[k];
-                                }
-                            }
+                        if s < nb && reached[s] {
+                            rpreds[s].push(b);
                         }
                     }
                 }
-                if first {
+            }
+            let mut exit_reach = vec![false; total];
+            let mut post = Vec::with_capacity(total);
+            let mut dfs: Vec<(usize, usize)> = Vec::new();
+            exit_reach[exit] = true;
+            dfs.push((exit, 0));
+            while let Some((u, idx)) = dfs.last_mut() {
+                let u = *u;
+                if *idx < rpreds[u].len() {
+                    let p = rpreds[u][*idx];
+                    *idx += 1;
+                    if !exit_reach[p] {
+                        exit_reach[p] = true;
+                        dfs.push((p, 0));
+                    }
+                } else {
+                    post.push(u);
+                    dfs.pop();
+                }
+            }
+            post.reverse();
+            drop(rpreds);
+            drop(dfs);
+            let mut rpo_idx = vec![usize::MAX; total];
+            for (i, &u) in post.iter().enumerate() {
+                rpo_idx[u] = i;
+            }
+            let mut ipdom = vec![usize::MAX; total];
+            ipdom[exit] = exit;
+            let intersect =
+                |mut a: usize, mut b: usize, ipdom: &[usize], rpo_idx: &[usize]| -> usize {
+                    while a != b {
+                        while rpo_idx[a] > rpo_idx[b] {
+                            a = ipdom[a];
+                        }
+                        while rpo_idx[b] > rpo_idx[a] {
+                            b = ipdom[b];
+                        }
+                    }
+                    a
+                };
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for &b in &post[1..] {
+                    let succs = successors(self.blocks[b].term);
+                    let mut new_id = usize::MAX;
+                    if succs.is_empty() {
+                        new_id = exit;
+                    } else {
+                        for &s in &*succs {
+                            if s < nb && exit_reach[s] && ipdom[s] != usize::MAX {
+                                new_id = if new_id == usize::MAX {
+                                    s
+                                } else {
+                                    intersect(new_id, s, &ipdom, &rpo_idx)
+                                };
+                            }
+                        }
+                    }
+                    if new_id != usize::MAX && new_id != ipdom[b] {
+                        ipdom[b] = new_id;
+                        changed = true;
+                    }
+                }
+            }
+            drop(rpo_idx);
+            let mut first_child = vec![usize::MAX; total];
+            let mut next_sibling = vec![usize::MAX; total];
+            for &u in &post[1..] {
+                let p = ipdom[u];
+                next_sibling[u] = first_child[p];
+                first_child[p] = u;
+            }
+            drop(post);
+            drop(ipdom);
+            let mut tin = vec![u32::MAX; total];
+            let mut tout = vec![0u32; total];
+            let mut timer = 0u32;
+            let mut tour: Vec<(usize, bool)> = Vec::with_capacity(total);
+            tour.push((exit, false));
+            while let Some((u, exiting)) = tour.pop() {
+                if exiting {
+                    tout[u] = timer;
                     continue;
                 }
-                bit_set(&mut tmp, b);
-                let b_row = &mut pdom[b * words..(b + 1) * words];
-                if &*b_row != tmp.as_slice() {
-                    b_row.copy_from_slice(&tmp);
-                    changed = true;
+                tin[u] = timer;
+                timer += 1;
+                tour.push((u, true));
+                let mut c = first_child[u];
+                while c != usize::MAX {
+                    tour.push((c, false));
+                    c = next_sibling[c];
                 }
             }
-            if !changed {
-                break;
-            }
-        }
+            exit_reach.truncate(nb);
+            tin.truncate(nb);
+            tout.truncate(nb);
+            (exit_reach, tin, tout)
+        };
 
         let mut ctrl_targets: Vec<Vec<usize>> = vec![Vec::new(); nb];
-        let mut visited = vec![false; nb];
+        let mut seen_gen = vec![0u32; nb];
+        let mut stamp = 0u32;
         let mut q = Vec::new();
         for b in 0..nb {
             if !reached[b] {
@@ -13876,17 +14247,23 @@ impl Module {
             if t == f {
                 continue;
             }
-            visited.fill(false);
+            if stamp == u32::MAX {
+                seen_gen.fill(0);
+                stamp = 0;
+            }
+            stamp += 1;
             q.clear();
             for s in [t, f] {
                 if s < nb
                     && reached[s]
-                    && !visited[s]
+                    && seen_gen[s] != stamp
                     && !(exit_reach[b]
+                        && exit_reach[s]
                         && s != b
-                        && bit_get(&pdom[b * words..(b + 1) * words], s))
+                        && tin[s] <= tin[b]
+                        && tout[b] <= tout[s])
                 {
-                    visited[s] = true;
+                    seen_gen[s] = stamp;
                     q.push(s);
                 }
             }
@@ -13897,12 +14274,14 @@ impl Module {
                 for &s in &*successors(self.blocks[x].term) {
                     if s < nb
                         && reached[s]
-                        && !visited[s]
+                        && seen_gen[s] != stamp
                         && !(exit_reach[b]
-                        && s != b
-                        && bit_get(&pdom[b * words..(b + 1) * words], s))
+                            && exit_reach[s]
+                            && s != b
+                            && tin[s] <= tin[b]
+                            && tout[b] <= tout[s])
                     {
-                        visited[s] = true;
+                        seen_gen[s] = stamp;
                         q.push(s);
                     }
                 }
@@ -14227,12 +14606,14 @@ impl Module {
             old += 1;
             used[old - 1]
         });
-        self.func_ids = self
-            .funcs
-            .iter()
-            .enumerate()
-            .map(|(i, f)| (f.name.clone(), i as u32))
-            .collect();
+        self.func_ids.retain(|_, id| {
+            if used[*id as usize] {
+                *id = new[*id as usize];
+                true
+            } else {
+                false
+            }
+        });
         // Instructions that left their block keep a stale number: nothing
         // reads them again; only remap calls still live in blocks so a later
         // drop pass never indexes past the shortened `used` vector.

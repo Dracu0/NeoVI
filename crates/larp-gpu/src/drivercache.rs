@@ -128,6 +128,31 @@ fn physical_pressure(sample: Option<(u64, u64)>, floor: Option<u64>) -> bool {
     matches!((sample, floor), (Some((commit, ram)), Some(limit)) if ram < limit && commit >= limit)
 }
 
+/// Cooldown between re-trims of already-trimmed DXCache views in `Automatic`
+/// mode so active shader compilation does not thrash on soft page faults.
+#[derive(Default)]
+struct RetrimGate {
+    last: Option<Instant>,
+}
+
+impl RetrimGate {
+    const COOLDOWN: Duration = Duration::from_secs(20);
+
+    fn ready(&self, now: Instant) -> bool {
+        self.last
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= Self::COOLDOWN)
+    }
+
+    fn try_start(&mut self, now: Instant, pressure: impl FnOnce() -> bool) -> bool {
+        if self.ready(now) && pressure() {
+            self.last = Some(now);
+            true
+        } else {
+            false
+        }
+    }
+}
+
 // A large mapped DXCache can consume physical RAM before a normal check.
 // Pull one check forward after two consecutive low samples.
 // This idle worker never takes the pipeline queue lock. Commit pressure alone
@@ -205,9 +230,10 @@ fn run(schedule: Schedule, mut adaptive: bool) {
     let mut done: Vec<CacheView> = Vec::new();
     let trim = schedule != Schedule::Report;
     let every = schedule.interval();
+    let automatic = adaptive && schedule == Schedule::Automatic;
     let trial = adaptive && schedule == Schedule::Pressure;
     let step = Duration::from_millis(if trial { 500 } else { 1000 });
-    let mut inspect = |look: Option<u32>, early: bool| {
+    let mut inspect = |look: Option<u32>, early: bool, retrim: &mut RetrimGate| {
         let t0 = Instant::now();
         let views = find();
         done.retain(|view| views.contains(view));
@@ -237,6 +263,34 @@ fn run(schedule: Schedule, mut adaptive: bool) {
                 skipped += missed;
                 if missed == 0 {
                     done.push(view.clone());
+                }
+            }
+        }
+        if automatic && earlier > 0 {
+            let pressure = || {
+                physical_pressure(
+                    crate::pipeline::avail_memory_headroom(),
+                    crate::pipeline::drawn_preload_floor(),
+                )
+            };
+            if retrim.try_start(Instant::now(), &pressure) {
+                let mut retried = 0;
+                for view in &done[..earlier] {
+                    if !pressure() {
+                        break;
+                    }
+                    retried += 1;
+                    skipped += take_out(view);
+                }
+                if retried > 0 {
+                    tracing::info!(
+                        look = ?look,
+                        retried,
+                        skipped,
+                        after_commit_physical_mb = ?headroom(),
+                        elapsed_ms = t0.elapsed().as_millis(),
+                        "driver shader cache: re-trimmed views under physical RAM pressure"
+                    );
                 }
             }
         }
@@ -300,10 +354,13 @@ fn run(schedule: Schedule, mut adaptive: bool) {
     };
     let proactive = adaptive;
     let mut bursts = BurstTimer::default();
+    let mut retrim = RetrimGate::default();
     for look in 1..=LOOKS {
         let mut sleep = |dt| {
             if proactive {
-                bursts.wait(Some(Instant::now() + dt), || inspect(None, false));
+                bursts.wait(Some(Instant::now() + dt), || {
+                    inspect(None, false, &mut retrim)
+                });
             } else {
                 std::thread::sleep(dt);
             }
@@ -329,12 +386,28 @@ fn run(schedule: Schedule, mut adaptive: bool) {
         if early {
             tracing::info!(look, "driver shader cache: advancing check under sustained startup RAM pressure");
         }
-        inspect(Some(look), early);
+        inspect(Some(look), early, &mut retrim);
         adaptive &= schedule.keep_waiting(look, early);
         PRESSURE_CHECK.store(adaptive, Ordering::Relaxed);
     }
     if proactive {
-        bursts.wait(None, || inspect(None, false));
+        if automatic {
+            loop {
+                bursts.wait(Some(Instant::now() + RetrimGate::COOLDOWN), || {
+                    inspect(None, false, &mut retrim)
+                });
+                if retrim.ready(Instant::now())
+                    && physical_pressure(
+                        crate::pipeline::avail_memory_headroom(),
+                        crate::pipeline::drawn_preload_floor(),
+                    )
+                {
+                    inspect(None, false, &mut retrim);
+                }
+            }
+        } else {
+            bursts.wait(None, || inspect(None, false, &mut retrim));
+        }
     }
 }
 
@@ -889,6 +962,27 @@ mod tests {
             path: String::new(),
         };
         assert_eq!(take_out(&view), 2);
+    }
+
+    #[test]
+    fn automatic_retrim_gate_enforces_cooldown_and_skips_pressure_query_while_cooling() {
+        let mut gate = RetrimGate::default();
+        let start = Instant::now();
+        assert!(!gate.try_start(start, || false));
+        assert!(gate.ready(start));
+        assert!(gate.try_start(start, || true));
+        assert!(!gate.ready(start + RetrimGate::COOLDOWN - Duration::from_secs(1)));
+        let mut queried = false;
+        assert!(!gate.try_start(start + RetrimGate::COOLDOWN - Duration::from_secs(1), || {
+            queried = true;
+            true
+        }));
+        assert!(!queried);
+        let after = start + RetrimGate::COOLDOWN;
+        assert!(gate.ready(after));
+        assert!(!gate.try_start(after, || false));
+        assert!(gate.ready(after));
+        assert!(gate.try_start(after, || true));
     }
 
     #[test]

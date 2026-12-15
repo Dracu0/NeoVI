@@ -1,7 +1,7 @@
 //! Temporary names for placed buffer views of per-frame memory.
 //!
 //! A compact descriptor record carries a ring slot and epoch. A slot may
-//! be reused after 300 idle frames. Stale records then resolve to no view.
+//! be reused after 90 idle frames. Stale records then resolve to no view.
 //! Shapes that recur across frames are numbered in the permanent table.
 
 use std::sync::OnceLock;
@@ -37,7 +37,7 @@ const EPOCH_MASK: u64 = (1 << EPOCH_BITS) - 1;
 const WRITING: u64 = 1 << EPOCH_BITS;
 const FRAME_SHIFT: u32 = EPOCH_BITS + 1;
 /// Frames a slot's view must be unused before the slot is taken again.
-pub(super) const AGE: u64 = 300;
+pub(super) const AGE: u64 = 90;
 const PAGE: usize = 1 << 10;
 /// A placed view as words: whether unordered, the resource description,
 /// the view's description.
@@ -141,15 +141,27 @@ pub(super) fn name(view: &View) -> Option<u64> {
     let words = encode(view)?;
     let now = now();
     for tries in 0..192 {
-        // (No idle slot in 64 looks: the ring grows, while it can.)
-        if tries > 0 && tries % 64 == 0 {
-            let limit = LIMIT.load(Relaxed);
+        let mut limit = LIMIT.load(Relaxed);
+        // Probe the opposite half of the current ring before growing, and grow
+        // at most once per call so one hot run cannot double the ring twice.
+        if tries == 128 {
             if limit >= RING {
                 break;
             }
-            let _ = LIMIT.compare_exchange(limit, limit * 2, Relaxed, Relaxed);
+            let next = (limit * 2).min(RING);
+            let _ = LIMIT.compare_exchange(limit, next, Relaxed, Relaxed);
+            limit = LIMIT.load(Relaxed);
         }
-        let idx = CURSOR.fetch_add(1, Relaxed) as usize % LIMIT.load(Relaxed);
+        let cursor = CURSOR.fetch_add(1, Relaxed) as usize;
+        let idx = if tries < 64 {
+            cursor % limit
+        } else if tries < 128 {
+            cursor.wrapping_add(limit / 2) % limit
+        } else {
+            // Prefer the newly added upper half instead of re-probing the hot range.
+            let half = limit / 2;
+            half + (cursor % half)
+        };
         if let Some(epoch) = page(idx / PAGE)[idx % PAGE].write(now, &words) {
             return Some(epoch << RING_BITS | idx as u64);
         }

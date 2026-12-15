@@ -14,8 +14,6 @@
 use std::cell::RefCell;
 use std::sync::Mutex;
 
-use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualProtect};
-
 use crate::detour::{DetourError, call_site};
 
 /// A site: the function its call named, and what runs after it (with the
@@ -113,23 +111,15 @@ pub unsafe fn call_after(target: usize, old: &[u8; 5], after: fn(usize, usize), 
         sites.push(Site { callee, after, cookie });
         sites.len() - 1
     };
-    // `mov r11, site; mov rax, thunk; jmp rax`, in a page of its own.
+    // `mov r11, site; mov rax, thunk; jmp rax`, sub-allocated from a shared slab near `target`.
     let mut code = [0xCCu8; STUB];
     code[..2].copy_from_slice(&[0x49, 0xBB]);
     code[2..10].copy_from_slice(&(site as u64).to_le_bytes());
     code[10..12].copy_from_slice(&[0x48, 0xB8]);
     code[12..20].copy_from_slice(&(larp_after_thunk as *const () as u64).to_le_bytes());
     code[20..22].copy_from_slice(&[0xFF, 0xE0]);
-    // SAFETY: a fresh allocation of ours, written and then made executable;
+    let stub = crate::callhook::place_near(target, &code).map_err(|_| DetourError::NoRoom(target))?;
+    // SAFETY: the slab stub is executable and within `rel32` reach of `target`;
     // the call is replaced as `call_site` requires, by contract.
-    unsafe {
-        let stub = VirtualAlloc(std::ptr::null(), STUB, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as usize;
-        if stub == 0 {
-            return Err(DetourError::NoRoom(target));
-        }
-        std::ptr::copy_nonoverlapping(code.as_ptr(), stub as *mut u8, STUB);
-        let mut was = 0u32;
-        VirtualProtect(stub as *const _, STUB, PAGE_EXECUTE_READ, &mut was);
-        call_site(target, old, stub)
-    }
+    unsafe { call_site(target, old, stub) }
 }

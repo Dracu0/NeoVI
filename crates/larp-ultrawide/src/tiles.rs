@@ -166,18 +166,22 @@ pub fn widen(container: &[u8]) -> Option<Vec<u8>> {
     if count > 64 {
         return None;
     }
-    let mut parts: Vec<Vec<u8>> = vec![];
+    let mut parts: Vec<&[u8]> = Vec::with_capacity(count);
     for i in 0..count {
         let at = u32_at(container, 32 + 4 * i)?;
-        parts.push(container.get(at..at.checked_add(8 + u32_at(container, at + 4)?)?)?.to_vec());
+        let size = u32_at(container, at.checked_add(4)?)?;
+        parts.push(container.get(at..at.checked_add(8usize.checked_add(size)?)?)?);
     }
-    let part = parts.iter_mut().find(|p| p.starts_with(b"DXIL"))?;
-    let mut data = part.split_off(8);
-    if data.get(XDAT..XDAT + 4)? != b"XDAT" {
+    let dxil_idx = parts.iter().position(|p| p.starts_with(b"DXIL"))?;
+    let old_data = parts[dxil_idx].get(8..)?;
+    if old_data.get(XDAT..XDAT + 4)? != b"XDAT" {
         return None;
     }
-    let entry = (0..u32_at(&data, XDAT + 4)?.min(64)).map(|e| XDAT + 12 + 12 * e).find(|&e| u32_at(&data, e) == Some(KIND_NATIVE))?;
-    let blob = data.get(u32_at(&data, entry + 4)?..)?;
+    let entry = (0..u32_at(old_data, XDAT + 4)?.min(64)).map(|e| XDAT + 12 + 12 * e).find(|&e| u32_at(old_data, e) == Some(KIND_NATIVE))?;
+    if entry + 12 > old_data.len() {
+        return None;
+    }
+    let blob = old_data.get(u32_at(old_data, entry + 4)?..)?;
     if blob.get(..4)? != b"XBCH" || u32_at(blob, 4)? != 3 {
         return None;
     }
@@ -194,6 +198,7 @@ pub fn widen(container: &[u8]) -> Option<Vec<u8>> {
     }
     // The new blob goes at the end of the part (it may pack larger than the old one).
     let new = miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6);
+    let mut data = old_data.to_vec();
     data.resize(data.len().next_multiple_of(4), 0);
     let off = data.len();
     data.extend(b"XBCH");
@@ -204,14 +209,21 @@ pub fn widen(container: &[u8]) -> Option<Vec<u8>> {
     put(&mut data, entry + 4, off);
     put(&mut data, entry + 8, 24 + new.len());
     data.resize(data.len().next_multiple_of(4), 0);
-    put(part, 4, data.len());
-    part.extend(data);
 
-    let mut out = container.get(..32 + 4 * count)?.to_vec();
+    let header_len = 32 + 4 * count;
+    let total = header_len + parts.iter().enumerate().map(|(i, p)| if i == dxil_idx { 8 + data.len() } else { p.len() }).sum::<usize>();
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(container.get(..header_len)?);
     for (i, p) in parts.iter().enumerate() {
         let at = out.len();
         put(&mut out, 32 + 4 * i, at);
-        out.extend(p);
+        if i == dxil_idx {
+            out.extend_from_slice(b"DXIL");
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&data);
+        } else {
+            out.extend_from_slice(p);
+        }
     }
     let len = out.len();
     put(&mut out, 24, len);
@@ -273,15 +285,16 @@ unsafe extern "system" fn stream(this: usize, desc: *const [usize; 2], iid: usiz
     let f: CreateStream = unsafe { std::mem::transmute(ORIGINAL.get().unwrap()[2]) };
     let Some(&[size, data]) = (unsafe { desc.as_ref() }) else { return unsafe { f(this, desc, iid, out) } };
     if data != 0 {
-        let mut copy = unsafe { std::slice::from_raw_parts(data as *const u64, size / 8) }.to_vec();
+        let words = unsafe { std::slice::from_raw_parts(data as *const u64, size / 8) };
         let mut at = 0;
-        while at < copy.len() {
+        while at < words.len() {
             // words of a subobject of each type a compute pipeline has
-            at += match copy[at] as u32 {
+            at += match words[at] as u32 {
                 0 => 2,
                 6 => {
-                    let Some(&[code, len]) = copy.get(at + 1..at + 3) else { break };
+                    let Some(&[code, len]) = words.get(at + 1..at + 3) else { break };
                     let Some(new) = (unsafe { widened(code as usize, len as usize) }) else { break };
+                    let mut copy = words.to_vec();
                     (copy[at + 1], copy[at + 2]) = (new.as_ptr() as u64, new.len() as u64);
                     let changed = [size, copy.as_ptr() as usize];
                     return unsafe { f(this, &changed, iid, out) };

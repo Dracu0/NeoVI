@@ -180,16 +180,25 @@ const RESERVE_MOST: u64 = 1 << 30;
 const HELD: Duration = Duration::from_millis(50);
 
 /// The last look at the system: the frame and the time of it, what it
-/// gave, and the bytes of the streamed textures' heaps then.
+/// gave, the bytes of the streamed textures' heaps then, the current
+/// spend-tracker look generation, and any units carried from the prior look.
 struct Look {
     frame: u64,
     at: Option<Instant>,
     figures: Option<Figures>,
     heaps: u64,
     placed_look: u64,
+    carried_units: u64,
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, placed_look: 0 });
+static LOOK: Mutex<Look> = Mutex::new(Look {
+    frame: 0,
+    at: None,
+    figures: None,
+    heaps: 0,
+    placed_look: 0,
+    carried_units: 0,
+});
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
@@ -200,22 +209,25 @@ fn look() -> (Option<Figures>, u64) {
 }
 
 fn look_state() -> (Option<Figures>, u64, u64) {
-    let (fresh, seen) = {
+    let ((fresh, entered_over), seen) = {
         let mut l = LOOK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let fresh = refresh_look(&mut l);
-        (fresh, (l.figures, l.heaps, l.placed_look))
+        let refreshed = refresh_look(&mut l);
+        (refreshed, (l.figures, l.heaps, l.placed_look))
     };
-    advise(fresh);
+    advise(fresh, entered_over);
     seen
 }
 
 /// A line for the player when the system's budget falls
-/// (`LARP_BUDGET_ADVISOR`), from figures [`refresh_look`] just took. Called
-/// after [`LOOK`] is let go: the line is written to the log, and no lock
-/// waits on that.
-fn advise(fresh: Option<Figures>) {
+/// (`LARP_BUDGET_ADVISOR`), from figures [`refresh_look`] just took, plus an
+/// immediate empty-block trim on the transition over target. Called after
+/// [`LOOK`] is let go: neither log I/O nor `ID3D12Heap::Release` holds `LOOK`.
+fn advise(fresh: Option<Figures>, entered_over: bool) {
+    if entered_over {
+        crate::texheap::trim_empty();
+    }
     if let Some(f) = fresh {
         advisor::looked(f.system, f.used);
         reserve_video_memory_with_figures(f.system, f.target());
@@ -223,13 +235,32 @@ fn advise(fresh: Option<Figures>) {
 }
 
 /// Takes the figures again where this frame's are missing or old. Returns
-/// them when they were taken now, for [`advise`].
-fn refresh_look(l: &mut Look) -> Option<Figures> {
+/// them when they were taken now, along with whether VRAM just crossed over
+/// target, for [`advise`].
+fn refresh_look(l: &mut Look) -> (Option<Figures>, bool) {
     let frame = crate::frame::current();
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
-        return None;
+        return (None, false);
     }
-    l.figures = fresh_figures();
+    let prev_used = l.figures.map(|f| f.used);
+    let prev_heaps = l.heaps;
+    let prev_carried_units = l.carried_units;
+
+    let next_figures = fresh_figures();
+    let next_heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+    let texheap_delta = next_heaps.saturating_sub(prev_heaps);
+
+    let (next_look, next_carried_units) = reset_placed_word_with_carry(&PLACED_SINCE, |cur_units| {
+        carry_units_for_refresh(
+            prev_used,
+            next_figures.map(|f| f.used),
+            prev_carried_units,
+            cur_units,
+            texheap_delta,
+        )
+    });
+
+    l.figures = next_figures;
     if let Some(f) = l.figures
         && f.budget != 0
     {
@@ -237,14 +268,17 @@ fn refresh_look(l: &mut Look) -> Option<Figures> {
         let next = next_tight_budget(prev, f.budget);
         TIGHT_BUDGET.store(if next { TIGHT_YES } else { TIGHT_NORMAL }, Relaxed);
     }
-    l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
-    l.placed_look = reset_placed_word(&PLACED_SINCE);
+    let over = l.figures.is_some_and(|f| f.budget != 0 && f.used > f.target());
+    let entered_over = crate::texheap::set_over_budget(over);
+    l.heaps = next_heaps;
+    l.placed_look = next_look;
+    l.carried_units = next_carried_units;
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
-    l.figures
+    (l.figures, entered_over)
 }
 
 /// Sample after a large allocation without resetting this frame's placement accounting.
@@ -263,9 +297,12 @@ pub(crate) fn figures() -> Option<Figures> {
     look().0
 }
 
-fn figures_with_look() -> (Option<Figures>, u64) {
-    let (figures, _, placed_look) = look_state();
-    (figures, placed_look)
+fn snapshot_with_texheap() -> (Option<Figures>, u64, u64) {
+    let (figures, at_look_heaps, expected_look) = look_state();
+    let grown = figures.map_or(0, |_| {
+        crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look_heaps))
+    });
+    (figures, grown, expected_look)
 }
 
 /// The texture detail the player asked for (`larp_game` `settings.rs`
@@ -652,26 +689,58 @@ pub fn texture_drop_status() -> String {
 }
 
 /// Whether the streamed textures' heaps may grow by `bytes`: the use, with
-/// what those heaps grew by since the frame's look, stays at or under the
-/// target. With no figures, they may.
+/// what those heaps grew by and what `reserve_place`/`reserve_grow` reserved
+/// since the frame's look, stays at or under the target. With no figures, they
+/// may.
 pub(crate) fn may_grow(bytes: u64) -> bool {
-    let (Some(f), at_look) = look() else { return true };
-    let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-    f.used + grown + bytes <= f.target()
+    let (Some(f), grown, expected_look) = snapshot_with_texheap() else { return true };
+    let placed = placed_bytes_for_look(&PLACED_SINCE, expected_look);
+    f.used
+        .saturating_add(grown)
+        .saturating_add(placed)
+        .saturating_add(bytes)
+        <= f.target()
 }
 
-/// Reserves `bytes` against the card-memory placement budget and returns a
-/// token to release with [`release_place`] if placing on card memory fails.
+/// Reserves `bytes` for a texture-pool heap growth against the card's target,
+/// sharing [`PLACED_SINCE`] and `texheap` growth accounting with
+/// [`reserve_place`]. Release the returned token with [`release_place`] after
+/// `AllocateMemory` finishes.
+pub(crate) fn reserve_grow(bytes: u64) -> Option<PlaceReservation> {
+    reserve_against_cap_with(&PLACED_SINCE, snapshot_with_texheap, |f| f.target(), bytes)
+}
+
+/// Reserves `bytes` against the card-memory placement budget (accounting for
+/// both [`PLACED_SINCE`] reservations and `texheap` growth since the look) and
+/// returns a token to release with [`release_place`] if placing on card memory
+/// fails.
 ///
 /// With no figures, returns a zero-unit reservation so placement may proceed.
 pub(crate) fn reserve_place(bytes: u64) -> Option<PlaceReservation> {
-    reserve_place_with(&PLACED_SINCE, figures_with_look, upscaler_on(), bytes)
+    let upscaler = upscaler_on();
+    reserve_against_cap_with(
+        &PLACED_SINCE,
+        snapshot_with_texheap,
+        |f| placement_cap(f.budget, upscaler),
+        bytes,
+    )
 }
 
 /// Releases an unused placement reservation back into [`PLACED_SINCE`] if the
 /// look active when it was reserved is still current.
 pub(crate) fn release_place(res: PlaceReservation) {
     release_place_word(&PLACED_SINCE, res);
+}
+
+fn placed_bytes_for_look(placed: &impl PlacedWord, expected_look: u64) -> u64 {
+    let expected_look = expected_look & PLACED_LOOK_MASK;
+    let word = placed.load_acquire();
+    let live_look = (word >> PLACED_UNITS_BITS) & PLACED_LOOK_MASK;
+    if live_look == expected_look {
+        (word & PLACED_UNITS_MASK).saturating_mul(PLACED_UNIT)
+    } else {
+        0
+    }
 }
 
 enum ReserveAttempt {
@@ -684,7 +753,8 @@ fn try_reserve_for_look(
     placed: &impl PlacedWord,
     expected_look: u64,
     figures: Option<Figures>,
-    upscaler: bool,
+    grown: u64,
+    cap: u64,
     bytes: u64,
 ) -> ReserveAttempt {
     let expected_look = expected_look & PLACED_LOOK_MASK;
@@ -700,7 +770,7 @@ fn try_reserve_for_look(
     if units > PLACED_UNITS_MASK {
         return ReserveAttempt::OverBudget;
     }
-    let cap = placement_cap(f.budget, upscaler);
+    let base_used = f.used.saturating_add(grown);
     let mut saw_stale = false;
     let updated = placed.update(|cur| {
         let look = (cur >> PLACED_UNITS_BITS) & PLACED_LOOK_MASK;
@@ -713,7 +783,7 @@ fn try_reserve_for_look(
         let Some(new_units) = cur_units.checked_add(units).filter(|&u| u <= PLACED_UNITS_MASK) else {
             return None;
         };
-        let total = f.used.saturating_add(new_units.saturating_mul(PLACED_UNIT));
+        let total = base_used.saturating_add(new_units.saturating_mul(PLACED_UNIT));
         (total <= cap).then_some((look << PLACED_UNITS_BITS) | new_units)
     });
     match updated {
@@ -723,21 +793,40 @@ fn try_reserve_for_look(
     }
 }
 
-fn reserve_place_with<W: PlacedWord>(
+fn reserve_against_cap_with<W: PlacedWord>(
     placed: &W,
-    mut snapshot: impl FnMut() -> (Option<Figures>, u64),
-    upscaler: bool,
+    mut snapshot: impl FnMut() -> (Option<Figures>, u64, u64),
+    cap_for: impl Fn(Figures) -> u64,
     bytes: u64,
 ) -> Option<PlaceReservation> {
     for _ in 0..8 {
-        let (figures, expected_look) = snapshot();
-        match try_reserve_for_look(placed, expected_look, figures, upscaler, bytes) {
+        let (figures, grown, expected_look) = snapshot();
+        let cap = figures.map_or(0, &cap_for);
+        match try_reserve_for_look(placed, expected_look, figures, grown, cap, bytes) {
             ReserveAttempt::Reserved(res) => return Some(res),
             ReserveAttempt::OverBudget => return None,
             ReserveAttempt::StaleLook => {}
         }
     }
     None
+}
+
+#[cfg(test)]
+fn reserve_place_with<W: PlacedWord>(
+    placed: &W,
+    mut snapshot: impl FnMut() -> (Option<Figures>, u64),
+    upscaler: bool,
+    bytes: u64,
+) -> Option<PlaceReservation> {
+    reserve_against_cap_with(
+        placed,
+        || {
+            let (figures, expected_look) = snapshot();
+            (figures, 0, expected_look)
+        },
+        |f| placement_cap(f.budget, upscaler),
+        bytes,
+    )
 }
 
 fn release_place_word(placed: &impl PlacedWord, res: PlaceReservation) {
@@ -816,18 +905,12 @@ pub(crate) fn compaction_threshold_for(f: Figures, upscaler: bool) -> u64 {
 }
 
 fn placement_room() -> u64 {
-    let (figures, _, expected_look) = look_state();
+    let (figures, grown, expected_look) = snapshot_with_texheap();
     let Some(f) = figures else {
         return 0;
     };
-    let word = PLACED_SINCE.load(Acquire);
-    let live_look = (word >> PLACED_UNITS_BITS) & PLACED_LOOK_MASK;
-    let placed = if live_look == expected_look {
-        (word & PLACED_UNITS_MASK).saturating_mul(PLACED_UNIT)
-    } else {
-        0
-    };
-    placement_room_since(f, placed, upscaler_on())
+    let placed = placed_bytes_for_look(&PLACED_SINCE, expected_look);
+    placement_room_since(f, grown.saturating_add(placed), upscaler_on())
 }
 
 /// Cached DXGI / D3D12 architecture facts for the active GPU adapter.
@@ -1294,13 +1377,48 @@ pub(crate) struct PlaceReservation {
 /// since the last look at the system (lower 40 bits).
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
 
-fn reset_placed_word(placed: &impl PlacedWord) -> u64 {
+/// Computes how many units of new within-look spend (reservations added during
+/// the closing look beyond `prev_carried_units`, plus `texheap_delta`) DXGI has
+/// not yet reflected in `next_used - prev_used`. Previous carry is excluded so
+/// freed allocations can never ratchet carry upward across multiple looks.
+fn carry_units_for_refresh(
+    prev_used: Option<u64>,
+    next_used: Option<u64>,
+    prev_carried_units: u64,
+    cur_units: u64,
+    texheap_delta: u64,
+) -> u64 {
+    let (Some(prev), Some(next)) = (prev_used, next_used) else {
+        return 0;
+    };
+    let dxgi_delta = next.saturating_sub(prev);
+    let new_placed_bytes = cur_units
+        .saturating_sub(prev_carried_units)
+        .saturating_mul(PLACED_UNIT);
+    let unreflected = new_placed_bytes
+        .saturating_add(texheap_delta)
+        .saturating_sub(dxgi_delta);
+    unreflected.div_ceil(PLACED_UNIT).min(PLACED_UNITS_MASK)
+}
+
+fn reset_placed_word_with_carry(
+    placed: &impl PlacedWord,
+    mut carry_units: impl FnMut(u64) -> u64,
+) -> (u64, u64) {
     let mut next_look = 0;
+    let mut next_carry = 0;
     let _ = placed.update(|cur| {
+        let cur_units = cur & PLACED_UNITS_MASK;
         next_look = ((cur >> PLACED_UNITS_BITS).wrapping_add(1)) & PLACED_LOOK_MASK;
-        Some(next_look << PLACED_UNITS_BITS)
+        next_carry = carry_units(cur_units).min(PLACED_UNITS_MASK);
+        Some((next_look << PLACED_UNITS_BITS) | next_carry)
     });
-    next_look
+    (next_look, next_carry)
+}
+
+#[cfg(test)]
+fn reset_placed_word(placed: &impl PlacedWord) -> u64 {
+    reset_placed_word_with_carry(placed, |_| 0).0
 }
 
 // What was given up and what went past the target, since the last line.
@@ -1901,5 +2019,71 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn unified_spend_tracker_prevents_double_spending_between_grow_and_place() {
+        let placed = AtomicU64::new(0);
+        let budget = 8u64 << 30;
+        let cap = placement_cap(budget, false);
+        let figures = Some(Figures { system: budget, budget, used: cap - (64 << 20) });
+
+        // texheap growth consumes 40 MiB -> only 24 MiB left for reserve_place.
+        assert!(
+            reserve_against_cap_with(&placed, || (figures, 40 << 20, 0), |f| placement_cap(f.budget, false), 32 << 20)
+                .is_none(),
+            "reserve_place must account for texheap growth since look"
+        );
+        let place_res =
+            reserve_against_cap_with(&placed, || (figures, 40 << 20, 0), |f| placement_cap(f.budget, false), 24 << 20)
+                .expect("24 MiB fits after 40 MiB texheap growth");
+
+        // Now reserve_grow shares the same PLACED_SINCE word and texheap delta.
+        let f = figures.unwrap();
+        let tight_figures = Some(Figures { used: f.target() - (48 << 20), ..f });
+        assert!(
+            reserve_against_cap_with(&placed, || (tight_figures, 16 << 20, 0), |f| f.target(), 16 << 20).is_none(),
+            "reserve_grow must account for 24 MiB reserve_place + 16 MiB texheap growth"
+        );
+        assert!(
+            reserve_against_cap_with(&placed, || (tight_figures, 16 << 20, 0), |f| f.target(), 8 << 20).is_some(),
+            "8 MiB fits within remaining target headroom"
+        );
+        release_place_word(&placed, place_res);
+    }
+
+    #[test]
+    fn look_refresh_carries_unreflected_spend_once_without_ratcheting() {
+        let placed = AtomicU64::new(0);
+        let budget = 8u64 << 30;
+        let f0 = Some(Figures { system: budget, budget, used: 5 * GIB });
+        let _ = reserve_against_cap_with(&placed, || (f0, 0, 0), |f| placement_cap(f.budget, false), 36 << 20)
+            .expect("36 MiB fits in look 0");
+
+        // Look 1: DXGI lagged (still 5 GiB) and texheap also grew 64 MiB -> carry 100 MiB.
+        let (look1, carry1) = reset_placed_word_with_carry(&placed, |cur_units| {
+            carry_units_for_refresh(Some(5 * GIB), Some(5 * GIB), 0, cur_units, 64 << 20)
+        });
+        assert_eq!(look1, 1);
+        assert_eq!(carry1.saturating_mul(PLACED_UNIT), 100 << 20);
+        assert_eq!(placed_bytes_for_look(&placed, look1), 100 << 20);
+
+        // Look 1 adds 20 MiB more, then Look 2 sees DXGI rise by 100 MiB -> carry only 20 MiB.
+        let _ = reserve_against_cap_with(&placed, || (f0, 0, look1), |f| placement_cap(f.budget, false), 20 << 20)
+            .expect("20 MiB fits in look 1");
+        let (look2, carry2) = reset_placed_word_with_carry(&placed, |cur_units| {
+            carry_units_for_refresh(Some(5 * GIB), Some((5 * GIB) + (100 << 20)), carry1, cur_units, 0)
+        });
+        assert_eq!(look2, 2);
+        assert_eq!(carry2, 0, "DXGI caught up to all 20 MiB of new spend; prior carry1 does not ratchet");
+
+        // Without new spend or texheap growth, carry stays 0 even when DXGI drops.
+        let (_, carry3) = reset_placed_word_with_carry(&placed, |cur_units| {
+            carry_units_for_refresh(Some(5 * GIB), Some(4 * GIB), carry1, cur_units, 0)
+        });
+        assert_eq!(carry3, 0);
+        // No baseline -> never carry.
+        assert_eq!(carry_units_for_refresh(None, Some(5 * GIB), 0, 1024, 64 << 20), 0);
+        assert_eq!(carry_units_for_refresh(Some(5 * GIB), None, 0, 1024, 64 << 20), 0);
     }
 }

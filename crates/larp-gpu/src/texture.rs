@@ -159,13 +159,12 @@ fn desc_matches(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
         && a.Flags == b.Flags
 }
 
-/// The buffer a texture the host writes is copied through into the texture
-/// of a view the title placed in its memory in another format
-/// ([`alias`]): every level of every layer as each of the two formats lays
-/// it out for a copy (the same bytes: the texels are as wide), the written
-/// texture's layout first.
+/// Copy plan for a cross-family format cast performed via a pooled transient
+/// device-local scratch buffer ([`SCRATCH_POOL`]): every level of every layer
+/// as each of the two formats lays it out for a copy (the same bytes: the
+/// texels are as wide), the written texture's layout first.
 struct Through {
-    buffer: ID3D12Resource,
+    bytes: u64,
     parts: Vec<(
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
@@ -175,10 +174,133 @@ struct Through {
 /// The most levels times layers [`alias`] copies (a cube of nine levels).
 const ALIAS_PARTS: u32 = 54;
 
-// SAFETY: a device-local buffer only lists record copies with.
-unsafe impl Send for Through {}
-// SAFETY: as above.
-unsafe impl Sync for Through {}
+/// Bounded shared pool of transient scratch buffers used between
+/// `CopyTextureRegion` pairs inside a single command list (returned to
+/// `COMMON` before the call returns and kept alive via `list.keep`).
+const MAX_SCRATCH_BUFFERS: usize = 16;
+const MAX_SCRATCH_BYTES: u64 = 64 << 20;
+const MAX_SCRATCH_BYTES_PRESSURE: u64 = 16 << 20;
+const SCRATCH_IDLE_FRAMES: u64 = 180;
+const SCRATCH_IDLE_PRESSURE_FRAMES: u64 = 30;
+
+struct ScratchEntry {
+    buffer: ID3D12Resource,
+    bytes: u64,
+    last_used_frame: u64,
+}
+
+#[derive(Default)]
+struct ScratchPool {
+    entries: Vec<ScratchEntry>,
+    total_bytes: u64,
+}
+
+// SAFETY: device-local buffers are free-threaded; entries are only checked out
+// when `host::references == 1` (no command list holds them).
+unsafe impl Send for ScratchPool {}
+
+static SCRATCH_POOL: Mutex<ScratchPool> = Mutex::new(ScratchPool {
+    entries: Vec::new(),
+    total_bytes: 0,
+});
+
+fn scratch_alloc_size(bytes: u64) -> u64 {
+    const MIN: u64 = 64 << 10;
+    const POW2_LIMIT: u64 = 16 << 20;
+    if bytes <= POW2_LIMIT {
+        bytes.max(MIN).next_power_of_two()
+    } else {
+        bytes.next_multiple_of(1 << 20)
+    }
+}
+
+fn pick_scratch_index(candidates: impl IntoIterator<Item = (u64, bool)>, need: u64, max_bytes: u64) -> Option<usize> {
+    candidates
+        .into_iter()
+        .enumerate()
+        .filter(|&(_, (bytes, idle))| idle && bytes >= need && bytes <= max_bytes)
+        .min_by_key(|&(_, (bytes, _))| bytes)
+        .map(|(i, _)| i)
+}
+
+fn acquire_scratch(host: &crate::host::Host, bytes: u64) -> Option<(ID3D12Resource, u64)> {
+    let want = scratch_alloc_size(bytes);
+    let max_bytes = want.saturating_mul(2);
+    {
+        let mut pool = SCRATCH_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let idx = pick_scratch_index(
+            pool.entries
+                .iter()
+                .map(|e| (e.bytes, crate::host::references(&e.buffer) == 1)),
+            bytes,
+            max_bytes,
+        );
+        if let Some(i) = idx {
+            let entry = pool.entries.swap_remove(i);
+            pool.total_bytes = pool.total_bytes.saturating_sub(entry.bytes);
+            return Some((entry.buffer, entry.bytes));
+        }
+    }
+    let buffer = host.uav_buffer(crate::hostmem::Pool::Textures, want)?;
+    crate::host::name(&buffer, || format!("alias copy scratch {want:#x}"));
+    Some((buffer, want))
+}
+
+fn release_scratch(buffer: ID3D12Resource, bytes: u64) {
+    let now_frame = crate::frame::current();
+    let max_total = if crate::cardmem::under_pressure() {
+        MAX_SCRATCH_BYTES_PRESSURE
+    } else {
+        MAX_SCRATCH_BYTES
+    };
+    let mut pool = SCRATCH_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if pool.entries.len() < MAX_SCRATCH_BUFFERS && pool.total_bytes.saturating_add(bytes) <= max_total {
+        pool.total_bytes = pool.total_bytes.saturating_add(bytes);
+        pool.entries.push(ScratchEntry {
+            buffer,
+            bytes,
+            last_used_frame: now_frame,
+        });
+    } else {
+        drop(pool);
+        drop(buffer);
+    }
+}
+
+/// Drops idle or over-budget scratch buffers whose `host::references == 1`
+/// outside the pool lock.
+pub(crate) fn trim_scratch() {
+    let now_frame = crate::frame::current();
+    let pressure = crate::cardmem::under_pressure();
+    let idle_frames = if pressure {
+        SCRATCH_IDLE_PRESSURE_FRAMES
+    } else {
+        SCRATCH_IDLE_FRAMES
+    };
+    let max_total = if pressure {
+        MAX_SCRATCH_BYTES_PRESSURE
+    } else {
+        MAX_SCRATCH_BYTES
+    };
+    let mut dropped = Vec::new();
+    {
+        let mut pool = SCRATCH_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut i = 0;
+        while i < pool.entries.len() {
+            let entry = &pool.entries[i];
+            let idle_old = now_frame.saturating_sub(entry.last_used_frame) >= idle_frames;
+            let over_budget = pool.total_bytes > max_total;
+            if (idle_old || over_budget) && crate::host::references(&entry.buffer) == 1 {
+                let removed = pool.entries.swap_remove(i);
+                pool.total_bytes = pool.total_bytes.saturating_sub(removed.bytes);
+                dropped.push(removed.buffer);
+            } else {
+                i += 1;
+            }
+        }
+    }
+    drop(dropped);
+}
 
 /// The copy plans of [`alias`], by the placed view's texture.
 static THROUGH: Mutex<Option<HashMap<usize, Arc<AliasPlan>>>> = Mutex::new(None);
@@ -292,31 +414,23 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                     {
                         return false;
                     }
-                    let Some(buffer) = host.uav_buffer(crate::hostmem::Pool::Textures, bytes[0]) else {
-                        return false;
-                    };
-                    crate::host::name(&buffer, || {
-                        format!(
-                            "alias copy {}x{} f{} to f{}",
-                            of_from.Width, of_from.Height, of_from.Format.0, of_to.Format.0
-                        )
-                    });
                     tracing::debug!(
                         view = ?placed,
                         texture = ?source,
                         width = of_from.Width,
                         height = of_from.Height,
                         parts,
+                        bytes = bytes[0],
                         written_as = of_from.Format.0,
                         read_as = of_to.Format.0,
-                        "alias copies: a view placed in the memory of a texture the host writes, in another format, is read from that texture by a copy on the host"
+                        "alias copies: a view placed in the memory of a texture the host writes, in another format, is read from that texture by a pooled scratch copy on the host"
                     );
                     let [of_written, of_read] = rows;
                     let plan = Arc::new(AliasPlan::Through {
                         written: of_from,
                         read: of_to,
                         through: Through {
-                            buffer,
+                            bytes: bytes[0],
                             parts: of_written.into_iter().zip(of_read).collect(),
                         },
                     });
@@ -336,7 +450,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     let Some(to_copy) = crate::resource::host_copy(placed) else {
         return false;
     };
-    let Some((from_copy, _)) = crate::resource::host_side(source) else {
+    let Some(from_copy) = crate::resource::host_copy(source) else {
         return false;
     };
     let written = list.uses(source, &from_copy, COPY_SOURCE);
@@ -344,9 +458,9 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     if !first && !written && !alias_dirty {
         return true;
     }
-    crate::list::uses(list, placed, COPY_DEST);
-    let through = match plan.as_ref() {
+    let (through, scratch) = match plan.as_ref() {
         AliasPlan::Direct { .. } => {
+            crate::list::uses(list, placed, COPY_DEST);
             ALIAS_DIRECT_HITS.fetch_add(1, Ordering::Relaxed);
             crate::formatviews::add(crate::formatviews::N::Copies, 1);
             #[cfg(feature = "diagnostics")]
@@ -368,10 +482,15 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             return true;
         }
         AliasPlan::Through { through, .. } => {
+            let Some(scratch) = acquire_scratch(host, through.bytes) else {
+                return false;
+            };
+            crate::list::uses(list, placed, COPY_DEST);
             ALIAS_STAGED_HITS.fetch_add(1, Ordering::Relaxed);
-            through
+            (through, scratch)
         }
     };
+    let (scratch_buf, scratch_bytes) = scratch;
     let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
         pResource: unsafe { std::mem::transmute_copy(texture) },
@@ -382,7 +501,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     };
     let rows = |row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: as above.
-        pResource: unsafe { std::mem::transmute_copy(&through.buffer) },
+        pResource: unsafe { std::mem::transmute_copy(&scratch_buf) },
         Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
             PlacedFootprint: *row,
@@ -415,14 +534,14 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             )
         };
         // SAFETY: a live buffer.
-        let bytes = unsafe { through.buffer.GetDesc() }.Width;
+        let bytes = unsafe { scratch_buf.GetDesc() }.Width;
         crate::copystat::where_note(
             key,
             format!(
                 "from {source:?} ({}) through a buffer of {bytes:#x} bytes ({}) into {placed:?} ({}): two texture copies \
                  of {} parts, {}",
                 side(from),
-                crate::host::heap_kind(&through.buffer),
+                crate::host::heap_kind(&scratch_buf),
                 side(to),
                 through.parts.len(),
                 if first { "the list's first read of the view" } else { "the source was used another way since the last copy" }
@@ -441,13 +560,13 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // rests in COMMON and is bracketed into COPY_DEST for its write.
     unsafe {
         list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, common, written)]);
+            .ResourceBarrier(&[crate::host::transition(&scratch_buf, common, written)]);
         for (index, (of_written, _)) in through.parts.iter().enumerate() {
             list.list
                 .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
         }
         list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, written, read)]);
+            .ResourceBarrier(&[crate::host::transition(&scratch_buf, written, read)]);
         crate::barriers::record_textures(&list.list, &[to_dest]);
         for (index, (_, of_read)) in through.parts.iter().enumerate() {
             list.list
@@ -455,10 +574,11 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         }
         crate::barriers::record_textures(&list.list, &[to_common]);
         list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
+            .ResourceBarrier(&[crate::host::transition(&scratch_buf, read, common)]);
     }
     list.alias_refreshed(&to_copy, &from_copy, write_epoch);
-    list.keep(&through.buffer);
+    list.keep(&scratch_buf);
+    release_scratch(scratch_buf, scratch_bytes);
     true
 }
 
@@ -540,6 +660,13 @@ pub(crate) fn forget(resource: usize) {
     if let Some(through) = through.as_mut() {
         through.remove(&resource);
     }
+}
+
+/// Drops cached alias plan metadata and `HOST_WRITTEN_AT` entries for a
+/// placed texture shell whose backing VRAM was evicted (`S3-01`). Scratch
+/// buffers live in [`SCRATCH_POOL`] and are trimmed independently.
+pub(crate) fn forget_through_if_idle(resource: usize) {
+    forget(resource);
 }
 
 /// Diagnostics, since the last line and since the start: uses of a texture
@@ -901,5 +1028,26 @@ mod tests {
                 assert!(dst[start..start + row_bytes].iter().all(|&b| b == 0xAB));
             }
         }
+    }
+
+    #[test]
+    fn scratch_pool_sizing_and_selection() {
+        assert_eq!(scratch_alloc_size(1), 64 << 10);
+        assert_eq!(scratch_alloc_size(70 << 10), 128 << 10);
+        assert_eq!(scratch_alloc_size(16 << 20), 16 << 20);
+        assert_eq!(scratch_alloc_size((16 << 20) + 1), 17 << 20);
+
+        let entries = [
+            (256 << 10, true),
+            (128 << 10, false),
+            (192 << 10, true),
+            (4 << 20, true),
+        ];
+        // Skips in-flight 128 KiB and picks smallest idle fit <= 2x want.
+        assert_eq!(pick_scratch_index(entries, 100 << 10, 256 << 10), Some(2));
+        // Ignores oversized 4 MiB entry when caller only needs 100 KiB.
+        assert_eq!(pick_scratch_index([(4 << 20, true)], 100 << 10, 256 << 10), None);
+        assert_eq!(pick_scratch_index(entries, 300 << 10, 1 << 20), None);
+        assert_eq!(pick_scratch_index(entries, 3 << 20, 8 << 20), Some(3));
     }
 }

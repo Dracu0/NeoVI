@@ -129,7 +129,7 @@ enum Const {
     Int(i64),
     Float(u32),
     Undef,
-    Aggregate(Vec<u32>),
+    Aggregate(std::sync::Arc<[u32]>),
 }
 
 /// LLVM binary opcodes (the same codes serve the float forms).
@@ -469,7 +469,7 @@ impl Module {
     }
     /// A constant struct or array of constants.
     pub fn aggregate(&mut self, ty: Ty, fields: &[V]) -> V {
-        let ids = fields
+        let ids: std::sync::Arc<[u32]> = fields
             .iter()
             .map(|f| match f {
                 V::Const(i) => *i,

@@ -31,7 +31,9 @@ impl Tables {
 /// an error. Each thread keeps the crate's record buffer, in host memory,
 /// between calls: up to 8 MiB, the records of a 4 MiB BC6H or BC7 request. So
 /// on a CPU with AVX2 a warm worker decodes without allocating; the scalar
-/// fallback allocates on every call.
+/// fallback allocates on every call. `fast-bcpack` keeps that thread-local
+/// buffer private and exposes no API to shrink or clear it; it releases
+/// buffers larger than that cap automatically.
 pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
     fast_bcpack::decode(bc, src, dst, &tables.0)
 }

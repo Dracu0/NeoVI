@@ -1600,8 +1600,8 @@ struct Lanes<'a> {
     /// Per block, in predecessor order (the order of its phis' arguments): the predecessor,
     /// and whether over its taken edge (the first successor).
     incoming: Vec<Vec<(usize, bool)>>,
-    /// Per loop header: its loop's blocks, by reverse-postorder index.
-    loops: FxHashMap<usize, Vec<bool>>,
+    /// Per loop header: its loop's blocks, as a bitset indexed by reverse-postorder index.
+    loops: FxHashMap<usize, Vec<u64>>,
     /// Per block: the headers of the loops holding it.
     within: Vec<Vec<usize>>,
     /// Per block: its mask joins, each its variable and what each predecessor brings.
@@ -1617,8 +1617,13 @@ struct Lanes<'a> {
     own: FxHashSet<Value>,
     /// Per block: the site whose walk holds it.
     walk_of: Vec<Option<usize>>,
-    /// Per site: its walk's blocks, by reverse-postorder index.
-    walk_sets: Vec<Vec<bool>>,
+    /// Per site: its walk's blocks, as a bitset indexed by reverse-postorder index.
+    walk_sets: Vec<Vec<u64>>,
+}
+
+#[inline]
+fn bit_get(bits: &[u64], i: usize) -> bool {
+    bits.get(i / 64).is_some_and(|w| (w >> (i & 63)) & 1 != 0)
 }
 
 impl<'a> Lanes<'a> {
@@ -1689,19 +1694,23 @@ impl<'a> Lanes<'a> {
         }
         // Natural loops: each back edge's header with the blocks that reach the edge's
         // source without passing the header (the graph is reducible: `structure`).
-        let mut loops: FxHashMap<usize, Vec<bool>> = FxHashMap::default();
+        let mut loops: FxHashMap<usize, Vec<u64>> = FxHashMap::default();
+        let bit_words = order.len().div_ceil(64);
         for &q in &order {
             for s in p.blocks[q].exit.successors() {
                 if index[s] > index[q] {
                     continue;
                 }
-                let set = loops.entry(s).or_insert_with(|| vec![false; order.len()]);
-                set[index[s]] = true;
+                let set = loops.entry(s).or_insert_with(|| vec![0u64; bit_words]);
+                let si = index[s];
+                set[si / 64] |= 1u64 << (si & 63);
                 let mut work = vec![q];
                 while let Some(x) = work.pop() {
-                    if index[x] == usize::MAX || std::mem::replace(&mut set[index[x]], true) {
+                    let ri = index[x];
+                    if ri == usize::MAX || (set[ri / 64] >> (ri & 63)) & 1 != 0 {
                         continue;
                     }
+                    set[ri / 64] |= 1u64 << (ri & 63);
                     work.extend(p.blocks[x].preds.iter().copied());
                 }
             }
@@ -1709,7 +1718,7 @@ impl<'a> Lanes<'a> {
         let within = (0..n)
             .map(|blk| {
                 let mut hs: Vec<usize> =
-                    loops.iter().filter(|(_, set)| index[blk] != usize::MAX && set[index[blk]]).map(|(&h, _)| h).collect();
+                    loops.iter().filter(|(_, set)| index[blk] != usize::MAX && bit_get(set, index[blk])).map(|(&h, _)| h).collect();
                 hs.sort_unstable();
                 hs
             })
@@ -1738,13 +1747,15 @@ impl<'a> Lanes<'a> {
     /// The sites' walks (each the blocks of one).
     fn set_walks(&mut self, walks: &[Vec<bool>]) {
         let reached = self.index.iter().filter(|&&i| i != usize::MAX).count();
+        let bit_words = reached.div_ceil(64);
         self.walk_sets = walks
             .iter()
             .map(|w| {
-                let mut set = vec![false; reached];
+                let mut set = vec![0u64; bit_words];
                 for (blk, _) in w.iter().enumerate().filter(|(_, x)| **x) {
-                    if self.index[blk] != usize::MAX {
-                        set[self.index[blk]] = true;
+                    let ri = self.index[blk];
+                    if ri != usize::MAX {
+                        set[ri / 64] |= 1u64 << (ri & 63);
                     }
                 }
                 set
@@ -1771,7 +1782,7 @@ impl<'a> Lanes<'a> {
             return c;
         }
         let walks = &self.walk_sets;
-        self.b.forget_where(c, &|i| walks.iter().any(|w| w.get(i).copied().unwrap_or(false)))
+        self.b.forget_where(c, &|i| walks.iter().any(|w| bit_get(w, i)))
     }
 
     fn or(&mut self, a: Bool, c: Bool) -> Bool {
@@ -1806,7 +1817,7 @@ impl<'a> Lanes<'a> {
             return c;
         }
         let loops = &self.loops;
-        let inside = |h: &usize, i: usize| loops.get(h).is_some_and(|set| set.get(i).copied().unwrap_or(false));
+        let inside = |h: &usize, i: usize| loops.get(h).is_some_and(|set| bit_get(set, i));
         self.b.forget_where(c, &|i| headers.iter().any(|h| inside(h, i)))
     }
 
@@ -1816,8 +1827,8 @@ impl<'a> Lanes<'a> {
             return c;
         }
         let (loops, walk) = (&self.loops, &self.walk_sets[k]);
-        let inside = |h: &usize, i: usize| loops.get(h).is_some_and(|set| set.get(i).copied().unwrap_or(false));
-        self.b.forget_where(c, &|i| walk.get(i).copied().unwrap_or(false) || headers.iter().any(|h| inside(h, i)))
+        let inside = |h: &usize, i: usize| loops.get(h).is_some_and(|set| bit_get(set, i));
+        self.b.forget_where(c, &|i| bit_get(walk, i) || headers.iter().any(|h| inside(h, i)))
     }
 
     /// The headers of the loops holding `from` or `also` and not `to`.
@@ -2035,39 +2046,49 @@ fn lane_live_in(
     ends: &[End],
     skip: &dyn Fn(&Inst, Reg) -> bool,
 ) -> Result<(Vec<Live>, Vec<Live>), String> {
-    let successors = |lanes: &mut Lanes, live: &[Live], b: usize| -> Result<Live, String> {
-        let edges = match p.blocks[b].exit {
-            Exit::Jump(t) => vec![(t, true)],
-            Exit::Branch { taken, not_taken } => vec![(taken, true), (not_taken, false)],
-            Exit::End => Vec::new(),
+    let fill_successors = |lanes: &mut Lanes, live: &[Live], b: usize, now: &mut Live| -> Result<(), String> {
+        let mut edges = [(0usize, false); 2];
+        let n_edges = match p.blocks[b].exit {
+            Exit::Jump(t) => {
+                edges[0] = (t, true);
+                1
+            }
+            Exit::Branch { taken, not_taken } => {
+                edges[0] = (taken, true);
+                edges[1] = (not_taken, false);
+                2
+            }
+            Exit::End => 0,
             Exit::Indirect => return Err("live out: an indirect branch".into()),
         };
-        let mut now = Live::new();
-        for (s, taken) in edges {
+        now.clear();
+        for &(s, taken) in &edges[..n_edges] {
             let n = lanes.incoming[s].iter().position(|&e| e == (b, taken)).expect("an edge is an incoming edge");
             for (r, reads) in &live[s] {
                 for (&at, &c) in reads {
                     let c = if at == ANYWHERE { Bool::TRUE } else { lanes.carry_back(c, s, n) };
-                    add_read(lanes, &mut now, *r, at, c);
+                    add_read(lanes, now, *r, at, c);
                 }
             }
         }
-        Ok(now)
+        Ok(())
     };
     let guarded: Vec<bool> = ends.iter().map(|end| entry_guarded(p, &lanes.guards, end.e)).collect();
     // Live at the loop head P of site `k`, as E (from before the loop) and J (over its back
     // edge) see it: what X' and P' leave live, with what the walk's atoms said forgotten.
-    let head = |lanes: &mut Lanes, live: &[Live], at_c: &[Live], k: usize| -> Live {
+    let fill_head = |lanes: &mut Lanes, live: &[Live], at_c: &[Live], k: usize, now: &mut Live| {
         let end = &ends[k];
-        let mut now = live[end.x].clone();
-        if !guarded[k] {
-            now.retain(|r, _| !end.site.output(*r));
+        now.clear();
+        for (r, reads) in &live[end.x] {
+            if guarded[k] || !end.site.output(*r) {
+                now.insert(*r, reads.clone());
+            }
         }
         if end.body.is_some() {
             for (r, reads) in &at_c[k] {
                 if guarded[k] || !end.site.candidate(*r) {
                     for (&at, &c) in reads {
-                        add_read(lanes, &mut now, *r, at, c);
+                        add_read(lanes, now, *r, at, c);
                     }
                 }
             }
@@ -2079,10 +2100,10 @@ fn lane_live_in(
                 }
             }
         }
-        now
     };
     let mut live: Vec<Live> = vec![Default::default(); p.blocks.len()];
     let mut at_c: Vec<Live> = vec![Default::default(); ends.len()];
+    let mut now = Live::new();
     let mut changed = true;
     while changed {
         // (past an overflow the conditions are wrong and the loop need not end)
@@ -2092,12 +2113,12 @@ fn lane_live_in(
         changed = false;
         for b in (0..p.blocks.len()).rev() {
             if let Some(k) = ends.iter().position(|end| end.e == b) {
-                let mut now = head(lanes, &live, &at_c, k);
+                fill_head(lanes, &live, &at_c, k, &mut now);
                 for r in ends[k].site.inputs().into_iter().chain([Reg::S(EXEC)]) {
                     add_read(lanes, &mut now, r, b, Bool::TRUE);
                 }
                 if now != live[b] {
-                    live[b] = now;
+                    std::mem::swap(&mut live[b], &mut now);
                     changed = true;
                 }
                 continue;
@@ -2106,18 +2127,19 @@ fn lane_live_in(
                 ends.iter().enumerate().find_map(|(k, end)| end.body.as_ref().filter(|r| r.blocks[b]).map(|r| (k, r)))
             {
                 let from = if b == range.c.0 { range.c.1 } else { 0 };
-                let (to, mut now) = if b == range.j.0 {
-                    let mut after = head(lanes, &live, &at_c, k);
+                let to = if b == range.j.0 {
+                    fill_head(lanes, &live, &at_c, k, &mut now);
                     let decision = ends[k].site.body.as_ref().map_or(0, |body| body.decision);
-                    add_read(lanes, &mut after, Reg::V(decision), b, Bool::TRUE);
-                    (range.j.1, after)
+                    add_read(lanes, &mut now, Reg::V(decision), b, Bool::TRUE);
+                    range.j.1
                 } else {
-                    (p.blocks[b].insts.len(), successors(lanes, &live, b)?)
+                    fill_successors(lanes, &live, b, &mut now)?;
+                    p.blocks[b].insts.len()
                 };
                 backward(p, lanes, b, from..to, &mut now, skip);
                 let into = if b == range.c.0 { &mut at_c[k] } else { &mut live[b] };
                 if now != *into {
-                    *into = now;
+                    std::mem::swap(into, &mut now);
                     changed = true;
                 }
                 continue;
@@ -2125,10 +2147,10 @@ fn lane_live_in(
             if lanes.walk_of[b].is_some() {
                 continue;
             }
-            let mut now = successors(lanes, &live, b)?;
+            fill_successors(lanes, &live, b, &mut now)?;
             backward(p, lanes, b, 0..p.blocks[b].insts.len(), &mut now, skip);
             if now != live[b] {
-                live[b] = now;
+                std::mem::swap(&mut live[b], &mut now);
                 changed = true;
             }
         }

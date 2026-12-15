@@ -133,9 +133,16 @@ fn mark_shown(place: Place) {
 }
 
 fn take_away(place: Place) {
-    let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
-    SLOTS[place as usize].shown.store(false, Ordering::Release);
-    SHOWN.store(SLOTS.iter().any(|s| s.shown.load(Ordering::Acquire)), Ordering::Release);
+    let any = {
+        let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
+        SLOTS[place as usize].shown.store(false, Ordering::Release);
+        let any = SLOTS.iter().any(|s| s.shown.load(Ordering::Acquire));
+        SHOWN.store(any, Ordering::Release);
+        any
+    };
+    if !any {
+        copy::clear_idle_uploads();
+    }
 }
 
 /// Shows `panel` in the middle from the next present on, in place of the
@@ -740,7 +747,7 @@ fn half(v: f32) -> u16 {
 /// at least `picture.width * texel.bytes()`.
 pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch: usize) {
     let pq = (texel == Texel::Rgb10a2 && crate::hdr::hdr_active()).then(crate::hdr::paper_white);
-    let mut pq_cache: std::collections::HashMap<[u8; 3], u32> = std::collections::HashMap::new();
+    let mut pq_cache: Option<std::collections::HashMap<[u8; 3], u32>> = None;
     // Each input channel is a byte. Convert its 256 possible values only once.
     static LINEAR: std::sync::LazyLock<[u16; 256]> = std::sync::LazyLock::new(|| {
         std::array::from_fn(|i| {
@@ -768,6 +775,7 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
                         let ten = |v: u8| u32::from(v) * 1023 / 255;
                         let v = match pq {
                             Some(white) => *pq_cache
+                                .get_or_insert_with(std::collections::HashMap::new)
                                 .entry([r, g, b])
                                 .or_insert_with(|| crate::hdr::pq_word([r, g, b], white)),
                             None => ten(r) | ten(g) << 10 | ten(b) << 20 | 3 << 30,
@@ -798,7 +806,7 @@ use copy::{Output as CornerOutput, Prepared, prepare_corner};
 
 /// The copy of the drawn panel into the back buffer (D3D12).
 mod copy {
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
@@ -831,11 +839,140 @@ mod copy {
         }
     }
 
+    const UPLOAD_RING: usize = 3;
+
+    #[derive(Default)]
+    struct Marks {
+        host: u64,
+        fsr: u64,
+        sl: u64,
+    }
+
+    impl Marks {
+        fn record_current(&mut self) {
+            match crate::dlssfg::overlay_queue_mark() {
+                crate::dlssfg::OverlayQueue::Host => {
+                    self.host = self.host.max(crate::host::started().saturating_add(1));
+                }
+                crate::dlssfg::OverlayQueue::Fsr(next) => {
+                    self.fsr = self.fsr.max(next);
+                }
+                crate::dlssfg::OverlayQueue::Sl(next) => {
+                    self.sl = self.sl.max(next);
+                }
+            }
+        }
+
+        fn retired(&self, host_done: u64, fsr_done: u64, sl_done: u64) -> bool {
+            self.host <= host_done && self.fsr <= fsr_done && self.sl <= sl_done
+        }
+    }
+
+    struct UploadSlot {
+        buffer: ID3D12Resource,
+        data: *mut u8,
+        capacity: u64,
+        hold: Arc<()>,
+        marks: Arc<Mutex<Marks>>,
+    }
+
+    // SAFETY: D3D12 upload heap resources stay persistently mapped; CPU writes
+    // occur only when `hold` is uniquely owned by the ring and every recorded
+    // queue submission mark has completed on the GPU.
+    unsafe impl Send for UploadSlot {}
+
+    static UPLOAD_POOL: Mutex<Vec<UploadSlot>> = Mutex::new(Vec::new());
+
+    fn slot_reusable(slot: &UploadSlot, size: u64, host_done: u64, fsr_done: u64, sl_done: u64) -> bool {
+        Arc::strong_count(&slot.hold) == 1
+            && slot.capacity >= size
+            && slot.marks.lock().unwrap_or_else(|e| e.into_inner()).retired(host_done, fsr_done, sl_done)
+    }
+
+    fn acquire_upload(
+        host: &crate::host::Host,
+        size: u64,
+    ) -> Option<(ID3D12Resource, *mut u8, Option<Arc<()>>, Option<Arc<Mutex<Marks>>>)> {
+        let host_done = crate::host::finished();
+        let (fsr_done, sl_done) = crate::dlssfg::overlay_done_marks();
+        {
+            let pool = UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(slot) = pool.iter().find(|s| slot_reusable(s, size, host_done, fsr_done, sl_done)) {
+                return Some((slot.buffer.clone(), slot.data, Some(slot.hold.clone()), Some(slot.marks.clone())));
+            }
+        }
+        let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, size)?;
+        if data.is_null() {
+            return None;
+        }
+        let hold = Arc::new(());
+        let marks = Arc::new(Mutex::new(Marks::default()));
+        let mut pooled = false;
+        let replaced = {
+            let mut pool = UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            if pool.len() < UPLOAD_RING {
+                pool.push(UploadSlot {
+                    buffer: buffer.clone(),
+                    data,
+                    capacity: size,
+                    hold: hold.clone(),
+                    marks: marks.clone(),
+                });
+                pooled = true;
+                None
+            } else if let Some(idx) = pool.iter().position(|s| {
+                Arc::strong_count(&s.hold) == 1
+                    && s.marks.lock().unwrap_or_else(|e| e.into_inner()).retired(host_done, fsr_done, sl_done)
+            }) {
+                let old = std::mem::replace(
+                    &mut pool[idx],
+                    UploadSlot {
+                        buffer: buffer.clone(),
+                        data,
+                        capacity: size,
+                        hold: hold.clone(),
+                        marks: marks.clone(),
+                    },
+                );
+                pooled = true;
+                Some(old)
+            } else {
+                None
+            }
+        };
+        drop(replaced);
+        Some((buffer, data, pooled.then_some(hold), pooled.then_some(marks)))
+    }
+
+    pub(super) fn clear_idle_uploads() {
+        let host_done = crate::host::finished();
+        let (fsr_done, sl_done) = crate::dlssfg::overlay_done_marks();
+        let mut dropped = Vec::new();
+        {
+            let mut pool = UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            let mut i = pool.len();
+            while i > 0 {
+                i -= 1;
+                let idle = Arc::strong_count(&pool[i].hold) == 1
+                    && pool[i].marks.lock().unwrap_or_else(|e| e.into_inner()).retired(host_done, fsr_done, sl_done);
+                if idle {
+                    dropped.push(pool.swap_remove(i));
+                }
+            }
+            if pool.is_empty() {
+                pool.shrink_to_fit();
+            }
+        }
+        drop(dropped);
+    }
+
     #[derive(Clone)]
     pub(super) struct Prepared {
         buffer: ID3D12Resource,
         footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
         inset: u32,
+        _hold: Option<Arc<()>>,
+        marks: Option<Arc<Mutex<Marks>>>,
     }
 
     /// Between the corner's panel and the output's edges, before scaling.
@@ -910,7 +1047,8 @@ mod copy {
     ) -> Option<Prepared> {
         let pitch = (u64::from(picture.width) * texel.bytes() as u64)
             .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
-        let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
+        let bytes = pitch * u64::from(picture.height);
+        let (buffer, data, hold, marks) = acquire_upload(host, bytes)?;
         let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
             Offset: 0,
             Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
@@ -921,9 +1059,10 @@ mod copy {
                 RowPitch: pitch as u32,
             },
         };
-        // SAFETY: the new mapped buffer holds pitch bytes for each row.
+        // SAFETY: the mapped upload buffer holds pitch bytes for each row and
+        // no in-flight GPU copy reads it while held by this unique caller.
         unsafe { encode(picture, texel, data, pitch as usize) };
-        Some(Prepared { buffer, footprint, inset })
+        Some(Prepared { buffer, footprint, inset, _hold: hold, marks })
     }
 
     pub(super) fn prepare_corner(panel: &Panel, output: Output) -> Option<Prepared> {
@@ -1006,7 +1145,7 @@ mod copy {
         place: Place,
         panel: &Prepared,
     ) -> Option<ID3D12Resource> {
-        let Prepared { buffer, footprint, inset } = panel;
+        let Prepared { buffer, footprint, inset, _hold: _, marks } = panel;
         let inset = *inset;
         let f = footprint.Footprint;
         if f.Width + inset > width || f.Height + inset > height {
@@ -1033,6 +1172,9 @@ mod copy {
         // holds the footprint at (x, y); the caller keeps the buffer until
         // the list has run.
         unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
+        if let Some(marks) = marks {
+            marks.lock().unwrap_or_else(|e| e.into_inner()).record_current();
+        }
         Some(buffer.clone())
     }
 
@@ -1094,6 +1236,21 @@ mod copy {
             }
             assert!(fit(1280, 720, 192, None).is_none());
             assert!(fit(640, 360, 96, Some(200)).is_none());
+        }
+
+        #[test]
+        fn upload_marks_require_all_recorded_queues_to_retire() {
+            let mut marks = Marks::default();
+            assert!(marks.retired(0, 0, 0));
+            marks.fsr = 5;
+            assert!(!marks.retired(10, 4, 10));
+            assert!(marks.retired(0, 5, 0));
+            marks.sl = 3;
+            assert!(!marks.retired(0, 5, 2));
+            assert!(marks.retired(0, 5, 3));
+            marks.host = 7;
+            assert!(!marks.retired(6, 5, 3));
+            assert!(marks.retired(7, 5, 3));
         }
     }
 }

@@ -216,9 +216,116 @@ pub(crate) fn landed(at: usize) -> u64 {
 /// Host queries a chunk of a list's slots holds.
 const CHUNK: u32 = 512;
 
+/// Committed read-back page size accounted per query chunk (D3D12 rounds a
+/// 4 KiB committed buffer up to 64 KiB).
+const CHUNK_BYTES: u64 = 64 << 10;
+
+/// Cap on idle globally pooled query chunks (`64 * 64 KiB = 4 MiB` of
+/// committed read-back memory plus 64 occlusion query heaps).
+const CHUNK_POOL_MOST: usize = 64;
+
+/// Idle chunks kept when the sweep sees the pool unused since the last tick.
+const CHUNK_POOL_IDLE: usize = 16;
+
+/// Idle chunks kept under moderate memory pressure.
+const CHUNK_POOL_PRESSURE: usize = 8;
+
 /// The most title queries open on one host list at once; a Begin beyond is
 /// not counted (the old answer).
 const OPEN_MOST: usize = 64;
+
+/// Bounded LIFO pool of retired host query chunks.
+struct ChunkPool<T> {
+    idle: Vec<T>,
+    cap: usize,
+}
+
+impl<T> ChunkPool<T> {
+    const fn new(cap: usize) -> Self {
+        Self { idle: Vec::new(), cap }
+    }
+
+    fn take(&mut self) -> Option<T> {
+        self.idle.pop()
+    }
+
+    /// Admits returned chunks up to `self.cap`. Excess chunks stay in
+    /// `chunks` so the caller drops their COM objects outside the lock.
+    fn give(&mut self, chunks: &mut Vec<T>) {
+        let room = self.cap.saturating_sub(self.idle.len());
+        let take = chunks.len().min(room);
+        if take > 0 {
+            self.idle.extend(chunks.drain(chunks.len() - take..));
+        }
+    }
+
+    /// Removes oldest chunks until `self.idle.len() <= max_count`, returning
+    /// them to be dropped outside the pool lock.
+    fn trim_to(&mut self, max_count: usize) -> Vec<T> {
+        if self.idle.len() <= max_count {
+            return Vec::new();
+        }
+        let drop_count = self.idle.len() - max_count;
+        self.idle.drain(..drop_count).collect()
+    }
+}
+
+static CHUNK_POOL: std::sync::LazyLock<std::sync::Mutex<ChunkPool<Chunk>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(ChunkPool::new(CHUNK_POOL_MOST)));
+static CHUNK_POOL_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CHUNK_POOL_HAS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn take_chunk() -> Option<Chunk> {
+    if let Some(c) = CHUNK_POOL.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        CHUNK_POOL_ACTIVE.store(true, Ordering::Relaxed);
+        return Some(c);
+    }
+    chunk()
+}
+
+fn return_chunks(chunks: &mut Vec<Chunk>) {
+    if chunks.is_empty() {
+        return;
+    }
+    {
+        let mut pool = CHUNK_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        pool.give(chunks);
+        if !pool.idle.is_empty() {
+            CHUNK_POOL_HAS.store(true, Ordering::Release);
+        }
+    }
+    // Excess chunks drop here, strictly outside every mutex lock.
+    chunks.clear();
+}
+
+/// Trims idle pooled query chunks outside the pool lock under memory
+/// pressure, low RAM, or when the pool was idle since the last sweep.
+pub(crate) fn trim_idle() {
+    let level = crate::cardmem::pressure_level();
+    let over_target = crate::cardmem::figures().is_some_and(|f| f.used >= f.target());
+    let low_ram = crate::heaps::low_ram();
+    let active = CHUNK_POOL_ACTIVE.swap(false, Ordering::Relaxed);
+    let max_count = if level >= 2 || low_ram {
+        0
+    } else if level > 0 || over_target {
+        CHUNK_POOL_PRESSURE
+    } else if !active {
+        CHUNK_POOL_IDLE
+    } else {
+        CHUNK_POOL_MOST
+    };
+    if max_count < CHUNK_POOL_MOST && CHUNK_POOL_HAS.load(Ordering::Acquire) {
+        let dropped = {
+            let mut pool = CHUNK_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            let dropped = pool.trim_to(max_count);
+            if pool.idle.is_empty() {
+                CHUNK_POOL_HAS.store(false, Ordering::Release);
+            }
+            dropped
+        };
+        drop(dropped);
+    }
+}
 
 /// A host list's occlusion queries (`crate::host::HostList::queries`).
 #[derive(Default)]
@@ -229,6 +336,14 @@ pub(crate) struct OnList {
     open: std::sync::atomic::AtomicBool,
 }
 
+impl Drop for OnList {
+    fn drop(&mut self) {
+        let mut chunks =
+            std::mem::take(&mut self.state.get_mut().unwrap_or_else(|e| e.into_inner()).chunks);
+        return_chunks(&mut chunks);
+    }
+}
+
 impl OnList {
     pub(crate) fn open(&self) -> bool {
         self.open.load(Ordering::Relaxed)
@@ -237,6 +352,11 @@ impl OnList {
     pub(crate) fn hold(&self, answers: Arc<Answers>) {
         self.state().hold(&answers);
     }
+    /// Committed read-back bytes held by chunks still attached to this list
+    /// (zero once [`reset`] returns them to the global pool).
+    pub(crate) fn kept_bytes(&self) -> u64 {
+        self.state().chunks.len() as u64 * CHUNK_BYTES
+    }
     fn state(&self) -> std::sync::MutexGuard<'_, Queries> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -244,8 +364,8 @@ impl OnList {
 
 #[derive(Default)]
 struct Queries {
-    /// Host query heaps and their mapped read-back buffers, kept over
-    /// resets.
+    /// Host query heaps and their mapped read-back buffers, returned to the
+    /// global [`CHUNK_POOL`] on [`reset`] and `Drop`.
     chunks: Vec<Chunk>,
     /// Slots taken since the reset, from the first chunk's first on.
     used: u32,
@@ -335,7 +455,7 @@ impl Queries {
         }
         let slot = self.used;
         if (slot / CHUNK) as usize >= self.chunks.len() {
-            match chunk() {
+            match take_chunk() {
                 Some(c) => self.chunks.push(c),
                 None => {
                     for q in &mut self.open {
@@ -622,14 +742,19 @@ pub(crate) fn close(list: &crate::host::HostList) {
     }
 }
 
-/// `list` is reset: its slots are free, the answers it held let go.
+/// `list` is reset (after its submissions finished): its chunks return to the
+/// global [`CHUNK_POOL`], its slots are free, and the answers it held let go.
 pub(crate) fn reset(list: &crate::host::HostList) {
-    let mut q = list.queries().state();
-    q.used = 0;
-    q.segment = None;
-    q.open.clear();
-    q.held.clear();
+    let mut chunks = {
+        let mut q = list.queries().state();
+        q.used = 0;
+        q.segment = None;
+        q.open.clear();
+        q.held.clear();
+        std::mem::take(&mut q.chunks)
+    };
     list.queries().open.store(false, Ordering::Relaxed);
+    return_chunks(&mut chunks);
 }
 
 // The counters (diagnostics builds).
@@ -761,7 +886,7 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod close_tests {
-    use super::drain_open;
+    use super::{ChunkPool, drain_open};
 
     #[test]
     fn draining_open_queries_keeps_the_vector_allocation() {
@@ -777,5 +902,28 @@ mod close_tests {
         assert!(open.is_empty());
         assert_eq!(open.as_ptr(), allocation);
         assert_eq!(open.capacity(), capacity);
+    }
+
+    #[test]
+    fn chunk_pool_reuses_lifo_caps_excess_and_trims_oldest() {
+        let mut pool = ChunkPool::new(3);
+        assert_eq!(pool.take(), None);
+
+        let mut returned = vec![1, 2, 3, 4];
+        pool.give(&mut returned);
+        // Only 3 fit (drawn from tail); the excess stays in `returned` for drop outside lock.
+        assert_eq!(returned, [1]);
+        assert_eq!(pool.idle, [2, 3, 4]);
+
+        assert_eq!(pool.take(), Some(4));
+        assert_eq!(pool.idle, [2, 3]);
+
+        let dropped = pool.trim_to(1);
+        assert_eq!(dropped, [2]);
+        assert_eq!(pool.idle, [3]);
+
+        let dropped = pool.trim_to(0);
+        assert_eq!(dropped, [3]);
+        assert!(pool.idle.is_empty());
     }
 }

@@ -77,6 +77,16 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
 /// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
 const IDLE_US: u64 = 2_000_000;
+/// Shortened idle grace period under VRAM pressure (`crate::cardmem::under_pressure()`).
+const IDLE_PRESSURE_US: u64 = 250_000;
+
+fn idle_grace_us() -> u64 {
+    if crate::cardmem::under_pressure() {
+        IDLE_PRESSURE_US
+    } else {
+        IDLE_US
+    }
+}
 
 /// What a buffer is for, for the counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -144,6 +154,7 @@ struct Chunk {
     tiles: crate::heaps::Tiles,
     mapped: bool,
     idle_at: Option<u64>,
+    idle_queued: bool,
 }
 
 /// A buffer alive, by its id: its chunks with memory, by index. `dead`: its owner and spans are
@@ -338,7 +349,7 @@ impl Sparse {
             }
             match crate::heaps::tiles(&host.device, crate::heaps::Kind::Card, self.class.pool(), self.chunk) {
                 Some(tiles) => {
-                    entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None });
+                    entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None, idle_queued: false });
                     to_map.insert((self.id, c));
                     HELD[self.class as usize].fetch_add(self.chunk, Ordering::Relaxed);
                 }
@@ -409,6 +420,15 @@ impl Drop for Span {
     }
 }
 
+fn push_idle_sorted(idle: &mut VecDeque<(u64, u64, u32)>, at: u64, id: u64, c: u32) {
+    if idle.back().is_none_or(|&(back, _, _)| back <= at) {
+        idle.push_back((at, id, c));
+    } else {
+        let pos = idle.partition_point(|&(t, _, _)| t <= at);
+        idle.insert(pos, (at, id, c));
+    }
+}
+
 /// Chunks `first` to `last` of buffer `id` count a user less (under [`SPARSE`]'s lock). One
 /// left with none gives its piece back if it is not mapped (nothing on a queue maps it), else
 /// stands idle from now.
@@ -424,7 +444,10 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
         }
         if k.mapped {
             k.idle_at = Some(now);
-            idle.push_back((now, id, c));
+            if !k.idle_queued {
+                k.idle_queued = true;
+                push_idle_sorted(idle, now, id, c);
+            }
             if let Some(&(front_at, _, _)) = idle.front() {
                 NEXT_IDLE_US.store(front_at.saturating_add(IDLE_US), Ordering::Release);
             }
@@ -451,6 +474,7 @@ struct Op {
 /// back once this submission has finished (and an ended buffer with it).
 pub(crate) fn send(host: &crate::host::Host) {
     let urgent = URGENT.load(Ordering::Acquire);
+    let grace = idle_grace_us();
     let now = if urgent {
         crate::host::now_us()
     } else {
@@ -458,10 +482,11 @@ pub(crate) fn send(host: &crate::host::Host) {
         if next == u64::MAX {
             return;
         }
+        let wake_at = next.saturating_sub(IDLE_US.saturating_sub(grace));
         let now = crate::host::now_us();
         #[cfg(all(test, windows))]
         let now = idle_test::NOW.take().unwrap_or(now);
-        if now < next {
+        if now < wake_at {
             return;
         }
         now
@@ -494,12 +519,20 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
         while let Some(&(at, id, c)) = idle.front() {
-            if at + IDLE_US > now {
+            if at.saturating_add(grace) > now {
                 break;
             }
             idle.pop_front();
             let Some(e) = buffers.get_mut(&id).filter(|e| !e.dead) else { continue };
-            if !e.chunks.get(&c).is_some_and(|k| k.mapped && k.users == 0 && k.idle_at == Some(at)) {
+            let Some(k) = e.chunks.get_mut(&c) else { continue };
+            k.idle_queued = false;
+            if !(k.mapped && k.users == 0) {
+                continue;
+            }
+            let Some(latest) = k.idle_at else { continue };
+            if latest.saturating_add(grace) > now {
+                k.idle_queued = true;
+                push_idle_sorted(idle, latest, id, c);
                 continue;
             }
             let Some(k) = e.chunks.remove(&c) else { continue };
@@ -511,6 +544,11 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPPED[class].fetch_sub(1, Ordering::Relaxed);
             UNMAPS[class].fetch_add(1, Ordering::Relaxed);
             HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
+        }
+        if (idle.is_empty() && idle.capacity() > 64)
+            || (idle.capacity() > 256 && idle.len().saturating_mul(4) < idle.capacity())
+        {
+            idle.shrink_to_fit();
         }
         for id in std::mem::take(dead) {
             let Some(e) = buffers.remove(&id) else { continue };
@@ -682,7 +720,7 @@ pub(crate) mod idle_test {
                 .expect("back one geometry tile");
                 r.buffers.get_mut(&buffer.id).unwrap().chunks.insert(
                     c,
-                    Chunk { users: 0, tiles, mapped: false, idle_at: None },
+                    Chunk { users: 0, tiles, mapped: false, idle_at: None, idle_queued: false },
                 );
                 r.to_map.insert((buffer.id, c));
                 HELD[Class::Geometry as usize].fetch_add(TILE, Ordering::Relaxed);
@@ -721,6 +759,21 @@ pub(crate) mod idle_test {
 #[cfg(test)]
 mod tests {
     use super::{TileRun, coalesce_runs};
+
+    #[test]
+    fn push_idle_sorted_preserves_monotonic_order() {
+        use std::collections::VecDeque;
+        let mut idle = VecDeque::new();
+        super::push_idle_sorted(&mut idle, 100, 1, 0);
+        super::push_idle_sorted(&mut idle, 300, 1, 1);
+        super::push_idle_sorted(&mut idle, 200, 1, 2);
+        super::push_idle_sorted(&mut idle, 50, 1, 3);
+        super::push_idle_sorted(&mut idle, 200, 2, 0);
+        assert_eq!(
+            idle.into_iter().collect::<Vec<_>>(),
+            vec![(50, 1, 3), (100, 1, 0), (200, 1, 2), (200, 2, 0), (300, 1, 1)]
+        );
+    }
 
     #[test]
     fn coalesce_contiguous_mapped_and_null_runs() {

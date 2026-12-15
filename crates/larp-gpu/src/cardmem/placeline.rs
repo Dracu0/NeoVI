@@ -8,6 +8,7 @@ use crate::askwhy::Who;
 use crate::shadow::Shadow;
 
 const PER_FRAME: u64 = 64 << 20;
+const ALIGN: u64 = 1 << 16;
 const UNTRACKED: u64 = 0;
 const SPILLED: u64 = 1;
 const INELIGIBLE: u64 = u64::MAX;
@@ -67,13 +68,34 @@ impl Mark {
 
 static SPILLS: Mutex<Vec<Weak<Shadow>>> = Mutex::new(Vec::new());
 
+fn promotable(len: u64) -> bool {
+    len.checked_next_multiple_of(ALIGN).is_some_and(|bytes| bytes <= PER_FRAME)
+}
+
+fn shrink_spills(spills: &mut Vec<Weak<Shadow>>) {
+    let cap = spills.capacity();
+    let len = spills.len();
+    if len == 0 {
+        if cap > 64 {
+            spills.shrink_to_fit();
+        }
+    } else if cap > 256 && len.saturating_mul(4) <= cap {
+        spills.shrink_to(len.saturating_mul(2).max(64));
+    }
+}
+
 /// Called after a shadow is stored, with neither shadow table locked.
 pub(crate) fn note(copy: &Arc<Shadow>) {
     // A recording thread may already have bound the copy after the table
     // was unlocked. Its frame stamp still identifies an eligible spill.
-    if copy.place.eligible() {
-        SPILLS.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(copy));
+    if !copy.place.eligible() {
+        return;
     }
+    if !promotable(copy.span().1) {
+        copy.place.0.store(INELIGIBLE, Relaxed);
+        return;
+    }
+    SPILLS.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(copy));
 }
 
 /// Called under the submission lock before planning any new flight.
@@ -87,11 +109,23 @@ pub(crate) fn mover() {
         return;
     }
 
+    let headroom = super::placement_room();
+    if headroom == 0 {
+        let mut spills = SPILLS.lock().unwrap_or_else(|e| e.into_inner());
+        spills.retain(|weak| weak.strong_count() > 0);
+        shrink_spills(&mut spills);
+        return;
+    }
+
     let candidates: Vec<_> = {
         let mut spills = SPILLS.lock().unwrap_or_else(|e| e.into_inner());
         let mut candidates = Vec::new();
         spills.retain(|weak| {
             let Some(copy) = weak.upgrade() else { return false };
+            if !promotable(copy.span().1) {
+                copy.place.0.store(INELIGIBLE, Relaxed);
+                return false;
+            }
             if copy.place.recent(frame) {
                 candidates.push(copy);
                 true
@@ -99,6 +133,7 @@ pub(crate) fn mover() {
                 copy.place.eligible()
             }
         });
+        shrink_spills(&mut spills);
         candidates
     };
     #[cfg(feature = "diagnostics")]
@@ -107,7 +142,6 @@ pub(crate) fn mover() {
         return;
     }
 
-    let headroom = super::placement_room();
     let mut room = headroom.min(PER_FRAME);
     let mut moved = 0;
     for copy in candidates {

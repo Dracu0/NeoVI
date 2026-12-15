@@ -406,11 +406,13 @@ fn translation_key(container: &[u8], variant: Variant, strips: Strips) -> CacheK
 
 /// Probe persistence before shedding DXIL. A miss must never translate,
 /// repair an entry or contribute to gameplay hit/miss counts.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn cached_dxil(container: &[u8], quad: bool) -> Option<Vec<u8>> {
     cached_dxil_variant(container, quad, false)
 }
 
 /// Variant-aware persistence probe (promoted vs unpromoted fallback).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn cached_dxil_variant(container: &[u8], quad: bool, unpromoted: bool) -> Option<Vec<u8>> {
     let variant = match (quad, unpromoted) {
         (false, false) => Variant::Base,
@@ -419,6 +421,27 @@ pub(crate) fn cached_dxil_variant(container: &[u8], quad: bool, unpromoted: bool
         (true, true) => Variant::QuadUnpromoted,
     };
     CACHE.cached_dxil(|| translation_key(container, variant, postfx_strips(container)))
+}
+
+/// Header-and-stream persistence check used before shedding DXIL: verifies the
+/// VSH5 header, exact DXIL bytes, metadata layout, and BLAKE3 entry digest
+/// without decoding a `HostShader` or duplicating the DXIL buffer.
+pub(crate) fn has_cached_dxil(
+    container: &[u8],
+    quad: bool,
+    unpromoted: bool,
+    expected_dxil: &[u8],
+) -> bool {
+    let variant = match (quad, unpromoted) {
+        (false, false) => Variant::Base,
+        (true, false) => Variant::Quad,
+        (false, true) => Variant::BaseUnpromoted,
+        (true, true) => Variant::QuadUnpromoted,
+    };
+    CACHE.has_cached_dxil(
+        || translation_key(container, variant, postfx_strips(container)),
+        expected_dxil,
+    )
 }
 
 fn translation(
@@ -593,16 +616,238 @@ fn cache_key(
     container: &[u8],
 ) -> CacheKey {
     let _zone = larp_tracy::zone!("cache: look up");
-    let input = [
-        &build[..],
-        &[u8::from(wave32)],
-        &[u8::from(diagnostics)],
-        &rules[..],
-        container,
-    ]
-    .concat();
-    // Version 2 distinguishes translations made for 32-lane hosts.
-    CacheKey::for_version(id, 2, &input)
+    // `larp_pipeline::CacheKey::for_version` hashes a contiguous `&[u8]` and its
+    // inner hash field is private; reuse a bounded thread-local scratch buffer
+    // to eliminate per-lookup heap allocations while keeping keys byte-identical.
+    thread_local! {
+        static KEY_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    KEY_BUF.with(|cell| {
+        let mut input = cell.borrow_mut();
+        input.clear();
+        input.reserve(build.len() + 2 + rules.len() + container.len());
+        input.extend_from_slice(build);
+        input.push(u8::from(wave32));
+        input.push(u8::from(diagnostics));
+        input.extend_from_slice(rules);
+        input.extend_from_slice(container);
+        // Version 2 distinguishes translations made for 32-lane hosts.
+        let key = CacheKey::for_version(id, 2, &input);
+        input.clear();
+        if input.capacity() > (256 << 10) {
+            input.shrink_to(64 << 10);
+        }
+        key
+    })
+}
+
+fn verify_shader_dxil(path: &Path, key: &CacheKey, expected_dxil: &[u8]) -> bool {
+    use std::io::{BufReader, Read};
+    let _zone = larp_tracy::zone!("shader cache: probe");
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(_) => return false,
+    };
+    let Ok(file_len) = file.metadata().map(|m| m.len()) else {
+        return false;
+    };
+    let Some(body_len) = file_len.checked_sub(blake3::OUT_LEN as u64) else {
+        return false;
+    };
+    let min_body = (MAGIC.len() as u64)
+        .saturating_add(8)
+        .saturating_add(expected_dxil.len() as u64);
+    if body_len < min_body {
+        return false;
+    }
+    let mut r = BufReader::with_capacity(8192, file);
+    let mut header = [0u8; 12];
+    if r.read_exact(&mut header).is_err() || &header[..4] != MAGIC {
+        return false;
+    }
+    let stage = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
+    let dxil_len = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
+    if stage >= STAGES.len() || dxil_len != expected_dxil.len() {
+        return false;
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(key.as_bytes());
+    hasher.update(&header);
+    let mut remaining = body_len - header.len() as u64;
+    let mut buf = [0u8; 8192];
+    let mut pos = 0usize;
+    while pos < dxil_len {
+        let take = (dxil_len - pos).min(buf.len());
+        if r.read_exact(&mut buf[..take]).is_err() || buf[..take] != expected_dxil[pos..pos + take] {
+            return false;
+        }
+        hasher.update(&buf[..take]);
+        pos += take;
+        remaining -= take as u64;
+    }
+    struct Hashed<'a, R> {
+        r: &'a mut R,
+        hasher: &'a mut blake3::Hasher,
+        remaining: u64,
+    }
+    impl<R: Read> Hashed<'_, R> {
+        fn word(&mut self) -> Option<u32> {
+            if self.remaining < 4 {
+                return None;
+            }
+            let mut b = [0u8; 4];
+            self.r.read_exact(&mut b).ok()?;
+            self.hasher.update(&b);
+            self.remaining -= 4;
+            Some(u32::from_le_bytes(b))
+        }
+        fn skip(&mut self, mut n: u64, buf: &mut [u8; 8192]) -> Option<()> {
+            if n > self.remaining {
+                return None;
+            }
+            self.remaining -= n;
+            while n > 0 {
+                let take = (n as usize).min(buf.len());
+                self.r.read_exact(&mut buf[..take]).ok()?;
+                self.hasher.update(&buf[..take]);
+                n -= take as u64;
+            }
+            Some(())
+        }
+        fn check_list(&mut self, buf: &mut [u8; 8192]) -> Option<()> {
+            let n = u64::from(self.word()?);
+            self.skip(n, buf)
+        }
+    }
+    let valid_meta = (|| -> Option<()> {
+        let mut h = Hashed { r: &mut r, hasher: &mut hasher, remaining };
+        let n = u64::from(h.word()?);
+        if n.checked_mul(16)? > h.remaining {
+            return None;
+        }
+        for _ in 0..n {
+            let _index = h.word()?;
+            u8::try_from(h.word()?).ok()?;
+            let _root = h.word()?;
+            let _dword = h.word()?;
+        }
+        let n = u64::from(h.word()?);
+        h.skip(n.checked_mul(16)?, &mut buf)?;
+        let n = u64::from(h.word()?);
+        h.skip(n.checked_mul(40)?, &mut buf)?;
+        h.check_list(&mut buf)?;
+        h.check_list(&mut buf)?;
+        h.check_list(&mut buf)?;
+        let n = u64::from(h.word()?);
+        if n.checked_mul(20)? > h.remaining {
+            return None;
+        }
+        for _ in 0..n {
+            u8::try_from(h.word()?).ok()?;
+            u8::try_from(h.word()?).ok()?;
+            let _dword = h.word()?;
+            let _offset = h.word()?;
+            let shift = u8::try_from(h.word()?).ok()?;
+            if shift >= 32 {
+                return None;
+            }
+        }
+        let n = u64::from(h.word()?);
+        if n.checked_mul(8)? > h.remaining {
+            return None;
+        }
+        for _ in 0..n {
+            u8::try_from(h.word()?).ok()?;
+            let _dword = h.word()?;
+        }
+        let _half_accesses = h.word()?;
+        let _lds_a = h.word()?;
+        let _lds_b = h.word()?;
+        let n = u64::from(h.word()?);
+        if n.checked_mul(16)? > h.remaining {
+            return None;
+        }
+        for _ in 0..n {
+            u8::try_from(h.word()?).ok()?;
+            let (_d, _e, _c) = (h.word()?, h.word()?, h.word()?);
+        }
+        let n = u64::from(h.word()?);
+        if n.checked_mul(8)? > h.remaining {
+            return None;
+        }
+        for _ in 0..n {
+            u8::try_from(h.word()?).ok()?;
+            let _entry = h.word()?;
+        }
+        let n = u64::from(h.word()?);
+        if n.checked_mul(12)? > h.remaining {
+            return None;
+        }
+        for _ in 0..n {
+            u8::try_from(h.word()?).ok()?;
+            u8::try_from(h.word()?).ok()?;
+            let _entry = h.word()?;
+        }
+        let n = u64::from(h.word()?);
+        if n.checked_mul(16)? > h.remaining {
+            return None;
+        }
+        for _ in 0..n {
+            u8::try_from(h.word()?).ok()?;
+            u8::try_from(h.word()?).ok()?;
+            let (_entry, _max) = (h.word()?, h.word()?);
+        }
+        let n = u64::from(h.word()?);
+        if n.checked_mul(16)? > h.remaining {
+            return None;
+        }
+        for _ in 0..n {
+            u8::try_from(h.word()?).ok()?;
+            u8::try_from(h.word()?).ok()?;
+            let _entry = h.word()?;
+            u8::try_from(h.word()?).ok()?;
+        }
+        u8::try_from(h.word()?).ok()?;
+        let n = u64::from(h.word()?);
+        if n.checked_mul(16)? > h.remaining {
+            return None;
+        }
+        for _ in 0..n {
+            u8::try_from(h.word()?).ok()?;
+            u8::try_from(h.word()?).ok()?;
+            let _first = h.word()?;
+            u8::try_from(h.word()?).ok()?;
+        }
+        let n = u64::from(h.word()?);
+        if n.checked_mul(16)? > h.remaining {
+            return None;
+        }
+        for _ in 0..n {
+            u8::try_from(h.word()?).ok()?;
+            u8::try_from(h.word()?).ok()?;
+            let _entry = h.word()?;
+            u8::try_from(h.word()?).ok()?;
+        }
+        let _packed_shifts = h.word()?;
+        u8::try_from(h.word()?).ok()?;
+        (h.remaining == 0).then_some(())
+    })();
+    if valid_meta.is_none() {
+        return false;
+    }
+    let mut digest = [0u8; blake3::OUT_LEN];
+    if r.read_exact(&mut digest).is_err() {
+        return false;
+    }
+    let mut extra = [0u8; 1];
+    loop {
+        match r.read(&mut extra) {
+            Ok(0) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            _ => return false,
+        }
+    }
+    hasher.finalize().as_bytes() == &digest
 }
 
 fn read_shader(path: &Path, key: &CacheKey) -> Option<HostShader> {
@@ -618,10 +863,19 @@ fn read_shader(path: &Path, key: &CacheKey) -> Option<HostShader> {
 }
 
 impl ShaderCache {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn cached_dxil(&self, key: impl FnOnce() -> CacheKey) -> Option<Vec<u8>> {
         let cache = self.disk.get()?;
         let key = key();
         read_shader(&cache.path_for(&key), &key).map(|shader| shader.dxil)
+    }
+
+    fn has_cached_dxil(&self, key: impl FnOnce() -> CacheKey, expected_dxil: &[u8]) -> bool {
+        let Some(cache) = self.disk.get() else {
+            return false;
+        };
+        let key = key();
+        verify_shader_dxil(&cache.path_for(&key), &key, expected_dxil)
     }
 
     fn cached(
@@ -715,7 +969,32 @@ fn entry_digest(key: &CacheKey, body: &[u8]) -> blake3::Hash {
 
 /// Little-endian words and length-prefixed lists followed by the digest.
 fn encode(key: &CacheKey, s: &HostShader) -> Vec<u8> {
-    let mut out = MAGIC.to_vec();
+    let cap = MAGIC.len()
+        + 4 // stage
+        + 4 + s.dxil.len()
+        + 4 + s.user_data.len() * 16
+        + 4 + s.samplers.len() * 16
+        + 4 + s.static_samplers.len() * 40
+        + 4 + s.root_cbvs.len()
+        + 4 + s.root_srvs.len()
+        + 4 + s.root_uavs.len()
+        + 4 + s.root_indexed_views.len() * 20
+        + 4 + s.half_views.len() * 8
+        + 4 // half_accesses
+        + 8 // lds_meetings
+        + 4 + s.constant_reads.len() * 16
+        + 4 + s.slot_views.len() * 8
+        + 4 + s.promoted_cbvs.len() * 12
+        + 4 + s.promoted_srvs.len() * 16
+        + 4 + s.promoted_table_srvs.len() * 16
+        + 4 // promoted_bundle
+        + 4 + s.promoted_samplers.len() * 16
+        + 4 + s.promoted_table_uavs.len() * 16
+        + 4 // packed_shifts
+        + 4 // raw_uav_shift_base
+        + blake3::OUT_LEN;
+    let mut out = Vec::with_capacity(cap);
+    out.extend_from_slice(MAGIC);
     let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
     let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u32;
     word(&mut out, stage);
@@ -827,6 +1106,7 @@ fn encode(key: &CacheKey, s: &HostShader) -> Vec<u8> {
     word(&mut out, u32::from(s.raw_uav_shift_base));
     let digest = entry_digest(key, &out);
     out.extend_from_slice(digest.as_bytes());
+    debug_assert_eq!(out.len(), cap);
     out
 }
 
@@ -1386,5 +1666,46 @@ mod tests {
         };
         assert_eq!(decode(&key, &encode(&key, &plain)).as_ref(), Some(&plain));
         assert!(!plain.has_promotions());
+    }
+
+    #[test]
+    fn header_probe_matches_exact_dxil_and_rejects_corrupt_entries_without_stats() {
+        let fixture = Fixture::new("header-probe");
+        let cache = &fixture.cache;
+        assert!(!cache.has_cached_dxil(Fixture::key, &shader().dxil));
+        assert_eq!(fixture.load(|| Ok(shader())).unwrap(), shader());
+        assert!(cache.has_cached_dxil(Fixture::key, &shader().dxil));
+        assert!(!cache.has_cached_dxil(Fixture::key, &[1, 2, 3, 5]));
+        assert!(!cache.has_cached_dxil(Fixture::key, &[1, 2, 3]));
+        let other_key = || cache_key(variant_id(Variant::Quad), &[3; 32], true, false, &[7; 32], b"container");
+        assert!(!cache.has_cached_dxil(other_key, &shader().dxil));
+
+        let mut corrupt = encode(&Fixture::key(), &shader());
+        corrupt.truncate(corrupt.len() - blake3::OUT_LEN - 1);
+        let digest = entry_digest(&Fixture::key(), &corrupt);
+        corrupt.extend_from_slice(digest.as_bytes());
+        std::fs::write(&fixture.path, &corrupt).unwrap();
+        assert!(!cache.has_cached_dxil(Fixture::key, &shader().dxil));
+
+        let mut trailing = encode(&Fixture::key(), &shader());
+        trailing.push(0);
+        std::fs::write(&fixture.path, &trailing).unwrap();
+        assert!(!cache.has_cached_dxil(Fixture::key, &shader().dxil));
+        assert_eq!(cache.hits.load(Ordering::Relaxed), 0);
+        assert_eq!(cache.misses.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn cache_key_scratch_matches_concat_for_small_and_large_containers() {
+        for len in [0usize, 9, 300 * 1024, 17] {
+            let container = vec![0x5au8; len];
+            let mut input = vec![3; 32];
+            input.extend([1, 0]);
+            input.extend([7; 32]);
+            input.extend_from_slice(&container);
+            let expected = CacheKey::for_version("shader.dxil", 2, &input);
+            let actual = cache_key("shader.dxil", &[3; 32], true, false, &[7; 32], &container);
+            assert_eq!(actual, expected, "container len {len}");
+        }
     }
 }

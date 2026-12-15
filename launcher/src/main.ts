@@ -136,6 +136,15 @@ const TITLE_CASE: Values = {
 }
 
 const MAX_LOG_LINES = 8000
+const MAX_LOG_LINE_CHARS = 8192
+const MAX_LOG_BYTES = 4 * 1024 * 1024
+const LOG_ROW_ESTIMATE_PX = 24
+const LOG_OVERSCAN_ROWS = 20
+
+type ConsoleLogEntry = StoredLogLine & {
+  searchText: string
+  bytes: number
+}
 const app = document.querySelector<HTMLDivElement>('#app')!
 
 /* Application State */
@@ -161,6 +170,7 @@ let packages: Package[] = []
 let runtimesChecked = false
 let runtimeRequest = 0
 let settingsRequest = 0
+let settingsInFlight = false
 type CacheEdit = { value: string; saved?: Promise<boolean> }
 let cacheEdit: CacheEdit | undefined
 let cacheWrite: { value: string; done: Promise<void> } | undefined
@@ -183,7 +193,20 @@ let pathStates: Record<keyof Paths, PathCheckState> = {
 }
 type NoticeAction = { label: string; action: string; primary?: boolean }
 let notice: { text: string; error: boolean; actions?: NoticeAction[] } | undefined
-let logLines: StoredLogLine[] = []
+let logLines: ConsoleLogEntry[] = []
+let logTotalBytes = 0
+let logGameCount = 0
+let logShaderCount = 0
+let consoleFiltered: ConsoleLogEntry[] = []
+let consoleOffsets: number[] = [0]
+let consoleHeightCache = new WeakMap<ConsoleLogEntry, number>()
+let consoleTopSpacer: HTMLDivElement | null = null
+let consoleBottomSpacer: HTMLDivElement | null = null
+let consoleRenderedRows: HTMLDivElement[] = []
+let consoleRenderedStart = 0
+let consoleRenderedEnd = 0
+let consoleLastWidth = 0
+let consoleResizeObserver: ResizeObserver | undefined
 let logFilter: LogFilter = 'all'
 let logQuery = ''
 let autoScroll = true
@@ -2982,21 +3005,194 @@ function drawRuntimeProgress(): void {
  * CONSOLE VIEW
  * ============================================================================ */
 
-function filteredLogs(lines = logLines): StoredLogLine[] {
+function matchesLogFilter(line: ConsoleLogEntry, query: string): boolean {
+  return (logFilter === 'all' || line.category === logFilter) &&
+    (!query || line.searchText.includes(query))
+}
+
+function filteredLogs(lines: ConsoleLogEntry[] = logLines): ConsoleLogEntry[] {
   const query = logQuery.trim().toLowerCase()
   if (logFilter === 'all' && !query) return lines
-  return lines.filter(line => (logFilter === 'all' || line.category === logFilter) &&
-    (!query || formatPlainLog(line).toLowerCase().includes(query)))
+  const out: ConsoleLogEntry[] = []
+  for (let i = 0; i < lines.length; i++) {
+    if (matchesLogFilter(lines[i], query)) out.push(lines[i])
+  }
+  return out
 }
 
 function logFilterCounts(): { all: number; game: number; shaders: number } {
-  let game = 0
-  let shaders = 0
-  for (const line of logLines) {
-    if (line.category === 'shaders') shaders++
-    else game++
+  return { all: logLines.length, game: logGameCount, shaders: logShaderCount }
+}
+
+function truncateLogText(text: string): string {
+  if (text.length <= MAX_LOG_LINE_CHARS) return text
+  const suffix = ' … [truncated]'
+  let cut = MAX_LOG_LINE_CHARS - suffix.length
+  const code = text.charCodeAt(cut - 1)
+  if (code >= 0xd800 && code <= 0xdbff) cut--
+  return text.slice(0, cut) + suffix
+}
+
+function consoleEntryHeight(entry: ConsoleLogEntry): number {
+  return consoleHeightCache.get(entry) ?? LOG_ROW_ESTIMATE_PX
+}
+
+function rebuildConsoleOffsets(): void {
+  const count = consoleFiltered.length
+  consoleOffsets = new Array<number>(count + 1)
+  consoleOffsets[0] = 0
+  for (let i = 0; i < count; i++) {
+    consoleOffsets[i + 1] = consoleOffsets[i] + consoleEntryHeight(consoleFiltered[i])
   }
-  return { all: logLines.length, game, shaders }
+}
+
+function findConsoleRowIndex(y: number): number {
+  const count = consoleFiltered.length
+  if (!count || y <= 0) return 0
+  let lo = 0
+  let hi = count - 1
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1
+    if (consoleOffsets[mid + 1] <= y) lo = mid + 1
+    else hi = mid
+  }
+  return lo
+}
+
+function consoleWindowRange(scrollTop: number, viewportHeight: number): { start: number; end: number } {
+  const count = consoleFiltered.length
+  if (!count) return { start: 0, end: 0 }
+  const firstVisible = findConsoleRowIndex(scrollTop)
+  const lastVisible = findConsoleRowIndex(scrollTop + Math.max(viewportHeight, LOG_ROW_ESTIMATE_PX))
+  return {
+    start: Math.max(0, firstVisible - LOG_OVERSCAN_ROWS),
+    end: Math.min(count, Math.min(count - 1, lastVisible) + 1 + LOG_OVERSCAN_ROWS),
+  }
+}
+
+function createLogSpacer(): HTMLDivElement {
+  const spacer = document.createElement('div')
+  spacer.setAttribute('aria-hidden', 'true')
+  spacer.style.height = '0px'
+  spacer.style.pointerEvents = 'none'
+  return spacer
+}
+
+function renderConsoleWindow(forceMeasure = false): void {
+  const output = el('log-console')
+  if (!output || !consoleTopSpacer || !consoleBottomSpacer) return
+  const count = consoleFiltered.length
+  if (!count) return
+
+  const viewportHeight = output.clientHeight
+  const totalHeight = consoleOffsets[count]
+  const effectiveScrollTop = autoScroll
+    ? Math.max(0, totalHeight - viewportHeight)
+    : Math.max(0, output.scrollTop - 10)
+  const { start, end } = consoleWindowRange(effectiveScrollTop, viewportHeight)
+
+  let addedRows = false
+  if (end <= consoleRenderedStart || start >= consoleRenderedEnd) {
+    for (let i = 0; i < consoleRenderedRows.length; i++) {
+      consoleRenderedRows[i].remove()
+    }
+    const nextRows: HTMLDivElement[] = []
+    const fragment = document.createDocumentFragment()
+    for (let i = start; i < end; i++) {
+      const row = createLogRowElement(consoleFiltered[i])
+      nextRows.push(row)
+      fragment.append(row)
+    }
+    consoleTopSpacer.after(fragment)
+    consoleRenderedRows = nextRows
+    consoleRenderedStart = start
+    consoleRenderedEnd = end
+    addedRows = end > start
+  } else {
+    if (consoleRenderedStart < start) {
+      const trimFront = start - consoleRenderedStart
+      for (let i = 0; i < trimFront; i++) {
+        consoleRenderedRows[i].remove()
+      }
+      consoleRenderedRows.splice(0, trimFront)
+      consoleRenderedStart = start
+    }
+    if (consoleRenderedEnd > end) {
+      const trimBack = consoleRenderedEnd - end
+      const keep = consoleRenderedRows.length - trimBack
+      for (let i = keep; i < consoleRenderedRows.length; i++) {
+        consoleRenderedRows[i].remove()
+      }
+      consoleRenderedRows.length = keep
+      consoleRenderedEnd = end
+    }
+    if (start < consoleRenderedStart) {
+      const prefixRows: HTMLDivElement[] = []
+      const fragment = document.createDocumentFragment()
+      for (let i = start; i < consoleRenderedStart; i++) {
+        const row = createLogRowElement(consoleFiltered[i])
+        prefixRows.push(row)
+        fragment.append(row)
+      }
+      consoleTopSpacer.after(fragment)
+      for (let i = 0; i < consoleRenderedRows.length; i++) {
+        prefixRows.push(consoleRenderedRows[i])
+      }
+      consoleRenderedRows = prefixRows
+      consoleRenderedStart = start
+      addedRows = true
+    }
+    if (end > consoleRenderedEnd) {
+      const fragment = document.createDocumentFragment()
+      for (let i = consoleRenderedEnd; i < end; i++) {
+        const row = createLogRowElement(consoleFiltered[i])
+        consoleRenderedRows.push(row)
+        fragment.append(row)
+      }
+      consoleBottomSpacer.before(fragment)
+      consoleRenderedEnd = end
+      addedRows = true
+    }
+  }
+
+  consoleTopSpacer.style.height = `${consoleOffsets[consoleRenderedStart]}px`
+  consoleBottomSpacer.style.height = `${consoleOffsets[count] - consoleOffsets[consoleRenderedEnd]}px`
+
+  if ((addedRows || forceMeasure) && viewportHeight > 0) {
+    let firstChanged = -1
+    let scrollAnchorDelta = 0
+    const visibleTop = output.scrollTop - 10
+    for (let i = 0; i < consoleRenderedRows.length; i++) {
+      const idx = consoleRenderedStart + i
+      const entry = consoleFiltered[idx]
+      const measured = consoleRenderedRows[i].getBoundingClientRect().height
+      if (!(measured > 0)) continue
+      const prev = consoleHeightCache.get(entry) ?? LOG_ROW_ESTIMATE_PX
+      if (Math.abs(measured - prev) > 0.5) {
+        consoleHeightCache.set(entry, measured)
+        if (firstChanged === -1) firstChanged = idx
+        if (!autoScroll && consoleOffsets[idx + 1] <= visibleTop) {
+          scrollAnchorDelta += measured - prev
+        }
+      }
+    }
+    if (firstChanged !== -1) {
+      for (let i = firstChanged; i < count; i++) {
+        consoleOffsets[i + 1] = consoleOffsets[i] + consoleEntryHeight(consoleFiltered[i])
+      }
+      consoleTopSpacer.style.height = `${consoleOffsets[consoleRenderedStart]}px`
+      consoleBottomSpacer.style.height = `${consoleOffsets[count] - consoleOffsets[consoleRenderedEnd]}px`
+      if (!autoScroll && scrollAnchorDelta !== 0) {
+        output.scrollTop = Math.max(0, output.scrollTop + scrollAnchorDelta)
+      }
+    }
+  }
+
+  if (autoScroll) {
+    output.scrollTop = output.scrollHeight
+    const jump = el('jump-latest')
+    if (jump) jump.hidden = true
+  }
 }
 
 function formatPlainLog(line: StoredLogLine): string {
@@ -3069,7 +3265,7 @@ function renderConsole(): string {
     </div>`
 }
 
-function appendConsoleLines(lines: StoredLogLine[], reset = false): void {
+function appendConsoleLines(lines: ConsoleLogEntry[], reset = false, expiredMatches = 0): void {
   const output = el('log-console')
   if (!output) return
 
@@ -3078,33 +3274,88 @@ function appendConsoleLines(lines: StoredLogLine[], reset = false): void {
   if (reset) {
     const jump = el('jump-latest')
     if (jump) jump.hidden = true
-    output.replaceChildren()
-    if (!matching.length) {
+    consoleFiltered = matching === lines ? lines.slice() : matching
+    rebuildConsoleOffsets()
+    consoleRenderedRows = []
+    consoleRenderedStart = 0
+    consoleRenderedEnd = 0
+    consoleTopSpacer = null
+    consoleBottomSpacer = null
+    if (!consoleFiltered.length) {
       output.innerHTML = `<div class="console-empty">${icons.console}<span>${logLines.length ? tx('No matching lines') : tx('No logs yet. Start the game or prepare shaders.')}</span></div>`
       return
     }
-  } else {
-    if (!matching.length) {
-      if (!output.childElementCount) appendConsoleLines([], true)
-      return
+    consoleTopSpacer = createLogSpacer()
+    consoleBottomSpacer = createLogSpacer()
+    output.replaceChildren(consoleTopSpacer, consoleBottomSpacer)
+    if (!autoScroll) output.scrollTop = 0
+    renderConsoleWindow(true)
+    return
+  }
+
+  if (!matching.length && expiredMatches === 0) {
+    if (!output.childElementCount) appendConsoleLines([], true)
+    return
+  }
+
+  const clampedExpired = Math.min(expiredMatches, consoleFiltered.length + matching.length)
+  let removedHeight = 0
+  if (clampedExpired > 0) {
+    const preLen = consoleFiltered.length
+    const cachedCount = Math.min(clampedExpired, preLen)
+    removedHeight = consoleOffsets[cachedCount] ?? 0
+    for (let i = cachedCount; i < clampedExpired; i++) {
+      removedHeight += consoleEntryHeight(matching[i - preLen])
     }
-    const empty = output.querySelector('.console-empty')
-    if (empty) empty.remove()
   }
 
-  const fragment = document.createDocumentFragment()
-  for (const line of matching) fragment.append(createLogRowElement(line))
-  output.append(fragment)
-
-  while (output.childElementCount > MAX_LOG_LINES) {
-    output.firstElementChild?.remove()
+  if (clampedExpired > 0) {
+    for (let i = 0; i < matching.length; i++) {
+      consoleFiltered.push(matching[i])
+    }
+    consoleFiltered.splice(0, clampedExpired)
+    const dropDom = Math.min(consoleRenderedRows.length, Math.max(0, clampedExpired - consoleRenderedStart))
+    for (let i = 0; i < dropDom; i++) {
+      consoleRenderedRows[i].remove()
+    }
+    if (dropDom > 0) consoleRenderedRows.splice(0, dropDom)
+    consoleRenderedStart = Math.max(0, consoleRenderedStart - clampedExpired)
+    consoleRenderedEnd = Math.max(consoleRenderedStart, consoleRenderedEnd - clampedExpired)
+    rebuildConsoleOffsets()
+  } else {
+    let offset = consoleOffsets[consoleOffsets.length - 1] ?? 0
+    for (let i = 0; i < matching.length; i++) {
+      const entry = matching[i]
+      consoleFiltered.push(entry)
+      offset += consoleEntryHeight(entry)
+      consoleOffsets.push(offset)
+    }
   }
 
-  if (autoScroll) {
-    output.scrollTop = output.scrollHeight
-    const jump = el('jump-latest')
-    if (jump) jump.hidden = true
+  if (!consoleFiltered.length) {
+    consoleRenderedRows = []
+    consoleRenderedStart = 0
+    consoleRenderedEnd = 0
+    consoleTopSpacer = null
+    consoleBottomSpacer = null
+    output.innerHTML = `<div class="console-empty">${icons.console}<span>${logLines.length ? tx('No matching lines') : tx('No logs yet. Start the game or prepare shaders.')}</span></div>`
+    return
   }
+
+  if (!consoleTopSpacer?.isConnected || !consoleBottomSpacer?.isConnected) {
+    consoleRenderedRows = []
+    consoleRenderedStart = 0
+    consoleRenderedEnd = 0
+    consoleTopSpacer = createLogSpacer()
+    consoleBottomSpacer = createLogSpacer()
+    output.replaceChildren(consoleTopSpacer, consoleBottomSpacer)
+  }
+
+  if (!autoScroll && removedHeight > 0) {
+    output.scrollTop = Math.max(0, output.scrollTop - removedHeight)
+  }
+
+  renderConsoleWindow()
 }
 
 /* ============================================================================
@@ -3267,6 +3518,16 @@ function renderPane(): void {
   const pane = el('pane')
   if (!canvas || !pane) return
 
+  if (tab !== 'Console') {
+    consoleResizeObserver?.disconnect()
+    consoleResizeObserver = undefined
+    consoleTopSpacer = null
+    consoleBottomSpacer = null
+    consoleRenderedRows = []
+    consoleRenderedStart = 0
+    consoleRenderedEnd = 0
+  }
+
   canvas.dataset.view = tab
   pane.setAttribute('aria-labelledby', 'tab-' + tab)
 
@@ -3305,15 +3566,21 @@ function setAutoScroll(enabled: boolean): void {
   if (toggle) toggle.checked = enabled
   if (enabled) {
     const output = el('log-console')
-    if (output) output.scrollTop = output.scrollHeight
+    if (output) {
+      if (consoleTopSpacer && consoleBottomSpacer) renderConsoleWindow()
+      else output.scrollTop = output.scrollHeight
+    }
     const jump = el('jump-latest')
     if (jump) jump.hidden = true
   }
 }
 
 function wireConsoleScroll(): void {
+  consoleResizeObserver?.disconnect()
+  consoleResizeObserver = undefined
   const output = el('log-console')
   if (!output) return
+  consoleLastWidth = output.clientWidth
   output.addEventListener('scroll', () => {
     const atBottom = output.scrollHeight - output.scrollTop - output.clientHeight < 36
     const jump = el('jump-latest')
@@ -3323,7 +3590,25 @@ function wireConsoleScroll(): void {
     } else if (atBottom && !autoScroll) {
       if (jump) jump.hidden = true
     }
+    renderConsoleWindow()
   })
+  if (typeof ResizeObserver !== 'undefined') {
+    consoleResizeObserver = new ResizeObserver(() => {
+      if (!output.isConnected) return
+      const nextWidth = output.clientWidth
+      const widthChanged = consoleLastWidth > 0 && Math.abs(nextWidth - consoleLastWidth) > 1
+      const becameVisible = consoleLastWidth === 0 && nextWidth > 0
+      consoleLastWidth = nextWidth
+      if (widthChanged) {
+        consoleHeightCache = new WeakMap()
+        rebuildConsoleOffsets()
+        renderConsoleWindow(true)
+      } else {
+        renderConsoleWindow(becameVisible)
+      }
+    })
+    consoleResizeObserver.observe(output)
+  }
 }
 
 /* ============================================================================
@@ -3388,13 +3673,26 @@ async function refreshReady(): Promise<void> {
   }
 }
 
+function valuesEqual(a: Values, b: Values): boolean {
+  const keysA = Object.keys(a)
+  const keysB = Object.keys(b)
+  if (keysA.length !== keysB.length) return false
+  for (let i = 0; i < keysA.length; i++) {
+    const key = keysA[i]
+    if (!Object.prototype.hasOwnProperty.call(b, key) || a[key] !== b[key]) return false
+  }
+  return true
+}
+
 async function refreshSettings(report = false): Promise<void> {
-  if (savingCount > 0 || Object.keys(pendingSettingWrites).length > 0 || !config.paths.dataDir) return
+  if (settingsInFlight || savingCount > 0 || Object.keys(pendingSettingWrites).length > 0 || !config.paths.dataDir) return
+  const dataDir = config.paths.dataDir
+  settingsInFlight = true
   const request = ++settingsRequest
   try {
-    const snapshot = await invoke<Values>('load_settings', { dataDir: config.paths.dataDir })
+    const snapshot = await invoke<Values>('load_settings', { dataDir })
     if (request !== settingsRequest) return
-    const changed = JSON.stringify(snapshot) !== JSON.stringify(values)
+    const changed = !valuesEqual(snapshot, values)
     values = snapshot
     if (changed) {
       if (tab === 'Play') updateQuickGraphics()
@@ -3403,6 +3701,11 @@ async function refreshSettings(report = false): Promise<void> {
     if (report) setNotice(t('Reloaded settings.ini from disk.'))
   } catch (error) {
     if (report && request === settingsRequest) setNotice(error, true)
+  } finally {
+    settingsInFlight = false
+    if (dataDir !== config.paths.dataDir && savingCount === 0 && Object.keys(pendingSettingWrites).length === 0 && config.paths.dataDir) {
+      void refreshSettings()
+    }
   }
 }
 
@@ -4292,6 +4595,10 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     }
     case 'clear-logs': {
       logLines = []
+      logTotalBytes = 0
+      logGameCount = 0
+      logShaderCount = 0
+      consoleHeightCache = new WeakMap()
       logQuery = ''
       const query = el<HTMLInputElement>('log-search')
       if (query) query.value = ''
@@ -4994,7 +5301,7 @@ function wireEvents(): void {
   })
 
   window.setInterval(() => {
-    if (!document.hidden && (tab === 'Settings' || tab === 'Play')) {
+    if (!document.hidden && !settingsInFlight && (tab === 'Settings' || tab === 'Play')) {
       void refreshSettings()
     }
   }, 2500)
@@ -5147,29 +5454,62 @@ async function main(): Promise<void> {
       updateChrome()
     }),
     listen<LogLine[]>('process-log', ({ payload }) => {
+      if (!payload.length) return
       const ts = formatTimestamp()
       const currentKind = process?.kind
-      const stamped: StoredLogLine[] = payload.map(line => {
+      const stamped: ConsoleLogEntry[] = []
+      for (let i = 0; i < payload.length; i++) {
+        const line = payload[i]
         ingestLogMetrics(line)
         const looksShader =
           currentKind === 'shaders' ||
           /^(?:PROGRESS |programs\s+\d+|containers\s+\d+|DXIL\s+|replaced\s+\d+)/i.test(line.text.trim())
-        return {
-          ...line,
-          category: looksShader ? 'shaders' : 'game',
-          timestamp: ts,
-        }
-      })
-      logLines.push(...stamped)
-      if (logLines.length > MAX_LOG_LINES) {
-        const expired = logLines.splice(0, logLines.length - MAX_LOG_LINES)
+        const category = looksShader ? 'shaders' : 'game'
+        const text = truncateLogText(line.text)
+        const base: StoredLogLine = { source: line.source, text, category, timestamp: ts }
+        const searchText = formatPlainLog(base).toLowerCase()
+        const bytes = (base.timestamp.length + base.source.length + base.text.length + searchText.length) * 2
+        const entry: ConsoleLogEntry = { ...base, searchText, bytes }
+        stamped.push(entry)
+        logLines.push(entry)
+        logTotalBytes += entry.bytes
+        if (category === 'shaders') logShaderCount++
+        else logGameCount++
+      }
+      let dropCount = 0
+      while (
+        dropCount < logLines.length &&
+        (logLines.length - dropCount > MAX_LOG_LINES || logTotalBytes > MAX_LOG_BYTES)
+      ) {
+        const evicted = logLines[dropCount]
+        logTotalBytes -= evicted.bytes
+        if (evicted.category === 'shaders') logShaderCount--
+        else logGameCount--
+        dropCount++
+      }
+      let expiredMatches = 0
+      if (dropCount > 0) {
         if (tab === 'Console') {
-          const output = el('log-console')
-          for (const _ of filteredLogs(expired)) output?.firstElementChild?.remove()
+          const query = logQuery.trim().toLowerCase()
+          if (logFilter === 'all' && !query) {
+            expiredMatches = dropCount
+          } else {
+            for (let i = 0; i < dropCount; i++) {
+              if (matchesLogFilter(logLines[i], query)) expiredMatches++
+            }
+          }
+        }
+        if (dropCount >= logLines.length) {
+          logLines.length = 0
+          logTotalBytes = 0
+          logGameCount = 0
+          logShaderCount = 0
+        } else {
+          logLines.splice(0, dropCount)
         }
       }
       updateConsoleFilterCounts()
-      if (tab === 'Console') appendConsoleLines(stamped)
+      if (tab === 'Console') appendConsoleLines(stamped, false, expiredMatches)
     }),
     listen<RuntimeProgress>('runtime-progress', ({ payload }) => {
       runtimeProgress = payload

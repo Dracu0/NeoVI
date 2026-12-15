@@ -463,6 +463,23 @@ struct Alloc {
     dropped: Vec<u64>,
     /// Asset textures copied this session: (resource, host texture).
     assets: HashMap<(usize, usize), (u64, String)>,
+    /// Continuous recording ended: release the pool once all busy chunks finish.
+    release_pool: bool,
+}
+
+/// All ring saves have been used; stop allocating or retaining the ring buffer.
+static RING_DONE: AtomicBool = AtomicBool::new(false);
+
+fn maybe_release_pool(a: &mut Alloc) -> Vec<Chunk> {
+    if !a.release_pool || TOGGLE.load(Relaxed) || a.chunks.iter().any(|ch| ch.busy) {
+        return Vec::new();
+    }
+    a.current = None;
+    a.assets.clear();
+    a.dropped.clear();
+    a.dropped_now = false;
+    a.release_pool = false;
+    std::mem::take(&mut a.chunks)
 }
 
 static ALLOC: Mutex<Option<Alloc>> = Mutex::new(None);
@@ -561,6 +578,9 @@ fn alloc(
         return Ok((ch.buffer.clone(), offset, Dest::Pool { chunk: i, offset }));
     }
     if a.ring.is_none() && !a.ring_failed {
+        if RING_DONE.load(Relaxed) {
+            return Err("no ring saves left");
+        }
         a.ring = buffer(D3D12_HEAP_TYPE_DEFAULT, c.ring, D3D12_RESOURCE_STATE_COMMON).map(|buffer| Ring { buffer, cap: c.ring, head: 0 });
         a.ring_failed = a.ring.is_none();
         if a.ring_failed {
@@ -1292,10 +1312,15 @@ enum Job {
     Append(PathBuf, String),
 }
 
-fn writer() -> &'static Mutex<std::sync::mpsc::Sender<Job>> {
-    static WRITER: OnceLock<Mutex<std::sync::mpsc::Sender<Job>>> = OnceLock::new();
+/// Bounded writer channel depth so slow disk writes cannot pile up unbounded jobs in RAM.
+const WRITER_QUEUE_LEN: usize = 128;
+/// Cap on queued `read_back()` bytes before copying more from staging (prevents ~2 GiB spikes).
+const READ_BACK_BACKLOG_CAP: u64 = 256 << 20;
+
+fn writer() -> &'static Mutex<std::sync::mpsc::SyncSender<Job>> {
+    static WRITER: OnceLock<Mutex<std::sync::mpsc::SyncSender<Job>>> = OnceLock::new();
     WRITER.get_or_init(|| {
-        let (send, receive) = std::sync::mpsc::channel::<Job>();
+        let (send, receive) = std::sync::mpsc::sync_channel::<Job>(WRITER_QUEUE_LEN);
         let spawned = std::thread::Builder::new().name("pass recorder".into()).spawn(move || write_loop(&receive));
         if let Err(e) = spawned {
             tracing::warn!(error = %e, "pass recorder: no writer thread; nothing is saved");
@@ -1304,15 +1329,28 @@ fn writer() -> &'static Mutex<std::sync::mpsc::Sender<Job>> {
     })
 }
 
-fn send(job: Job) {
+fn send(job: Job) -> bool {
     let bytes = match &job {
         Job::Write(_, _, b) => b.len() as u64,
         Job::Append(_, t) => t.len() as u64,
     };
     QUEUED.fetch_add(bytes, Relaxed);
     add(at::QUEUED_BYTES, bytes);
-    if lock(writer()).send(job).is_err() {
-        QUEUED.fetch_sub(bytes, Relaxed);
+    match lock(writer()).try_send(job) {
+        Ok(()) => true,
+        Err(e) => {
+            QUEUED.fetch_sub(bytes, Relaxed);
+            add(at::LOST, 1);
+            static SAID: AtomicU32 = AtomicU32::new(0);
+            if SAID.fetch_add(1, Relaxed) < 8 {
+                let why = match e {
+                    std::sync::mpsc::TrySendError::Full(_) => "writer queue full",
+                    std::sync::mpsc::TrySendError::Disconnected(_) => "writer disconnected",
+                };
+                tracing::warn!("pass recorder: job dropped ({why})");
+            }
+            false
+        }
     }
 }
 
@@ -1441,10 +1479,12 @@ fn write_chunks() {
             // SAFETY: mapped above; nothing written.
             unsafe { buffer.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 })) };
         }
-        with_alloc(|a| {
+        let released = with_alloc(|a| {
             let ch = &mut a.chunks[i];
             (ch.used, ch.busy, ch.sealed, ch.writing) = (0, false, None, false);
+            maybe_release_pool(a)
         });
+        drop(released);
     }
 }
 
@@ -1481,9 +1521,19 @@ fn save(frame: u64, named: u64, n: u32, why: &str) {
             return;
         }
     };
+    let drop_ring = n >= MOST_SAVES
+        || config().is_some_and(|c| c.shot.is_some() && !c.flash && !TOGGLE.load(Relaxed));
+    if n >= MOST_SAVES {
+        RING_DONE.store(true, Relaxed);
+    }
     let folder = base().join(format!("record-{named}-{n}"));
     if let Err(e) = std::fs::create_dir_all(&folder) {
-        with_alloc(|a| a.frozen = false);
+        let released_ring = with_alloc(|a| {
+            a.frozen = false;
+            drop_ring.then(|| a.ring.take()).flatten()
+        });
+        drop(ring);
+        drop(released_ring);
         tracing::warn!(error = %e, folder = %folder.display(), "pass recorder: no folder for the save");
         return;
     }
@@ -1510,7 +1560,12 @@ fn save(frame: u64, named: u64, n: u32, why: &str) {
     }
     let total: u64 = reads.iter().map(|r| r.1).sum();
     let read = read_back(&ring, &reads);
-    with_alloc(|a| a.frozen = false);
+    let released_ring = with_alloc(|a| {
+        a.frozen = false;
+        drop_ring.then(|| a.ring.take()).flatten()
+    });
+    drop(ring);
+    drop(released_ring);
     let index = index_text(&frames, "ring save", why, Some((&|pos: u64| valid(pos)) as &dyn Fn(u64) -> bool), &[]);
     send(Job::Write(folder.join("index.txt"), None, index.into_bytes()));
     for f in &frames {
@@ -1535,7 +1590,13 @@ fn save(frame: u64, named: u64, n: u32, why: &str) {
 /// each batch a list run and waited for; hands the bytes to the writer.
 /// The copies read back.
 fn read_back(ring: &ID3D12Resource, reads: &[(u64, u64, PathBuf, Option<[u32; 5]>)]) -> usize {
+    if reads.is_empty() {
+        let released = lock(&SAVER).take();
+        drop(released);
+        return 0;
+    }
     let Some(host) = crate::host::host() else { return 0 };
+    let backlog_cap = config().map_or(READ_BACK_BACKLOG_CAP, |c| c.backlog.min(READ_BACK_BACKLOG_CAP));
     let mut saver = lock(&SAVER);
     if saver.is_none() {
         let list = host.new_closed_list_for(false).ok();
@@ -1586,16 +1647,27 @@ fn read_back(ring: &ID3D12Resource, reads: &[(u64, u64, PathBuf, Option<[u32; 5]
         // SAFETY: the list was waited for; the mapping spans its copies.
         if unsafe { into.Map(0, Some(&range), Some(&mut data)) }.is_ok() && !data.is_null() {
             for (r, &o) in reads[i..end].iter().zip(&at) {
+                if QUEUED.load(Relaxed).saturating_add(r.1) > backlog_cap {
+                    add(at::LOST, 1);
+                    static SAID: AtomicU32 = AtomicU32::new(0);
+                    if SAID.fetch_add(1, Relaxed) < 8 {
+                        tracing::warn!("pass recorder: writer backlog full; skipping read-back copy");
+                    }
+                    continue;
+                }
                 // SAFETY: inside the mapped range.
                 let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>().add(o as usize), r.1 as usize) }.to_vec();
-                send(Job::Write(r.2.clone(), r.3, bytes));
-                done += 1;
+                done += usize::from(send(Job::Write(r.2.clone(), r.3, bytes)));
             }
             // SAFETY: mapped above; nothing written.
             unsafe { into.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 })) };
         }
         i = end;
     }
+    // Release the 64 MiB staging buffer (and helper list) after the save finishes.
+    let released = saver.take();
+    drop(saver);
+    drop(released);
     done
 }
 
@@ -1774,6 +1846,7 @@ fn toggle_on(c: &Config, frame: u64) {
         return;
     }
     let made = with_alloc(|a| {
+        a.release_pool = false;
         let want = (c.pool / c.chunk).max(2) as usize;
         while a.chunks.len() < want {
             match buffer(D3D12_HEAP_TYPE_READBACK, c.chunk, D3D12_RESOURCE_STATE_COPY_DEST) {
@@ -1811,6 +1884,15 @@ fn toggle_off(frame: u64, why: &str) {
     // before the toggle went off).
     close_toggle_frames(u64::MAX);
     let s = lock(&SESSION).take();
+    let drop_ring = RING_DONE.load(Relaxed) || config().is_some_and(|c| c.shot.is_some() && !c.flash);
+    let (released_chunks, released_ring) = with_alloc(|a| {
+        a.release_pool = true;
+        let chunks = maybe_release_pool(a);
+        let ring = drop_ring.then(|| a.ring.take()).flatten();
+        (chunks, ring)
+    });
+    drop(released_chunks);
+    drop(released_ring);
     if let Some(s) = s {
         tracing::debug!(
             "pass recorder: continuous recording off at frame {frame} ({why}): frames {}..{frame} in {}, {} MiB written so \

@@ -201,11 +201,15 @@ impl Decoder {
     }
 }
 
+/// Upper bound on idle Opus decoders cached per connection for reuse.
+const SPARE_CAP_MAX: usize = 32;
+
 struct Shared {
     event: usize,
     options: u32,
     streams: Vec<Mutex<Option<Decoder>>>,
     spare: Mutex<Vec<Decoder>>,
+    spare_cap: usize,
     /// Commands queued and not yet run: disconnecting waits for them.
     in_flight: AtomicU32,
     /// Signalled results done and not yet dequeued (LarpCity `#3858`).
@@ -379,7 +383,10 @@ fn execute(shared: &Shared, stream: usize, command: Command, before: ApuResult) 
         }
         Command::Deactivate => {
             if let Some(d) = decoder.take() {
-                shared.spare.lock().unwrap_or_else(|e| e.into_inner()).push(d);
+                let mut spare = shared.spare.lock().unwrap_or_else(|e| e.into_inner());
+                if spare.len() < shared.spare_cap {
+                    spare.push(d);
+                }
             }
         }
         Command::Reset => {
@@ -448,6 +455,7 @@ pub extern "system" fn XApuConnect(
         std::ptr::null_mut()
     };
     let streams = input.streams as usize;
+    let spare_cap = streams.min(SPARE_CAP_MAX);
     tracing::debug!(
         streams,
         memory = input.memory,
@@ -463,14 +471,15 @@ pub extern "system" fn XApuConnect(
             event: event as usize,
             options: input.options,
             streams: (0..streams).map(|_| Mutex::new(None)).collect(),
-            spare: Mutex::new(Vec::with_capacity(streams * 2)),
+            spare: Mutex::new(Vec::new()),
+            spare_cap,
             in_flight: AtomicU32::new(0),
             owed: AtomicU32::new(0),
         }),
         state: Mutex::new(State {
             queued: vec![0; streams],
             next_ticket: vec![0; streams],
-            results: VecDeque::with_capacity(streams * input.commands_per_stream as usize),
+            results: VecDeque::with_capacity((streams * input.commands_per_stream as usize).min(256)),
             commands: 0,
             dequeued: 0,
         }),

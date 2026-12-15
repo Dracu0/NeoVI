@@ -45,6 +45,8 @@ const SLACK: u64 = 64 << 20;
 /// Tighter slack for small-VRAM cards (`cardmem::tight_budget`), avoiding
 /// pinning extra 16 MiB slab heaps when local VRAM is tight.
 const TIGHT_SLACK: u64 = 16 << 20;
+/// Idle retention window for an empty active slab heap when memory is healthy.
+const SLAB_IDLE_MS: u64 = 15_000;
 
 /// The bytes of copies placed and alive, and of the heaps that hold them
 /// (with the one placed in now).
@@ -75,6 +77,7 @@ impl Drop for Book {
 /// and its heap as kept until the copy is let go.
 pub(crate) struct Placed {
     book: Arc<Book>,
+    offset: u64,
     bytes: u64,
 }
 
@@ -115,6 +118,7 @@ struct Now<H> {
 struct Slabs<H> {
     counts: &'static Counts,
     now: Option<Now<H>>,
+    idle_since: Option<u64>,
 }
 
 /// Adapted from VODKA #1644 (larpcity/larp #6276, VictoryX-dev/Revive #110).
@@ -122,6 +126,40 @@ struct Slabs<H> {
 struct Placing<H> {
     placed: Option<(H, u64, Placed)>,
     gone: Option<H>,
+}
+
+impl<H> Slabs<H> {
+    fn take_idle(&mut self, pressure: bool, now: u64, idle_ms: u64) -> Option<H> {
+        if self.now.is_none() || self.counts.live.load(Relaxed) != 0 {
+            self.idle_since = None;
+            return None;
+        }
+        if pressure {
+            self.idle_since = None;
+            return self.now.take().map(|n| n.heap);
+        }
+        let since = *self.idle_since.get_or_insert(now);
+        if now.saturating_sub(since) >= idle_ms {
+            self.idle_since = None;
+            self.now.take().map(|n| n.heap)
+        } else {
+            None
+        }
+    }
+
+    fn rewind_tail(&mut self, book: &Arc<Book>, offset: u64, bytes: u64) -> bool {
+        let Some(end) = offset.checked_add(bytes) else {
+            return false;
+        };
+        let Some(n) = self.now.as_mut() else {
+            return false;
+        };
+        if n.next == end && Arc::ptr_eq(&n.book, book) {
+            n.next = offset;
+            return true;
+        }
+        false
+    }
 }
 
 impl<H: Clone> Slabs<H> {
@@ -150,9 +188,11 @@ impl<H: Clone> Slabs<H> {
             && let Some((at, end)) = fit(n.next, bytes)
         {
             n.next = end;
+            self.idle_since = None;
             counts.live.fetch_add(bytes, Relaxed);
             let placed = Placed {
                 book: n.book.clone(),
+                offset: at,
                 bytes,
             };
             out.placed = Some((n.heap.clone(), at, placed));
@@ -173,8 +213,10 @@ impl<H: Clone> Slabs<H> {
         counts.live.fetch_add(bytes, Relaxed);
         let placed = Placed {
             book: book.clone(),
+            offset: at,
             bytes,
         };
+        self.idle_since = None;
         out.gone = self
             .now
             .replace(Now {
@@ -195,8 +237,44 @@ static SHARED_COUNTS: Counts = Counts {
     live: AtomicU64::new(0),
     kept: AtomicU64::new(0),
 };
-static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &COUNTS, now: None });
-static SHARED: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &SHARED_COUNTS, now: None });
+static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &COUNTS, now: None, idle_since: None });
+static SHARED: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &SHARED_COUNTS, now: None, idle_since: None });
+
+fn allow_card_grow(tight: bool, figures: Option<crate::cardmem::Figures>) -> bool {
+    !(tight && figures.is_some_and(|f| f.used.saturating_add(HEAP) > f.target()))
+}
+
+fn trim_slabs<H>(slabs: &Mutex<Slabs<H>>, pressure: bool, now: u64, idle_ms: u64) -> Option<H> {
+    slabs.try_lock().ok()?.take_idle(pressure, now, idle_ms)
+}
+
+/// Drops idle empty slab heaps (immediately under pressure, or after
+/// [`SLAB_IDLE_MS`] with zero live placements). Existing buffers keep their
+/// heap alive via `crate::poolheap::hold`.
+pub(crate) fn trim_idle() {
+    let now = crate::host::now_ms();
+    let low_ram = crate::heaps::low_ram();
+    let card_pressure = low_ram || crate::cardmem::under_pressure();
+    let gone_card = trim_slabs(&SLABS, card_pressure, now, SLAB_IDLE_MS);
+    let gone_shared = trim_slabs(&SHARED, low_ram, now, SLAB_IDLE_MS);
+    drop((gone_card, gone_shared));
+}
+
+/// Rewinds the active slab cursor after a failed buffer creation, hold, or map
+/// when no subsequent placement or slab replacement has moved it. Callers must
+/// drop any placed `ID3D12Resource` before calling this.
+pub(crate) fn rewind(placed: Placed) {
+    let slabs = if std::ptr::eq(placed.book.counts, &SHARED_COUNTS) {
+        &SHARED
+    } else {
+        &SLABS
+    };
+    {
+        let mut g = slabs.lock().unwrap_or_else(|e| e.into_inner());
+        g.rewind_tail(&placed.book, placed.offset, placed.bytes);
+    }
+    drop(placed);
+}
 
 /// Owned-copy slab placement defaults on (VGLALALA, vodka#1634).
 fn enabled() -> bool {
@@ -207,7 +285,7 @@ fn enabled() -> bool {
 /// A fresh range for an owned copy, or None to commit on its own.
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
     let tight = crate::cardmem::tight_budget();
-    let allow_grow = !(tight && crate::cardmem::figures().is_some_and(|f| f.used >= f.target()));
+    let allow_grow = allow_card_grow(tight, crate::cardmem::figures());
     let slack = if tight { TIGHT_SLACK } else { SLACK };
     place_owned(&SLABS, size, enabled(), allow_grow, slack, || make(false))
 }
@@ -240,12 +318,19 @@ pub(crate) fn shadow_buffer(size: u64, shared: bool) -> Option<(windows::Win32::
         return None;
     }
     let (heap, offset, placed) = if shared {
-        place_owned(&SHARED, size, true, true, SLACK, || make(true))?
+        let low_ram = crate::heaps::low_ram();
+        let slack = if low_ram { TIGHT_SLACK } else { SLACK };
+        place_owned(&SHARED, size, true, !low_ram, slack, || make(true))?
     } else {
         place(size)?
     };
-    let buffer = crate::host::host()?.uav_buffer_from(&heap, offset, size)?;
+    let Some(buffer) = crate::host::host().and_then(|h| h.uav_buffer_from(&heap, offset, size)) else {
+        rewind(placed);
+        return None;
+    };
     if !crate::poolheap::hold(&buffer, &heap) {
+        drop(buffer);
+        rewind(placed);
         return None;
     }
     crate::host::note_buffer(if shared { "shared" } else { "unordered access" }, &buffer, size);
@@ -322,7 +407,7 @@ mod tests {
 
         for grow in [true, false] {
             let c = counts();
-            let slabs = Arc::new(Mutex::new(Slabs { counts: c, now: None }));
+            let slabs = Arc::new(Mutex::new(Slabs { counts: c, now: None, idle_since: None }));
             let released = Arc::new(AtomicU64::new(0));
             let make = || Arc::new(Probe(Arc::downgrade(&slabs), released.clone()));
             drop(place_owned(&slabs, ALIGN, true, true, SLACK, || Some(make())).unwrap());
@@ -339,7 +424,7 @@ mod tests {
     #[test]
     fn failed_growth_preserves_outstanding_placements_and_allows_retry() {
         let c = counts();
-        let slabs = Mutex::new(Slabs { counts: c, now: None });
+        let slabs = Mutex::new(Slabs { counts: c, now: None, idle_since: None });
         let old = place_owned(&slabs, ALIGN, true, true, SLACK, || Some(1)).unwrap();
         slabs.lock().unwrap().now.as_mut().unwrap().next = HEAP;
         assert!(place_owned(&slabs, ALIGN, true, true, SLACK, || None).is_none());
@@ -354,7 +439,7 @@ mod tests {
     #[test]
     fn disabled_copy_slabs_fall_back_without_allocating_or_consuming_a_range() {
         let c = counts();
-        let slabs = Mutex::new(Slabs { counts: c, now: None });
+        let slabs = Mutex::new(Slabs { counts: c, now: None, idle_since: None });
         assert!(place_owned(&slabs, ALIGN, false, true, SLACK, || unreachable!()).is_none());
         assert!(place_owned(&slabs, ALIGN, true, true, SLACK, || None).is_none());
         let a = place_owned(&slabs, ALIGN, true, true, SLACK, || Some(1u32)).unwrap();
@@ -382,7 +467,7 @@ mod tests {
         assert!(!may_grow_with_slack(0, HEAP, ALIGN, TIGHT_SLACK));
         assert!(may_grow_with_slack(0, 0, ALIGN, TIGHT_SLACK));
         let c = counts();
-        let slabs = Mutex::new(Slabs { counts: c, now: None });
+        let slabs = Mutex::new(Slabs { counts: c, now: None, idle_since: None });
         assert!(place_owned(&slabs, ALIGN, true, false, TIGHT_SLACK, || unreachable!()).is_none());
         let a = place_owned(&slabs, ALIGN, true, true, TIGHT_SLACK, || Some(1u32)).unwrap();
         let b = place_owned(&slabs, ALIGN, true, false, TIGHT_SLACK, || unreachable!()).unwrap();
@@ -418,6 +503,7 @@ mod tests {
         let mut slabs = Slabs::<u32> {
             counts: c,
             now: None,
+            idle_since: None,
         };
         let a = slabs.place(1, || Some(1)).unwrap();
         let b = slabs.place(ALIGN + 1, || unreachable!()).unwrap();
@@ -445,6 +531,7 @@ mod tests {
         let mut slabs = Slabs::<u32> {
             counts: c,
             now: None,
+            idle_since: None,
         };
         let mut alive: std::collections::BTreeMap<u32, Vec<Placed>> = Default::default();
         let mut forever = Vec::new();
@@ -503,5 +590,71 @@ mod tests {
             placed > 0 && committed > 0,
             "placed {placed} committed {committed}"
         );
+    }
+
+    #[test]
+    fn trim_idle_drops_only_when_live_is_zero_and_idle_or_under_pressure() {
+        let c = counts();
+        let slabs = Mutex::new(Slabs { counts: c, now: None, idle_since: None });
+        let p = place_owned(&slabs, ALIGN, true, true, SLACK, || Some(1u32)).unwrap();
+        assert_eq!(trim_slabs(&slabs, true, 1_000, SLAB_IDLE_MS), None);
+        drop(p);
+        assert_eq!(trim_slabs(&slabs, false, 1_000, SLAB_IDLE_MS), None);
+        assert_eq!(trim_slabs(&slabs, false, 1_000 + SLAB_IDLE_MS - 1, SLAB_IDLE_MS), None);
+        // Reusing clears the idle timestamp.
+        let p2 = place_owned(&slabs, ALIGN, true, true, SLACK, || unreachable!()).unwrap();
+        drop(p2);
+        assert_eq!(trim_slabs(&slabs, false, 1_000 + SLAB_IDLE_MS, SLAB_IDLE_MS), None);
+        assert_eq!(trim_slabs(&slabs, false, 1_000 + 2 * SLAB_IDLE_MS, SLAB_IDLE_MS), Some(1));
+        assert_eq!(c.kept.load(Relaxed), 0);
+
+        let p3 = place_owned(&slabs, ALIGN, true, true, SLACK, || Some(2u32)).unwrap();
+        drop(p3);
+        assert_eq!(trim_slabs(&slabs, true, 2_000, SLAB_IDLE_MS), Some(2));
+        assert_eq!(c.kept.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn allow_card_grow_refuses_when_next_slab_would_exceed_target() {
+        use crate::cardmem::Figures;
+        let f = Figures { budget: 8 << 30, system: 12 << 30, used: 0 };
+        let target = f.target();
+        assert!(allow_card_grow(true, None));
+        assert!(allow_card_grow(true, Some(Figures { used: target - HEAP, ..f })));
+        assert!(!allow_card_grow(true, Some(Figures { used: target - HEAP + 1, ..f })));
+        assert!(!allow_card_grow(true, Some(Figures { used: u64::MAX, ..f })));
+        assert!(allow_card_grow(false, Some(Figures { used: target, ..f })));
+    }
+
+    #[test]
+    fn rewind_tail_checks_cursor_and_slab_identity() {
+        let c = counts();
+        let mut slabs = Slabs::<u32> { counts: c, now: None, idle_since: None };
+        let (_, _, first) = slabs.place(ALIGN, || Some(1)).unwrap();
+        assert!(slabs.rewind_tail(&first.book, first.offset, first.bytes));
+        assert_eq!(slabs.now.as_ref().unwrap().next, 0);
+        drop(first);
+
+        let (_, _, a) = slabs.place(ALIGN, || unreachable!()).unwrap();
+        let (_, _, b) = slabs.place(ALIGN, || unreachable!()).unwrap();
+        assert!(!slabs.rewind_tail(&a.book, a.offset, a.bytes));
+        assert_eq!(slabs.now.as_ref().unwrap().next, 2 * ALIGN);
+        assert!(slabs.rewind_tail(&b.book, b.offset, b.bytes));
+        assert_eq!(slabs.now.as_ref().unwrap().next, ALIGN);
+        drop((a, b));
+
+        // Same cursor on a different slab must not rewind the replacement.
+        let (_, _, old) = slabs.place(ALIGN, || unreachable!()).unwrap();
+        slabs.now.as_mut().unwrap().next = HEAP;
+        let (_, _, new_slab) = slabs.place(ALIGN, || Some(2)).unwrap();
+        slabs.now.as_mut().unwrap().next = old.offset + old.bytes;
+        assert!(!slabs.rewind_tail(&old.book, old.offset, old.bytes));
+        assert_eq!(slabs.now.as_ref().unwrap().next, old.offset + old.bytes);
+        drop((old, new_slab));
+
+        slabs.now = None;
+        let (_, _, orphaned) = slabs.place(ALIGN, || Some(3)).unwrap();
+        slabs.now = None;
+        assert!(!slabs.rewind_tail(&orphaned.book, orphaned.offset, orphaned.bytes));
     }
 }

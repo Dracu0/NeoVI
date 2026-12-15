@@ -272,6 +272,9 @@ pub(crate) fn mirror_now(handle: u64) {
 /// the next view made on any thread.
 pub fn view_slot_freeing(handle: u64) {
     crate::texevents::slot_freed(handle);
+    if structure_view_at(handle).is_some() {
+        crate::rt::unshow_handle(handle);
+    }
 }
 
 /// The title gave the view slot at `handle` back to its pool of single
@@ -323,11 +326,38 @@ pub(crate) fn remake(handle: u64, by: host::By) {
     with_host_or_pending(handle, |host, index| host.remake(index, handle, by));
 }
 
+/// Monotonic 64-bit filter of table-backed `VIEWS` indices (`i & 63`) that have
+/// held a ray-tracing acceleration structure view (`dimension == 11`). Non-RT
+/// titles keep this 0 and skip locking `VIEWS` on frees and overwrites.
+static STRUCTURE_INDEX_BITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+fn note_structure_index(i: u32) {
+    STRUCTURE_INDEX_BITS.fetch_or(1u64 << (i & 63), std::sync::atomic::Ordering::Release);
+}
+
+#[inline]
+fn maybe_structure_index(i: u32) -> bool {
+    STRUCTURE_INDEX_BITS.load(std::sync::atomic::Ordering::Acquire) & (1u64 << (i & 63)) != 0
+}
+
 /// The title address of the top level that the structure view at `handle`
 /// names, if a shader-visible heap holds one there.
 pub(crate) fn structure_view_at(handle: u64) -> Option<u64> {
-    shader_slot(handle)?;
-    view(handle).as_ref().and_then(structure_address)
+    if STRUCTURE_INDEX_BITS.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return None;
+    }
+    let (heap, _) = shader_slot(handle)?;
+    if heap.samplers() {
+        return None;
+    }
+    let [tag, i, generation] = read_record::<3>(handle);
+    if tag != VIEW_TAG || generation >> KIND_SHIFT != 0 || !maybe_structure_index(i) {
+        return None;
+    }
+    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let (view, current) = views.list.get(i as usize)?;
+    (*current == generation).then(|| structure_address(view)).flatten()
 }
 
 /// The title address of the top level a structure view (a shader view of
@@ -680,8 +710,8 @@ fn shape_indexed(shape: &Shape, h: u64) -> Result<u32, usize> {
     }
 }
 
-/// Sets of a thread's 2-way [`SHAPE_NUMBERS`] cache (4096 sets × 2 ways = 8192 entries).
-const SHAPE_NUMBERS_SETS: usize = 1 << 12;
+/// Sets of a thread's 2-way [`SHAPE_NUMBERS`] cache (1024 sets × 2 ways = 2048 entries, ~272 KiB/thread).
+const SHAPE_NUMBERS_SETS: usize = 1 << 10;
 
 /// Shapes numbered, by where the number was had: the thread's own list,
 /// [`SHAPE_INDEX`], under [`VIEWS`]' lock (diagnostics builds).
@@ -938,12 +968,20 @@ impl Views {
                     }
                 };
                 let entry_gen = self.list[i as usize].1;
-                for r in view.resources().into_iter().filter(|&r| r != 0) {
-                    self.by_resource.entry(r).or_default().push(i);
+                if structure_address(&view).is_some() {
+                    note_structure_index(i);
+                }
+                let [r0, r1] = view.resources();
+                if r0 != 0 {
+                    self.by_resource.entry(r0).or_default().push(i);
+                }
+                if r1 != 0 && r1 != r0 {
+                    self.by_resource.entry(r1).or_default().push(i);
                 }
                 let ownerless = matches!(view, View::Constant(..) | View::Placed(..));
                 self.index.insert(view, i);
                 if ownerless {
+                    let mut evicted = false;
                     self.ownerless.push_back((i, entry_gen));
                     while self.ownerless.len() > cap
                         && let Some((old, generation)) = self.ownerless.pop_front()
@@ -955,6 +993,10 @@ impl Views {
                             continue;
                         }
                         self.free_ownerless(old, generation);
+                        evicted = true;
+                    }
+                    if evicted {
+                        self.shrink_idle();
                     }
                 }
                 (i, entry_gen)
@@ -963,13 +1005,60 @@ impl Views {
         [i, entry_gen]
     }
 
-    fn free_ownerless(&mut self, i: u32, generation: u32) {
-        let (view, current) = &mut self.list[i as usize];
-        if *current != generation || self.index.get(view) != Some(&i) {
-            return;
+    fn prune_other_resource(&mut self, view: &View, released: usize, entry: u32) {
+        for other in view.resources() {
+            if other == 0 || other == released {
+                continue;
+            }
+            let remove_key = if let Some(entries) = self.by_resource.get_mut(&other) {
+                if let Some(pos) = entries.iter().position(|&id| id == entry) {
+                    entries.swap_remove(pos);
+                }
+                if entries.is_empty() {
+                    true
+                } else {
+                    if entries.capacity() > 64 && entries.capacity() > entries.len().saturating_mul(4) {
+                        entries.shrink_to(entries.len().saturating_mul(2).max(16));
+                    }
+                    false
+                }
+            } else {
+                false
+            };
+            if remove_key {
+                self.by_resource.remove(&other);
+            }
         }
-        self.index.remove(view);
-        *current = ((generation + 1) & GENERATIONS).max(1);
+    }
+
+    /// Reclaims excess spare capacity in `list`, `free`, and `ownerless` after
+    /// spikes without truncating `list.len()` (preserving monotonic slot generations).
+    fn shrink_idle(&mut self) {
+        const MIN_CHECK: usize = 4_096;
+        const MIN_KEEP: usize = 1_024;
+        if self.list.capacity() > MIN_CHECK && self.list.capacity() > self.list.len().saturating_mul(4) {
+            self.list.shrink_to(self.list.len().saturating_mul(2).max(MIN_KEEP));
+        }
+        if self.free.capacity() > MIN_CHECK && self.free.capacity() > self.free.len().saturating_mul(4) {
+            self.free.shrink_to(self.free.len().saturating_mul(2).max(MIN_KEEP));
+        }
+        if self.ownerless.capacity() > MIN_CHECK && self.ownerless.capacity() > self.ownerless.len().saturating_mul(4) {
+            self.ownerless.shrink_to(self.ownerless.len().saturating_mul(2).max(MIN_KEEP));
+        }
+    }
+
+    fn free_ownerless(&mut self, i: u32, generation: u32) {
+        let view = {
+            let (view, current) = &mut self.list[i as usize];
+            if *current != generation || self.index.get(view) != Some(&i) {
+                return;
+            }
+            let view = view.clone();
+            self.index.remove(&view);
+            *current = ((generation + 1) & GENERATIONS).max(1);
+            view
+        };
+        self.prune_other_resource(&view, 0, i);
         self.free.push(i);
         let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
         if ended.len() == ENDED_LOG {
@@ -1235,7 +1324,13 @@ pub(crate) fn make_waiting() {
 }
 
 fn record(handle: u64, view: View) {
+    let is_sampler = matches!(view, View::Sampler(_) | View::ConsoleSampler(_));
+    let new_structure = structure_address(&view);
+    let old_structure = (!is_sampler).then(|| structure_view_at(handle)).flatten();
     if write_record(handle, view) {
+        if old_structure.is_some() && old_structure != new_structure {
+            crate::rt::unshow_handle(handle);
+        }
         mirror(handle, host::By::Write);
     }
 }
@@ -1590,29 +1685,31 @@ pub(crate) fn forget(resource: usize) {
     };
     // Under the views' lock, after the generation is changed: a record read
     // after a count names no view this release ended at or before it.
-    let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
-    for i in entries {
-        let (view, generation) = views.list[i as usize].clone();
-        // Entries freed through a view's other resource may hold another
-        // view by now.
-        if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
-            continue;
+    {
+        let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
+        for i in entries {
+            let (view, generation) = views.list[i as usize].clone();
+            // Entries freed through a view's other resource may hold another
+            // view by now.
+            if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
+                continue;
+            }
+            views.index.remove(&view);
+            // (Below the bits that say a record is no table entry.)
+            views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+            views.prune_other_resource(&view, resource, i);
+            views.free.push(i);
+            if ended.len() == ENDED_LOG {
+                ended.pop_front();
+            }
+            // (The count is given under the log's lock: the log's are in order.)
+            ended.push_back((ENDED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1, i));
+            // Under the lock: a staged view made of the entry after this asks
+            // for its generation and finds the new one.
+            stage::forgot(i, generation);
         }
-        views.index.remove(&view);
-        // (Below the bits that say a record is no table entry.)
-        views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
-        // The view's other resource (a counter) keeps a stale entry, which
-        // `forget` of that resource skips.
-        views.free.push(i);
-        if ended.len() == ENDED_LOG {
-            ended.pop_front();
-        }
-        // (The count is given under the log's lock: the log's are in order.)
-        ended.push_back((ENDED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1, i));
-        // Under the lock: a staged view made of the entry after this asks
-        // for its generation and finds the new one.
-        stage::forgot(i, generation);
     }
+    views.shrink_idle();
 }
 
 /// The view the record words `i` and `generation` name: the one they hold
@@ -1843,6 +1940,7 @@ pub(crate) fn write_mip_view(handle: u64, view: View) {
 /// under that lock ([`apart_from_makings`]), so a making reads both before
 /// the write or both after it.
 fn event_record(handle: u64, view: View) {
+    let had_structure = structure_view_at(handle).is_some();
     let host = view.clone();
     let [i, generation] = words_for(view);
     let carried = stage::carry(&host, i, generation);
@@ -1855,6 +1953,9 @@ fn event_record(handle: u64, view: View) {
         crate::texevents::slot_writing(handle, u64::from(generation) << 32 | u64::from(i));
         write_words_in_table(handle, i, generation, Some(carried));
     });
+    if had_structure {
+        crate::rt::unshow_handle(handle);
+    }
     crate::texevents::slot_written(handle);
 }
 
@@ -1901,10 +2002,14 @@ fn placed_record(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
+    let had_structure = structure_view_at(handle).is_some();
     let host = view.clone();
     let [i, generation] = words_for(view);
     let carried = stage::carry(&host, i, generation);
     write_words(handle, i, generation, Some(carried));
+    if had_structure {
+        crate::rt::unshow_handle(handle);
+    }
     // With the padding normalized ([`normalize_placed_desc`]) a view of a
     // texture placed where one of the same shape was gets the record that
     // view had, so `mirror` would skip the slot (`prev_made == key`) and keep
@@ -1942,11 +2047,30 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         if kind == VIEWS_KIND {
             crate::tablefill::will_write(dst, len);
         }
+        let mut old_structures = Vec::new();
+        if kind == VIEWS_KIND
+            && step != 0
+            && count != 0
+            && STRUCTURE_INDEX_BITS.load(std::sync::atomic::Ordering::Acquire) != 0
+            && shader_slot(dst).is_some_and(|(h, _)| !h.samplers())
+        {
+            for k in 0..u64::from(count) {
+                let handle = dst + k * step;
+                if let Some(addr) = structure_view_at(handle) {
+                    old_structures.push((handle, addr));
+                }
+            }
+        }
         for k in 0..u64::from(count) {
             let at = (if back { u64::from(count) - 1 - k } else { k }) * step;
             let _writing = writing(dst + at);
             // SAFETY: both ranges are descriptor slots the title owns.
             unsafe { std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, step as usize) };
+        }
+        for (handle, old_addr) in old_structures {
+            if structure_view_at(handle) != Some(old_addr) {
+                crate::rt::unshow_handle(handle);
+            }
         }
         for i in 0..u64::from(count) {
             mirror(dst + i * step, host::By::Write);
@@ -2231,5 +2355,54 @@ mod placed_view_tests {
         assert!(!views.index.contains_key(&a) && !views.index.contains_key(&b));
         assert_eq!(second[0], third[0]);
         assert_ne!(second[1], third[1]);
+    }
+
+    #[test]
+    fn prune_other_resource_removes_counter_and_primary_backlinks() {
+        let mut views = empty_views();
+        let resource = 100;
+        let counter = 200;
+        let uav = View::Unordered(resource, counter, None);
+        let [i, _] = views.entry(uav.clone());
+        assert_eq!(views.by_resource.get(&resource).map(Vec::as_slice), Some(&[i][..]));
+        assert_eq!(views.by_resource.get(&counter).map(Vec::as_slice), Some(&[i][..]));
+
+        // Release primary resource: counter's backlink and now-empty key are pruned.
+        views.by_resource.remove(&resource);
+        views.index.remove(&uav);
+        views.prune_other_resource(&uav, resource, i);
+        assert!(!views.by_resource.contains_key(&counter));
+
+        // Self-counter UAV inserts only a single backlink.
+        let self_uav = View::Unordered(300, 300, None);
+        let [j, _] = views.entry(self_uav);
+        assert_eq!(views.by_resource.get(&300).map(Vec::as_slice), Some(&[j][..]));
+
+        // Release counter first: primary's backlink is pruned while preserving unrelated entries.
+        let r2 = 400;
+        let c2 = 500;
+        let uav2 = View::Unordered(r2, c2, None);
+        let other = View::Shader(r2, None);
+        let [k, _] = views.entry(uav2.clone());
+        let [m, _] = views.entry(other);
+        views.by_resource.remove(&c2);
+        views.index.remove(&uav2);
+        views.prune_other_resource(&uav2, c2, k);
+        assert_eq!(views.by_resource.get(&r2).map(Vec::as_slice), Some(&[m][..]));
+    }
+
+    #[test]
+    fn shrink_idle_reclaims_excess_capacity_without_dropping_generations() {
+        let mut views = empty_views();
+        views.list.reserve(8_192);
+        views.free.reserve(8_192);
+        views.ownerless.reserve(8_192);
+        views.list.push((View::Constant(0, 16), 7));
+        views.shrink_idle();
+        assert_eq!(views.list.len(), 1);
+        assert_eq!(views.list[0].1, 7);
+        assert!(views.list.capacity() < 8_192);
+        assert!(views.free.capacity() < 8_192);
+        assert!(views.ownerless.capacity() < 8_192);
     }
 }

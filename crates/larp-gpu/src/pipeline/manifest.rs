@@ -303,8 +303,17 @@ struct State {
 }
 
 static MANIFEST: OnceLock<Loaded> = OnceLock::new();
-/// One save at a time, in the order their contents were taken.
-static FLUSHING: Mutex<()> = Mutex::new(());
+#[derive(Default)]
+struct FlushScratch {
+    entries: Vec<([u8; 16], [u8; 16])>,
+    bytes: Vec<u8>,
+}
+/// One save at a time, in the order their contents were taken; also owns
+/// reusable encode buffers so periodic flushes avoid repeated multi-MB churn.
+static FLUSHING: Mutex<FlushScratch> = Mutex::new(FlushScratch {
+    entries: Vec::new(),
+    bytes: Vec::new(),
+});
 
 fn state(loaded: &Loaded) -> std::sync::MutexGuard<'_, State> {
     loaded.state.lock().unwrap_or_else(|e| e.into_inner())
@@ -464,18 +473,28 @@ pub(crate) fn flush() -> Option<io::Result<usize>> {
 }
 
 fn flush_loaded(loaded: &Loaded) -> Option<io::Result<usize>> {
-    let _one = FLUSHING.lock().unwrap_or_else(|e| e.into_inner());
-    let entries: Vec<([u8; 16], [u8; 16])> = {
+    let mut scratch = FLUSHING.lock().unwrap_or_else(|e| e.into_inner());
+    let count = {
         let mut state = state(loaded);
         if !state.dirty {
             return None;
         }
         state.dirty = false;
-        state.entries.iter().map(|(k, v)| (*k, *v)).collect()
+        scratch.entries.clear();
+        scratch.entries.reserve(state.entries.len());
+        scratch.entries.extend(state.entries.iter().map(|(&k, &v)| (k, v)));
+        scratch.entries.len()
     };
-    let count = entries.len();
-    let bytes = encode(&loaded.identity, entries);
-    match write_whole(&loaded.path, &bytes) {
+    let s = &mut *scratch;
+    encode_into(&loaded.identity, &mut s.entries, &mut s.bytes);
+    let written = write_whole(&loaded.path, &scratch.bytes);
+    scratch.entries.clear();
+    scratch.bytes.clear();
+    if !super::make::startup_active() {
+        scratch.entries = Vec::new();
+        scratch.bytes = Vec::new();
+    }
+    match written {
         Ok(()) => {
             loaded.trimmed.call_once(|| trim_manifests(&loaded.path));
             tracing::debug!(
@@ -520,17 +539,25 @@ fn decode(bytes: &[u8], identity: &[u8; IDENTITY]) -> Option<Entries> {
 }
 
 /// The file of `entries` (in sorted order, so that one content is one file).
-fn encode(identity: &[u8; IDENTITY], mut entries: Vec<([u8; 16], [u8; 16])>) -> Vec<u8> {
+fn encode_into(identity: &[u8; IDENTITY], entries: &mut [([u8; 16], [u8; 16])], bytes: &mut Vec<u8>) {
     entries.sort_unstable();
-    let mut bytes = Vec::with_capacity(HEADER + entries.len() * RECORD + blake3::OUT_LEN);
+    let needed = HEADER + entries.len() * RECORD + blake3::OUT_LEN;
+    bytes.clear();
+    bytes.reserve(needed);
     bytes.extend_from_slice(MAGIC);
     bytes.extend_from_slice(identity);
-    for (key, name) in entries {
+    for &(key, name) in entries.iter() {
         bytes.extend_from_slice(&key);
         bytes.extend_from_slice(&name);
     }
-    let digest = blake3::hash(&bytes);
+    let digest = blake3::hash(bytes);
     bytes.extend_from_slice(digest.as_bytes());
+}
+
+#[cfg(test)]
+fn encode(identity: &[u8; IDENTITY], mut entries: Vec<([u8; 16], [u8; 16])>) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    encode_into(identity, &mut entries, &mut bytes);
     bytes
 }
 

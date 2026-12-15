@@ -26,10 +26,14 @@ const ARENA: u64 = 32 << 20;
 /// A [`Staging`] upload over this gets a buffer of its own.
 const ARENA_PIECE_MOST: u64 = 16 << 20;
 /// Maximum number of idle spare arenas retained per ring after each sweep (#1403).
-const MAX_IDLE_ARENAS: usize = 4;
-/// Default idle retention window for spare upload arenas (60 s, avoiding
+const MAX_IDLE_ARENAS: usize = 2;
+/// Default idle retention window for spare upload arenas (15 s, avoiding
 /// churn during brief pauses; `LARP_STAGING_IDLE_MS` overrides).
-pub(crate) const IDLE_MS: u64 = 60_000;
+pub(crate) const IDLE_MS: u64 = 15_000;
+
+fn pressure_active() -> bool {
+    crate::cardmem::under_pressure() || crate::heaps::low_ram()
+}
 
 fn parse_idle_ms(raw: Option<&str>) -> u64 {
     raw.and_then(|v| v.trim().parse::<u64>().ok())
@@ -381,18 +385,23 @@ impl<B: Clone> RingCore<B> {
     }
 
     fn trim(&mut self, finished: u64, now: u64) -> Vec<B> {
-        let keep = if crate::cardmem::under_pressure() { 0 } else { MAX_IDLE_ARENAS };
+        let keep = if pressure_active() { 0 } else { MAX_IDLE_ARENAS };
+        self.trim_with(finished, now, keep)
+    }
+
+    fn trim_with(&mut self, finished: u64, now: u64, keep: usize) -> Vec<B> {
         let mut idle = 0usize;
         let mut released = Vec::new();
         for (i, slot) in self.arenas.iter_mut().enumerate() {
-            if Some(i) == self.current {
-                continue;
-            }
             let Some(arena) = slot.as_mut() else { continue };
             if arena.reusable(finished) {
-                if arena.expired(finished, now) || idle >= keep {
+                let is_current = Some(i) == self.current;
+                if arena.expired(finished, now) || keep == 0 || (!is_current && idle >= keep) {
+                    if is_current {
+                        self.current = None;
+                    }
                     released.push(slot.take().expect("slot checked Some").buffer);
-                } else {
+                } else if !is_current {
                     idle += 1;
                 }
             } else {
@@ -565,8 +574,9 @@ impl Staging {
         self.core.taken(arena, number);
     }
 
-    /// Releases spare arenas beyond [`MAX_IDLE_ARENAS`] or idle past [`IDLE_MS`]
-    /// for unlocked drop.
+    /// Releases spare arenas beyond [`MAX_IDLE_ARENAS`] or reusable arenas
+    /// (including `current`) idle past [`IDLE_MS`] (or immediately when card
+    /// or RAM pressure is active) for unlocked drop.
     pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<ID3D12Resource> {
         let released = self.core.trim(finished, now);
         if !released.is_empty() {
@@ -694,8 +704,9 @@ impl PinnedStaging {
         self.core.submitted(arena, number);
     }
 
-    /// Releases spare arenas unpinned and GPU-finished beyond [`MAX_IDLE_ARENAS`]
-    /// or past [`IDLE_MS`].
+    /// Releases unpinned, GPU-finished arenas beyond [`MAX_IDLE_ARENAS`] or
+    /// reusable arenas (including `current`) past [`IDLE_MS`] (or immediately
+    /// when card or RAM pressure is active) for unlocked drop.
     pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<ID3D12Resource> {
         self.core.trim(finished, now)
     }
@@ -1057,10 +1068,12 @@ mod tests {
             reused_arenas: 0,
             made_own: 0,
         };
-        let released = core.trim(10, limit + 1);
-        assert_eq!(released, vec![4, 9, 10]);
-        assert_eq!(core.arenas.len(), 9);
+        let released = core.trim_with(10, limit + 1, MAX_IDLE_ARENAS);
+        assert_eq!(released, vec![3, 4, 7, 8, 9, 10]);
+        assert_eq!(core.current, None);
+        assert_eq!(core.arenas.len(), 7);
         assert!(core.arenas[0].is_none());
+        assert!(core.arenas[3].is_none());
         assert!(core.arenas[4].is_none());
     }
 
@@ -1369,7 +1382,7 @@ mod tests {
     }
 
     #[test]
-    fn trim_keeps_current_and_releases_expired_idle_spares_and_reuses_slots() {
+    fn trim_expires_idle_current_and_spares_and_reuses_slots() {
         let limit = idle_ms();
         let mut m1 = vec![0u8; TEST_ARENA as usize];
         let mut m2 = vec![0u8; TEST_ARENA as usize];
@@ -1389,26 +1402,65 @@ mod tests {
         r.submitted(c3.arena, 11);
         drop((c2, c3));
 
-        assert!(r.trim(9, 1_000).is_empty());
-        assert!(r.trim(10, 2_000).is_empty());
-        assert!(r.trim(10, 2_000 + limit - 1).is_empty());
-        assert_eq!(r.trim(10, 2_000 + limit), vec![1]);
+        assert!(r.trim_with(9, 1_000, MAX_IDLE_ARENAS).is_empty());
+        assert!(r.trim_with(10, 2_000, MAX_IDLE_ARENAS).is_empty());
+        assert!(r.trim_with(10, 2_000 + limit - 1, MAX_IDLE_ARENAS).is_empty());
+        assert_eq!(r.trim_with(10, 2_000 + limit, MAX_IDLE_ARENAS), vec![1]);
 
-        assert!(r.trim(11, 2_000 + limit * 3).is_empty());
+        assert!(r.trim_with(11, 2_000 + limit * 3, MAX_IDLE_ARENAS).is_empty());
+        assert!(r.trim_with(11, 2_000 + limit * 4 - 1, MAX_IDLE_ARENAS).is_empty());
+        assert_eq!(r.trim_with(11, 2_000 + limit * 4, MAX_IDLE_ARENAS), vec![2]);
+        assert_eq!(r.current, None);
+        assert!(r.arenas.is_empty());
 
-        let c4 = r.cut_with(256, arena(3, &mut m3), || 10, false, false, true).ok().unwrap().0;
+        let c4 = r.cut_with(256, arena(3, &mut m3), || 11, false, false, true).ok().unwrap().0;
         assert_eq!(c4.arena, Some(0));
-        let c5 = r.cut(256, || 10, false, true).ok().unwrap();
-        let _c6 = r.cut_with(256, arena(4, &mut m4), || 10, false, false, true).ok().unwrap().0;
+        assert_eq!(r.current, Some(0));
+        let c5 = r.cut(256, || 11, false, true).ok().unwrap();
+        let _c6 = r.cut_with(256, arena(4, &mut m4), || 11, false, false, true).ok().unwrap().0;
         r.submitted(c5.arena, 12);
         drop(c5);
-        assert!(r.trim(12, 50_000).is_empty());
+        assert!(r.trim_with(12, 50_000, MAX_IDLE_ARENAS).is_empty());
         drop(c4);
         let t_unpinned = 50_000 + limit - 1;
-        assert!(r.trim(12, t_unpinned).is_empty());
-        assert_eq!(r.trim(12, 50_000 + limit), vec![2]);
-        assert!(r.trim(12, t_unpinned + limit - 1).is_empty());
-        assert_eq!(r.trim(12, t_unpinned + limit), vec![3]);
+        assert!(r.trim_with(12, t_unpinned, MAX_IDLE_ARENAS).is_empty());
+        assert!(r.trim_with(12, t_unpinned + limit - 1, MAX_IDLE_ARENAS).is_empty());
+        assert_eq!(r.trim_with(12, t_unpinned + limit, MAX_IDLE_ARENAS), vec![3]);
+    }
+
+    #[test]
+    fn trim_with_zero_keep_drops_reusable_current_and_spares_and_skips_pinned() {
+        let mut m1 = vec![0u8; TEST_ARENA as usize];
+        let mut m2 = vec![0u8; TEST_ARENA as usize];
+        let mut m3 = vec![0u8; TEST_ARENA as usize];
+        let mut r = make_ring(512);
+
+        let c0 = r.cut_with(256, arena(1, &mut m1), || 0, false, false, true).ok().unwrap().0;
+        let c1 = r.cut(256, || 0, false, true).ok().unwrap();
+        r.submitted(c0.arena, 5);
+        r.submitted(c1.arena, 5);
+        drop((c0, c1));
+
+        let c2 = r.cut_with(256, arena(2, &mut m2), || 4, false, false, true).ok().unwrap().0;
+        let c3 = r.cut(256, || 4, false, true).ok().unwrap();
+        r.submitted(c2.arena, 6);
+        r.submitted(c3.arena, 6);
+        drop((c2, c3));
+
+        // Unfinished current arena stays until GPU reaches its fence; idle spare drops immediately.
+        assert_eq!(r.trim_with(5, 1_000, 0), vec![1]);
+        assert_eq!(r.current, Some(1));
+        assert_eq!(r.trim_with(6, 1_001, 0), vec![2]);
+        assert_eq!(r.current, None);
+        assert!(r.arenas.is_empty());
+
+        // Cutting after `current` was dropped allocates cleanly into slot 0.
+        let c4 = r.cut_with(256, arena(3, &mut m3), || 6, false, false, true).ok().unwrap().0;
+        assert_eq!(r.current, Some(0));
+        assert!(r.trim_with(10, 2_000, 0).is_empty());
+        drop(c4);
+        assert_eq!(r.trim_with(10, 2_001, 0), vec![3]);
+        assert_eq!(r.current, None);
     }
 
     #[test]

@@ -378,6 +378,12 @@ unsafe fn copy_of(memory: &InMemory) -> Option<Box<[u8]>> {
     if !gfx::names_movie(&header, memory.len) {
         return None;
     }
+    // Fast-reject non-icon movies before copying up to 256 KiB.
+    // SAFETY: the title holds `memory.len` bytes readable for this call.
+    let view = unsafe { std::slice::from_raw_parts(from, memory.len) };
+    if matches!(super::read_icons(view), Err(Refusal::NotIconMovie)) {
+        return None;
+    }
     let mut copy = Vec::with_capacity(memory.len);
     // SAFETY: the title names these bytes, and the copy has room for them;
     // they are copied, since the store reuses its buffer.
@@ -515,6 +521,9 @@ fn combined(
     if let Some(movie) = made_before(&kept) {
         return movie;
     }
+    if kept.combined.len() >= MOST_DRAWN * 3 {
+        return base_movie;
+    }
     let movie: &'static [u8] = Box::leak(movie.into_boxed_slice());
     kept.combined.push(Combined {
         original: original.into(),
@@ -552,8 +561,9 @@ unsafe fn keep(memory: &InMemory) {
                 Err(NotIconMovie) => break,
             }
         }
-        if !redrawn.is_empty() {
-            let own: &'static [u8] = own_movie(original);
+        if !redrawn.is_empty()
+            && let Some(own) = own_movie(original)
+        {
             let mut looks: Vec<(Option<Style>, &'static [u8])> = vec![(None, own)];
             looks.extend(redrawn.iter().map(|&(style, movie)| (Some(style), movie)));
             let driving = OnceCell::new();
@@ -580,17 +590,18 @@ unsafe fn keep(memory: &InMemory) {
 
 /// The title's own icon movie, kept for as long as it runs: once for each
 /// distinct movie.
-fn own_movie(original: &[u8]) -> &'static [u8] {
+fn own_movie(original: &[u8]) -> Option<&'static [u8]> {
     static OWN: Mutex<Vec<&'static [u8]>> = Mutex::new(Vec::new());
     let mut own = OWN.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(&movie) = own.iter().find(|&&movie| movie == original) {
-        return movie;
+        return Some(movie);
+    }
+    if own.len() >= MOST_DRAWN {
+        return None;
     }
     let movie: &'static [u8] = Box::leak(original.into());
-    if own.len() < MOST_DRAWN {
-        own.push(movie);
-    }
-    movie
+    own.push(movie);
+    Some(movie)
 }
 
 /// The copies served of the movie the store keeps at `memory`, one per look

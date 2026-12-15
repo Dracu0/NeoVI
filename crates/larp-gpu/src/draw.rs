@@ -3940,29 +3940,29 @@ impl State {
         memo.clear();
         *input_vertex = None;
         *input_index = None;
-        input_copies.clear();
+        input_copies.reuse();
         *rect_indirect_cache = None;
         *memory_ready_cache = None;
         *fed_held = (0, 0);
         *kept_list = 0;
-        kept_ptrs.clear();
-        noted_pipelines.clear();
+        kept_ptrs.reuse();
+        noted_pipelines.reuse();
         kept_unk.reuse();
         *cbv_cache_key = Default::default();
-        cbv_gpu_cache.clear();
+        cbv_gpu_cache.reuse();
         *srv_cache_key = (0, 0, 0, 0);
-        srv_gpu_cache.clear();
-        fed_srv_pad_cache.clear();
+        srv_gpu_cache.reuse();
+        fed_srv_pad_cache.reuse();
         *srv_pad_gpu_key = (0, 0, 0, 0, 0);
-        srv_pad_gpu_cache.clear();
-        fed_pad_gpu_cache.clear();
-        fed_table_srv_cache.clear();
+        srv_pad_gpu_cache.reuse();
+        fed_pad_gpu_cache.reuse();
+        fed_table_srv_cache.reuse();
         *table_srv_cache_key = Default::default();
-        table_srv_slot_cache.clear();
-        null_shape_slots.clear();
-        bundle_cache.clear();
+        table_srv_slot_cache.reuse();
+        null_shape_slots.reuse();
+        bundle_cache.reuse();
         *bundle_slots = SingleSlots::default();
-        bundle_scratch.clear();
+        bundle_scratch.reuse();
     }
 
     /// Flushes buffered COM holds into `list`'s deferred holds under one lock

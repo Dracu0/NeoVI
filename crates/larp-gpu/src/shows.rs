@@ -39,7 +39,7 @@ mod on {
     use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
     use windows::core::Interface;
 
-    use crate::host::FastMap;
+    use crate::host::{FastMap, FastSet};
 
     /// What `crate::host`'s note of an object's end carries for this record.
     pub(crate) const WHAT: &str = "an object a descriptor showed";
@@ -105,9 +105,12 @@ mod on {
     struct Record {
         /// By descriptor handle.
         shown: FastMap<usize, Shown>,
-        /// By object, from its first write into a descriptor to its end:
-        /// the descriptors that show it now.
+        /// By object, while at least one descriptor shows it.
         objects: FastMap<usize, u32>,
+        /// Live objects that already have `SHOWN_KEY` attached (`watch_shown`
+        /// replaces the previous private interface and fires `gone()` eagerly,
+        /// so each live object must only be registered once).
+        watched: FastSet<usize>,
         stale: FastMap<usize, Stale>,
         heaps: Vec<Heap>,
     }
@@ -138,11 +141,17 @@ mod on {
         let mut guard = record();
         let r = guard.get_or_insert_with(Default::default);
         let range = cpu..cpu + step as usize * ends[2] as usize;
-        let Record { shown, objects, stale, heaps } = r;
+        let Record { shown, objects, stale, heaps, watched: _ } = r;
         shown.retain(|at, s| {
             let out = !range.contains(at);
-            if !out && let Some(n) = objects.get_mut(&s.object) {
-                *n = n.saturating_sub(1);
+            if !out {
+                let drop_object = objects.get_mut(&s.object).is_some_and(|n| {
+                    *n = n.saturating_sub(1);
+                    *n == 0
+                });
+                if drop_object {
+                    objects.remove(&s.object);
+                }
             }
             out
         });
@@ -189,8 +198,14 @@ mod on {
             if old.is_some_and(|o| o.object == raw) {
                 return;
             }
-            if let Some(n) = old.and_then(|o| r.objects.get_mut(&o.object)) {
-                *n = n.saturating_sub(1);
+            if let Some(o) = old {
+                let drop_object = r.objects.get_mut(&o.object).is_some_and(|n| {
+                    *n = n.saturating_sub(1);
+                    *n == 0
+                });
+                if drop_object {
+                    r.objects.remove(&o.object);
+                }
             }
             if raw == 0 {
                 return;
@@ -202,7 +217,7 @@ mod on {
                 }
                 None => {
                     r.objects.insert(raw, 1);
-                    true
+                    r.watched.insert(raw)
                 }
             }
         };
@@ -230,6 +245,7 @@ mod on {
         {
             let mut guard = record();
             let Some(r) = guard.as_mut() else { return };
+            r.watched.remove(&object);
             if r.objects.remove(&object).is_none_or(|n| n == 0) {
                 return;
             }

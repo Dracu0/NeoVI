@@ -22,10 +22,12 @@
 //! record and checks its magic, key, path and CRC before it is served; one
 //! that fails is dropped from the index and decoded again.
 //!
-//! Entries are written by one thread from a queue of at most 256 MiB of
-//! decoded bytes; a result that does not fit is not stored (counted). The
-//! store stops taking entries at `LARP_DSTORAGE_CACHE_GB` of data
-//! (256 by default).
+//! Entries are written by one thread from a queue of at most 64 MiB of
+//! decoded bytes on hosts with under 24 GiB RAM (128 MiB otherwise); a
+//! result that does not fit is not stored (counted). The store stops taking
+//! entries at `LARP_DSTORAGE_CACHE_GB` of data (256 by default). The
+//! in-memory index is bounded (229,376 entries under 24 GiB RAM, 458,752
+//! otherwise) with FIFO eviction; evicted records stay on disk.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -34,7 +36,7 @@ use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
-use std::sync::{Condvar, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 use super::scratch::{RETAIN_CAP, Scratch};
 use super::{BCPACK, MEMORY_SOURCE, Request, ZLIB};
@@ -58,8 +60,15 @@ const INDEX_RECORD: usize = KEY + 8 + 4 + 4 + 4 + 4;
 const RECORD_MAGIC: u32 = u32::from_le_bytes(*b"LDSR");
 /// Magic, path length, key.
 const RECORD_HEAD: usize = 4 + 4 + KEY;
-/// Decoded bytes waiting for the writer.
-const QUEUE_BYTES: u64 = 256 << 20;
+/// Decoded bytes waiting for the writer: 64 MiB on hosts with < 24 GiB RAM,
+/// 128 MiB otherwise.
+const QUEUE_BYTES_LOW: u64 = 64 << 20;
+const QUEUE_BYTES_HIGH: u64 = 128 << 20;
+/// In-memory index caps aligned to exact hashbrown 7/8 load-factor boundaries:
+/// 229,376 * 8 / 7 = 262,144 buckets (~29 MiB incl. FIFO order),
+/// 458,752 * 8 / 7 = 524,288 buckets (~58 MiB incl. FIFO order).
+const INDEX_CAP_LOW: usize = 224 << 10;
+const INDEX_CAP_HIGH: usize = 448 << 10;
 const DEFAULT_CAP_GB: u64 = 256;
 /// Payloads up to this size are merged with their record header into one write.
 const WRITE_MERGE_MAX: usize = 64 << 10;
@@ -119,11 +128,107 @@ impl Hasher for KeyHasher {
     }
 }
 
-type IndexMap = HashMap<Key, Loc, BuildHasherDefault<KeyHasher>>;
+type RawIndexMap = HashMap<Key, Loc, BuildHasherDefault<KeyHasher>>;
+
+fn queue_bytes_cap(ram_gib: Option<u64>) -> u64 {
+    match ram_gib {
+        Some(gb) if gb < 24 => QUEUE_BYTES_LOW,
+        _ => QUEUE_BYTES_HIGH,
+    }
+}
+
+fn index_entries_cap(ram_gib: Option<u64>) -> usize {
+    match ram_gib {
+        Some(gb) if gb < 24 => INDEX_CAP_LOW,
+        _ => INDEX_CAP_HIGH,
+    }
+}
+
+fn queue_bytes() -> u64 {
+    static CAP: OnceLock<u64> = OnceLock::new();
+    *CAP.get_or_init(|| queue_bytes_cap(super::total_ram_gib()))
+}
+
+fn index_cap() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| index_entries_cap(super::total_ram_gib()))
+}
+
+/// Bounded FIFO in-memory index keeping a 1:1 bijection between `map` and
+/// `order` so removals never cause premature eviction of re-inserted keys.
+struct IndexMap {
+    map: RawIndexMap,
+    order: VecDeque<Key>,
+    cap: usize,
+}
+
+impl IndexMap {
+    fn with_capacity_and_cap(capacity: usize, cap: usize) -> Self {
+        let initial = capacity.min(cap);
+        Self {
+            map: RawIndexMap::with_capacity_and_hasher(initial, Default::default()),
+            order: VecDeque::with_capacity(initial),
+            cap,
+        }
+    }
+
+    #[inline]
+    fn get(&self, key: &Key) -> Option<&Loc> {
+        self.map.get(key)
+    }
+
+    #[inline]
+    fn contains_key(&self, key: &Key) -> bool {
+        self.map.contains_key(key)
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    fn insert(&mut self, key: Key, loc: Loc) {
+        if self.cap == 0 {
+            return;
+        }
+        if let Some(existing) = self.map.get_mut(&key) {
+            *existing = loc;
+            return;
+        }
+        while self.map.len() >= self.cap {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if self.map.remove(&oldest).is_some() {
+                break;
+            }
+        }
+        self.map.insert(key, loc);
+        self.order.push_back(key);
+    }
+
+    fn remove(&mut self, key: &Key) -> Option<Loc> {
+        let removed = self.map.remove(key)?;
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+        Some(removed)
+    }
+}
+
+impl std::ops::Index<&Key> for IndexMap {
+    type Output = Loc;
+
+    fn index(&self, key: &Key) -> &Loc {
+        &self.map[key]
+    }
+}
 
 struct Store {
     data: PathBuf,
     cap: u64,
+    queue_cap: u64,
+    index_cap: usize,
     state: AtomicU8,
     /// By the exact 48-byte request key: where the entry's data record is.
     index: RwLock<IndexMap>,
@@ -138,11 +243,17 @@ struct Store {
 
 impl Store {
     fn new(dir: &Path, cap: u64) -> Self {
+        Self::with_limits(dir, cap, queue_bytes(), index_cap())
+    }
+
+    fn with_limits(dir: &Path, cap: u64, queue_cap: u64, index_cap: usize) -> Self {
         Self {
             data: dir.join("data.bin"),
             cap,
+            queue_cap,
+            index_cap,
             state: AtomicU8::new(LOADING),
-            index: RwLock::new(IndexMap::default()),
+            index: RwLock::new(IndexMap::with_capacity_and_cap(0, index_cap)),
             queue: Mutex::new(VecDeque::new()),
             wake: Condvar::new(),
             writing: AtomicBool::new(true),
@@ -186,7 +297,7 @@ impl Loc {
 
 struct Entry {
     key: Key,
-    path: Box<str>,
+    path: Arc<str>,
     bytes: Kept,
 }
 
@@ -314,7 +425,7 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
     let data_len = data.metadata()?.len();
     let index_len = index.metadata()?.len();
     let whole = (index_len - HEADER) as usize / INDEX_RECORD;
-    let mut map = IndexMap::with_capacity_and_hasher(whole, Default::default());
+    let mut map = IndexMap::with_capacity_and_cap(whole, store.index_cap);
     let (mut data_end, mut bad) = (HEADER, 0u64);
     let mut chunk = vec![0u8; INDEX_CHUNK_RECORDS.min(whole.max(1)) * INDEX_RECORD];
     let mut remaining = whole;
@@ -359,6 +470,7 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
     tracing::info!(
         dir = %dir.display(),
         entries = map.len(),
+        index_cap = store.index_cap,
         mb = data_end >> 20,
         cap_gb = store.cap >> 30,
         bad_records = bad,
@@ -625,7 +737,7 @@ fn write(store: &Store, mut files: Files) {
 /// A file the title opened, as the store tells it apart: its path as the
 /// title gave it (lower case), its size and its modification time.
 pub(crate) struct FileId {
-    path: Box<str>,
+    path: Arc<str>,
     path_hash: u64,
     size: u64,
     time: u64,
@@ -638,7 +750,7 @@ impl FileId {
 
     pub(crate) fn of(path: &str, file: &std::fs::File) -> Option<FileId> {
         let meta = file.metadata().ok()?;
-        let path: Box<str> = path.to_lowercase().into();
+        let path: Arc<str> = Arc::from(path.to_lowercase());
         Some(FileId {
             path_hash: fnv(path.as_bytes()),
             path,
@@ -790,8 +902,9 @@ impl Store {
         }
         // A rejected reservation must never consume another producer's room.
         let n = bytes.len() as u64;
+        let cap = self.queue_cap;
         let reserved = self.pending.fetch_update(Relaxed, Relaxed, |used| {
-            used.checked_add(n).filter(|&total| total <= QUEUE_BYTES)
+            used.checked_add(n).filter(|&total| total <= cap)
         });
         if reserved.is_err() {
             self.dropped.fetch_add(1, Relaxed);
@@ -883,7 +996,7 @@ impl Wanted<'_> {
         let store = bytes.store;
         let entry = Entry {
             key: self.key,
-            path: self.file.path.clone(),
+            path: Arc::clone(&self.file.path),
             bytes,
         };
         let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -995,7 +1108,7 @@ mod tests {
     }
 
     fn fake_file(path: &str) -> FileId {
-        let lower: Box<str> = path.to_lowercase().into();
+        let lower: Arc<str> = Arc::from(path.to_lowercase());
         FileId {
             path_hash: fnv(lower.as_bytes()),
             path: lower,
@@ -1025,7 +1138,7 @@ mod tests {
         let key = fake_key(file, offset, payload.len() as u32);
         Entry {
             key,
-            path: file.path.clone(),
+            path: Arc::clone(&file.path),
             bytes: FIXTURE.keep(payload).expect("reserve fixture payload"),
         }
     }
@@ -1060,20 +1173,74 @@ mod tests {
     fn writer_refuses_full_queue_and_full_store_without_charging_bytes() {
         static LOCAL: LazyLock<Store> = LazyLock::new(|| Store::new(Path::new(""), u64::MAX));
         let store = &*LOCAL;
-        // Simulate an almost-full queue without allocating 256 MiB.
-        store.pending.store(QUEUE_BYTES - 1, Relaxed);
+        let cap = store.queue_cap;
+        assert!(cap == QUEUE_BYTES_LOW || cap == QUEUE_BYTES_HIGH);
+        // Simulate an almost-full queue without allocating the full buffer.
+        store.pending.store(cap - 1, Relaxed);
         assert!(store.keep(&[0; 2]).is_none());
         assert_eq!(store.dropped.load(Relaxed), 1);
-        assert_eq!(store.pending.load(Relaxed), QUEUE_BYTES - 1);
+        assert_eq!(store.pending.load(Relaxed), cap - 1);
         let last = store.keep(&[0]).expect("exact fit");
-        assert_eq!(store.pending.load(Relaxed), QUEUE_BYTES);
+        assert_eq!(store.pending.load(Relaxed), cap);
         drop(last);
-        assert_eq!(store.pending.fetch_sub(QUEUE_BYTES - 1, Relaxed), QUEUE_BYTES - 1);
+        assert_eq!(store.pending.fetch_sub(cap - 1, Relaxed), cap - 1);
 
         store.full.store(true, Relaxed);
         assert!(store.keep(&[0]).is_none());
         assert_eq!(store.over_cap.load(Relaxed), 1);
         assert_eq!(store.pending.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn ram_tier_caps_and_bounded_index_evict_oldest_without_losing_data_end() {
+        assert_eq!(queue_bytes_cap(Some(16)), 64 << 20);
+        assert_eq!(queue_bytes_cap(Some(23)), 64 << 20);
+        assert_eq!(queue_bytes_cap(Some(24)), 128 << 20);
+        assert_eq!(queue_bytes_cap(None), 128 << 20);
+        assert_eq!(index_entries_cap(Some(16)), INDEX_CAP_LOW);
+        assert_eq!(index_entries_cap(Some(24)), INDEX_CAP_HIGH);
+        assert_eq!(index_entries_cap(None), INDEX_CAP_HIGH);
+
+        let dir = TempDir::new("bounded-index");
+        let file = fake_file("G:\\data\\bounded.rpf");
+        let writer = Store::with_limits(&dir.0, 64 << 20, QUEUE_BYTES_LOW, 8);
+        let mut files = load(&writer, &dir.0).expect("load store");
+        let mut write_buf = Vec::new();
+        let mut keys = Vec::new();
+        for i in 0..5u64 {
+            let entry = make_entry(&file, i * 64, &[i as u8; 32]);
+            keys.push(entry.key);
+            append_entry(&writer, &mut files, &entry, &mut write_buf).expect("write");
+        }
+        let expected_data_end = files.data_end;
+        drop(files);
+        READER.with(|c| c.borrow_mut().open = None);
+
+        // Reload with index cap of 3: only the 3 newest entries stay in RAM,
+        // while `data.bin` is NOT truncated because `data_end` scans all valid records.
+        let capped = Store::with_limits(&dir.0, 64 << 20, QUEUE_BYTES_LOW, 3);
+        let reloaded_files = load(&capped, &dir.0).expect("reload capped store");
+        assert_eq!(reloaded_files.data_end, expected_data_end);
+        assert_eq!(capped.index.read().unwrap().len(), 3);
+        for &old_key in &keys[..2] {
+            assert!(!capped.index.read().unwrap().contains_key(&old_key));
+        }
+        for (idx, &key) in keys[2..].iter().enumerate() {
+            let w = Wanted { key, file: &file };
+            assert_eq!(w.get_from(&capped).expect("newest kept").bytes(), &[(idx + 2) as u8; 32]);
+        }
+
+        // Remove and re-insert must not leave duplicate FIFO entries that prematurely evict.
+        let mut idx = IndexMap::with_capacity_and_cap(2, 2);
+        let loc = Loc { offset: HEADER, path_len: 1, len: 1, crc: 0 };
+        idx.insert(keys[0], loc);
+        idx.insert(keys[1], loc);
+        assert!(idx.remove(&keys[0]).is_some());
+        idx.insert(keys[0], loc);
+        idx.insert(keys[2], loc);
+        assert!(idx.contains_key(&keys[0]), "re-inserted key must not be evicted before older key");
+        assert!(!idx.contains_key(&keys[1]));
+        assert!(idx.contains_key(&keys[2]));
     }
 
     #[test]

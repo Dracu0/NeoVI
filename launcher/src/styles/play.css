@@ -24,7 +24,11 @@
   transform: scaleX(var(--inline-sign));
 }
 :root:is([data-theme="ink"], [data-theme="obsidian"], [data-theme="chalk"], [data-theme="zinc"]) [data-view="Play"] .page-head::before {
-  filter: grayscale(1);
+  /* Blend in background paint instead of filter: grayscale(1) to avoid an offscreen filter pass. */
+  background: linear-gradient(#000, #000),
+              linear-gradient(90deg, #090a20a6 0%, #0c0a2175 29%, transparent 62%),
+              url("../coast.png") 50% 56% / cover no-repeat;
+  background-blend-mode: color, normal, normal;
 }
 [data-view="Play"] .page-identity { display: flex; flex-direction: column; gap: 12px; align-items: start; }
 [data-view="Play"] .wordmark {

@@ -463,6 +463,8 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     let slots = || larp_gpu::pipeline::compile_budget(threads);
     let queue = Queue::default();
     let stats = Mutex::new(Stats::default());
+    // VertexStubs already synchronizes its cache with an RwLock; share one instance across workers.
+    let stubs = VertexStubs::default();
     // A failed stub pair does not identify a failing gameplay pipeline.
     // Keep a small sample of actual check errors, even on software devices
     // that bypass the native compiler guard.
@@ -483,7 +485,6 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
         })?;
         super::spawn_workers(scope, threads, || {
             let _worker = Close(&queue);
-            let mut stubs = VertexStubs::default();
             while let Some((bytes, hash)) = queue.take(&slots) {
                 let size = bytes.capacity();
                 let before = Instant::now();
@@ -504,7 +505,7 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
                         shader = larp_gpu::pipeline::shader_for_preparation(&bytes, name, shader);
                         if let Ok(s) = &shader {
                             check = mode.check_resolved(s.stage, used, mesh_support, || {
-                                let result = check_pipeline(device, name, s, &mut stubs);
+                                let result = check_pipeline(device, name, s, &stubs);
                                 #[cfg(feature = "diagnostics")]
                                 if let Err(error) = &result
                                     && rejection_samples.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4

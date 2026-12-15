@@ -35,8 +35,10 @@
 //! placement shows are uploaded before they are read
 //! (`crate::texevents`).
 
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
@@ -44,12 +46,25 @@ use windows::core::{HRESULT, Interface};
 
 unsafe extern "C" {
     fn larp_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, flags: u32, heaps: *mut *mut c_void) -> HRESULT;
+    #[cfg(test)]
     fn larp_d3d12ma_texture(
         heaps: *mut c_void,
         device: *mut c_void,
         desc: *const D3D12_RESOURCE_DESC,
         state: i32,
         grow: i32,
+        texture: *mut *mut c_void,
+        bytes: *mut u64,
+        how: *mut u32,
+        saved: *mut u64,
+    ) -> HRESULT;
+    fn larp_d3d12ma_texture_budgeted(
+        heaps: *mut c_void,
+        device: *mut c_void,
+        desc: *const D3D12_RESOURCE_DESC,
+        state: i32,
+        may_grow: extern "C" fn(u64) -> i32,
+        release_grow: extern "C" fn(),
         texture: *mut *mut c_void,
         bytes: *mut u64,
         how: *mut u32,
@@ -69,7 +84,7 @@ unsafe extern "C" {
         bytes: *mut u64,
     ) -> HRESULT;
     fn larp_d3d12ma_set_over_budget(over: i32);
-    fn larp_d3d12ma_trim_empty(heaps: *mut c_void) -> u64;
+    fn larp_d3d12ma_trim_empty_stats(heaps: *mut c_void, freed_blocks: *mut u32) -> u64;
     #[cfg(test)]
     fn larp_d3d12ma_info_key_equal(a: *const D3D12_RESOURCE_DESC, b: *const D3D12_RESOURCE_DESC) -> i32;
 }
@@ -180,6 +195,38 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     }
 }
 
+static OVER_BUDGET: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static ACTIVE_GROW: Cell<Option<crate::cardmem::PlaceReservation>> = const { Cell::new(None) };
+}
+
+extern "C" fn may_grow_cb(bytes: u64) -> i32 {
+    match crate::cardmem::reserve_grow(bytes) {
+        Some(res) => {
+            if let Some(prev) = ACTIVE_GROW.with(|slot| slot.replace(Some(res))) {
+                crate::cardmem::release_place(prev);
+            }
+            1
+        }
+        None => 0,
+    }
+}
+
+extern "C" fn release_grow_cb() {
+    if let Some(res) = ACTIVE_GROW.with(Cell::take) {
+        crate::cardmem::release_place(res);
+    }
+}
+
+struct ActiveGrowGuard;
+
+impl Drop for ActiveGrowGuard {
+    fn drop(&mut self) {
+        release_grow_cb();
+    }
+}
+
 /// A host texture of `desc` (the host's layout) in `state`, placed in a
 /// piece of a heap of the allocator's (module comment: whether one may be
 /// made for it). `None`, said once, if the allocator or the host refuses
@@ -193,22 +240,27 @@ pub(crate) fn texture(
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(allocator.block);
+    let _grow_guard = ActiveGrowGuard;
     // SAFETY: the allocator and the device are live; `desc` is a whole
-    // description the caller holds; the out pointers are ours.
+    // description the caller holds; the out pointers are ours. `may_grow_cb`
+    // receives the destination pool's actual block size (`sizes[pool]`)
+    // before `poolLock` is acquired, and `release_grow_cb` releases the
+    // temporary reservation once `AllocateMemory` completes.
     let made = unsafe {
-        larp_d3d12ma_texture(
+        larp_d3d12ma_texture_budgeted(
             allocator.raw,
             host.device.as_raw(),
             desc,
             state.0,
-            grow.into(),
+            may_grow_cb,
+            release_grow_cb,
             &mut texture,
             &mut bytes,
             &mut how,
             &mut saved,
         )
     };
+    drop(_grow_guard);
     if made.is_err() || texture.is_null() {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -342,24 +394,44 @@ pub(crate) fn block_usage() -> Option<[u64; 4]> {
     Some([count, pooled, all, taken])
 }
 
-/// Syncs D3D12MA's over-budget empty-block trim flag and releases empty
-/// retained texture-pool blocks whenever card usage exceeds target.
-pub(crate) fn trim_empty_if_over_target() -> u64 {
-    let over = crate::cardmem::figures().is_some_and(|f| f.used > f.target());
-    // SAFETY: plain atomic integer flag update in `d3d12ma/shim.cpp`.
+/// Updates D3D12MA's over-budget empty-block trim flag (lock-free atomic store).
+/// Returns `true` on the `false -> true` transition so the caller can trim
+/// outside `cardmem::LOOK`.
+pub(crate) fn set_over_budget(over: bool) -> bool {
+    // SAFETY: plain atomic flag update in `d3d12ma/shim.cpp`.
     unsafe { larp_d3d12ma_set_over_budget(i32::from(over)) };
-    if !over {
-        return 0;
-    }
+    let prev = OVER_BUDGET.swap(over, Ordering::Relaxed);
+    over && !prev
+}
+
+/// Releases all empty retained texture-pool blocks above `MinBlockCount`.
+/// Must be called outside `cardmem::LOOK`.
+pub(crate) fn trim_empty() -> u64 {
     let Some(allocator) = ALLOCATOR.get() else {
         return 0;
     };
+    let mut freed_blocks = 0u32;
     // SAFETY: the allocator lives for the duration of the process.
-    let freed = unsafe { larp_d3d12ma_trim_empty(allocator.raw) };
-    if freed > 0 {
-        tracing::debug!(freed_mb = freed >> 20, "texheap: trimmed empty blocks while over VRAM target");
+    let freed = unsafe { larp_d3d12ma_trim_empty_stats(allocator.raw, &mut freed_blocks) };
+    if freed > 0 || freed_blocks > 0 {
+        tracing::debug!(
+            freed_blocks,
+            freed_mb = freed >> 20,
+            "texheap: trimmed empty blocks while over VRAM target"
+        );
     }
     freed
+}
+
+/// Refreshes card-memory figures (which syncs D3D12MA's over-budget flag under
+/// `cardmem::LOOK`) and releases empty retained texture-pool blocks whenever
+/// card usage exceeds target.
+pub(crate) fn trim_empty_if_over_target() -> u64 {
+    let over = crate::cardmem::figures().is_some_and(|f| f.budget != 0 && f.used > f.target());
+    if !over {
+        return 0;
+    }
+    trim_empty()
 }
 
 #[cfg(test)]

@@ -396,15 +396,21 @@ impl Guide {
     }
 }
 
+/// Frames an unused optional guide (`hit` or `reactive`) or the full
+/// conversion target set stays resident while Ray Reconstruction is ready.
+const OPTIONAL_IDLE_FRAMES: u64 = 180;
+
 /// The targets made for one render size: the three guides always, the hit
 /// distance and the reactive mask from the first frame that has their
-/// input, then kept while the size holds (an input that comes and goes
-/// makes nothing again).
+/// input, then kept until unused for [`OPTIONAL_IDLE_FRAMES`] frames while
+/// the size holds (an input that briefly comes and goes makes nothing again).
 struct Targets<T> {
     size: [u32; 2],
     guides: [T; 3],
     hit: Option<T>,
     reactive: Option<T>,
+    hit_last_frame: u64,
+    reactive_last_frame: u64,
 }
 
 /// A conversion's outputs: the hit distance and the reactive mask only
@@ -419,10 +425,23 @@ pub(super) struct Outputs<T = ID3D12Resource> {
 
 /// This frame's targets from `held`, made with `make` where the size
 /// changed or an output `want`ed (hit distance, reactive mask) has none.
+#[cfg(test)]
 fn fill<T: Clone, E>(
     held: &mut Option<Targets<T>>,
     size: [u32; 2],
     want: [bool; 2],
+    make: impl FnMut(Guide) -> Result<T, E>,
+) -> Result<Outputs<T>, E> {
+    fill_at(held, size, want, 0, make)
+}
+
+/// Like [`fill`], tracking the last frame each optional guide was requested
+/// and releasing it once idle for [`OPTIONAL_IDLE_FRAMES`] frames.
+fn fill_at<T: Clone, E>(
+    held: &mut Option<Targets<T>>,
+    size: [u32; 2],
+    want: [bool; 2],
+    frame: u64,
     mut make: impl FnMut(Guide) -> Result<T, E>,
 ) -> Result<Outputs<T>, E> {
     // The old size's go first: the card need not hold both sizes at once.
@@ -430,14 +449,31 @@ fn fill<T: Clone, E>(
         Some(t) => held.insert(t),
         None => {
             let guides = [make(Guide::Albedo)?, make(Guide::Specular)?, make(Guide::Normals)?];
-            held.insert(Targets { size, guides, hit: None, reactive: None })
+            held.insert(Targets {
+                size,
+                guides,
+                hit: None,
+                reactive: None,
+                hit_last_frame: frame,
+                reactive_last_frame: frame,
+            })
         }
     };
-    if want[0] && t.hit.is_none() {
-        t.hit = Some(make(Guide::Hit)?);
+    if want[0] {
+        t.hit_last_frame = frame;
+        if t.hit.is_none() {
+            t.hit = Some(make(Guide::Hit)?);
+        }
+    } else if t.hit.is_some() && frame.saturating_sub(t.hit_last_frame) >= OPTIONAL_IDLE_FRAMES {
+        t.hit = None;
     }
-    if want[1] && t.reactive.is_none() {
-        t.reactive = Some(make(Guide::Reactive)?);
+    if want[1] {
+        t.reactive_last_frame = frame;
+        if t.reactive.is_none() {
+            t.reactive = Some(make(Guide::Reactive)?);
+        }
+    } else if t.reactive.is_some() && frame.saturating_sub(t.reactive_last_frame) >= OPTIONAL_IDLE_FRAMES {
+        t.reactive = None;
     }
     let [albedo, specular, normals] = t.guides.clone();
     Ok(Outputs {
@@ -510,7 +546,8 @@ fn create_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) ->
 
 fn targets(device: &ID3D12Device, size: [u32; 2], want: [bool; 2]) -> Result<Outputs, String> {
     let mut held = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
-    let made = fill(&mut held.0, size, want, |guide| {
+    let frame = crate::queue::presented();
+    let made = fill_at(&mut held.0, size, want, frame, |guide| {
         let made = create_texture(device, size, guide.format());
         if made.is_ok() {
             tracing::info!(?size, ?guide, "Ray Reconstruction: guide texture made");
@@ -900,5 +937,38 @@ mod tests {
         let third = fill_counted(&mut held, [2560, 1440], [true, false], &mut made);
         assert_eq!(made.last(), Some(&Guide::Hit), "the hit target of the old size went with it");
         assert_ne!(third.hit, first.hit);
+    }
+
+    #[test]
+    fn unused_optional_targets_are_evicted_after_idle_window() {
+        let (mut held, mut made) = (None, Vec::new());
+        let first = fill_at(&mut held, [1920, 1080], [true, true], 10, |g| {
+            made.push(g);
+            Ok::<_, ()>((g, made.len() as u32))
+        })
+        .unwrap();
+        assert_eq!(made, [Guide::Albedo, Guide::Specular, Guide::Normals, Guide::Hit, Guide::Reactive]);
+        // Only hit stays active; reactive goes idle until frame 190.
+        fill_at(&mut held, [1920, 1080], [true, false], 10 + OPTIONAL_IDLE_FRAMES - 1, |g| {
+            made.push(g);
+            Ok::<_, ()>((g, made.len() as u32))
+        })
+        .unwrap();
+        assert!(held.as_ref().unwrap().hit.is_some());
+        assert!(held.as_ref().unwrap().reactive.is_some());
+        fill_at(&mut held, [1920, 1080], [true, false], 10 + OPTIONAL_IDLE_FRAMES, |g| {
+            made.push(g);
+            Ok::<_, ()>((g, made.len() as u32))
+        })
+        .unwrap();
+        assert!(held.as_ref().unwrap().hit.is_some());
+        assert!(held.as_ref().unwrap().reactive.is_none());
+        let recreated = fill_at(&mut held, [1920, 1080], [true, true], 10 + OPTIONAL_IDLE_FRAMES + 1, |g| {
+            made.push(g);
+            Ok::<_, ()>((g, made.len() as u32))
+        })
+        .unwrap();
+        assert_eq!(recreated.hit, first.hit);
+        assert_ne!(recreated.reactive, first.reactive);
     }
 }

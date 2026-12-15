@@ -631,6 +631,30 @@ pub(crate) fn expand_rect_vertices(count: u32) -> u32 {
     (count / 3).saturating_mul(6)
 }
 
+/// Single global 256-byte device-local UAV buffer bound to root UAV 4
+/// (`budget`) for clamp modes such as `RECT_EXPAND_*` that never read or write
+/// the budget words, keeping a valid root UAV address without allocating a
+/// per-list budget slot or recording zero/readback barriers.
+fn dummy_budget() -> Option<u64> {
+    struct Dummy(#[allow(dead_code)] ID3D12Resource, u64);
+    // SAFETY: D3D12 buffer resources are free-threaded.
+    unsafe impl Send for Dummy {}
+    // SAFETY: as above.
+    unsafe impl Sync for Dummy {}
+
+    static DUMMY: std::sync::OnceLock<Option<Dummy>> = std::sync::OnceLock::new();
+    DUMMY
+        .get_or_init(|| {
+            let buffer = host()?.uav_buffer(crate::hostmem::Pool::Bind, 256)?;
+            crate::host::name(&buffer, || "indirect dummy budget".to_owned());
+            // SAFETY: live device-local UAV buffer kept alive for the process.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            gpu.is_multiple_of(4).then_some(Dummy(buffer, gpu))
+        })
+        .as_ref()
+        .map(|d| d.1)
+}
+
 /// Records, in `list`, a fast zero-GS compute pass that expands `TOPO(19)`
 /// indirect `DRAW` (`kind == 0`) or `DRAW_INDEXED` (`kind == 1`) argument
 /// records (`3 -> 6` vertices per rectangle) into device-local scratch memory
@@ -654,7 +678,9 @@ pub(crate) fn expand_rect_draw(
     if records == 0 {
         return Some((src.0.clone(), src.1, dst_stride));
     }
-    let (c, budget) = (clamp()?, list.budget()?);
+    // `RECT_EXPAND_*` returns before touching `budget`; bind the shared dummy
+    // UAV so root UAV 4 stays valid without allocating or zeroing a list budget.
+    let (c, budget) = (clamp()?, dummy_budget()?);
     let dst_bytes = u64::from(dst_stride).checked_mul(u64::from(records))?;
     let (dst, at) = list.indirect_slot(dst_bytes)?;
     clamp_into_at(list, c, (&dst, at), budget, src, count, spec, how).then_some((dst, at, dst_stride))

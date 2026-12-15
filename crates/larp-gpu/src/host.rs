@@ -960,6 +960,19 @@ fn sweep() {
     crate::drivercache::start();
     let finished = finished();
     trim_small_and_copy_lists(finished);
+    crate::list::trim_idle();
+    crate::list::thin_trim_idle();
+    trim_spare_pools();
+    crate::query::trim_idle();
+    trim_card_work();
+    crate::poolheap::sweep();
+    crate::residency::prune_idle();
+    crate::copyback::readbacks::trim_idle(finished);
+    crate::mips::trim_read_pool(if crate::heaps::low_ram() { 0 } else { 16 << 20 });
+    crate::resource::evict_idle_placed_textures();
+    crate::texture::trim_scratch();
+    crate::rt::trim();
+    crate::pipeline::evict_cold_psos();
     crate::memory::let_go_idle();
     crate::shadow::let_go_idle();
     crate::heaps::trim_idle_card_spare();
@@ -2388,22 +2401,22 @@ fn indirect_budget_only_maps_counters_for_diagnostics() {
     };
     let address = list.budget_with_notes(false).expect("GPU budget");
     assert_ne!(address, 0);
-    assert!(matches!(list.card_budget.get(), Some(Some(_))));
+    assert!(list.budget_slots.lock().unwrap().card.is_some());
     assert_eq!(list.budget_with_notes(false), Some(address));
     assert!(list.deferred().budget_zeroed);
-    assert!(list.budget.get().is_none());
+    assert!(list.budget_slots.lock().unwrap().mapped.is_none());
     list.close();
     submit();
     submit(); // Each execution has to start in COMMON and clear the budget.
     list.reset();
     assert!(!list.deferred().budget_zeroed);
     assert_eq!(list.budget_with_notes(false), Some(address));
-    assert!(list.budget.get().is_none());
+    assert!(list.budget_slots.lock().unwrap().mapped.is_none());
     list.close();
     submit();
     list.reset();
     assert_eq!(list.budget_with_notes(true), Some(address));
-    assert!(matches!(list.budget.get(), Some(Some(_))));
+    assert!(list.budget_slots.lock().unwrap().mapped.is_some());
     assert!(list.deferred().budget_zeroed);
     list.close();
     submit();
@@ -2687,26 +2700,28 @@ fn used_lately_slot(copy: usize) -> usize {
 
 /// Dirty-field bitmask on [`HostList`] so [`HostList::clear`], submission
 /// helpers, and read-only scans skip locking untouched mutex-protected fields.
-const DIRTY_SYNCED_TWIN: u16 = 1 << 0;
-const DIRTY_BARRIER_BATCHES: u16 = 1 << 1;
-const DIRTY_NAMED: u16 = 1 << 2;
-const DIRTY_ENTRIES: u16 = 1 << 3;
-const DIRTY_AWAY: u16 = 1 << 4;
-const DIRTY_TWINS: u16 = 1 << 5;
-const DIRTY_PIPELINES: u16 = 1 << 6;
-const DIRTY_CARD_READS: u16 = 1 << 7;
-const DIRTY_CARD_CONSTANTS: u16 = 1 << 8;
-const DIRTY_NOTES: u16 = 1 << 9;
-const DIRTY_SCRATCH: u16 = 1 << 10;
-const DIRTY_CARD_FILLS: u16 = 1 << 11;
-const DIRTY_CARD_DECLARED: u16 = 1 << 12;
-const DIRTY_CARD_CLOSED: u16 = 1 << 13;
-const DIRTY_GPU_WRITES: u16 = 1 << 14;
+const DIRTY_SYNCED_TWIN: u32 = 1 << 0;
+const DIRTY_BARRIER_BATCHES: u32 = 1 << 1;
+const DIRTY_NAMED: u32 = 1 << 2;
+const DIRTY_ENTRIES: u32 = 1 << 3;
+const DIRTY_AWAY: u32 = 1 << 4;
+const DIRTY_TWINS: u32 = 1 << 5;
+const DIRTY_PIPELINES: u32 = 1 << 6;
+const DIRTY_CARD_READS: u32 = 1 << 7;
+const DIRTY_CARD_CONSTANTS: u32 = 1 << 8;
+const DIRTY_NOTES: u32 = 1 << 9;
+const DIRTY_SCRATCH: u32 = 1 << 10;
+const DIRTY_CARD_FILLS: u32 = 1 << 11;
+const DIRTY_CARD_DECLARED: u32 = 1 << 12;
+const DIRTY_CARD_CLOSED: u32 = 1 << 13;
+const DIRTY_GPU_WRITES: u32 = 1 << 14;
+const DIRTY_INDIRECT_ARGS: u32 = 1 << 15;
+const DIRTY_BUDGET: u32 = 1 << 16;
 
 /// A mask can add a second field to one already marked by this recording.
 /// Only skip the atomic update when *all* the requested fields are dirty.
 #[inline(always)]
-fn mark_fields(dirty: &std::sync::atomic::AtomicU16, bits: u16) {
+fn mark_fields(dirty: &std::sync::atomic::AtomicU32, bits: u32) {
     if dirty.load(Ordering::Relaxed) & bits != bits {
         dirty.fetch_or(bits, Ordering::Relaxed);
     }
@@ -2780,16 +2795,15 @@ pub(crate) struct HostList {
     /// Stored as `Vec<Arc<str>>` (deduplicated lazily on slow/crash logs) to
     /// avoid `BTreeSet<String>` balancing and heap allocation on pipeline switches.
     pipelines: Mutex<Vec<std::sync::Arc<str>>>,
-    /// The work its indirect executions may still do (`indirect`): a
-    /// shader-writable word, zeroed when the list is submitted, and after
-    /// it what the clamp notes about mesh records. In memory the CPU maps.
-    budget: OnceLock<Option<(ID3D12Resource, usize)>>,
-    /// The same words in the card's own memory ([`card_budget`]), which the
-    /// clamp uses instead when there is one: zeroed in the list before its
-    /// first clamp, its notes copied to `budget` only for diagnostics.
-    card_budget: OnceLock<Option<ID3D12Resource>>,
+    /// 256-byte indirect-work budget slots (`indirect`) suballocated from
+    /// shared 64 KiB slabs ([`CARD_BUDGET_SLABS`] in VRAM and, for
+    /// diagnostics/debug or lists without `WriteBufferImmediate`,
+    /// [`MAPPED_BUDGET_SLABS`] in write-back RAM), returned on
+    /// `HostList::clear()` / `Drop` once the owning submission has retired.
+    budget_slots: Mutex<ListBudget>,
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
-    /// grown to the largest indirect execution recorded on the list.
+    /// taken from the global [`INDIRECT_ARGS_SPARE`] pool on demand and
+    /// returned on `HostList::clear()` / `Drop`.
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
     /// Device-local slab(s) for card-side constant/padded SRV copies (`HostList::card_constants`),
     /// taken from the global [`CARD_CONST_SPARE`] pool on first use and returned on
@@ -2852,7 +2866,7 @@ pub(crate) struct HostList {
     pending_close: std::sync::atomic::AtomicBool,
     /// Bitmask of optional mutex-protected fields touched since the last clear
     /// (`DIRTY_*`), so `clear()` and submission scans skip untouched mutexes.
-    dirty: std::sync::atomic::AtomicU16,
+    dirty: std::sync::atomic::AtomicU32,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The title's occlusion queries recorded into it (`crate::query`).
@@ -3744,10 +3758,39 @@ impl<T> CardConstPool<T> {
             }
         }
     }
+
+    /// Drops oldest slabs (preferring larger `full` slabs first) until
+    /// `self.bytes <= max_bytes`, returning dropped slabs to release outside
+    /// the pool lock.
+    fn trim_to(&mut self, max_bytes: u64) -> Vec<T> {
+        let mut dropped = Vec::new();
+        if self.bytes <= max_bytes {
+            return dropped;
+        }
+        let full_drop = (self.bytes - max_bytes)
+            .div_ceil(CARD_CONST_FULL)
+            .min(self.full.len() as u64) as usize;
+        if full_drop > 0 {
+            self.bytes -= full_drop as u64 * CARD_CONST_FULL;
+            dropped.extend(self.full.drain(..full_drop));
+        }
+        if self.bytes > max_bytes {
+            let first_drop = (self.bytes - max_bytes)
+                .div_ceil(CARD_CONST_FIRST)
+                .min(self.first.len() as u64) as usize;
+            if first_drop > 0 {
+                self.bytes -= first_drop as u64 * CARD_CONST_FIRST;
+                dropped.extend(self.first.drain(..first_drop));
+            }
+        }
+        dropped
+    }
 }
 
 static CARD_CONST_SPARE: std::sync::LazyLock<Mutex<CardConstPool<ID3D12Resource>>> =
     std::sync::LazyLock::new(|| Mutex::new(CardConstPool::new()));
+static CARD_CONST_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CARD_CONST_SPARE_HAS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn take_card_const_slab(host: &Host, size: u64) -> Option<ID3D12Resource> {
     if let Some(slab) = CARD_CONST_SPARE
@@ -3755,6 +3798,7 @@ fn take_card_const_slab(host: &Host, size: u64) -> Option<ID3D12Resource> {
         .unwrap_or_else(|e| e.into_inner())
         .take(size)
     {
+        CARD_CONST_ACTIVE.store(true, Ordering::Relaxed);
         return Some(slab);
     }
     let buffer = host.uav_buffer(Pool::Bind, size)?;
@@ -3772,9 +3816,504 @@ fn return_card_constants(constants: &Mutex<CardConstants>) {
         std::mem::take(&mut active.slabs)
     };
     if !slabs.is_empty() {
-        CARD_CONST_SPARE.lock().unwrap_or_else(|e| e.into_inner()).give(&mut slabs);
+        let mut spare = CARD_CONST_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        spare.give(&mut slabs);
+        if spare.bytes > 0 {
+            CARD_CONST_SPARE_HAS.store(true, Ordering::Release);
+        }
     }
     // Excess buffers drop here, outside both locks.
+}
+
+/// Minimum and alignment step for pooled `HostList::indirect_args` buffers.
+const INDIRECT_ARGS_FIRST: u64 = 64 << 10;
+/// Global spare VRAM cap for pooled `indirect_args` buffers (`32 MiB`).
+const INDIRECT_ARGS_SPARE_MOST: u64 = 32 << 20;
+
+/// Global spare pool for `HostList::indirect_args` device-local `Pool::Bind`
+/// buffers, bounded by [`INDIRECT_ARGS_SPARE_MOST`].
+struct IndirectArgsPool<T> {
+    buckets: std::collections::BTreeMap<u64, Vec<T>>,
+    bytes: u64,
+}
+
+impl<T> IndirectArgsPool<T> {
+    fn new() -> Self {
+        Self {
+            buckets: std::collections::BTreeMap::new(),
+            bytes: 0,
+        }
+    }
+
+    /// Takes the smallest pooled buffer with capacity `>= needed` (LIFO within
+    /// its size bucket).
+    fn take(&mut self, needed: u64) -> Option<(T, u64)> {
+        let size = *self.buckets.range(needed..).next()?.0;
+        let bucket = self.buckets.get_mut(&size)?;
+        let item = bucket.pop()?;
+        if bucket.is_empty() {
+            self.buckets.remove(&size);
+        }
+        self.bytes -= size;
+        Some((item, size))
+    }
+
+    /// Admits `item` if it is 64 KiB-aligned and fits within
+    /// [`INDIRECT_ARGS_SPARE_MOST`]. Returns `Some(item)` when rejected so the
+    /// caller drops it outside the lock.
+    fn give(&mut self, item: T, size: u64) -> Option<T> {
+        if size == 0
+            || !size.is_multiple_of(INDIRECT_ARGS_FIRST)
+            || size > INDIRECT_ARGS_SPARE_MOST - self.bytes
+        {
+            return Some(item);
+        }
+        self.bytes += size;
+        self.buckets.entry(size).or_default().push(item);
+        None
+    }
+
+    /// Drops largest buffers first until `self.bytes <= max_bytes`, returning
+    /// them to be released strictly outside the pool lock.
+    fn trim_to(&mut self, max_bytes: u64) -> Vec<T> {
+        let mut dropped = Vec::new();
+        while self.bytes > max_bytes {
+            let Some((&size, _)) = self.buckets.last_key_value() else {
+                break;
+            };
+            let bucket = self.buckets.get_mut(&size).expect("last bucket exists");
+            while self.bytes > max_bytes {
+                let Some(item) = bucket.pop() else {
+                    break;
+                };
+                self.bytes -= size;
+                dropped.push(item);
+            }
+            if bucket.is_empty() {
+                self.buckets.remove(&size);
+            }
+        }
+        dropped
+    }
+}
+
+static INDIRECT_ARGS_SPARE: std::sync::LazyLock<Mutex<IndirectArgsPool<ID3D12Resource>>> =
+    std::sync::LazyLock::new(|| Mutex::new(IndirectArgsPool::new()));
+static INDIRECT_ARGS_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static INDIRECT_ARGS_SPARE_HAS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Computes the replacement buffer size when `prev` (already referenced by
+/// earlier commands) cannot fit `at + size` and the next write restarts at
+/// offset `0` in the new buffer.
+fn indirect_growth_plan(prev: u64, size: u64) -> u64 {
+    prev.saturating_mul(2)
+        .max(size.max(INDIRECT_ARGS_FIRST))
+        .next_multiple_of(INDIRECT_ARGS_FIRST)
+}
+
+fn take_indirect_args(host: &Host, size: u64) -> Option<(ID3D12Resource, u64)> {
+    if let Some(found) = INDIRECT_ARGS_SPARE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take(size)
+    {
+        INDIRECT_ARGS_ACTIVE.store(true, Ordering::Relaxed);
+        return Some(found);
+    }
+    // A piece of a heap of ours (`crate::heaps`): a clamp writes a place
+    // of it before the execution it is for fetches there.
+    let buffer = crate::heaps::buffer(
+        &host.device,
+        crate::heaps::Kind::Card,
+        Pool::Bind,
+        size,
+        D3D12_RESOURCE_STATE_COMMON,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    )
+    .or_else(|| host.uav_buffer(Pool::Bind, size))?;
+    name(&buffer, || format!("indirect arguments {size:#x}"));
+    Some((buffer, size))
+}
+
+fn put_indirect_args(buffer: ID3D12Resource, size: u64) {
+    let overflow = {
+        let mut spare = INDIRECT_ARGS_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let overflow = spare.give(buffer, size);
+        if spare.bytes > 0 {
+            INDIRECT_ARGS_SPARE_HAS.store(true, Ordering::Release);
+        }
+        overflow
+    };
+    // Rejected buffer drops here, strictly outside every mutex lock.
+    drop(overflow);
+}
+
+/// Detaches the list's `indirect_args` buffer before taking the global pool
+/// lock or dropping any overflow COM reference.
+fn return_indirect_args(slot: &Mutex<Option<(ID3D12Resource, u64)>>) {
+    if let Some((buffer, size)) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        put_indirect_args(buffer, size);
+    }
+}
+
+/// 256-byte slot stride for suballocated indirect-work budgets (satisfies
+/// D3D12 root UAV/SRV alignment and avoids cross-slot CPU cache-line sharing).
+const BUDGET_SLOT_BYTES: u64 = 256;
+/// Number of 256-byte budget slots packed into one 64 KiB slab buffer.
+const BUDGET_SLOTS_PER_SLAB: usize = 256;
+/// Shared slab size for both card-local and mapped budget pools (`64 KiB`).
+const BUDGET_SLAB_BYTES: u64 = BUDGET_SLOT_BYTES * BUDGET_SLOTS_PER_SLAB as u64;
+
+struct CardBudgetSlab {
+    buffer: ID3D12Resource,
+    gpu: u64,
+}
+
+impl CardBudgetSlab {
+    fn new(host: &Host, compute: bool) -> Option<Self> {
+        let buffer = host.uav_buffer(Pool::Bind, BUDGET_SLAB_BYTES)?;
+        name(&buffer, || {
+            if compute {
+                "indirect budget slab (compute)".to_owned()
+            } else {
+                "indirect budget slab".to_owned()
+            }
+        });
+        // SAFETY: live device-local slab buffer held by `Arc` for all slots.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        Some(Self { buffer, gpu })
+    }
+}
+
+struct MappedBudgetSlab {
+    buffer: ID3D12Resource,
+    gpu: u64,
+    data: usize,
+}
+
+impl MappedBudgetSlab {
+    fn new(host: &Host, compute: bool) -> Option<Self> {
+        let (buffer, data) = host.shared_buffer(Pool::Bind, BUDGET_SLAB_BYTES)?;
+        name(&buffer, || {
+            if compute {
+                "indirect budget notes slab (compute)".to_owned()
+            } else {
+                "indirect budget notes slab".to_owned()
+            }
+        });
+        // SAFETY: live mapped shared slab buffer held by `Arc` for all slots.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        Some(Self {
+            buffer,
+            gpu,
+            data: data as usize,
+        })
+    }
+}
+
+struct BudgetSlot<S> {
+    slab: std::sync::Arc<S>,
+    slab_idx: usize,
+    slot: u16,
+}
+
+impl<S> Clone for BudgetSlot<S> {
+    fn clone(&self) -> Self {
+        Self {
+            slab: self.slab.clone(),
+            slab_idx: self.slab_idx,
+            slot: self.slot,
+        }
+    }
+}
+
+impl<S> BudgetSlot<S> {
+    fn offset(&self) -> u64 {
+        u64::from(self.slot) * BUDGET_SLOT_BYTES
+    }
+}
+
+impl BudgetSlot<CardBudgetSlab> {
+    fn buffer(&self) -> &ID3D12Resource {
+        &self.slab.buffer
+    }
+    fn gpu(&self) -> u64 {
+        self.slab.gpu + self.offset()
+    }
+}
+
+impl BudgetSlot<MappedBudgetSlab> {
+    fn buffer(&self) -> &ID3D12Resource {
+        &self.slab.buffer
+    }
+    fn gpu(&self) -> u64 {
+        self.slab.gpu + self.offset()
+    }
+    fn data(&self) -> usize {
+        self.slab.data + self.offset() as usize
+    }
+}
+
+struct BudgetSlabEntry<S> {
+    slab: std::sync::Arc<S>,
+    free: Vec<u16>,
+}
+
+/// Free-list allocator packing [`BUDGET_SLOTS_PER_SLAB`] 256-byte slots into
+/// each 64 KiB slab buffer.
+struct BudgetPool<S> {
+    slabs: Vec<Option<BudgetSlabEntry<S>>>,
+    empty: usize,
+}
+
+impl<S> BudgetPool<S> {
+    const fn new() -> Self {
+        Self {
+            slabs: Vec::new(),
+            empty: 0,
+        }
+    }
+
+    /// Returns a checked-out slot and whether its slab transitioned from
+    /// completely empty to in-use.
+    fn take_free(&mut self) -> Option<(BudgetSlot<S>, bool)> {
+        for (slab_idx, entry) in self.slabs.iter_mut().enumerate() {
+            let Some(entry) = entry.as_mut() else {
+                continue;
+            };
+            let Some(slot) = entry.free.pop() else {
+                continue;
+            };
+            let was_empty = entry.free.len() + 1 == BUDGET_SLOTS_PER_SLAB;
+            if was_empty {
+                self.empty -= 1;
+            }
+            return Some((
+                BudgetSlot {
+                    slab: entry.slab.clone(),
+                    slab_idx,
+                    slot,
+                },
+                was_empty,
+            ));
+        }
+        None
+    }
+
+    fn install(&mut self, slab: std::sync::Arc<S>) -> BudgetSlot<S> {
+        let free: Vec<u16> = (1..BUDGET_SLOTS_PER_SLAB as u16).rev().collect();
+        let entry = BudgetSlabEntry {
+            slab: slab.clone(),
+            free,
+        };
+        let slab_idx = if let Some((idx, dst)) = self
+            .slabs
+            .iter_mut()
+            .enumerate()
+            .find(|(_, e)| e.is_none())
+        {
+            *dst = Some(entry);
+            idx
+        } else {
+            self.slabs.push(Some(entry));
+            self.slabs.len() - 1
+        };
+        BudgetSlot {
+            slab,
+            slab_idx,
+            slot: 0,
+        }
+    }
+
+    /// Returns `slot` to `slabs[slab_idx]` and reports whether the slab is now
+    /// completely empty. Caller must drop the slot's `Arc<S>` outside the lock.
+    fn give(&mut self, slab_idx: usize, slot: u16) -> bool {
+        let entry = self.slabs[slab_idx]
+            .as_mut()
+            .expect("budget slab remains live while any slot is checked out");
+        debug_assert!(!entry.free.contains(&slot));
+        entry.free.push(slot);
+        if entry.free.len() == BUDGET_SLOTS_PER_SLAB {
+            self.empty += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Detaches completely empty slabs (highest indices first) above
+    /// `keep_empty` so the caller drops their COM resources outside the lock.
+    fn trim_empty(&mut self, keep_empty: usize) -> Vec<std::sync::Arc<S>> {
+        let mut dropped = Vec::new();
+        if self.empty <= keep_empty {
+            return dropped;
+        }
+        for slot in self.slabs.iter_mut().rev() {
+            if self.empty <= keep_empty {
+                break;
+            }
+            if slot
+                .as_ref()
+                .is_some_and(|e| e.free.len() == BUDGET_SLOTS_PER_SLAB)
+            {
+                let entry = slot.take().expect("checked Some");
+                self.empty -= 1;
+                dropped.push(entry.slab);
+            }
+        }
+        while self.slabs.last().is_some_and(Option::is_none) {
+            self.slabs.pop();
+        }
+        dropped
+    }
+}
+
+#[derive(Default)]
+struct ListBudget {
+    card: Option<BudgetSlot<CardBudgetSlab>>,
+    mapped: Option<BudgetSlot<MappedBudgetSlab>>,
+}
+
+/// Separate slab pools per queue type (`0` = graphics, `1` = async compute) so
+/// concurrent submissions on different queues never transition the same buffer.
+static CARD_BUDGET_SLABS: [std::sync::LazyLock<Mutex<BudgetPool<CardBudgetSlab>>>; 2] = [
+    std::sync::LazyLock::new(|| Mutex::new(BudgetPool::new())),
+    std::sync::LazyLock::new(|| Mutex::new(BudgetPool::new())),
+];
+static MAPPED_BUDGET_SLABS: [std::sync::LazyLock<Mutex<BudgetPool<MappedBudgetSlab>>>; 2] = [
+    std::sync::LazyLock::new(|| Mutex::new(BudgetPool::new())),
+    std::sync::LazyLock::new(|| Mutex::new(BudgetPool::new())),
+];
+static BUDGET_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static BUDGET_EMPTY_SLABS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+fn take_budget_slot<S>(
+    pool: &Mutex<BudgetPool<S>>,
+    make: impl FnOnce() -> Option<S>,
+) -> Option<BudgetSlot<S>> {
+    {
+        let mut p = pool.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((slot, was_empty)) = p.take_free() {
+            if was_empty {
+                BUDGET_EMPTY_SLABS.fetch_sub(1, Ordering::Relaxed);
+            }
+            BUDGET_ACTIVE.store(true, Ordering::Relaxed);
+            return Some(slot);
+        }
+    }
+    let slab = std::sync::Arc::new(make()?);
+    let (chosen, unused) = {
+        let mut p = pool.lock().unwrap_or_else(|e| e.into_inner());
+        match p.take_free() {
+            Some((existing, was_empty)) => {
+                if was_empty {
+                    BUDGET_EMPTY_SLABS.fetch_sub(1, Ordering::Relaxed);
+                }
+                (existing, Some(slab))
+            }
+            None => (p.install(slab), None),
+        }
+    };
+    BUDGET_ACTIVE.store(true, Ordering::Relaxed);
+    // Drop any redundant slab outside the pool lock.
+    drop(unused);
+    Some(chosen)
+}
+
+fn return_budget_slot<S>(pool: &Mutex<BudgetPool<S>>, returned: BudgetSlot<S>) {
+    {
+        let mut p = pool.lock().unwrap_or_else(|e| e.into_inner());
+        if p.give(returned.slab_idx, returned.slot) {
+            BUDGET_EMPTY_SLABS.fetch_add(1, Ordering::Release);
+        }
+    }
+    // `returned.slab` drops here, strictly outside every mutex lock.
+    drop(returned);
+}
+
+fn take_card_budget_slot(compute: bool) -> Option<BudgetSlot<CardBudgetSlab>> {
+    let idx = usize::from(compute);
+    take_budget_slot(&CARD_BUDGET_SLABS[idx], || {
+        CardBudgetSlab::new(host()?, compute)
+    })
+}
+
+fn take_mapped_budget_slot(compute: bool) -> Option<BudgetSlot<MappedBudgetSlab>> {
+    let idx = usize::from(compute);
+    take_budget_slot(&MAPPED_BUDGET_SLABS[idx], || {
+        MappedBudgetSlab::new(host()?, compute)
+    })
+}
+
+/// Reads and clears the 10 indirect clamp counter words from a retired
+/// mapped budget slot.
+///
+/// # Safety
+/// `at` must point to a live, mapped, 256-byte-aligned budget slot whose last
+/// GPU submission has retired.
+unsafe fn harvest_budget_notes(at: usize) {
+    // SAFETY: caller guarantees `at` is an exclusively owned retired slot.
+    unsafe {
+        let words = at as *mut u32;
+        let (largest, all) = (words.add(1).read_volatile(), words.add(2).read_volatile());
+        MESH_GROUPS[0].fetch_max(u64::from(largest), Ordering::Relaxed);
+        MESH_GROUPS[1].fetch_add(u64::from(all), Ordering::Relaxed);
+        // Word 0: the budget the last run spent (with the card's copy, as the
+        // list's end copied it here).
+        let spent = u64::from(words.read_volatile());
+        BUDGET_SPENT[0].fetch_max(spent, Ordering::Relaxed);
+        if spent >= u64::from(crate::indirect::BUDGET) {
+            BUDGET_SPENT[1].fetch_add(1, Ordering::Relaxed);
+        }
+        for (k, note) in CLAMP_NOTES.iter().enumerate() {
+            note.fetch_add(u64::from(words.add(5 + k).read_volatile()), Ordering::Relaxed);
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            GATHER_ASKED[0].fetch_max(u64::from(words.add(3).read_volatile()), Ordering::Relaxed);
+            GATHER_ASKED[1].fetch_add(u64::from(words.add(4).read_volatile()), Ordering::Relaxed);
+            // Words 7 through 9 check records executed as made (indirect::record_check).
+            let asked = &crate::indirect::EXEMPT_ASKED;
+            asked[0].fetch_add(u64::from(words.add(7).read_volatile()), Ordering::Relaxed);
+            asked[1].fetch_max(u64::from(words.add(8).read_volatile()), Ordering::Relaxed);
+            asked[2].fetch_max(u64::from(words.add(9).read_volatile()), Ordering::Relaxed);
+        }
+        for k in 0..10 {
+            words.add(k).write_volatile(0);
+        }
+    }
+}
+
+fn trim_budget_slabs(level: u32, over_target: bool, low_ram: bool) {
+    let active = BUDGET_ACTIVE.swap(false, Ordering::Relaxed);
+    if BUDGET_EMPTY_SLABS.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let keep_empty = usize::from(level == 0 && !over_target && !low_ram && active);
+    let mut dropped_card = Vec::new();
+    let mut dropped_mapped = Vec::new();
+    for pool in &CARD_BUDGET_SLABS {
+        let mut p = pool.lock().unwrap_or_else(|e| e.into_inner());
+        let dropped = p.trim_empty(keep_empty);
+        if !dropped.is_empty() {
+            BUDGET_EMPTY_SLABS.fetch_sub(dropped.len(), Ordering::Relaxed);
+            dropped_card.extend(dropped);
+        }
+    }
+    for pool in &MAPPED_BUDGET_SLABS {
+        let mut p = pool.lock().unwrap_or_else(|e| e.into_inner());
+        let dropped = p.trim_empty(keep_empty);
+        if !dropped.is_empty() {
+            BUDGET_EMPTY_SLABS.fetch_sub(dropped.len(), Ordering::Relaxed);
+            dropped_mapped.extend(dropped);
+        }
+    }
+    // Empty slabs drop here, strictly outside every pool lock.
+    drop(dropped_card);
+    drop(dropped_mapped);
 }
 
 /// Per-list active `card_constants` slabs. Returns all slabs to
@@ -3933,16 +4472,144 @@ impl<T> Spare<T> {
             }
         }
     }
+
+    /// Drops oldest chunks (preferring larger `full` chunks first) until
+    /// `self.bytes <= max_bytes`, returning dropped chunks along with their
+    /// count and byte total for updating `ALIVE` and releasing outside the lock.
+    fn trim_to(&mut self, max_bytes: u64) -> (Vec<T>, u64, u64) {
+        let mut dropped = Vec::new();
+        if self.bytes <= max_bytes {
+            return (dropped, 0, 0);
+        }
+        let before = self.bytes;
+        let full_drop = (self.bytes - max_bytes)
+            .div_ceil(SCRATCH_CHUNK)
+            .min(self.full.len() as u64) as usize;
+        if full_drop > 0 {
+            self.bytes -= full_drop as u64 * SCRATCH_CHUNK;
+            dropped.extend(self.full.drain(..full_drop));
+        }
+        if self.bytes > max_bytes {
+            let first_drop = (self.bytes - max_bytes)
+                .div_ceil(SCRATCH_FIRST)
+                .min(self.first.len() as u64) as usize;
+            if first_drop > 0 {
+                self.bytes -= first_drop as u64 * SCRATCH_FIRST;
+                dropped.extend(self.first.drain(..first_drop));
+            }
+        }
+        let count = dropped.len() as u64;
+        (dropped, count, before - self.bytes)
+    }
 }
 
 /// Scratch chunks no list holds.
 static SPARE: std::sync::LazyLock<Mutex<Spare<Chunk>>> =
     std::sync::LazyLock::new(|| Mutex::new(Spare::new()));
+static SPARE_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn spare_trim_cap(
+    most: u64,
+    pressure_cap: u64,
+    idle_cap: u64,
+    level: u32,
+    over_target: bool,
+    low_ram: bool,
+    active: bool,
+) -> u64 {
+    if level >= 2 || low_ram {
+        0
+    } else if level > 0 || over_target {
+        pressure_cap
+    } else if !active {
+        idle_cap
+    } else {
+        most
+    }
+}
+
+/// Trims [`SPARE`], [`CARD_CONST_SPARE`], [`INDIRECT_ARGS_SPARE`], and empty
+/// budget slabs outside their locks when over target, under pressure / low
+/// RAM, or idle since the last sweep.
+fn trim_spare_pools() {
+    let level = crate::cardmem::pressure_level();
+    let over_target = crate::cardmem::figures().is_some_and(|f| f.used >= f.target());
+    let low_ram = crate::heaps::low_ram();
+    let spare_active = SPARE_ACTIVE.swap(false, Ordering::Relaxed);
+    let card_active = CARD_CONST_ACTIVE.swap(false, Ordering::Relaxed);
+    let indirect_active = INDIRECT_ARGS_ACTIVE.swap(false, Ordering::Relaxed);
+    let spare_cap = spare_trim_cap(
+        SPARE_MOST,
+        8 << 20,
+        16 << 20,
+        level,
+        over_target,
+        low_ram,
+        spare_active,
+    );
+    if spare_cap < SPARE_MOST && ALIVE[3].load(Ordering::Relaxed) > 0 {
+        let dropped = {
+            let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+            let (dropped, count, bytes) = spare.trim_to(spare_cap);
+            if count > 0 {
+                ALIVE[1].fetch_sub(count, Ordering::Relaxed);
+                ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
+                ALIVE[3].fetch_sub(count, Ordering::Relaxed);
+                ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
+            }
+            dropped
+        };
+        drop(dropped);
+    }
+    let card_cap = spare_trim_cap(
+        CARD_CONST_SPARE_MOST,
+        4 << 20,
+        8 << 20,
+        level,
+        over_target,
+        low_ram,
+        card_active,
+    );
+    if card_cap < CARD_CONST_SPARE_MOST && CARD_CONST_SPARE_HAS.load(Ordering::Acquire) {
+        let dropped = {
+            let mut spare = CARD_CONST_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+            let dropped = spare.trim_to(card_cap);
+            if spare.bytes == 0 {
+                CARD_CONST_SPARE_HAS.store(false, Ordering::Release);
+            }
+            dropped
+        };
+        drop(dropped);
+    }
+    let indirect_cap = spare_trim_cap(
+        INDIRECT_ARGS_SPARE_MOST,
+        4 << 20,
+        8 << 20,
+        level,
+        over_target,
+        low_ram,
+        indirect_active,
+    );
+    if indirect_cap < INDIRECT_ARGS_SPARE_MOST && INDIRECT_ARGS_SPARE_HAS.load(Ordering::Acquire) {
+        let dropped = {
+            let mut spare = INDIRECT_ARGS_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+            let dropped = spare.trim_to(indirect_cap);
+            if spare.bytes == 0 {
+                INDIRECT_ARGS_SPARE_HAS.store(false, Ordering::Release);
+            }
+            dropped
+        };
+        drop(dropped);
+    }
+    trim_budget_slabs(level, over_target, low_ram);
+    HeapScatter::trim_idle();
+}
 
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     if let Some(chunk) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size)
     {
+        SPARE_ACTIVE.store(true, Ordering::Relaxed);
         ALIVE[3].fetch_sub(1, Ordering::Relaxed);
         ALIVE[4].fetch_sub(size, Ordering::Relaxed);
         ALIVE[5].fetch_add(1, Ordering::Relaxed);
@@ -4186,7 +4853,49 @@ struct CardInflight {
 // under the submission lock.
 unsafe impl Send for CardWork {}
 
+const CARD_WORK_PRELUDE_CAP: usize = 16;
+const CARD_FETCH_TRIM_BYTES: u64 = 16 << 20;
+
 static CARD_WORK: Mutex<Option<CardWork>> = Mutex::new(None);
+static CARD_WORK_FETCH_OVERSIZED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static CARD_WORK_FETCH_USED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static RELAY_FETCH_OVERSIZED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static RELAY_FETCH_USED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static RELAY_FETCH_TRIM: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn trim_card_work() {
+    let pressure = crate::cardmem::under_pressure()
+        || crate::heaps::low_ram()
+        || crate::cardmem::figures().is_some_and(|f| f.used >= f.target());
+    let card_used = CARD_WORK_FETCH_USED.swap(false, Ordering::Relaxed);
+    if CARD_WORK_FETCH_OVERSIZED.load(Ordering::Acquire) && (pressure || !card_used) {
+        let dropped = CARD_WORK.try_lock().ok().and_then(|mut guard| {
+            let work = guard.as_mut()?;
+            if work.out == 0
+                && work
+                    .fetched
+                    .as_ref()
+                    .is_some_and(|f| f.2 > CARD_FETCH_TRIM_BYTES)
+            {
+                CARD_WORK_FETCH_OVERSIZED.store(false, Ordering::Release);
+                work.fetched.take()
+            } else {
+                None
+            }
+        });
+        drop(dropped);
+    }
+    let relay_used = RELAY_FETCH_USED.swap(false, Ordering::Relaxed);
+    if RELAY_FETCH_OVERSIZED.load(Ordering::Acquire) && (pressure || !relay_used) {
+        RELAY_FETCH_TRIM.store(true, Ordering::Release);
+        RELAY_MOVED.notify_one();
+    }
+}
 
 pub(crate) fn root_param_constants(
     shader_register: u32,
@@ -4376,6 +5085,10 @@ struct HeapScatter {
 }
 
 static HEAP_SCATTER: OnceLock<Option<HeapScatter>> = OnceLock::new();
+const HEAP_SCATTER_MAX_FINISHED: usize = 4;
+const HEAP_SCATTER_MAX_FINISHED_BYTES: u64 = 16 << 20;
+static HEAP_SCATTER_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 fn heap_scatter_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -4460,16 +5173,30 @@ impl HeapScatter {
     }
 
     fn acquire(&self, host: &Host, number: u64, need_bytes: u64) -> Option<(u64, *mut u8)> {
+        HEAP_SCATTER_ACTIVE.store(true, Ordering::Relaxed);
         let finished = FINISHED.load(Ordering::Acquire);
-        let mut bufs = self.bufs.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(buf) = bufs.iter_mut().find(|b| b.until <= finished && b.cap_bytes >= need_bytes) {
-            buf.until = number;
-            return Some((buf.gpu_va, buf.data as *mut u8));
+        let (chosen, dropped) = {
+            let mut bufs = self.bufs.lock().unwrap_or_else(|e| e.into_inner());
+            let chosen = bufs
+                .iter_mut()
+                .find(|b| b.until <= finished && b.cap_bytes >= need_bytes)
+                .map(|buf| {
+                    buf.until = number;
+                    (buf.gpu_va, buf.data as *mut u8)
+                });
+            let dropped = take_excess_finished(
+                &mut bufs,
+                finished,
+                HEAP_SCATTER_MAX_FINISHED,
+                HEAP_SCATTER_MAX_FINISHED_BYTES,
+            );
+            (chosen, dropped)
+        };
+        // Drop excess finished upload buffers strictly outside `self.bufs`.
+        drop(dropped);
+        if let Some(hit) = chosen {
+            return Some(hit);
         }
-        if bufs.len() >= 8 {
-            bufs.retain(|b| b.until > finished || b.cap_bytes >= need_bytes);
-        }
-        drop(bufs);
         let cap = need_bytes.max(256 * 1024).next_multiple_of(256 * 1024);
         let (buffer, data) = host.upload_buffer(Pool::Upload, cap)?;
         name(&buffer, || "heap scatter entries".into());
@@ -4479,6 +5206,88 @@ impl HeapScatter {
         bufs.push(ScatterBuf { until: number, _buffer: buffer, gpu_va, data: data as usize, cap_bytes: cap });
         Some((gpu_va, data))
     }
+
+    fn trim_idle() {
+        let active = HEAP_SCATTER_ACTIVE.swap(false, Ordering::Relaxed);
+        let Some(scatter) = HEAP_SCATTER.get().and_then(Option::as_ref) else {
+            return;
+        };
+        let level = crate::cardmem::pressure_level();
+        let over_target = crate::cardmem::figures().is_some_and(|f| f.used >= f.target());
+        let low_ram = crate::heaps::low_ram();
+        let (max_count, max_bytes) = if !active || level > 0 || over_target || low_ram {
+            (0, 0)
+        } else {
+            (HEAP_SCATTER_MAX_FINISHED, HEAP_SCATTER_MAX_FINISHED_BYTES)
+        };
+        let finished = FINISHED.load(Ordering::Acquire);
+        let dropped = {
+            let mut bufs = scatter.bufs.lock().unwrap_or_else(|e| e.into_inner());
+            let dropped = take_excess_finished(&mut bufs, finished, max_count, max_bytes);
+            if bufs.is_empty() && bufs.capacity() > 8 {
+                bufs.shrink_to_fit();
+            }
+            dropped
+        };
+        // Drop evicted COM upload buffers strictly outside `self.bufs`.
+        drop(dropped);
+    }
+}
+
+fn take_excess_finished(
+    bufs: &mut Vec<ScatterBuf>,
+    finished: u64,
+    max_count: usize,
+    max_bytes: u64,
+) -> Vec<ScatterBuf> {
+    let mut dropped = Vec::new();
+    if max_count == 0 || max_bytes == 0 {
+        let mut i = 0;
+        while i < bufs.len() {
+            if bufs[i].until <= finished {
+                dropped.push(bufs.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        return dropped;
+    }
+    let mut finished_count = 0usize;
+    let mut finished_bytes = 0u64;
+    for b in bufs.iter() {
+        if b.until <= finished {
+            finished_count += 1;
+            finished_bytes = finished_bytes.saturating_add(b.cap_bytes);
+        }
+    }
+    if finished_count <= max_count && finished_bytes <= max_bytes {
+        return dropped;
+    }
+    let mut finished_idx: Vec<usize> = bufs
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.until <= finished)
+        .map(|(i, _)| i)
+        .collect();
+    finished_idx.sort_unstable_by(|&a, &b| bufs[b].until.cmp(&bufs[a].until));
+    let mut keep_count = 0usize;
+    let mut keep_bytes = 0u64;
+    let mut remove_idx = Vec::new();
+    for idx in finished_idx {
+        let cap = bufs[idx].cap_bytes;
+        if keep_count < max_count && keep_bytes.saturating_add(cap) <= max_bytes {
+            keep_count += 1;
+            keep_bytes += cap;
+        } else {
+            remove_idx.push(idx);
+        }
+    }
+    // Swap-remove from highest index downward so remaining indices stay valid.
+    remove_idx.sort_unstable_by(|a, b| b.cmp(a));
+    for idx in remove_idx {
+        dropped.push(bufs.swap_remove(idx));
+    }
+    dropped
 }
 
 /// The compare of a declared range of a copy in the card's memory with
@@ -5129,7 +5938,7 @@ impl Deferred {
 /// through `crate::list`'s idle ones; rtoff1 had 887 alive), and bounds
 /// what clearing a map costs (it walks the map's whole capacity). Not
 /// measured: how large lists' containers grow.
-pub(crate) const KEEP_BYTES: usize = 256 << 10;
+pub(crate) const KEEP_BYTES: usize = 64 << 10;
 
 /// The per-list maps' and sets' hasher: their keys are pointers,
 /// addresses and small numbers the layer makes, each mixed once
@@ -7498,25 +8307,51 @@ fn relay_worker() {
     let mut fetch: Option<RelayFetch> = None;
     let mut ready_items: Vec<Late> = Vec::new();
     loop {
+        enum Next {
+            Trim,
+            Ready,
+            Wait(usize, u64),
+        }
         let next = {
             let mut line = line();
             loop {
                 if line.line.is_empty() {
+                    if RELAY_FETCH_TRIM.swap(false, Ordering::AcqRel) {
+                        break Next::Trim;
+                    }
                     let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
                     line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
                 // SAFETY: plain queries.
                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
-                break line.take_ready(completed, &mut ready_items);
+                break match line.take_ready(completed, &mut ready_items) {
+                    Ok(()) => Next::Ready,
+                    Err((queue, target)) => Next::Wait(queue, target),
+                };
             }
         };
         match next {
-            Ok(()) => {
+            Next::Trim => {
+                if let Some(f) = fetch.as_mut()
+                    && f.buffer.as_ref().is_some_and(|b| b.2 > CARD_FETCH_TRIM_BYTES)
+                {
+                    f.buffer = None;
+                    RELAY_FETCH_OVERSIZED.store(false, Ordering::Release);
+                }
+            }
+            Next::Ready => {
                 let items = std::mem::take(&mut ready_items);
                 host.relay_land(items, &mut fetch);
+                if RELAY_FETCH_TRIM.swap(false, Ordering::AcqRel)
+                    && let Some(f) = fetch.as_mut()
+                    && f.buffer.as_ref().is_some_and(|b| b.2 > CARD_FETCH_TRIM_BYTES)
+                {
+                    f.buffer = None;
+                    RELAY_FETCH_OVERSIZED.store(false, Ordering::Release);
+                }
             }
-            Err((queue, target)) => {
+            Next::Wait(queue, target) => {
                 let waiting = std::time::Instant::now();
                 // SAFETY: the flight's queue's fence and this thread's event.
                 let waited = unsafe {
@@ -8299,8 +9134,7 @@ impl Host {
                 behind: OnceLock::new(),
                 leases: Mutex::new([lease, None]),
                 pipelines: Mutex::default(),
-                budget: OnceLock::new(),
-                card_budget: OnceLock::new(),
+                budget_slots: Mutex::default(),
                 indirect_args: Mutex::default(),
                 card_constants: Mutex::default(),
                 card_reads: Mutex::default(),
@@ -8319,7 +9153,7 @@ impl Host {
                 has_pending_barriers: std::sync::atomic::AtomicBool::new(false),
                 pending_barriers: Mutex::default(),
                 pending_close: std::sync::atomic::AtomicBool::new(false),
-                dirty: std::sync::atomic::AtomicU16::new(0),
+                dirty: std::sync::atomic::AtomicU32::new(0),
                 _alive: Counted::new(),
                 queries: crate::query::OnList::default(),
                 zones: crate::cardzones::OnList::default(),
@@ -10127,19 +10961,28 @@ impl Host {
     /// when nothing of ours is on the card, so the compare's results start
     /// from the beginning again.
     fn card_done(&self, plan: CardPlan) {
-        let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(work) = work.as_mut() else {
-            return;
-        };
-        for (check, list) in plan.lists {
-            if check { work.check.push(list) } else { work.sync.push(list) }
+        let mut excess = Vec::new();
+        {
+            let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(work) = work.as_mut() else {
+                return;
+            };
+            for (check, list) in plan.lists {
+                let pool = if check { &mut work.check } else { &mut work.sync };
+                if pool.len() < CARD_WORK_PRELUDE_CAP {
+                    pool.push(list);
+                } else {
+                    excess.push(list);
+                }
+            }
+            work.out = work.out.saturating_sub(1);
+            // With the relay other plans may be on the card, their results
+            // not read yet: the area starts again only when none is out.
+            if !late() || work.out == 0 {
+                work.taken = 0;
+            }
         }
-        work.out = work.out.saturating_sub(1);
-        // With the relay other plans may be on the card, their results
-        // not read yet: the area starts again only when none is out.
-        if !late() || work.out == 0 {
-            work.taken = 0;
-        }
+        drop(excess);
     }
 
     /// The relay's own list, fence, event for [`Host::relay_card_back`].
@@ -10335,7 +11178,12 @@ impl Host {
         if f.buffer.as_ref().is_none_or(|b| b.2 < total) {
             let size = total.next_multiple_of(16 << 20);
             f.buffer = self.shared_buffer(Pool::ReadBack, size).map(|(buffer, data)| (buffer, data as usize, size));
+            RELAY_FETCH_OVERSIZED.store(
+                f.buffer.as_ref().is_some_and(|b| b.2 > CARD_FETCH_TRIM_BYTES),
+                Ordering::Release,
+            );
         }
+        RELAY_FETCH_USED.store(true, Ordering::Relaxed);
         let Some((buffer, data, _)) = f.buffer.clone() else {
             fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes)"));
         };
@@ -10790,7 +11638,12 @@ impl Host {
                 let size = total.next_multiple_of(16 << 20);
                 work.fetched =
                     self.shared_buffer(Pool::ReadBack, size).map(|(buffer, data)| (buffer, data as usize, size));
+                CARD_WORK_FETCH_OVERSIZED.store(
+                    work.fetched.as_ref().is_some_and(|f| f.2 > CARD_FETCH_TRIM_BYTES),
+                    Ordering::Release,
+                );
             }
+            CARD_WORK_FETCH_USED.store(true, Ordering::Relaxed);
             let Some((fetched, data, _)) = &work.fetched else {
                 fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes)"));
             };
@@ -12685,6 +13538,8 @@ impl Drop for HostList {
     fn drop(&mut self) {
         self.finish_pending_close();
         return_card_constants(&self.card_constants);
+        return_indirect_args(&self.indirect_args);
+        self.return_budget_slots();
     }
 }
 
@@ -12911,12 +13766,12 @@ impl HostList {
     }
 
     #[inline(always)]
-    fn mark_dirty(&self, bits: u16) {
+    fn mark_dirty(&self, bits: u32) {
         mark_fields(&self.dirty, bits);
     }
 
     #[inline(always)]
-    fn has_dirty(&self, bit: u16) -> bool {
+    fn has_dirty(&self, bit: u32) -> bool {
         self.dirty.load(Ordering::Relaxed) & bit != 0
     }
 
@@ -12931,7 +13786,7 @@ impl HostList {
             self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         if dirty & DIRTY_BARRIER_BATCHES != 0 {
-            self.barrier_batches.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            self.barrier_batches.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         }
         if self.has_pending_barriers.swap(false, Ordering::Relaxed) {
             self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -12952,35 +13807,35 @@ impl HostList {
         crate::query::reset(self);
         self.zones.reset();
         if dirty & DIRTY_NAMED != 0 {
-            self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            self.named.lock().unwrap_or_else(|e| e.into_inner()).reuse();
             for u in &self.used_lately_copy {
                 u.store(0, Ordering::Relaxed);
             }
         }
         if dirty & DIRTY_ENTRIES != 0 {
-            self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            self.entries.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         }
         if dirty & DIRTY_AWAY != 0 {
-            self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            self.away.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         }
         if dirty & DIRTY_TWINS != 0 {
-            self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            self.twins.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         }
         self.pass_state.store(false, Ordering::Relaxed);
         if dirty & DIRTY_PIPELINES != 0 {
-            self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         }
         if dirty & DIRTY_CARD_READS != 0 {
-            self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         }
         if dirty & DIRTY_CARD_FILLS != 0 {
-            self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         }
         if dirty & DIRTY_CARD_DECLARED != 0 {
-            self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         }
         if dirty & DIRTY_CARD_CLOSED != 0 {
-            self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         }
         self.rt_read.store(false, Ordering::Relaxed);
         self.rt_write.store(false, Ordering::Relaxed);
@@ -12990,8 +13845,14 @@ impl HostList {
             // spare pool so idle command lists pin zero `Pool::Bind` VRAM.
             return_card_constants(&self.card_constants);
         }
+        if dirty & DIRTY_INDIRECT_ARGS != 0 {
+            return_indirect_args(&self.indirect_args);
+        }
+        if dirty & DIRTY_BUDGET != 0 {
+            self.return_budget_slots();
+        }
         if dirty & DIRTY_NOTES != 0 {
-            self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            self.notes.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         }
         if dirty & DIRTY_SCRATCH != 0 {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
@@ -14253,11 +15114,48 @@ impl HostList {
         Some((place, gpu + at, (data + at as usize) as *mut u8))
     }
 
-    /// The bytes of scratch chunks the list holds now (after a reset:
-    /// none).
+    /// Bytes of scratch, indirect, budget, query, and retained per-list
+    /// buffers currently held by this list (pooled resources drop to zero once
+    /// [`HostList::clear`] / [`HostList::release`] returns them).
     pub(crate) fn scratch_kept(&self) -> u64 {
-        let scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
-        scratch.chunks.iter().map(|c| c.1).sum()
+        let mut bytes: u64 = self
+            .scratch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .chunks
+            .iter()
+            .map(|c| c.1)
+            .sum();
+        bytes = bytes.saturating_add(
+            self.card_constants
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .slabs
+                .iter()
+                .map(|s| s.1)
+                .sum::<u64>(),
+        );
+        if let Some((_, cap)) = *self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()) {
+            bytes = bytes.saturating_add(cap);
+        }
+        {
+            let slots = self.budget_slots.lock().unwrap_or_else(|e| e.into_inner());
+            if slots.card.is_some() {
+                bytes = bytes.saturating_add(BUDGET_SLOT_BYTES);
+            }
+            if slots.mapped.is_some() {
+                bytes = bytes.saturating_add(BUDGET_SLOT_BYTES);
+            }
+        }
+        bytes = bytes.saturating_add(self.queries.kept_bytes());
+        if self.behind.get().is_some_and(Option::is_some) {
+            bytes = bytes.saturating_add(64 << 10);
+        }
+        #[cfg(feature = "diagnostics")]
+        if self.stamps.get().is_some_and(Option::is_some) {
+            bytes = bytes.saturating_add((u64::from(STAMPS) * 8).next_multiple_of(64 << 10));
+        }
+        bytes
     }
 
     /// The host address of the list's indirect-work budget, zeroed at each
@@ -14266,14 +15164,55 @@ impl HostList {
         self.budget_with_notes(cfg!(feature = "diagnostics") || tracing::enabled!(tracing::Level::DEBUG))
     }
 
+    fn return_budget_slots(&self) {
+        let (card, mapped) = {
+            let mut slots = self.budget_slots.lock().unwrap_or_else(|e| e.into_inner());
+            (slots.card.take(), slots.mapped.take())
+        };
+        if let Some(m) = mapped {
+            // SAFETY: all submissions referencing this list have retired;
+            // harvest any counters from the last execution and leave the slot
+            // zeroed for the next borrower.
+            unsafe { harvest_budget_notes(m.data()) };
+            return_budget_slot(&MAPPED_BUDGET_SLABS[usize::from(self.compute)], m);
+        }
+        if let Some(c) = card {
+            return_budget_slot(&CARD_BUDGET_SLABS[usize::from(self.compute)], c);
+        }
+    }
+
     fn budget_with_notes(&self, notes: bool) -> Option<u64> {
-        let card = self.card_budget.get_or_init(|| self.make_card_budget()).as_ref();
+        let (mut card, mut mapped) = {
+            let slots = self.budget_slots.lock().unwrap_or_else(|e| e.into_inner());
+            (slots.card.clone(), slots.mapped.clone())
+        };
+        if card.is_none()
+            && self.list.cast::<ID3D12GraphicsCommandList2>().is_ok()
+            && let Some(new_card) = take_card_budget_slot(self.compute)
+        {
+            let (chosen, unused) = {
+                let mut slots = self.budget_slots.lock().unwrap_or_else(|e| e.into_inner());
+                match &slots.card {
+                    Some(existing) => (existing.clone(), Some(new_card)),
+                    None => {
+                        slots.card = Some(new_card.clone());
+                        (new_card, None)
+                    }
+                }
+            };
+            self.mark_dirty(DIRTY_BUDGET);
+            if let Some(extra) = unused {
+                return_budget_slot(&CARD_BUDGET_SLABS[usize::from(self.compute)], extra);
+            }
+            card = Some(chosen);
+        }
         // The clamp reads and updates this budget entirely on the GPU.
         // Only the per-frame debug reports consume the copy in mapped RAM.
-        // Keep a list on its mapped path once it has started collecting notes.
-        if let Some(card) = card
+        // Keep a list on its mapped path once it has started collecting notes
+        // in this recording; `clear()` returns both slots so idle lists retain none.
+        if let Some(card) = card.as_ref()
             && !notes
-            && self.budget.get().is_none()
+            && mapped.is_none()
         {
             let mut deferred = self.deferred();
             if !deferred.budget_zeroed {
@@ -14281,99 +15220,68 @@ impl HostList {
                 drop(deferred);
                 self.zero_card_budget(card);
             }
-            // SAFETY: the card buffer lives for the lifetime of this list.
-            return Some(unsafe { card.GetGPUVirtualAddress() });
+            return Some(card.gpu());
         }
-        let (buffer, data) = self
-            .budget
-            .get_or_init(|| {
-                let (b, d) = host()?.shared_buffer(Pool::Bind, 256)?;
-                Some((b, d as usize))
-            })
-            .as_ref()?;
+        if mapped.is_none() {
+            let new_mapped = take_mapped_budget_slot(self.compute)?;
+            let (chosen, unused) = {
+                let mut slots = self.budget_slots.lock().unwrap_or_else(|e| e.into_inner());
+                match &slots.mapped {
+                    Some(existing) => (existing.clone(), Some(new_mapped)),
+                    None => {
+                        slots.mapped = Some(new_mapped.clone());
+                        (new_mapped, None)
+                    }
+                }
+            };
+            self.mark_dirty(DIRTY_BUDGET);
+            if let Some(extra) = unused {
+                return_budget_slot(&MAPPED_BUDGET_SLABS[usize::from(self.compute)], extra);
+            }
+            mapped = Some(chosen);
+        }
+        let mapped = mapped?;
         let mut deferred = self.deferred();
         if !deferred.budget_zeroed {
             deferred.budget_zeroed = true;
-            let at = *data;
-            // SAFETY: the list's own mapped words, written before it runs.
-            // The words after the budget hold what the clamp noted about the
-            // list's last run (mesh dispatches: the largest group count
-            // asked for, the groups asked in all; with the card's copy, as
-            // the list's end copied them here): taken, then zeroed.
+            let at = mapped.data();
+            // SAFETY: the list's own mapped slot, kept alive by `self.budget_slots`
+            // until `clear()` drops `deferred.copies` and returns the slot.
             deferred.copies.push(Step::Host(Box::new(move || unsafe {
-                let words = at as *mut u32;
-                let (largest, all) = (words.add(1).read_volatile(), words.add(2).read_volatile());
-                MESH_GROUPS[0].fetch_max(u64::from(largest), Ordering::Relaxed);
-                MESH_GROUPS[1].fetch_add(u64::from(all), Ordering::Relaxed);
-                // Word 0: the budget the last run spent (with the card's
-                // copy, as the list's end copied it here).
-                let spent = u64::from(words.read_volatile());
-                BUDGET_SPENT[0].fetch_max(spent, Ordering::Relaxed);
-                if spent >= u64::from(crate::indirect::BUDGET) {
-                    BUDGET_SPENT[1].fetch_add(1, Ordering::Relaxed);
-                }
-                for (k, note) in CLAMP_NOTES.iter().enumerate() {
-                    note.fetch_add(u64::from(words.add(5 + k).read_volatile()), Ordering::Relaxed);
-                }
-                #[cfg(feature = "diagnostics")]
-                {
-                    GATHER_ASKED[0].fetch_max(u64::from(words.add(3).read_volatile()), Ordering::Relaxed);
-                    GATHER_ASKED[1].fetch_add(u64::from(words.add(4).read_volatile()), Ordering::Relaxed);
-                    // Words 7 through 9 check records executed as made (indirect::record_check).
-                    let asked = &crate::indirect::EXEMPT_ASKED;
-                    asked[0].fetch_add(u64::from(words.add(7).read_volatile()), Ordering::Relaxed);
-                    asked[1].fetch_max(u64::from(words.add(8).read_volatile()), Ordering::Relaxed);
-                    asked[2].fetch_max(u64::from(words.add(9).read_volatile()), Ordering::Relaxed);
-                }
-                for k in 0..10 {
-                    words.add(k).write_volatile(0);
-                }
+                harvest_budget_notes(at);
             })));
             drop(deferred);
-            if let Some(card) = card {
+            if let Some(card) = card.as_ref() {
                 self.zero_card_budget(card);
             }
         }
-        // SAFETY: a live buffer.
-        Some(unsafe { card.unwrap_or(buffer).GetGPUVirtualAddress() })
-    }
-
-    /// The budget's words in the card's own memory, if the list can zero
-    /// them itself (`WriteBufferImmediate`). The clamp charges them with
-    /// atomics, at least two in a row for every clamp; in mapped memory on
-    /// a card of its own each of them crosses the bus.
-    fn make_card_budget(&self) -> Option<ID3D12Resource> {
-        self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
-        let buffer = host()?.uav_buffer(Pool::Bind, 256)?;
-        name(&buffer, || "indirect budget".to_owned());
-        Some(buffer)
+        Some(card.as_ref().map_or_else(|| mapped.gpu(), |c| c.gpu()))
     }
 
     /// Records, before the list's first clamp, the zeroing of the card's
     /// copy of the budget: common, written as a copy, then left for
     /// unordered access until the list closes ([`HostList::card_budget_out`]).
-    fn zero_card_budget(&self, card: &ID3D12Resource) {
+    fn zero_card_budget(&self, card: &BudgetSlot<CardBudgetSlab>) {
         self.flush_pending_barriers();
         let Ok(list2) = self.list.cast::<ID3D12GraphicsCommandList2>() else {
             return;
         };
-        // SAFETY: a live buffer.
-        let at = unsafe { card.GetGPUVirtualAddress() };
+        let at = card.gpu();
         let zeros = [0u64, 4, 8, 12, 16, 20, 24, 28, 32, 36].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
             Dest: at + offset,
             Value: 0,
         });
-        // SAFETY: an open list; the buffer is the list's own and in the
-        // common state at the start of every recording.
+        // SAFETY: an open list; the slab is per queue type and starts/ends
+        // every recording in the common state.
         unsafe {
             self.list.ResourceBarrier(&[transition(
-                card,
+                card.buffer(),
                 D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
             list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
             self.list.ResourceBarrier(&[transition(
-                card,
+                card.buffer(),
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             )]);
@@ -14381,36 +15289,42 @@ impl HostList {
     }
 
     /// Before the list closes, if this recording charged the card's copy
-    /// of the budget, return it to common for reuse. Only a list collecting
-    /// diagnostics needs to stage the counters for the next submission.
+    /// of the budget, return the slab to common for reuse. Only a list
+    /// collecting diagnostics needs to stage the counters for the next
+    /// submission or retirement harvest.
     fn card_budget_out(&self) {
         if !self.deferred().budget_zeroed {
             return;
         }
-        let Some(Some(card)) = self.card_budget.get() else {
+        let (card, mapped) = {
+            let slots = self.budget_slots.lock().unwrap_or_else(|e| e.into_inner());
+            (slots.card.clone(), slots.mapped.clone())
+        };
+        let Some(card) = card else {
             return;
         };
         self.note_gpu_work();
-        // SAFETY: an open list; both buffers are the list's own. The
-        // mapped one is promoted from common to the copy destination.
+        // SAFETY: an open list; both slabs stay alive via their `Arc` handles.
+        // The mapped slab is promoted from common to copy destination.
         unsafe {
-            let Some(Some((mapped, _))) = self.budget.get() else {
+            let Some(mapped) = mapped else {
                 self.list.ResourceBarrier(&[transition(
-                    card,
+                    card.buffer(),
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     D3D12_RESOURCE_STATE_COMMON,
                 )]);
                 return;
             };
             self.list.ResourceBarrier(&[transition(
-                card,
+                card.buffer(),
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
             // The budget spent too, for the frame line (`BUDGET_SPENT`).
-            self.list.CopyBufferRegion(mapped, 0, card, 0, 40);
+            self.list
+                .CopyBufferRegion(mapped.buffer(), mapped.offset(), card.buffer(), card.offset(), 40);
             self.list.ResourceBarrier(&[transition(
-                card,
+                card.buffer(),
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
                 D3D12_RESOURCE_STATE_COMMON,
             )]);
@@ -14418,55 +15332,67 @@ impl HostList {
     }
 
     /// A device-local unordered-access buffer of at least `size` bytes for
-    /// clamped indirect arguments, reused across executions and resets of the
-    /// list. Smaller buffers replaced mid-list stay alive until
-    /// [`HostList::reset`].
+    /// clamped indirect arguments, taken from [`INDIRECT_ARGS_SPARE`] and
+    /// returned on [`HostList::clear`] / `Drop`. Smaller buffers replaced
+    /// mid-list stay alive until [`HostList::clear`].
     pub(crate) fn indirect_scratch(&self, size: u64) -> Option<ID3D12Resource> {
-        let needed = size.max(64 << 10);
-        let mut slot = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((buffer, cap)) = &*slot
-            && *cap >= needed
-        {
-            return Some(buffer.clone());
+        self.indirect_scratch_for(size, size).map(|(buffer, _)| buffer)
+    }
+
+    /// Ensures `self.indirect_args` holds at least `total_needed` bytes, or
+    /// replaces it with a pooled/new buffer sized for `min_new` bytes (doubling
+    /// `prev` to amortize growth). Returns `(buffer, replaced)` so
+    /// [`HostList::indirect_slot`] restarts at offset `0` after a replacement.
+    fn indirect_scratch_for(&self, total_needed: u64, min_new: u64) -> Option<(ID3D12Resource, bool)> {
+        let fit = total_needed.max(INDIRECT_ARGS_FIRST);
+        let prev = {
+            let slot = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((buffer, cap)) = &*slot
+                && *cap >= fit
+            {
+                return Some((buffer.clone(), false));
+            }
+            slot.as_ref().map_or(0, |(_, cap)| *cap)
+        };
+        let alloc = indirect_growth_plan(prev, min_new);
+        let (buffer, cap) = take_indirect_args(host()?, alloc)?;
+        let (result, displaced) = {
+            let mut slot = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((existing, existing_cap)) = &*slot
+                && *existing_cap >= fit
+            {
+                ((existing.clone(), false), Some((buffer, cap, false)))
+            } else {
+                let old = slot.replace((buffer.clone(), cap));
+                ((buffer, true), old.map(|(old_buf, old_cap)| (old_buf, old_cap, true)))
+            }
+        };
+        self.mark_dirty(DIRTY_INDIRECT_ARGS);
+        if let Some((buf, buf_cap, was_installed)) = displaced {
+            if was_installed {
+                // Earlier commands in this recording may still reference `old_buf`.
+                self.keep(&buf);
+            } else {
+                // Another thread won the race before `buffer` was installed.
+                put_indirect_args(buf, buf_cap);
+            }
         }
-        let prev = slot.as_ref().map_or(0, |(_, cap)| *cap);
-        let alloc = prev
-            .saturating_mul(2)
-            .max(needed)
-            .next_multiple_of(64 << 10);
-        // A piece of a heap of ours (`crate::heaps`): a clamp writes a place
-        // of it before the execution it is for fetches there.
-        let host = host()?;
-        let buffer = crate::heaps::buffer(
-            &host.device,
-            crate::heaps::Kind::Card,
-            Pool::Bind,
-            alloc,
-            D3D12_RESOURCE_STATE_COMMON,
-            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-        )
-        .or_else(|| host.uav_buffer(Pool::Bind, alloc))?;
-        name(&buffer, || format!("indirect arguments {alloc:#x}"));
-        let old = slot.replace((buffer.clone(), alloc));
-        drop(slot);
-        if let Some((old_buf, _)) = old {
-            self.keep(&old_buf);
-        }
-        Some(buffer)
+        Some(result)
     }
 
     /// A place of `size` bytes in the list's indirect scratch buffer
     /// ([`HostList::indirect_scratch`]) that no earlier clamp of this
-    /// recording wrote: from where the last one's ended, in a bigger buffer
-    /// when the one in use is full (nothing of this recording read that
-    /// one). A clamp's write is ordered after nothing, so it must not land
-    /// where an earlier execution of the list fetches. The buffer and the
-    /// offset.
+    /// recording wrote: from where the last one's ended, or from offset `0` of
+    /// a bigger buffer when the one in use is full (nothing of this recording
+    /// read that new buffer yet). A clamp's write is ordered after nothing, so
+    /// it must not land where an earlier execution of the list fetches.
     pub(crate) fn indirect_slot(&self, size: u64) -> Option<(ID3D12Resource, u64)> {
         let at = self.deferred().indirect_used;
-        let buffer = self.indirect_scratch(at.checked_add(size)?)?;
-        self.deferred().indirect_used = at + size;
-        Some((buffer, at))
+        let total = at.checked_add(size)?;
+        let (buffer, replaced) = self.indirect_scratch_for(total, size)?;
+        let offset = if replaced { 0 } else { at };
+        self.deferred().indirect_used = offset + size;
+        Some((buffer, offset))
     }
 
     /// The list uses the buffer object `object` (`crate::bufobj`) while a
@@ -19383,8 +20309,12 @@ mod lazy_touch_and_submit_tests {
 
     #[test]
     fn dirty_masks_keep_every_field_until_the_recording_is_cleared() {
-        let dirty = std::sync::atomic::AtomicU16::new(0);
-        for (a, b) in [(DIRTY_NAMED, DIRTY_ENTRIES), (DIRTY_CARD_READS, DIRTY_CARD_CONSTANTS)] {
+        let dirty = std::sync::atomic::AtomicU32::new(0);
+        for (a, b) in [
+            (DIRTY_NAMED, DIRTY_ENTRIES),
+            (DIRTY_CARD_READS, DIRTY_CARD_CONSTANTS),
+            (DIRTY_INDIRECT_ARGS, DIRTY_BUDGET),
+        ] {
             for first in [a, b] {
                 mark_fields(&dirty, DIRTY_SCRATCH);
                 mark_fields(&dirty, first);
@@ -19965,6 +20895,95 @@ mod removal_report_tests {
         pool.give(&mut odd);
         assert_eq!(odd, vec![(99, 128 << 10)]);
         assert_eq!(pool.bytes, 0);
+    }
+
+    #[test]
+    fn indirect_args_pool_best_fit_caps_and_trims_largest_first() {
+        let mut pool: IndirectArgsPool<u32> = IndirectArgsPool::new();
+        assert_eq!(pool.bytes, 0);
+        assert_eq!(pool.take(INDIRECT_ARGS_FIRST), None);
+
+        assert_eq!(pool.give(1, 64 << 10), None);
+        assert_eq!(pool.give(2, 256 << 10), None);
+        assert_eq!(pool.give(3, 64 << 10), None);
+        assert_eq!(pool.bytes, 384 << 10);
+
+        // Best-fit picks the 64 KiB bucket LIFO for a 64 KiB request, and 256 KiB for 128 KiB.
+        assert_eq!(pool.take(64 << 10), Some((3, 64 << 10)));
+        assert_eq!(pool.take(128 << 10), Some((2, 256 << 10)));
+        assert_eq!(pool.bytes, 64 << 10);
+
+        // Unaligned or zero sizes are rejected for drop outside the lock.
+        assert_eq!(pool.give(9, 0), Some(9));
+        assert_eq!(pool.give(10, 4096), Some(10));
+        assert_eq!(pool.bytes, 64 << 10);
+
+        // Cap enforcement and largest-first trimming.
+        let mut id = 100u32;
+        while pool.give(id, 4 << 20).is_none() {
+            id += 1;
+        }
+        assert!(pool.bytes <= INDIRECT_ARGS_SPARE_MOST);
+        assert_eq!(pool.bytes, (7 * (4 << 20)) + (64 << 10));
+        let dropped = pool.trim_to(4 << 20);
+        assert!(pool.bytes <= 4 << 20);
+        assert_eq!(dropped.len(), 7);
+        assert_eq!(pool.bytes, 64 << 10);
+
+        // Mid-list growth restarts at offset 0 and sizes for the new request, not `at + size`.
+        assert_eq!(indirect_growth_plan(64 << 10, 8 << 10), 128 << 10);
+        assert_eq!(indirect_growth_plan(64 << 10, 100 << 10), 128 << 10);
+        assert_eq!(indirect_growth_plan(0, 16), 64 << 10);
+    }
+
+    #[test]
+    fn budget_slab_pool_suballocates_256_slots_and_trims_only_empty_slabs() {
+        let mut pool: BudgetPool<u32> = BudgetPool::new();
+        assert!(pool.take_free().is_none());
+
+        let mut slab0_slots = Vec::new();
+        slab0_slots.push(pool.install(std::sync::Arc::new(1)));
+        for _ in 1..BUDGET_SLOTS_PER_SLAB {
+            let (slot, was_empty) = pool.take_free().expect("slot from slab 0");
+            assert!(!was_empty);
+            assert_eq!(slot.slab_idx, 0);
+            slab0_slots.push(slot);
+        }
+        assert!(pool.take_free().is_none());
+
+        // Returning slot 0 and re-taking reuses slab 0 LIFO at exact offset 0.
+        let s0 = slab0_slots.remove(0);
+        assert_eq!(s0.offset(), 0);
+        assert!(!pool.give(s0.slab_idx, s0.slot));
+        drop(s0);
+        let (reused, was_empty) = pool.take_free().expect("reused slot 0");
+        assert!(!was_empty);
+        assert_eq!((reused.slab_idx, reused.slot, reused.offset()), (0, 0, 0));
+        slab0_slots.push(reused);
+
+        // A second slab holds overflow; partially used slabs are never trimmed.
+        let s1 = pool.install(std::sync::Arc::new(2));
+        assert_eq!(s1.slab_idx, 1);
+        assert!(pool.trim_empty(0).is_empty());
+
+        // Returning all slots of slab 1 marks it empty and trimmable.
+        assert!(pool.give(s1.slab_idx, s1.slot));
+        drop(s1);
+        let dropped = pool.trim_empty(0);
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(*dropped[0], 2);
+        assert_eq!(pool.slabs.len(), 1);
+
+        // Returning all slots of slab 0 lets trim_empty(1) keep it and trim_empty(0) drop it.
+        for (i, s) in slab0_slots.into_iter().enumerate() {
+            let became_empty = pool.give(s.slab_idx, s.slot);
+            assert_eq!(became_empty, i + 1 == BUDGET_SLOTS_PER_SLAB);
+        }
+        assert!(pool.trim_empty(1).is_empty());
+        let dropped = pool.trim_empty(0);
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(*dropped[0], 1);
+        assert!(pool.slabs.is_empty());
     }
 
     #[test]

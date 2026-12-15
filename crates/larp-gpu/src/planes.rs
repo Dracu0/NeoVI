@@ -20,7 +20,7 @@
 //! first and places remaining SDR UI planes in `over` (still unverified: the
 //! blend the title's own one-plane path uses for the same picture).
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Foundation::RECT;
@@ -181,6 +181,8 @@ struct Pass {
     root: ID3D12RootSignature,
     made: Mutex<Vec<(i32, bool, Option<ID3D12PipelineState>)>>,
     backdrop: Mutex<Option<Arc<Backdrop>>>,
+    has_backdrop: AtomicBool,
+    backdrop_last_frame: AtomicU64,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -188,8 +190,11 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
+const BACKDROP_IDLE_FRAMES: u64 = 180;
+
+static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+
 fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
-    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| match Pass::new(device) {
         Ok(pass) => Some(pass),
         Err(e) => {
@@ -274,6 +279,8 @@ impl Pass {
                 root,
                 made: Mutex::default(),
                 backdrop: Mutex::default(),
+                has_backdrop: AtomicBool::new(false),
+                backdrop_last_frame: AtomicU64::new(0),
             })
         }
     }
@@ -284,6 +291,7 @@ impl Pass {
             && b.size == size
             && b.format == format
         {
+            self.backdrop_last_frame.store(crate::queue::presented(), Ordering::Relaxed);
             return Some(b.clone());
         }
         let heap = D3D12_HEAP_PROPERTIES {
@@ -321,8 +329,33 @@ impl Pass {
         let texture = texture?;
         crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, &texture);
         let made = Arc::new(Backdrop { size, format, texture });
+        self.backdrop_last_frame.store(crate::queue::presented(), Ordering::Relaxed);
+        self.has_backdrop.store(true, Ordering::Release);
         *current = Some(made.clone());
         Some(made)
+    }
+
+    fn note_backdrop_unused(&self) {
+        if !self.has_backdrop.load(Ordering::Acquire) {
+            return;
+        }
+        let now = crate::queue::presented();
+        let last = self.backdrop_last_frame.load(Ordering::Relaxed);
+        if now.saturating_sub(last) >= BACKDROP_IDLE_FRAMES {
+            let dropped = {
+                let mut current = self.backdrop.lock().unwrap_or_else(|e| e.into_inner());
+                // Re-check under the lock so a concurrent `backdrop()` reuse cannot be evicted.
+                if crate::queue::presented().saturating_sub(self.backdrop_last_frame.load(Ordering::Relaxed))
+                    >= BACKDROP_IDLE_FRAMES
+                {
+                    self.has_backdrop.store(false, Ordering::Release);
+                    current.take()
+                } else {
+                    None
+                }
+            };
+            drop(dropped);
+        }
     }
 
     /// The pipeline that draws into a target of `format`, blending over it
@@ -407,6 +440,19 @@ fn transition(
     }
 }
 
+/// Drops the cached HDR10 backdrop texture; in-flight command lists retain
+/// their own `Arc<Backdrop>` inside [`Lease`].
+pub(crate) fn clear_backdrop() {
+    if let Some(Some(pass)) = PASS.get() {
+        let dropped = {
+            let mut current = pass.backdrop.lock().unwrap_or_else(|e| e.into_inner());
+            pass.has_backdrop.store(false, Ordering::Release);
+            current.take()
+        };
+        drop(dropped);
+    }
+}
+
 /// Whether `record` / `record_with_backdrop` will take the linear-light HDR10
 /// backdrop compositing path for a draw targeting `format` with `blend`.
 pub(crate) fn uses_hdr_backdrop(format: DXGI_FORMAT, blend: bool) -> bool {
@@ -457,8 +503,11 @@ pub(crate) fn record_with_backdrop(
     let hdr_blend = uses_hdr_backdrop(format, blend);
     let direct_backdrop = if hdr_blend { backdrop_src } else { None };
     let backdrop = if hdr_blend && direct_backdrop.is_none() {
-        Some(pass.backdrop(&host.device, size, format)?)
+        let bd = pass.backdrop(&host.device, size, format)?;
+        pass.backdrop_last_frame.store(crate::queue::presented(), Ordering::Relaxed);
+        Some(bd)
     } else {
+        pass.note_backdrop_unused();
         None
     };
     // HDR10 UI blending composites in linear light inside the pixel shader

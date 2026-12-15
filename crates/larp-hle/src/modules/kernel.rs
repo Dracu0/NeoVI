@@ -551,6 +551,49 @@ pub extern "system" fn GetUserDefaultLocaleName(out: *mut u16, cap: i32) -> i32 
     )(out, cap)
 }
 
+/// Intercepts `VirtualFree` for title-owned virtual allocations so `xmem`
+/// stays in sync on `MEM_RELEASE`, `MEM_DECOMMIT`, and placeholder edits.
+/// Host CRT/allocators never bind through this export and pass through cleanly.
+pub extern "system" fn VirtualFree(address: *mut c_void, size: usize, free_type: u32) -> i32 {
+    const MEM_DECOMMIT: u32 = 0x4000;
+    const MEM_RELEASE: u32 = 0x8000;
+    const MEM_COALESCE_PLACEHOLDERS: u32 = 0x1;
+    const MEM_PRESERVE_PLACEHOLDER: u32 = 0x2;
+
+    let base = address as usize;
+    let is_plain_release = free_type == MEM_RELEASE && size == 0;
+    let is_decommit = free_type & MEM_DECOMMIT != 0;
+    let is_placeholder_op = free_type & MEM_RELEASE != 0
+        && free_type & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) != 0
+        && size != 0;
+    // Snapshot the tracked reservation length + generation *before* releasing
+    // so `xmem` locks are never held across the host `VirtualFree` call and a
+    // concurrent VA reuse cannot be wiped by a stale release notification.
+    let tracked_release = if (is_plain_release || (is_decommit && size == 0)) && base != 0 {
+        super::xmem::lookup_virtual_region(base)
+    } else {
+        None
+    };
+
+    let done = host::virtual_free(address, size, free_type);
+    if done != 0 && base != 0 {
+        if is_plain_release {
+            if let Some((len, generation)) = tracked_release {
+                super::xmem::on_virtual_free_release(base, len, generation);
+            }
+        } else if is_decommit {
+            if size != 0 {
+                super::xmem::on_virtual_free_decommit(base, size);
+            } else if let Some((len, _)) = tracked_release {
+                super::xmem::on_virtual_free_decommit(base, len);
+            }
+        } else if is_placeholder_op {
+            super::xmem::on_virtual_free_placeholder_op(base, size);
+        }
+    }
+    done
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "kernel",
@@ -559,6 +602,7 @@ pub(crate) fn module() -> HleModule {
             "kernelbase.dll",
             "api-ms-win-core-libraryloader-*",
             "api-ms-win-core-localization-*",
+            "api-ms-win-core-memory-*",
             "api-ms-win-core-processthreads-*",
             "api-ms-win-core-debug-*",
             "api-ms-win-core-errorhandling-*",
@@ -577,6 +621,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(GetProcAddress),
             hle_export!(FreeLibrary),
             hle_export!(DisableThreadLibraryCalls),
+            hle_export!(VirtualFree),
             hle_export!(OutputDebugStringA),
             hle_export!(OutputDebugStringW),
             hle_export!(exit),
@@ -607,6 +652,7 @@ mod host {
         DisableThreadLibraryCalls, GetModuleFileNameA, GetModuleFileNameW, GetModuleHandleA,
         GetModuleHandleW, GetProcAddress, LoadLibraryExA, LoadLibraryExW,
     };
+    use windows_sys::Win32::System::Memory::VirtualFree;
     use windows_sys::Win32::System::Threading::TerminateProcess;
 
     unsafe extern "C" {
@@ -666,6 +712,11 @@ mod host {
     pub(super) fn free_library(module: *mut c_void) -> i32 {
         // SAFETY: see above.
         unsafe { FreeLibrary(module) }
+    }
+
+    pub(super) fn virtual_free(address: *mut c_void, size: usize, free_type: u32) -> i32 {
+        // SAFETY: see above.
+        unsafe { VirtualFree(address, size, free_type) }
     }
 
     pub(super) fn disable_thread_library_calls(module: *mut c_void) -> i32 {

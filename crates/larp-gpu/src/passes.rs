@@ -29,10 +29,10 @@
 //! views behind them; a clear through another descriptor of a bound
 //! image.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Mutex, RwLock};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -165,17 +165,20 @@ struct Pass {
 #[repr(align(64))]
 struct PassState(Mutex<Pass>);
 
-type PassMap = FastMap<usize, &'static PassState>;
+type PassMap = FastMap<usize, Arc<PassState>>;
 const PASS_SHARDS: usize = 16;
 const PASS_CACHE_LEN: usize = 32;
+const PASS_MOST: usize = 8192;
+const PASS_SHARD_MOST: usize = PASS_MOST / PASS_SHARDS;
 
-/// Each COM address has stable storage. Reset clears it when the list is
-/// reused. The recorder and submitter can find the same state from any thread.
+/// Each COM address has stable `Arc` storage while retained, capped across
+/// shards so recycled or transient lists cannot grow memory unboundedly.
 static PASSES: [RwLock<Option<PassMap>>; PASS_SHARDS] = [const { RwLock::new(None) }; PASS_SHARDS];
+static PASS_EPOCHS: [AtomicU64; PASS_SHARDS] = [const { AtomicU64::new(0) }; PASS_SHARDS];
 
 thread_local! {
-    static PASS_CACHE: [Cell<(usize, Option<&'static PassState>)>; PASS_CACHE_LEN] =
-        const { [const { Cell::new((0, None)) }; PASS_CACHE_LEN] };
+    static PASS_CACHE: RefCell<[Option<(usize, u64, Arc<PassState>)>; PASS_CACHE_LEN]> =
+        const { RefCell::new([const { None }; PASS_CACHE_LEN]) };
 }
 
 fn address_slot(address: usize, len: usize) -> usize {
@@ -183,28 +186,58 @@ fn address_slot(address: usize, len: usize) -> usize {
 }
 
 #[cold]
-fn pass_state(list: usize) -> &'static PassState {
-    let shard = &PASSES[(list >> 6) & (PASS_SHARDS - 1)];
-    if let Some(pass) = shard.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&list).copied()) {
-        return pass;
+fn pass_state(list: usize, shard_idx: usize) -> (u64, Arc<PassState>) {
+    let shard = &PASSES[shard_idx];
+    {
+        let epoch = PASS_EPOCHS[shard_idx].load(Acquire);
+        if let Some(pass) = shard
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|m| m.get(&list).cloned())
+        {
+            return (epoch, pass);
+        }
     }
     let mut passes = shard.write().unwrap_or_else(|e| e.into_inner());
-    *passes
-        .get_or_insert_with(Default::default)
-        .entry(list)
-        .or_insert_with(|| Box::leak(Box::new(PassState(Mutex::new(Pass::default())))))
+    let map = passes.get_or_insert_with(Default::default);
+    if let Some(pass) = map.get(&list).cloned() {
+        return (PASS_EPOCHS[shard_idx].load(Relaxed), pass);
+    }
+    if map.len() >= PASS_SHARD_MOST {
+        // Prefer dropping idle (not-open) list states; fall back to clearing the shard.
+        map.retain(|_, p| match p.0.try_lock() {
+            Ok(g) => g.open,
+            Err(_) => true,
+        });
+        if map.len() >= PASS_SHARD_MOST {
+            map.clear();
+        }
+        PASS_EPOCHS[shard_idx].fetch_add(1, Release);
+    }
+    let pass = Arc::new(PassState(Mutex::new(Pass::default())));
+    map.insert(list, pass.clone());
+    (PASS_EPOCHS[shard_idx].load(Relaxed), pass)
 }
 
 fn with<R>(list: *mut c_void, f: impl FnOnce(&mut Pass) -> R) -> R {
     let list = list as usize;
+    let shard_idx = (list >> 6) & (PASS_SHARDS - 1);
+    let epoch = PASS_EPOCHS[shard_idx].load(Acquire);
     let pass = PASS_CACHE.with(|cache| {
-        let slot = &cache[address_slot(list, PASS_CACHE_LEN)];
-        let (key, pass) = slot.get();
-        if key == list && let Some(pass) = pass {
+        let slot = address_slot(list, PASS_CACHE_LEN);
+        let cached = {
+            let slots = cache.borrow();
+            match &slots[slot] {
+                Some((key, seen, pass)) if *key == list && *seen == epoch => Some(pass.clone()),
+                _ => None,
+            }
+        };
+        if let Some(pass) = cached {
             return pass;
         }
-        let pass = pass_state(list);
-        slot.set((list, Some(pass)));
+        let (epoch, pass) = pass_state(list, shard_idx);
+        cache.borrow_mut()[slot] = Some((list, epoch, pass.clone()));
         pass
     });
     f(&mut pass.0.lock().unwrap_or_else(|e| e.into_inner()))
@@ -285,33 +318,39 @@ pub(crate) fn by(site: usize) {
     BY.set(cause + 1);
 }
 
+const SIGNATURES_MOST: usize = 8192;
 /// The command signatures the layer made, with their argument's kind.
 static SIGNATURES: RwLock<Option<FastMap<usize, i32>>> = RwLock::new(None);
+static SIGNATURES_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
-    static SIGNATURE_CACHE: [Cell<Option<(usize, i32)>>; 16] = const { [const { Cell::new(None) }; 16] };
+    static SIGNATURE_CACHE: [Cell<Option<(usize, u64, i32)>>; 16] = const { [const { Cell::new(None) }; 16] };
 }
 
 /// `signature` executes arguments of kind `kind`
 /// (`D3D12_INDIRECT_ARGUMENT_TYPE`).
 pub(crate) fn signature(signature: &ID3D12CommandSignature, kind: u32) {
-    SIGNATURES
-        .write()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(Default::default)
-        .entry(signature.as_raw() as usize)
-        .or_insert(kind as i32);
+    let mut guard = SIGNATURES.write().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(Default::default);
+    let key = signature.as_raw() as usize;
+    if !map.contains_key(&key) && map.len() >= SIGNATURES_MOST {
+        map.clear();
+        SIGNATURES_EPOCH.fetch_add(1, Release);
+    }
+    map.entry(key).or_insert(kind as i32);
 }
 
 fn signature_kind(signature: usize) -> Option<D3D12_INDIRECT_ARGUMENT_TYPE> {
+    let epoch = SIGNATURES_EPOCH.load(Acquire);
     SIGNATURE_CACHE.with(|cache| {
         let slot = &cache[address_slot(signature, cache.len())];
-        if let Some((known, kind)) = slot.get() && known == signature {
+        if let Some((known, seen, kind)) = slot.get() && known == signature && seen == epoch {
             return Some(D3D12_INDIRECT_ARGUMENT_TYPE(kind));
         }
+        let seen = SIGNATURES_EPOCH.load(Acquire);
         let signatures = SIGNATURES.read().unwrap_or_else(|e| e.into_inner());
         let kind = *signatures.as_ref()?.get(&signature)?;
-        slot.set(Some((signature, kind)));
+        slot.set(Some((signature, seen, kind)));
         Some(D3D12_INDIRECT_ARGUMENT_TYPE(kind))
     })
 }

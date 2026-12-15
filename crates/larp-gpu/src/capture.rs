@@ -273,12 +273,67 @@ pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, ro
     save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows);
 }
 
+struct SaveJob {
+    path: PathBuf,
+    w: u32,
+    h: u32,
+    raw: Vec<u8>,
+}
+
+/// Bounded PNG writer queue depth (at most this many images waiting behind the worker).
+const SAVE_QUEUE_LEN: usize = 4;
+
+fn write_png(job: SaveJob) {
+    let SaveJob { path, w, h, raw } = job;
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut header = Vec::with_capacity(13);
+    header.extend(w.to_be_bytes());
+    header.extend(h.to_be_bytes());
+    header.extend([8, 2, 0, 0, 0]); // 8-bit RGB
+    chunk(&mut png, b"IHDR", &header);
+    let mut compressed = vec![0u8; zlib_rs::compress_bound(raw.len())];
+    let (idat, rc) = zlib_rs::compress_slice(&mut compressed, &raw, zlib_rs::DeflateConfig::new(3));
+    debug_assert_eq!(rc, zlib_rs::ReturnCode::Ok);
+    chunk(&mut png, b"IDAT", idat);
+    chunk(&mut png, b"IEND", &[]);
+    match std::fs::write(&path, png) {
+        Ok(()) => tracing::trace!(path = %path.display(), "capture: picture saved"),
+        Err(e) => tracing::warn!(error = %e, path = %path.display(), "capture: picture not saved"),
+    }
+}
+
+fn save_queue() -> Option<&'static std::sync::Mutex<std::sync::mpsc::SyncSender<SaveJob>>> {
+    static QUEUE: std::sync::OnceLock<Option<std::sync::Mutex<std::sync::mpsc::SyncSender<SaveJob>>>> =
+        std::sync::OnceLock::new();
+    QUEUE
+        .get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<SaveJob>(SAVE_QUEUE_LEN);
+            match std::thread::Builder::new().name("capture".into()).spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    write_png(job);
+                }
+            }) {
+                Ok(_) => Some(std::sync::Mutex::new(tx)),
+                Err(e) => {
+                    tracing::warn!(error = %e, "capture: picture writer thread unavailable");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
 /// Saves 8-bit RGBA or BGRA rows as `<name>.png`, at half size. The rows
-/// are taken here; the picture is compressed and written by a thread of
-/// its own (on the submitting thread that was 18% of its time with every
-/// 8th frame saved: a run's profile).
+/// are taken here; the picture is compressed and written by a single
+/// background worker fed by a bounded queue (dropping with a warning if
+/// the queue is full).
 fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
     let Some(folder) = folder() else { return };
+    let path = folder.join(format!("{name}.png"));
+    let Some(queue) = save_queue() else {
+        tracing::warn!(path = %path.display(), "capture: picture not saved; writer unavailable");
+        return;
+    };
     let step = if full_res() { 1usize } else { 2usize };
     let (w, h) = ((width / step as u32).max(1), (height / step as u32).max(1));
     // Filter byte 0 per row, then RGB of every `step`-th pixel of every `step`-th row.
@@ -295,26 +350,16 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: 
             }
         }
     }
-    let path = folder.join(format!("{name}.png"));
-    let write = move || {
-        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
-        let mut header = Vec::new();
-        header.extend(w.to_be_bytes());
-        header.extend(h.to_be_bytes());
-        header.extend([8, 2, 0, 0, 0]); // 8-bit RGB
-        chunk(&mut png, b"IHDR", &header);
-        let mut compressed = vec![0u8; zlib_rs::compress_bound(raw.len())];
-        let (idat, rc) = zlib_rs::compress_slice(&mut compressed, &raw, zlib_rs::DeflateConfig::new(3));
-        debug_assert_eq!(rc, zlib_rs::ReturnCode::Ok);
-        chunk(&mut png, b"IDAT", idat);
-        chunk(&mut png, b"IEND", &[]);
-        match std::fs::write(&path, png) {
-            Ok(()) => tracing::trace!(path = %path.display(), "capture: picture saved"),
-            Err(e) => tracing::warn!(error = %e, path = %path.display(), "capture: picture not saved"),
-        }
-    };
-    if let Err(e) = std::thread::Builder::new().name("capture".into()).spawn(write) {
-        tracing::warn!(error = %e, "capture: picture not saved; no thread for it");
+    let sent = queue
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .try_send(SaveJob { path, w, h, raw });
+    if let Err(e) = sent {
+        let (why, job) = match e {
+            std::sync::mpsc::TrySendError::Full(job) => ("writer queue full", job),
+            std::sync::mpsc::TrySendError::Disconnected(job) => ("writer stopped", job),
+        };
+        tracing::warn!(path = %job.path.display(), "capture: picture dropped ({why})");
     }
 }
 
@@ -502,6 +547,8 @@ pub(crate) fn dump_targets(frame: u64) {
     // on the GPU. The normal capture path is unchanged.
     let screen = std::env::var("LARP_CAPTURE_UHD_TARGETS")
         .is_ok_and(|v| matches!(v.as_str(), "1" | "on"));
+    // Reuse one readback staging buffer across the whole dump batch; dropped on return.
+    let mut staging: Option<(ID3D12Resource, u64)> = None;
     for (i, (resource, copy)) in targets.iter().enumerate() {
         let texture = &copy.texture;
         // SAFETY: a live resource.
@@ -514,8 +561,9 @@ pub(crate) fn dump_targets(frame: u64) {
         {
             continue;
         }
-        dump_one(host, copy, frame, i, *resource as crate::object::This, &d);
+        dump_one(host, copy, frame, i, *resource as crate::object::This, &d, &mut staging);
     }
+    drop(staging);
     #[cfg(feature = "diagnostics")]
     dump_cells(frame);
     #[cfg(feature = "diagnostics")]
@@ -843,27 +891,43 @@ fn dump_bytes(frame: u64) {
     use std::fmt::Write as _;
     use std::io::Write as _;
     let mut guard = BYTE_READS.lock().unwrap_or_else(|e| e.into_inner());
-    let (Some(bytes), Some(folder)) = (guard.as_mut(), folder()) else { return };
+    let Some(folder) = folder() else {
+        let released = if guard.as_ref().is_some_and(|b| b.draws.is_empty()) {
+            guard.take()
+        } else {
+            None
+        };
+        drop(guard);
+        drop(released);
+        return;
+    };
+    let Some(bytes) = guard.as_mut() else { return };
     let (mut mine, later): (Vec<_>, Vec<_>) = bytes.draws.drain(..).partition(|d| d.0 <= frame);
     bytes.draws = later;
     let full = std::mem::take(&mut bytes.full);
     let used = bytes.next;
-    if bytes.draws.is_empty() {
+    let drop_buffer = bytes.draws.is_empty();
+    if drop_buffer {
         bytes.next = 0;
     }
     if mine.is_empty() {
+        let released = if drop_buffer { guard.take() } else { None };
+        drop(guard);
+        drop(released);
         return;
     }
     mine.sort_by_key(|d| d.1);
     let mut data = std::ptr::null_mut();
     // SAFETY: the copies finished; the mapping spans the slots handed out.
-    let host: &[u8] = unsafe {
-        if bytes.buffer.Map(0, None, Some(&mut data)).is_err() {
-            tracing::warn!(frame, "LARP_DUMP_DRAW_BYTES: the readback buffer could not be mapped");
-            return;
-        }
-        std::slice::from_raw_parts(data.cast::<u8>(), (BYTES_SLOT * used) as usize)
-    };
+    if unsafe { bytes.buffer.Map(0, None, Some(&mut data)) }.is_err() {
+        tracing::warn!(frame, "LARP_DUMP_DRAW_BYTES: the readback buffer could not be mapped");
+        let released = if drop_buffer { guard.take() } else { None };
+        drop(guard);
+        drop(released);
+        return;
+    }
+    // SAFETY: mapped above for `used` slots.
+    let host: &[u8] = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), (BYTES_SLOT * used) as usize) };
     let words = |b: &[u8]| {
         let mut s = String::new();
         for w in b.chunks(4) {
@@ -939,6 +1003,9 @@ fn dump_bytes(frame: u64) {
     }
     // SAFETY: mapped above.
     unsafe { bytes.buffer.Unmap(0, None) };
+    let released = if drop_buffer { guard.take() } else { None };
+    drop(guard);
+    drop(released);
     let draws = mine.len();
     tracing::debug!(
         frame,
@@ -1111,24 +1178,47 @@ pub(crate) fn cells_of_draw(op: u64, target: usize, before: u64, after: u64) {
 fn dump_cells(frame: u64) {
     use std::io::Write;
     let mut guard = CELL_READS.lock().unwrap_or_else(|e| e.into_inner());
-    let (Some(cells), Some(folder)) = (guard.as_mut(), folder()) else { return };
+    let Some(folder) = folder() else {
+        let released = if guard.as_ref().is_some_and(|c| c.draws.is_empty()) {
+            guard.take()
+        } else {
+            None
+        };
+        drop(guard);
+        drop(released);
+        return;
+    };
+    let Some(cells) = guard.as_mut() else { return };
     let (mine, later): (Vec<_>, Vec<_>) = cells.draws.drain(..).partition(|d| d.0 <= frame);
     cells.draws = later;
     let full = std::mem::take(&mut cells.full);
     let used = cells.next;
-    if cells.draws.is_empty() {
+    let drop_buffer = cells.draws.is_empty();
+    if drop_buffer {
         cells.next = 0;
     }
     if mine.is_empty() {
+        let released = if drop_buffer { guard.take() } else { None };
+        drop(guard);
+        drop(released);
         return;
     }
-    let Ok(mut file) = std::fs::File::create(folder.join(format!("frame-{frame}-cells.txt"))) else { return };
+    let Ok(mut file) = std::fs::File::create(folder.join(format!("frame-{frame}-cells.txt"))) else {
+        let released = if drop_buffer { guard.take() } else { None };
+        drop(guard);
+        drop(released);
+        return;
+    };
     let mut data = std::ptr::null_mut();
     // SAFETY: the copies finished; the mapping spans the slots handed out.
+    if unsafe { cells.buffer.Map(0, None, Some(&mut data)) }.is_err() {
+        let released = if drop_buffer { guard.take() } else { None };
+        drop(guard);
+        drop(released);
+        return;
+    }
+    // SAFETY: mapped above for `used` slots.
     unsafe {
-        if cells.buffer.Map(0, None, Some(&mut data)).is_err() {
-            return;
-        }
         let bytes = std::slice::from_raw_parts(data.cast::<u8>(), (SLOT * used) as usize);
         let at = |slot: u64| {
             let o = (SLOT * slot) as usize;
@@ -1153,6 +1243,66 @@ fn dump_cells(frame: u64) {
         }
         cells.buffer.Unmap(0, None);
     }
+    let released = if drop_buffer { guard.take() } else { None };
+    drop(guard);
+    drop(released);
+}
+
+#[cfg(feature = "diagnostics")]
+fn copy_footprint(
+    device: &ID3D12Device,
+    desc: &D3D12_RESOURCE_DESC,
+    sub: u32,
+) -> Option<(D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u64)> {
+    let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+    let mut total = 0u64;
+    // SAFETY: outputs for one subresource of a valid description.
+    unsafe {
+        device.GetCopyableFootprints(desc, sub, 1, 0, Some(&mut footprint), None, None, Some(&mut total));
+    }
+    (total > 0 && total != u64::MAX).then_some((footprint, total))
+}
+
+#[cfg(feature = "diagnostics")]
+fn ensure_staging<'a>(
+    device: &ID3D12Device,
+    staging: &'a mut Option<(ID3D12Resource, u64)>,
+    needed: u64,
+) -> Option<&'a ID3D12Resource> {
+    if staging.as_ref().is_none_or(|&(_, cap)| cap < needed) {
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_READBACK,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: needed,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: plain readback buffer creation.
+        unsafe {
+            device
+                .CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut buffer,
+                )
+                .ok()?;
+        }
+        let buffer = buffer?;
+        crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &heap, &buffer);
+        *staging = Some((buffer, needed));
+    }
+    staging.as_ref().map(|(b, _)| b)
 }
 
 #[cfg(feature = "diagnostics")]
@@ -1163,63 +1313,135 @@ fn dump_one(
     i: usize,
     resource: crate::object::This,
     d: &D3D12_RESOURCE_DESC,
+    staging: &mut Option<(ID3D12Resource, u64)>,
 ) {
+    let Some((mut read_fp, read_bytes)) = copy_footprint(&host.device, d, 0) else { return };
+    // The stencil plane of a depth-stencil target, which the title's
+    // lighting reads (material class in the low bits; 0x08 "inside a
+    // room", which the lamps of a room are multiplied by): the plane
+    // after the depth plane of a one-level, one-slice texture.
+    let has_stencil = matches!(d.Format.0, 19..=22 | 44..=47)
+        && d.MipLevels == 1
+        && d.DepthOrArraySize == 1;
+    let stencil_plan = has_stencil
+        .then(|| copy_footprint(&host.device, d, 1))
+        .flatten()
+        .and_then(|(mut fp, bytes)| {
+            let offset = read_bytes.next_multiple_of(512);
+            let total = offset.checked_add(bytes)?;
+            fp.Offset = offset;
+            Some((fp, bytes, total))
+        });
+    let needed = stencil_plan.as_ref().map_or(read_bytes, |p| p.2);
+    let Some(buffer) = ensure_staging(&host.device, staging, needed) else { return };
     let Ok(list) = host.new_list() else { return };
     let texture = &copy.texture;
     // Every submission has run: the texture is in the layouts they left,
     // and the dump's list takes it to where a copy reads it and back.
     let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
-    let read = {
-        crate::barriers::record_textures(&list.list, &there);
-        let read = read_back(&host.device, &list.list, texture);
-        // The stencil plane of a depth-stencil target, which the title's
-        // lighting reads (material class in the low bits; 0x08 "inside a
-        // room", which the lamps of a room are multiplied by): the plane
-        // after the depth plane of a one-level, one-slice texture.
-        let stencil = (matches!(d.Format.0, 19..=22 | 44..=47)
-            && d.MipLevels == 1
-            && d.DepthOrArraySize == 1)
-            .then(|| read_back_of(&host.device, &list.list, texture, 1))
-            .flatten();
-        crate::barriers::record_textures(&list.list, &back);
-        (read, stencil)
-    };
-    let (read, stencil) = read;
+    crate::barriers::record_textures(&list.list, &there);
+    read_fp.Offset = 0;
+    // SAFETY: an open list; live resources; both footprints fit inside `buffer`.
+    unsafe {
+        let copy_plane = |fp: D3D12_PLACED_SUBRESOURCE_FOOTPRINT, sub: u32| {
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(buffer),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp },
+            };
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(texture),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
+            };
+            list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+        };
+        copy_plane(read_fp, 0);
+        if let Some((stencil_fp, _, _)) = stencil_plan {
+            copy_plane(stencil_fp, 1);
+        }
+    }
+    crate::barriers::record_textures(&list.list, &back);
     list.note_gpu_work();
     list.close();
     host.execute(&[&list]);
-    if let Some((buffer, footprint)) = stencil {
-        stencil_values(&buffer, &footprint, frame, resource);
+    if let Some((stencil_fp, stencil_bytes, _)) = stencil_plan {
+        stencil_values(buffer, &stencil_fp, stencil_bytes, frame, resource);
     }
-    let Some((buffer, footprint)) = read else { return };
-    let f = footprint.Footprint;
+    let f = read_fp.Footprint;
+    let read_len = read_bytes as usize;
+    if f.Width == 0 || f.Height == 0 || read_len == 0 {
+        return;
+    }
     let mut data = std::ptr::null_mut();
+    let range = D3D12_RANGE { Begin: 0, End: read_len };
     // SAFETY: the copy finished; the mapping spans the footprint's rows.
     unsafe {
-        if buffer.Map(0, None, Some(&mut data)).is_err() {
+        if buffer.Map(0, Some(&range), Some(&mut data)).is_err() || data.is_null() {
             return;
         }
         let pitch = f.RowPitch as usize;
-        let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * f.Height as usize);
-        // A 24-bit depth plane comes back as 32-bit words: which depth values
-        // (low 24 bits) and which top bytes it holds, the most common first.
+        let rows = std::slice::from_raw_parts(data.cast::<u8>(), read_len);
+        // A 24-bit depth plane comes back as 32-bit words: summarize with
+        // fixed 256-bucket histograms and bounded quantile samples instead
+        // of a per-value HashMap.
         if matches!(d.Format.0, 44..=47) {
-            let mut depths = std::collections::HashMap::<u32, u32>::new();
-            let mut tops = std::collections::HashMap::<u32, u32>::new();
+            let mut depth_hi = [0u32; 256];
+            let mut tops = [0u32; 256];
+            let total_texels = (f.Height as usize).saturating_mul(f.Width as usize);
+            let stride = total_texels.div_ceil(4096).max(1);
+            let mut samples = Vec::with_capacity(total_texels.div_ceil(stride).min(4096));
+            let mut min_depth = u32::MAX;
+            let mut max_depth = 0u32;
+            let mut idx = 0usize;
             for y in 0..f.Height as usize {
                 for x in 0..f.Width as usize {
                     let at = y * pitch + x * 4;
                     let w = u32::from_le_bytes(rows[at..at + 4].try_into().unwrap_or([0; 4]));
-                    *depths.entry(w & 0xff_ffff).or_default() += 1;
-                    *tops.entry(w >> 24).or_default() += 1;
+                    let depth = w & 0xff_ffff;
+                    depth_hi[(depth >> 16) as usize] += 1;
+                    tops[(w >> 24) as usize] += 1;
+                    min_depth = min_depth.min(depth);
+                    max_depth = max_depth.max(depth);
+                    if idx.is_multiple_of(stride) {
+                        samples.push(depth);
+                    }
+                    idx += 1;
                 }
             }
-            let most = |m: std::collections::HashMap<u32, u32>| {
-                let mut v: Vec<(u32, u32)> = m.into_iter().collect();
+            samples.sort_unstable();
+            let quantiles: Vec<(u32, u32)> = if samples.is_empty() {
+                min_depth = 0;
+                Vec::new()
+            } else {
+                [0u32, 10, 50, 90, 99, 100]
+                    .into_iter()
+                    .map(|p| {
+                        let i = ((samples.len() - 1) * p as usize) / 100;
+                        (p, samples[i])
+                    })
+                    .collect()
+            };
+            let most_bytes = |bins: &[u32; 256]| {
+                let mut v: Vec<(u32, u32)> = bins
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .filter(|&(_, c)| c != 0)
+                    .map(|(b, c)| (b as u32, c))
+                    .collect();
                 v.sort_by_key(|e| std::cmp::Reverse(e.1));
                 (v.len(), v.into_iter().take(12).collect::<Vec<_>>())
             };
-            tracing::debug!(?resource, depths = ?most(depths), top_bytes = ?most(tops), "capture: a 24-bit depth plane's values (value, texels)");
+            tracing::debug!(
+                ?resource,
+                min_depth,
+                max_depth,
+                quantiles = ?quantiles,
+                depth_hi_buckets = ?most_bytes(&depth_hi),
+                top_bytes = ?most_bytes(&tops),
+                "capture: a 24-bit depth plane's values (bucket/byte, texels)"
+            );
         }
         if let Some(rgba) = to_rgba(f.Format.0 as u32, f.Width as usize, f.Height as usize, pitch, rows) {
             let name = format!(
@@ -1230,30 +1452,37 @@ fn dump_one(
         } else {
             tracing::debug!(format = f.Format.0, ?resource, "capture: a target not dumped, for its format");
         }
-        buffer.Unmap(0, None);
+        buffer.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
     }
 }
 
 #[cfg(feature = "diagnostics")]
-/// Logs which values a stencil plane read back by [`read_back_of`] holds
+/// Logs which values a stencil plane copied at `footprint` holds
 /// (the most common first), how many texels have each of its bits, and the
 /// box of the texels with bit 3 (0x08).
 fn stencil_values(
     buffer: &ID3D12Resource,
     footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    stencil_bytes: u64,
     frame: u64,
     resource: crate::object::This,
 ) {
     let f = footprint.Footprint;
     let (w, h, pitch) = (f.Width as usize, f.Height as usize, f.RowPitch as usize);
+    let offset = footprint.Offset as usize;
+    let needed = pitch.saturating_mul(h.saturating_sub(1)).saturating_add(w);
+    if h == 0 || w == 0 || (needed as u64) > stencil_bytes {
+        return;
+    }
     let mut data = std::ptr::null_mut();
+    let range = D3D12_RANGE { Begin: offset, End: offset + needed };
     // SAFETY: the copy finished; the mapping spans the footprint's rows of
     // one byte a texel, the last row without its padding.
     unsafe {
-        if h == 0 || w == 0 || buffer.Map(0, None, Some(&mut data)).is_err() {
+        if buffer.Map(0, Some(&range), Some(&mut data)).is_err() || data.is_null() {
             return;
         }
-        let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * (h - 1) + w);
+        let rows = std::slice::from_raw_parts(data.cast::<u8>().add(offset), needed);
         let mut values = [0u32; 256];
         let mut bits = [0u32; 8];
         // Left, top, right, bottom of the texels with bit 3.
@@ -1292,7 +1521,7 @@ fn stencil_values(
             bit3_box = ?inside,
             "capture: a stencil plane's values (value, texels)"
         );
-        buffer.Unmap(0, None);
+        buffer.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
     }
 }
 

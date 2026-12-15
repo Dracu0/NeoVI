@@ -521,6 +521,7 @@ struct InputCopies {
     depth: ID3D12Resource,
     vectors: ID3D12Resource,
     made_for: [D3D12_RESOURCE_DESC; 2],
+    last_used: AtomicU64,
 }
 
 /// A frame's inputs, from its dispatch to its present.
@@ -547,8 +548,90 @@ struct Inputs {
 /// A slot with no references outside the pool is safe to write again.
 /// Sized with headroom for record-ahead lists, submitted inputs, and pacer/SL holds.
 const COPY_SLOTS: usize = 12;
+/// Presents an unused input-copy pair may sit idle before eviction.
+const COPY_IDLE_FRAMES: u64 = 120;
+/// Maximum finished command allocators retained in [`Presenting::lists`].
+const MAX_IDLE_LISTS: usize = 6;
+/// Consecutive frames before retiring idle Streamline side targets (`SL_STRETCHED`, `SL_SIDE.pictures`).
+const SL_IDLE_EVICT_FRAMES: u32 = 120;
+static PRESENT_TICK: AtomicU64 = AtomicU64::new(0);
 static COPIES: Mutex<Vec<Arc<InputCopies>>> = Mutex::new(Vec::new());
 static COPIES_ANY: AtomicBool = AtomicBool::new(false);
+
+pub(crate) enum OverlayQueue {
+    Host,
+    Fsr(u64),
+    Sl(u64),
+}
+
+static FSR_OVERLAY_SENT: AtomicU64 = AtomicU64::new(0);
+static FSR_OVERLAY_DONE: AtomicU64 = AtomicU64::new(0);
+static SL_OVERLAY_SENT: AtomicU64 = AtomicU64::new(0);
+static SL_OVERLAY_DONE: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static OVERLAY_QUEUE: std::cell::Cell<Option<(bool, u64)>> = const { std::cell::Cell::new(None) };
+}
+
+struct OverlayQueueScope(Option<(bool, u64)>);
+
+impl OverlayQueueScope {
+    fn enter(is_sl: bool, next_mark: u64) -> Self {
+        Self(OVERLAY_QUEUE.with(|q| q.replace(Some((is_sl, next_mark)))))
+    }
+}
+
+impl Drop for OverlayQueueScope {
+    fn drop(&mut self) {
+        OVERLAY_QUEUE.with(|q| q.set(self.0));
+    }
+}
+
+pub(crate) fn overlay_queue_mark() -> OverlayQueue {
+    match OVERLAY_QUEUE.with(std::cell::Cell::get) {
+        Some((false, next)) => OverlayQueue::Fsr(next),
+        Some((true, next)) => OverlayQueue::Sl(next),
+        None => OverlayQueue::Host,
+    }
+}
+
+pub(crate) fn overlay_done_marks() -> (u64, u64) {
+    (
+        FSR_OVERLAY_DONE.load(std::sync::atomic::Ordering::Acquire),
+        SL_OVERLAY_DONE.load(std::sync::atomic::Ordering::Acquire),
+    )
+}
+
+fn should_keep_copy(refs: usize, last_used: u64, now: u64, max_idle: u64) -> bool {
+    refs > 1 || now.saturating_sub(last_used) < max_idle
+}
+
+fn trim_idle_copies(now: u64, max_idle: u64) {
+    if !COPIES_ANY.load(Relaxed) {
+        return;
+    }
+    let mut pool = held(&COPIES);
+    pool.retain(|copies| should_keep_copy(Arc::strong_count(copies), copies.last_used.load(Relaxed), now, max_idle));
+    if pool.len() * 2 < pool.capacity() {
+        pool.shrink_to_fit();
+    }
+    COPIES_ANY.store(!pool.is_empty(), Relaxed);
+}
+
+fn trim_idle_lists<T>(lists: &mut Vec<T>, finished: u64, sent_of: impl Fn(&T) -> u64, max_lists: usize) {
+    if finished == u64::MAX || lists.len() <= max_lists {
+        return;
+    }
+    let mut drop_budget = lists.len() - max_lists;
+    let mut i = lists.len();
+    while i > 0 && drop_budget > 0 {
+        i -= 1;
+        if sent_of(&lists[i]) <= finished {
+            lists.swap_remove(i);
+            drop_budget -= 1;
+        }
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum CopySlot {
@@ -661,9 +744,13 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
         desc
     };
     let made_for = [like(depth_desc), like(vectors_desc)];
+    let now = PRESENT_TICK.load(Relaxed);
     let mut pool = held(&COPIES);
     let replace = match copy_slot(&pool, |copies| copies.made_for == made_for)? {
-        CopySlot::Reuse(index) => return Some(pool[index].clone()),
+        CopySlot::Reuse(index) => {
+            pool[index].last_used.store(now, Relaxed);
+            return Some(pool[index].clone());
+        }
         CopySlot::Replace(index) => Some(index),
         CopySlot::New => None,
     };
@@ -671,6 +758,7 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
         depth: texture(&made_for[0], INPUT_REST)?,
         vectors: texture(&made_for[1], INPUT_REST)?,
         made_for,
+        last_used: AtomicU64::new(now),
     });
     COPIES_MADE.fetch_add(1, Relaxed);
     tracing::debug!(
@@ -965,6 +1053,7 @@ pub(crate) fn release_nr_inputs() {
         // resources until the corresponding fences pass.
         let mut pool = held(&COPIES);
         pool.clear();
+        pool.shrink_to_fit();
         COPIES_ANY.store(false, Relaxed);
     }
 }
@@ -1201,6 +1290,8 @@ struct Presenting {
     fence: ID3D12Fence,
     /// The value last signalled behind a list of ours.
     sent: u64,
+    overlay_base: u64,
+    is_sl: bool,
     lists: Vec<OwnList>,
     pictures: Option<Arc<Pictures>>,
     /// Batched UI surface for the latest FSR frame when multiple title planes
@@ -1298,14 +1389,21 @@ fn wake_pacer() {
 }
 
 impl Presenting {
-    fn new(host: &Host, swap_chain: &IDXGISwapChain3, window: ([u32; 2], DXGI_FORMAT)) -> Option<Presenting> {
+    fn new(host: &Host, swap_chain: &IDXGISwapChain3, window: ([u32; 2], DXGI_FORMAT), is_sl: bool) -> Option<Presenting> {
         // SAFETY: plain object creation.
         let fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+        let overlay_base = if is_sl {
+            SL_OVERLAY_SENT.load(Relaxed)
+        } else {
+            FSR_OVERLAY_SENT.load(Relaxed)
+        };
         Some(Presenting {
             swap_chain: swap_chain.clone(),
             window,
             fence,
             sent: 0,
+            overlay_base,
+            is_sl,
             lists: Vec::new(),
             pictures: None,
             over_ui: None,
@@ -1334,6 +1432,9 @@ impl Presenting {
             return u64::MAX;
         }
         self.retiring.retain(|(value, _)| *value > finished);
+        let done_atomic = if self.is_sl { &SL_OVERLAY_DONE } else { &FSR_OVERLAY_DONE };
+        done_atomic.fetch_max(self.overlay_base.saturating_add(finished), std::sync::atomic::Ordering::Release);
+        trim_idle_lists(&mut self.lists, finished, |l| l.sent, MAX_IDLE_LISTS);
         finished
     }
 
@@ -1372,6 +1473,8 @@ impl Presenting {
             }
         };
         let own = &mut self.lists[index];
+        let next_mark = self.overlay_base.saturating_add(self.sent.saturating_add(1));
+        let _overlay_scope = OverlayQueueScope::enter(self.is_sl, next_mark);
         // SAFETY: the list's last run has finished and `record` records into an open list.
         let recorded = unsafe {
             (|| -> windows::core::Result<()> {
@@ -1381,6 +1484,7 @@ impl Presenting {
                 own.list.Close()
             })()
         };
+        drop(_overlay_scope);
         if let Err(error) = recorded {
             crate::framewarp::clear_pending_matrix();
             tracing::warn!(%error, "frame generation: a list of ours did not record");
@@ -1395,6 +1499,8 @@ impl Presenting {
         }
         self.sent += 1;
         own.sent = self.sent;
+        let sent_atomic = if self.is_sl { &SL_OVERLAY_SENT } else { &FSR_OVERLAY_SENT };
+        sent_atomic.fetch_max(self.overlay_base.saturating_add(self.sent), Relaxed);
         true
     }
 
@@ -1560,34 +1666,51 @@ impl Presenting {
     fn pictures_for(&mut self, size: [u32; 2], format: DXGI_FORMAT, count: usize, over: &[Over]) -> Option<Arc<Pictures>> {
         let key = (size[0], size[1], format.0);
         if let Some(p) = self.pictures.as_ref().filter(|p| {
-            p.made_for == key
-                && p.generated.len() == count
-                && p.over_for.len() == over.len()
-                && p.over_for.iter().zip(over).all(|(known, plane)| *known == describe(&plane.0.texture).1)
+            p.made_for == key && p.generated.len() == count && over_matches(p, over)
         }) {
             return Some(p.clone());
         }
-        let (over_descs, over_for): (Vec<_>, Vec<_>) = over.iter().map(|plane| describe(&plane.0.texture)).unzip();
-        let desc = picture_desc(size, format);
-        let kept = texture(&desc, PICTURE_REST)?;
-        let generated = (0..count).map(|_| texture(&desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
-        // As the title's, less what only its own use needs: a copy is
-        // written by copies and read by the draw.
-        let over = over_descs
-            .into_iter()
-            .zip(over)
-            .map(|(mut desc, plane)| {
-                desc.Alignment = 0;
-                desc.Flags = D3D12_RESOURCE_FLAG_NONE;
-                Some((texture(&desc, OVER_REST)?, plane.1))
-            })
-            .collect::<Option<Vec<_>>>()?;
+        let (over, over_for) = if over.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            make_over_copies(over)?
+        };
+        let (kept, generated) = match self.pictures.as_ref().filter(|p| p.made_for == key && p.generated.len() == count) {
+            Some(p) => (p.kept.clone(), p.generated.clone()),
+            None => {
+                let desc = picture_desc(size, format);
+                let kept = texture(&desc, PICTURE_REST)?;
+                let generated = (0..count).map(|_| texture(&desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
+                (kept, generated)
+            }
+        };
         let made = Arc::new(Pictures { kept, generated, over, made_for: key, over_for });
         if let Some(old) = self.pictures.replace(made.clone()) {
             self.retire(Box::new(old));
         }
         Some(made)
     }
+}
+
+fn over_matches(pictures: &Pictures, over: &[Over]) -> bool {
+    pictures.over_for.len() == over.len()
+        && pictures.over_for.iter().zip(over).all(|(known, plane)| *known == describe(&plane.0.texture).1)
+}
+
+fn make_over_copies(over: &[Over]) -> Option<(Vec<(ID3D12Resource, DXGI_FORMAT)>, Vec<(u64, u32, i32)>)> {
+    let (over_descs, over_for): (Vec<_>, Vec<_>) = over.iter().map(|plane| describe(&plane.0.texture)).unzip();
+    // As the title's, less what only its own use needs: a copy is
+    // written by copies and read by the draw.
+    let copies = over_descs
+        .into_iter()
+        .zip(over)
+        .map(|(mut desc, plane)| {
+            desc.Alignment = 0;
+            desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+            Some((texture(&desc, OVER_REST)?, plane.1))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some((copies, over_for))
 }
 
 /// Makes FSR's context for `made`.
@@ -1660,6 +1783,9 @@ fn forget_inputs() {
     }
     let mut pool = held(&COPIES);
     pool.retain(|copies| Arc::strong_count(copies) > 1);
+    if pool.is_empty() {
+        pool.shrink_to_fit();
+    }
     COPIES_ANY.store(!pool.is_empty(), Relaxed);
 }
 
@@ -1755,7 +1881,7 @@ fn switch(
         None => {
             // Of frames before it was on, and maybe of one long before.
             forget_inputs();
-            let Some(made) = Presenting::new(host, swap_chain, window) else {
+            let Some(made) = Presenting::new(host, swap_chain, window, false) else {
                 give_up(generator, format_args!("no fence"));
                 return 0;
             };
@@ -1797,6 +1923,7 @@ pub(crate) fn present(
         // Intel's swap chain generates (`crate::xefg`): one generator at a time.
         return false;
     }
+    let tick = PRESENT_TICK.fetch_add(1, Relaxed) + 1;
     let target = wanted();
     // DLSS: Streamline generates, presents and paces.
     if target.0 == Generator::Dlss {
@@ -1821,6 +1948,7 @@ pub(crate) fn present(
             let mut presenting = held(&PRESENTING);
             drop_finished(&mut presenting);
         }
+        trim_idle_copies(tick, COPY_IDLE_FRAMES);
         forget_inputs_if_idle();
         return false;
     }
@@ -1840,6 +1968,7 @@ pub(crate) fn present(
     }
     // Even a present with no captured inputs must free finished slots.
     p.reap();
+    trim_idle_copies(tick, COPY_IDLE_FRAMES);
     p.window = (window, format);
     TITLE_FRAMES.fetch_add(1, Relaxed);
     let now = Instant::now();
@@ -1907,7 +2036,12 @@ pub(crate) fn present(
     if p.refused == Some(wanted) {
         return aside(p, failed);
     }
-    let Some(pictures) = p.pictures_for(size, format, each as usize, over) else {
+    let batch_over = crate::planes::uses_hdr_backdrop(format, true) && over.len() > 1;
+    let reuse_fallback_over = batch_over
+        && p.over_ui.is_none()
+        && p.pictures.as_ref().is_some_and(|pics| over_matches(pics, over));
+    let initial_over: &[Over] = if batch_over && !reuse_fallback_over { &[] } else { over };
+    let Some(pictures) = p.pictures_for(size, format, each as usize, initial_over) else {
         give_up(generator, format_args!("no textures for the generated frames"));
         return aside(p, failed);
     };
@@ -1918,8 +2052,8 @@ pub(crate) fn present(
     let mut failure: Option<String> = None;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = clamp_step(p.step).as_secs_f32() * 1000.0;
-    let batch_over = crate::planes::uses_hdr_backdrop(format, true) && over.len() > 1;
     let mut composed_over: Option<crate::ui_surface::Composed> = None;
+    let mut fallback_pictures: Option<Arc<Pictures>> = None;
     let ran = p.run(host, |list| {
         if feature.is_none() {
             made = Some(make_feature(wanted).map(Arc::new));
@@ -1952,20 +2086,37 @@ pub(crate) fn present(
                 composed_over = crate::ui_surface::compose(host, list, window, over, false, false);
                 crate::barriers::record_textures(list, &over_unread);
                 if composed_over.is_none() {
-                    let mut copy_read = Vec::new();
-                    let mut copy_unread = Vec::new();
-                    for plane in over {
-                        let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_COPY_SOURCE);
-                        copy_read.extend(there);
-                        copy_unread.extend(from);
+                    let fallback_targets = if over_matches(&pictures, over) {
+                        Some(&pictures.over)
+                    } else if let Some((copies, over_for)) = make_over_copies(over) {
+                        let fb = Arc::new(Pictures {
+                            kept: pictures.kept.clone(),
+                            generated: pictures.generated.clone(),
+                            over: copies,
+                            made_for: pictures.made_for,
+                            over_for,
+                        });
+                        fallback_pictures = Some(fb);
+                        fallback_pictures.as_ref().map(|fb| &fb.over)
+                    } else {
+                        None
+                    };
+                    if let Some(targets) = fallback_targets {
+                        let mut copy_read = Vec::new();
+                        let mut copy_unread = Vec::new();
+                        for plane in over {
+                            let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_COPY_SOURCE);
+                            copy_read.extend(there);
+                            copy_unread.extend(from);
+                        }
+                        crate::barriers::record_textures(list, &copy_read);
+                        for ((ours, _), plane) in targets.iter().zip(over) {
+                            list.ResourceBarrier(&[transition(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                            list.CopyResource(ours, &plane.0.texture);
+                            list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)]);
+                        }
+                        crate::barriers::record_textures(list, &copy_unread);
                     }
-                    crate::barriers::record_textures(list, &copy_read);
-                    for ((ours, _), plane) in pictures.over.iter().zip(over) {
-                        list.ResourceBarrier(&[transition(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
-                        list.CopyResource(ours, &plane.0.texture);
-                        list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)]);
-                    }
-                    crate::barriers::record_textures(list, &copy_unread);
                 }
             } else {
                 for ((ours, _), plane) in pictures.over.iter().zip(over) {
@@ -2024,6 +2175,7 @@ pub(crate) fn present(
     let next_over_ui = composed_over.as_ref().map(|c| c.surface.clone());
     p.retire(Box::new((
         pictures.clone(),
+        fallback_pictures.clone(),
         inputs.copies.clone(),
         feature.clone(),
         composed_over.map(|c| c.hold),
@@ -2045,6 +2197,11 @@ pub(crate) fn present(
         // Nothing of ours ran: the caller's copy shows the frame.
         give_up(generator, format_args!("a list of ours did not run"));
         return aside(p, failed);
+    }
+    if let Some(fb) = fallback_pictures
+        && let Some(old) = p.pictures.replace(fb)
+    {
+        p.retire(Box::new(old));
     }
     if let Some(old) = p.over_ui.take() {
         p.retire(Box::new(old));
@@ -2153,15 +2310,16 @@ fn streamline_off() {
     SL_EACH.store(0, Relaxed);
     GENERATED_EACH.store(0, Relaxed);
     RUNNING.store(0, Relaxed);
+    SL_NON_STRETCH_FRAMES.store(0, Relaxed);
+    SL_DIRECT_SHOWN_FRAMES.store(0, Relaxed);
+    SL_PAUSE_FRAMES.store(0, Relaxed);
     *held(&SL_WARPED) = None;
     *held(&SL_UI) = None;
     *held(&SL_EARLIER) = None;
     {
         let mut side = held(&SL_SIDE);
         if let Some(p) = side.as_mut() {
-            if let Some((old, _, _)) = held(&SL_STRETCHED).take() {
-                p.retire(Box::new(old));
-            }
+            retire_sl_stretched(p);
             if let Some(old_pics) = p.pictures.take() {
                 p.retire(Box::new(old_pics));
             }
@@ -2179,6 +2337,20 @@ fn streamline_off() {
 }
 
 static SL_STRETCHED: Mutex<Option<(ID3D12Resource, [u32; 2], i32)>> = Mutex::new(None);
+static SL_STRETCHED_LIVE: AtomicBool = AtomicBool::new(false);
+static SL_NON_STRETCH_FRAMES: AtomicU32 = AtomicU32::new(0);
+static SL_DIRECT_SHOWN_FRAMES: AtomicU32 = AtomicU32::new(0);
+static SL_PAUSE_FRAMES: AtomicU32 = AtomicU32::new(0);
+
+fn retire_sl_stretched(side: &mut Presenting) {
+    if !SL_STRETCHED_LIVE.load(Relaxed) {
+        return;
+    }
+    if let Some((old, _, _)) = held(&SL_STRETCHED).take() {
+        SL_STRETCHED_LIVE.store(false, Relaxed);
+        side.retire(Box::new(old));
+    }
+}
 
 fn picture_desc(size: [u32; 2], format: DXGI_FORMAT) -> D3D12_RESOURCE_DESC {
     D3D12_RESOURCE_DESC {
@@ -2215,6 +2387,7 @@ fn sl_stretched(side: &mut Presenting, window: [u32; 2], format: DXGI_FORMAT) ->
     let desc = stretched_desc(window, format);
     let t = texture(&desc, PICTURE_REST)?;
     // The one made before may still be read by lists in flight.
+    SL_STRETCHED_LIVE.store(true, Relaxed);
     if let Some((old, _, _)) = made.replace((t.clone(), window, format.0)) {
         side.retire(Box::new(old));
     }
@@ -2270,6 +2443,7 @@ fn streamline_frame(
     }
     if count == 0 {
         drop_finished(&mut held(&SL_SIDE));
+        trim_idle_copies(PRESENT_TICK.load(Relaxed), COPY_IDLE_FRAMES);
         forget_inputs_if_idle();
         return false;
     }
@@ -2300,10 +2474,26 @@ fn streamline_frame(
         p.reap();
     }
     static SL_WAS_ON: AtomicBool = AtomicBool::new(false);
-    let off = |earlier: &mut Option<View>, counter: &AtomicU64, reason: &'static str| {
+    let off = |earlier: &mut Option<View>, side: Option<&mut Presenting>, counter: &AtomicU64, reason: &'static str| {
         counter.fetch_add(1, Relaxed);
         SL_PRESENTS.store(0, Relaxed);
         *earlier = None;
+        let paused = SL_PAUSE_FRAMES
+            .fetch_update(Relaxed, Relaxed, |n| Some(n.saturating_add(1)))
+            .unwrap_or(0)
+            .saturating_add(1);
+        if paused >= SL_IDLE_EVICT_FRAMES {
+            if let Some(p) = side {
+                retire_sl_stretched(p);
+                if let Some(old_pics) = p.pictures.take() {
+                    p.retire(Box::new(old_pics));
+                }
+                if let Some(old_field) = p.warp_field.take() {
+                    p.retire(Box::new(old_field));
+                }
+            }
+            trim_idle_copies(PRESENT_TICK.load(Relaxed), COPY_IDLE_FRAMES);
+        }
         if SL_WAS_ON.swap(false, Relaxed) {
             tracing::info!(reason, "DLSS frame generation: paused for frame");
         }
@@ -2311,11 +2501,11 @@ fn streamline_frame(
         false
     };
     if plain {
-        return off(&mut earlier, &STEPPED_ASIDE, "plain");
+        return off(&mut earlier, side.as_mut(), &STEPPED_ASIDE, "plain");
     }
-    let Some(inputs) = inputs else { return off(&mut earlier, &NO_INPUTS, "no_inputs") };
+    let Some(inputs) = inputs else { return off(&mut earlier, side.as_mut(), &NO_INPUTS, "no_inputs") };
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
-        return off(&mut earlier, &NO_CAMERA, "no_camera");
+        return off(&mut earlier, side.as_mut(), &NO_CAMERA, "no_camera");
     };
     if frame == 0 {
         // No Reflex marker carries this present: its constants would
@@ -2324,7 +2514,7 @@ fn streamline_frame(
         if !SAID.swap(true, Relaxed) {
             tracing::warn!("DLSS frame generation: a present without a Reflex frame; such frames are not generated to (said once)");
         }
-        return off(&mut earlier, &FAILED[Generator::Dlss.index()], "no_reflex");
+        return off(&mut earlier, side.as_mut(), &FAILED[Generator::Dlss.index()], "no_reflex");
     }
     static SL_LAST_FRAME: AtomicU64 = AtomicU64::new(0);
     if frame <= SL_LAST_FRAME.load(Relaxed) {
@@ -2333,7 +2523,7 @@ fn streamline_frame(
         if n % 1000 == 1 {
             tracing::warn!(frame, last = SL_LAST_FRAME.load(Relaxed), count = n, "DLSS frame generation: Reflex frame is not above the last one's; presenting without generation");
         }
-        return off(&mut earlier, &FAILED[Generator::Dlss.index()], "reflex_order");
+        return off(&mut earlier, side.as_mut(), &FAILED[Generator::Dlss.index()], "reflex_order");
     }
     // Validate input extents and finite scalars before calling Streamline (LarpCity #6111).
     let bad_size = window.contains(&0)
@@ -2358,8 +2548,10 @@ fn streamline_frame(
                 "DLSS frame generation: frame rejected before Streamline (invalid extent or non-finite scalar)"
             );
         }
-        return off(&mut earlier, &FAILED[Generator::Dlss.index()], if bad_size { "bad_extent" } else { "bad_scalar" });
+        return off(&mut earlier, side.as_mut(), &FAILED[Generator::Dlss.index()], if bad_size { "bad_extent" } else { "bad_scalar" });
     }
+    SL_PAUSE_FRAMES.store(0, Relaxed);
+    trim_idle_copies(PRESENT_TICK.load(Relaxed), COPY_IDLE_FRAMES);
     SL_LAST_FRAME.store(frame, Relaxed);
     if focus_regained {
         *earlier = None;
@@ -2391,12 +2583,12 @@ fn streamline_frame(
     constants.motion_vectors_3d = 0;
     constants.motion_vectors_jittered = u8::from(inputs.vectors_jittered);
     if !crate::streamline::set_constants(frame, &constants) {
-        return off(&mut earlier, &FAILED[Generator::Dlss.index()], "set_constants");
+        return off(&mut earlier, side.as_mut(), &FAILED[Generator::Dlss.index()], "set_constants");
     }
     if side.is_none() {
-        *side = Presenting::new(host, swap_chain, (window, format));
+        *side = Presenting::new(host, swap_chain, (window, format), true);
     }
-    let Some(p) = side.as_mut() else { return off(&mut earlier, &FAILED[Generator::Dlss.index()], "presenting_new") };
+    let Some(p) = side.as_mut() else { return off(&mut earlier, None, &FAILED[Generator::Dlss.index()], "presenting_new") };
     let stretch = size != window;
     let path = crate::framewarp::generation_path(p.field_refused);
     // When `size == window` and unwarped with a uniform resting layout, tag
@@ -2405,7 +2597,31 @@ fn streamline_frame(
     let direct_shown_state = (!stretch)
         .then(|| crate::barriers::bracketed_legacy_state(shown, crate::barriers::ACCESS_COPY_SOURCE))
         .flatten();
+    if stretch {
+        SL_NON_STRETCH_FRAMES.store(0, Relaxed);
+    } else {
+        let idle = SL_NON_STRETCH_FRAMES
+            .fetch_update(Relaxed, Relaxed, |n| Some(n.saturating_add(1)))
+            .unwrap_or(0)
+            .saturating_add(1);
+        if idle >= SL_IDLE_EVICT_FRAMES {
+            retire_sl_stretched(p);
+        }
+    }
     let need_kept = stretch || direct_shown_state.is_none();
+    if !need_kept || stretch {
+        let idle = SL_DIRECT_SHOWN_FRAMES
+            .fetch_update(Relaxed, Relaxed, |n| Some(n.saturating_add(1)))
+            .unwrap_or(0)
+            .saturating_add(1);
+        if idle >= SL_IDLE_EVICT_FRAMES
+            && let Some(old_pics) = p.pictures.take()
+        {
+            p.retire(Box::new(old_pics));
+        }
+    } else {
+        SL_DIRECT_SHOWN_FRAMES.store(0, Relaxed);
+    }
     let hudless: Option<ID3D12Resource> = if !need_kept {
         None
     } else if !stretch {
@@ -2602,7 +2818,7 @@ fn streamline_frame(
     if !ran || !tagged {
         *held(&SL_WARPED) = None;
         *held(&SL_UI) = None;
-        return off(&mut earlier, &FAILED[Generator::Dlss.index()], "tag_failed");
+        return off(&mut earlier, side.as_mut(), &FAILED[Generator::Dlss.index()], "tag_failed");
     }
     *held(&SL_WARPED) = warped_for_present;
     *held(&SL_UI) = ui_surface_for_present;
@@ -2637,7 +2853,7 @@ fn streamline_frame(
         (rearmed, true)
     } else {
         let Some(active) = crate::streamline::dlssg(true, count, ui_tagged, true) else {
-            return off(&mut earlier, &FAILED[Generator::Dlss.index()], "dlssg_on_failed");
+            return off(&mut earlier, side.as_mut(), &FAILED[Generator::Dlss.index()], "dlssg_on_failed");
         };
         (active, false)
     };
@@ -2787,6 +3003,9 @@ pub(crate) fn before_resize() {
         SL_PRESENTS.store(0, Relaxed);
         *held(&SL_EARLIER) = None;
     }
+    SL_NON_STRETCH_FRAMES.store(0, Relaxed);
+    SL_DIRECT_SHOWN_FRAMES.store(0, Relaxed);
+    SL_PAUSE_FRAMES.store(0, Relaxed);
     *held(&SL_WARPED) = None;
     *held(&SL_UI) = None;
     if let Some(p) = held(&SL_SIDE).as_mut() {
@@ -2796,11 +3015,10 @@ pub(crate) fn before_resize() {
         p.field_refused = false;
         if finished != u64::MAX && finished >= p.sent {
             drop(held(&SL_STRETCHED).take());
+            SL_STRETCHED_LIVE.store(false, Relaxed);
             p.pictures = None;
         } else {
-            if let Some((old, _, _)) = held(&SL_STRETCHED).take() {
-                p.retire(Box::new(old));
-            }
+            retire_sl_stretched(p);
             if let Some(old_pics) = p.pictures.take() {
                 p.retire(Box::new(old_pics));
             }
@@ -2837,6 +3055,7 @@ pub(crate) fn before_resize() {
             }
         }
     }
+    crate::planes::clear_backdrop();
     crate::ui_surface::clear_idle();
     forget_inputs();
     // Even if NR, framewarp, or XeSS FG guards kept queued metadata, drop any
@@ -2844,6 +3063,9 @@ pub(crate) fn before_resize() {
     if COPIES_ANY.load(Relaxed) {
         let mut pool = held(&COPIES);
         pool.retain(|copies| Arc::strong_count(copies) > 1);
+        if pool.is_empty() {
+            pool.shrink_to_fit();
+        }
         COPIES_ANY.store(!pool.is_empty(), Relaxed);
     }
 }
@@ -3274,5 +3496,26 @@ mod tests {
         in_flight.pop();
         assert_eq!(copy_slot(&pool, |&key| key == last), Some(CopySlot::Reuse(last)));
         assert_eq!(copy_slot(&pool, |&key| key == 0), Some(CopySlot::Replace(last)));
+    }
+
+    #[test]
+    fn copy_idle_eviction_keeps_in_use_and_recent_entries() {
+        assert!(super::should_keep_copy(2, 0, 500, super::COPY_IDLE_FRAMES));
+        assert!(super::should_keep_copy(1, 400, 500, super::COPY_IDLE_FRAMES));
+        assert!(!super::should_keep_copy(1, 380, 500, super::COPY_IDLE_FRAMES));
+        assert!(!super::should_keep_copy(1, 0, 500, super::COPY_IDLE_FRAMES));
+    }
+
+    #[test]
+    fn idle_list_trim_keeps_in_flight_allocators_and_ignores_device_removal() {
+        let mut lists = vec![10u64, 5, 2, 12, 3, 4, 1, 6];
+        super::trim_idle_lists(&mut lists, u64::MAX, |&s| s, super::MAX_IDLE_LISTS);
+        assert_eq!(lists.len(), 8);
+        super::trim_idle_lists(&mut lists, 5, |&s| s, super::MAX_IDLE_LISTS);
+        assert_eq!(lists.len(), super::MAX_IDLE_LISTS);
+        assert!(lists.contains(&10) && lists.contains(&12));
+        let mut busy = vec![10u64, 11, 12, 13, 14, 15, 16, 17];
+        super::trim_idle_lists(&mut busy, 5, |&s| s, super::MAX_IDLE_LISTS);
+        assert_eq!(busy.len(), 8);
     }
 }

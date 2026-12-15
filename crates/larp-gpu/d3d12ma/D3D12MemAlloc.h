@@ -1049,6 +1049,13 @@ public:
     */
     HRESULT BeginDefragmentation(const DEFRAGMENTATION_DESC* pDesc, DefragmentationContext** ppContext);
 
+    /** \brief Releases all completely empty memory blocks above `MinBlockCount`.
+
+    \param[out] pBytesFreed Optional, can be null. Filled with total size in bytes of freed blocks.
+    \returns Number of empty `ID3D12Heap` objects released to the system.
+    */
+    UINT TrimEmptyBlocks(UINT64* pBytesFreed = NULL);
+
 protected:
     void ReleaseThis() override;
 

@@ -31,7 +31,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -230,7 +230,10 @@ struct PreloadChecks {
 
 impl PreloadChecks {
     const SAMPLE_STRIDE: u64 = 32;
+    const NEAR_FLOOR_STRIDE: u64 = 4;
     const PAUSED: u64 = 1 << 63;
+    const NEAR_FLOOR: u64 = 1 << 62;
+    const FLAGS: u64 = Self::PAUSED | Self::NEAR_FLOOR;
 
     const fn new() -> Self {
         Self { drawn: AtomicU64::new(0), unseen: AtomicU64::new(0) }
@@ -240,8 +243,9 @@ impl PreloadChecks {
     // the paused bit: the next admission must still satisfy the resume margin.
     fn resample_drawn(&self) {
         let _ = self.drawn.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |state| {
-            let next = state.wrapping_add(Self::SAMPLE_STRIDE) & !(Self::SAMPLE_STRIDE - 1);
-            Some((state & Self::PAUSED) | (next & !Self::PAUSED))
+            let count = state & !Self::FLAGS;
+            let next = count.wrapping_add(Self::SAMPLE_STRIDE) & !(Self::SAMPLE_STRIDE - 1);
+            Some((state & Self::FLAGS) | (next & !Self::FLAGS))
         });
     }
 
@@ -249,27 +253,37 @@ impl PreloadChecks {
         // The low bits count *attempts*, including skips. Retain that
         // generation across both transitions so a delayed healthy sample
         // cannot undo another worker's newer low-memory decision.
-        let paused_bit = Self::PAUSED;
         let group = if tier == TIER_DRAWN { &self.drawn } else { &self.unseen };
         let mut state = group.load(Ordering::Relaxed);
         loop {
-            let paused = state & paused_bit != 0;
-            let mut next = (state & paused_bit) | (state.wrapping_add(1) & !paused_bit);
+            let paused = state & Self::PAUSED != 0;
+            let near = state & Self::NEAR_FLOOR != 0;
+            let count = state & !Self::FLAGS;
+            let stride = if !paused && near { Self::NEAR_FLOOR_STRIDE } else { Self::SAMPLE_STRIDE };
+            let mut next_flags = state & Self::FLAGS;
+            let next_count = count.wrapping_add(1) & !Self::FLAGS;
             let mut headroom = None;
-            if state.is_multiple_of(Self::SAMPLE_STRIDE) {
+            if count.is_multiple_of(stride) {
                 headroom = sample();
+                let resume = floor.saturating_add(PRELOAD_RECOVERY_MARGIN);
                 if paused {
-                    let resume = floor.saturating_add(PRELOAD_RECOVERY_MARGIN);
                     if headroom.is_some_and(|(commit, ram)| commit.min(ram) >= resume) {
-                        next &= !paused_bit;
+                        next_flags &= !Self::FLAGS;
+                    } else {
+                        next_flags &= !Self::NEAR_FLOOR;
                     }
                 } else if !headroom_allows_preload(headroom, floor) {
-                    next |= paused_bit;
+                    next_flags = (next_flags | Self::PAUSED) & !Self::NEAR_FLOOR;
+                } else if headroom.is_some_and(|(commit, ram)| commit.min(ram) < resume) {
+                    next_flags |= Self::NEAR_FLOOR;
+                } else {
+                    next_flags &= !Self::NEAR_FLOOR;
                 }
             }
+            let next = next_flags | next_count;
             match group.compare_exchange(state, next, Ordering::Relaxed, Ordering::Relaxed) {
                 Ok(_) => {
-                    let now_paused = next & paused_bit != 0;
+                    let now_paused = next & Self::PAUSED != 0;
                     if paused != now_paused {
                         tracing::info!(
                             tier, paused = now_paused, floor_mb = floor >> 20,
@@ -354,6 +368,18 @@ impl DropEvidence {
     }
 }
 
+const MADE_EMPTY: u8 = 0;
+const MADE_FAILED: u8 = 1;
+const MADE_READY: u8 = 2;
+const MADE_EVICTED: u8 = 3;
+
+enum Made {
+    Empty,
+    Failed,
+    Ready(Arc<HostPipeline>),
+    Evicted,
+}
+
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
@@ -361,7 +387,25 @@ pub(crate) struct Pending {
     queue_state: AtomicU8,
     /// Startup preload tier ([`TIER_NONE`]..=[`TIER_PREDICTED`]).
     preload_tier: AtomicU8,
-    made: OnceLock<Option<HostPipeline>>,
+    /// Evictable PSO slot (boxed inside `Arc<HostPipeline>` so unasked `Pending`
+    /// entries do not embed `HostPipeline` inline). Cold never-borrowed preloaded
+    /// graphics PSOs can be evicted back to disk blobs under memory pressure.
+    made: Mutex<Made>,
+    /// Fast-path immutable pointer populated once a draw/peek borrows `Ready(arc)`.
+    /// Once non-null, `evict_cold_psos` never drops that `Arc`, keeping `&'a HostPipeline`
+    /// valid for `Pending`'s lifetime with zero lock overhead on steady-state draws.
+    made_pinned: AtomicPtr<HostPipeline>,
+    /// Mirrors [`Made`] (`MADE_EMPTY`..=`MADE_EVICTED`) for lock-free checks.
+    made_state: AtomicU8,
+    /// Whether this entry is currently counted in `KEPT_PRELOADED`.
+    preloaded_kept: AtomicBool,
+    /// True once `peek()` returned a live `&HostPipeline` or `ready()` actively
+    /// asked for/waited on this pipeline; permanently disables eviction so no
+    /// caller can ever observe a dropped `&HostPipeline`.
+    ever_borrowed: AtomicBool,
+    /// Cached 16-byte disk blob name (from `blobs::take_last_name()`) so eviction
+    /// can confirm disk backing even when `LARP_WARM_MANIFEST=0`.
+    blob_name: OnceLock<[u8; 16]>,
     /// What identifies it across runs (shader containers and state).
     key: String,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
@@ -416,7 +460,12 @@ impl Pending {
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             preload_tier: AtomicU8::new(tier),
-            made: OnceLock::new(),
+            made: Mutex::new(Made::Empty),
+            made_pinned: AtomicPtr::new(std::ptr::null_mut()),
+            made_state: AtomicU8::new(MADE_EMPTY),
+            preloaded_kept: AtomicBool::new(false),
+            ever_borrowed: AtomicBool::new(false),
+            blob_name: OnceLock::new(),
             key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
@@ -437,7 +486,12 @@ impl Pending {
             graphics: None,
             queue_state: AtomicU8::new(NOT_QUEUED),
             preload_tier: AtomicU8::new(TIER_NONE),
-            made: OnceLock::new(),
+            made: Mutex::new(Made::Empty),
+            made_pinned: AtomicPtr::new(std::ptr::null_mut()),
+            made_state: AtomicU8::new(MADE_EMPTY),
+            preloaded_kept: AtomicBool::new(false),
+            ever_borrowed: AtomicBool::new(false),
+            blob_name: OnceLock::new(),
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
@@ -447,6 +501,103 @@ impl Pending {
             evidence: DropEvidence::default(),
             base: Some(base.clone()),
         }
+    }
+
+    fn is_settled(&self) -> bool {
+        matches!(self.made_state.load(Ordering::Acquire), MADE_FAILED | MADE_READY)
+    }
+
+    fn is_ready(&self) -> bool {
+        self.made_state.load(Ordering::Acquire) == MADE_READY
+    }
+
+    #[cfg(test)]
+    fn is_failed(&self) -> bool {
+        self.made_state.load(Ordering::Acquire) == MADE_FAILED
+    }
+
+    fn pin_ready(&self) -> Option<&HostPipeline> {
+        let slot = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        let Made::Ready(ref arc) = *slot else {
+            return None;
+        };
+        let ptr = Arc::as_ptr(arc);
+        // Set under `self.made` lock so `evict_if_unborrowed` can never drop `arc`
+        // once a `&HostPipeline` reference has been handed out.
+        self.ever_borrowed.store(true, Ordering::Release);
+        self.made_pinned.store(ptr.cast_mut(), Ordering::Release);
+        // SAFETY: `self.made` retains `arc` for `self`'s lifetime once `ever_borrowed` is set.
+        Some(unsafe { &*ptr })
+    }
+
+    fn set_made(&self, made: Option<HostPipeline>, is_preloaded: bool) -> Option<bool> {
+        let mut slot = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        if !matches!(*slot, Made::Empty | Made::Evicted) {
+            return None;
+        }
+        match made {
+            Some(p) => {
+                let arc = Arc::new(p);
+                if self.ever_borrowed.load(Ordering::Acquire) {
+                    self.made_pinned.store(Arc::as_ptr(&arc).cast_mut(), Ordering::Release);
+                } else if is_preloaded {
+                    self.preloaded_kept.store(true, Ordering::Relaxed);
+                }
+                *slot = Made::Ready(arc);
+                self.made_state.store(MADE_READY, Ordering::Release);
+                Some(true)
+            }
+            None => {
+                *slot = Made::Failed;
+                self.made_state.store(MADE_FAILED, Ordering::Release);
+                Some(false)
+            }
+        }
+    }
+
+    fn set_failed(&self) -> bool {
+        let mut slot = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        if !matches!(*slot, Made::Empty | Made::Evicted) {
+            return false;
+        }
+        *slot = Made::Failed;
+        self.made_state.store(MADE_FAILED, Ordering::Release);
+        true
+    }
+
+    /// Evicts a cold never-borrowed preloaded graphics PSO back to its disk blob.
+    /// Strict lock order is `self.made` -> `QUEUE` (no caller locks `self.made` while
+    /// holding `QUEUE`), ensuring a racing `ready()` either prevents eviction or sees
+    /// `MADE_EVICTED` paired with `NOT_QUEUED` and cleanly reloads.
+    fn evict_if_unborrowed(&self) -> Option<Arc<HostPipeline>> {
+        let mut slot = self.made.try_lock().ok()?;
+        if self.computes()
+            || self.ever_borrowed.load(Ordering::Relaxed)
+            || self.asked.load(Ordering::Relaxed) != u64::MAX
+            || !self.made_pinned.load(Ordering::Relaxed).is_null()
+            || !matches!(*slot, Made::Ready(_))
+        {
+            return None;
+        }
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if self.ever_borrowed.load(Ordering::Relaxed)
+            || self.asked.load(Ordering::Relaxed) != u64::MAX
+            || !self.made_pinned.load(Ordering::Relaxed).is_null()
+            || self.queue_state.load(Ordering::Relaxed) != MAKING
+        {
+            return None;
+        }
+        let Made::Ready(arc) = std::mem::replace(&mut *slot, Made::Evicted) else {
+            unreachable!("checked Ready above");
+        };
+        self.warmed.store(true, Ordering::Relaxed);
+        self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+        self.made_state.store(MADE_EVICTED, Ordering::Release);
+        if self.preloaded_kept.swap(false, Ordering::Relaxed) {
+            KEPT_PRELOADED.fetch_sub(1, Ordering::Relaxed);
+        }
+        EVICTED_PSOS.fetch_add(1, Ordering::Relaxed);
+        Some(arc)
     }
 
     fn preload_tier(&self) -> u8 {
@@ -485,7 +636,7 @@ impl Pending {
         match self.queue_state.load(Ordering::Relaxed) {
             QUEUED => Some("queued"),
             REQUESTED => Some("requested"),
-            MAKING if self.made.get().is_none() => Some("making"),
+            MAKING if !self.is_settled() => Some("making"),
             _ => None,
         }
     }
@@ -498,7 +649,7 @@ impl Pending {
     /// ([`start`]): an ask before the choice is seen by it, and one after
     /// finds the pipeline not queued.
     fn make(&self, prebind_on_worker: bool) {
-        if self.made.get().is_some() {
+        if self.is_settled() {
             return;
         }
         let host = || match &self.base {
@@ -548,12 +699,16 @@ impl Pending {
             expected.as_deref().is_some_and(super::blobs::on_disk),
         );
         let skip = decision == super::manifest::Warm::Skip;
+        let recorded_blob = std::cell::Cell::new(None::<[u8; 16]>);
         let warmed = warm_or_make(
             skip,
             || {
                 forget_described();
                 let (made, passed) = super::blobs::unless_on_disk(warming, host);
                 let name = super::blobs::take_last_name();
+                if made.is_some() {
+                    recorded_blob.set(name.as_deref().and_then(super::created::hex16));
+                }
                 let checked = match (decision, expected.as_deref()) {
                     (super::manifest::Warm::Verify, Some(expected)) => {
                         super::manifest::verified(&self.key, expected, name.as_deref())
@@ -574,11 +729,13 @@ impl Pending {
                 let made = host();
                 if made.is_some() {
                     let name = super::blobs::take_last_name();
+                    recorded_blob.set(name.as_deref().and_then(super::created::hex16));
                     super::manifest::note(&self.key, name, super::samplers::take_run_own());
                 }
                 made
             },
         );
+        let recorded_blob = recorded_blob.into_inner();
         let (passed_over, skipped) = passed_over_counted(skip, warmed.is_none());
         if passed_over {
             super::blobs::PASSED_OVER.fetch_add(1, Ordering::Relaxed);
@@ -608,17 +765,22 @@ impl Pending {
             if prebind_on_worker && (compute || keep_preload) && let Some(p) = made.as_mut() {
                 prebind::record(self, p);
             }
-            let kept = if compute {
-                &KEPT_COMPUTE
-            } else if keep_preload && self.asked.load(Ordering::Relaxed) == u64::MAX {
-                &KEPT_PRELOADED
-            } else {
-                &KEPT_FOR_DRAWS
-            };
-            kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
-            let _ = self.made.set(made);
+            if made.is_some() && let Some(hex) = recorded_blob {
+                let _ = self.blob_name.set(hex);
+            }
+            let is_preloaded = !compute && keep_preload && self.asked.load(Ordering::Relaxed) == u64::MAX;
+            if let Some(true) = self.set_made(made, is_preloaded) {
+                let kept = if compute {
+                    &KEPT_COMPUTE
+                } else if self.preloaded_kept.load(Ordering::Relaxed) {
+                    &KEPT_PRELOADED
+                } else {
+                    &KEPT_FOR_DRAWS
+                };
+                kept.fetch_add(1, Ordering::Relaxed);
+            }
             // Full fence before reading `DONE_WAITERS` in `notify_done` so a waiter
-            // that increments `DONE_WAITERS` before re-checking `self.made.get()`
+            // that increments `DONE_WAITERS` before re-checking `self.is_settled()`
             // can never miss a wakeup.
             std::sync::atomic::fence(Ordering::SeqCst);
         } else {
@@ -650,7 +812,7 @@ impl Pending {
                 make_kind = self.evidence.make_kind(),
                 request_age_ms = ?self.evidence.request_age_ms(),
                 budget_wait_us = self.evidence.budget_wait_us.load(Ordering::Relaxed),
-                succeeded = matches!(self.made.get(), Some(Some(_))),
+                succeeded = self.is_ready(),
                 shaders = %self.named(),
                 "pipeline: made after draws or dispatches with it were dropped while it was being made"
             );
@@ -667,7 +829,7 @@ impl Pending {
         // OnceLock leaves an interrupted translation uninitialized. Publish
         // a terminal result for this PSO only. Preserve any existing answer.
         if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make(self))) {
-            let _ = self.made.set(None);
+            let _ = self.set_failed();
             std::sync::atomic::fence(Ordering::SeqCst);
             notify_done();
             #[cfg(feature = "diagnostics")]
@@ -763,7 +925,11 @@ impl Pending {
         let named: Vec<String> = self
             .shaders
             .iter()
-            .map(|s| format!("{} {} {}", s.stage, s.hash, entry_name(&s.container).unwrap_or("?")))
+            .map(|s| {
+                let bytes = s.container_bytes();
+                let name = bytes.as_deref().and_then(|b| entry_name(b)).unwrap_or("?");
+                format!("{} {} {}", s.stage, s.hash, name)
+            })
             .collect();
         named.join(", ")
     }
@@ -858,7 +1024,7 @@ pub(crate) fn note_dropped(p: &Pending) {
     );
     // Publication may have drained an empty slot between missing() and
     // taking the drops lock. Either side can finish this batch exactly once.
-    if p.made.get().is_some() {
+    if p.is_settled() {
         p.report_drops();
     }
 }
@@ -867,10 +1033,10 @@ pub(crate) fn note_dropped(p: &Pending) {
 /// not translate, else "refused" or "being made"; `None` if it has one.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn missing(p: &Pending) -> Option<String> {
-    match p.made.get() {
-        Some(Some(_)) => None,
-        None => Some("being made".into()),
-        Some(None) => {
+    match p.made_state.load(Ordering::Acquire) {
+        MADE_READY => None,
+        MADE_EMPTY | MADE_EVICTED => Some("being made".into()),
+        _ => {
             let failed: Vec<String> = p
                 .shaders
                 .iter()
@@ -894,6 +1060,91 @@ static KEPT_FOR_DRAWS: AtomicU64 = AtomicU64::new(0);
 static KEPT_PRELOADED: AtomicU64 = AtomicU64::new(0);
 static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
 static RELEASED: AtomicU64 = AtomicU64::new(0);
+static EVICTED_PSOS: AtomicU64 = AtomicU64::new(0);
+
+const MAX_EVICT_PER_SWEEP: usize = 512;
+
+fn evict_cold_psos_with(evict_drawn: bool, limit: usize) -> u64 {
+    if limit == 0 {
+        return 0;
+    }
+    let mut non_drawn = Vec::new();
+    let mut drawn = Vec::new();
+    {
+        let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = shared.as_ref() else {
+            return 0;
+        };
+        for p in map.values() {
+            if p.computes()
+                || p.ever_borrowed.load(Ordering::Relaxed)
+                || p.asked.load(Ordering::Relaxed) != u64::MAX
+                || !p.made_pinned.load(Ordering::Relaxed).is_null()
+                || p.made_state.load(Ordering::Relaxed) != MADE_READY
+            {
+                continue;
+            }
+            if p.preload_tier() == TIER_DRAWN {
+                if evict_drawn {
+                    drawn.push(Arc::clone(p));
+                }
+            } else {
+                non_drawn.push(Arc::clone(p));
+            }
+        }
+    }
+    if non_drawn.is_empty() && drawn.is_empty() {
+        return 0;
+    }
+    let mut evicted = 0u64;
+    for p in non_drawn.into_iter().chain(drawn) {
+        if evicted as usize >= limit {
+            break;
+        }
+        let Some(blob) = p.blob_name.get() else {
+            continue;
+        };
+        if !super::blobs::on_disk_hex16(blob) {
+            continue;
+        }
+        if let Some(arc) = p.evict_if_unborrowed() {
+            evicted += 1;
+            drop(arc);
+        }
+    }
+    evicted
+}
+
+/// Evicts cold never-borrowed preloaded graphics PSOs whose blobs exist on disk
+/// when RAM, Windows commit, or VRAM headroom falls below the safety floors.
+/// Compute PSOs and any PSO ever borrowed by a draw/peek are never evicted.
+/// Intended to be called from `host::sweep()`.
+pub(crate) fn evict_cold_psos() -> u64 {
+    if prebind::enabled() && startup_active() {
+        return 0;
+    }
+    let memory = avail_memory_headroom().map(|(commit, phys)| commit.min(phys));
+    let vram_pressure = crate::cardmem::fresh_figures()
+        .is_some_and(|f| f.target().saturating_sub(f.used) < f.reserve());
+    let unseen_pressure = vram_pressure || memory.is_some_and(|free| free < PRELOAD_UNSEEN_FLOOR_BYTES);
+    if !unseen_pressure {
+        return 0;
+    }
+    let evict_drawn = vram_pressure || memory.is_some_and(|free| free < PRELOAD_DRAWN_FLOOR_BYTES);
+    let evicted = evict_cold_psos_with(evict_drawn, MAX_EVICT_PER_SWEEP);
+    if evicted > 0 {
+        tracing::info!(
+            evicted,
+            evict_drawn,
+            vram_pressure,
+            free_mb = ?memory.map(|b| b >> 20),
+            remaining_preloaded = KEPT_PRELOADED.load(Ordering::Relaxed),
+            total_evicted = EVICTED_PSOS.load(Ordering::Relaxed),
+            "pipelines: evicted cold never-borrowed graphics PSOs under memory pressure"
+        );
+    }
+    evicted
+}
 
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
@@ -933,44 +1184,67 @@ pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
 }
 
+fn note_first_ask(p: &Pending) -> bool {
+    if p.asked.load(Ordering::Relaxed) == u64::MAX {
+        let frame = crate::frame::current();
+        if p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            if !p.computes() {
+                super::created::note_drawn(&p.key);
+            }
+            if let Some(base) = &p.base {
+                // The next start makes the variant with its pipeline ([`listed`]).
+                super::created::note_quad(&base.key);
+            }
+            return true;
+        }
+    }
+    false
+}
+
 /// Non-blocking peek: returns the host pipeline only if already compiled,
 /// without queuing, waiting, or advancing drop/quad tracking.
 pub(crate) fn peek(p: &Arc<Pending>) -> Option<&HostPipeline> {
-    p.made.get().and_then(Option::as_ref)
+    let ptr = p.made_pinned.load(Ordering::Acquire);
+    if !ptr.is_null() {
+        // SAFETY: once `made_pinned` is non-null, `ever_borrowed` is set and
+        // `p.made` permanently retains the `Arc<HostPipeline>`.
+        return Some(unsafe { &*ptr });
+    }
+    if p.made_state.load(Ordering::Acquire) != MADE_READY {
+        return None;
+    }
+    p.pin_ready()
 }
 
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
-    if let Some(made) = p.made.get() {
-        if p.asked.load(Ordering::Relaxed) == u64::MAX {
-            let frame = crate::frame::current();
-            if p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
-                if !p.computes() {
-                    super::created::note_drawn(&p.key);
-                }
-                if let Some(base) = &p.base {
-                    // The next start makes the variant with its pipeline ([`listed`]).
-                    super::created::note_quad(&base.key);
-                }
+    let ptr = p.made_pinned.load(Ordering::Acquire);
+    if !ptr.is_null() {
+        note_first_ask(p);
+        // SAFETY: see `peek`.
+        return Some(unsafe { &*ptr });
+    }
+    match p.made_state.load(Ordering::Acquire) {
+        MADE_READY => {
+            if let Some(host) = p.pin_ready() {
+                note_first_ask(p);
+                return Some(host);
             }
         }
-        return made.as_ref();
+        MADE_FAILED => {
+            note_first_ask(p);
+            return None;
+        }
+        _ => {}
     }
     let frame = crate::frame::current();
-    if p.asked.load(Ordering::Relaxed) == u64::MAX
-        && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-    {
+    if note_first_ask(p) {
         #[cfg(feature = "diagnostics")]
         let _ = p.evidence.requested_at.set(Instant::now());
-        if !p.computes() {
-            super::created::note_drawn(&p.key);
-        }
-        if let Some(base) = &p.base {
-            // The next start makes the variant with its pipeline ([`listed`]).
-            super::created::note_quad(&base.key);
-        }
     }
+    // Pin against eviction before queueing or waiting on behalf of a draw.
+    p.ever_borrowed.store(true, Ordering::Release);
     start(p, REQUESTED);
     if p.shaders.iter().any(|shader| shader.cull) {
         wait_for(p, frame);
@@ -984,13 +1258,13 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     } else {
         wait(p, frame);
-        if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
+        if !p.is_settled() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
             wait_lasting(p, frame);
         }
     }
-    let result = p.made.get();
+    let settled = p.is_settled();
     #[cfg(feature = "replay")]
-    if result.is_none() && crate::capture::folder().is_some() {
+    if !settled && crate::capture::folder().is_some() {
         // A queue snapshot cannot distinguish a missing base draw from a
         // quad variant using its base fallback. Bound the visual trace.
         static MISSES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
@@ -1005,7 +1279,10 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             );
         }
     }
-    result?.as_ref()
+    if !settled {
+        return None;
+    }
+    p.pin_ready()
 }
 
 /// `LARP_WAIT_PIPELINES=1` forces synchronous waits even on depth-tested world
@@ -1152,13 +1429,13 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     if made_here_flag {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
         make_here(p);
-    } else if p.made.get().is_none() {
+    } else if !p.is_settled() {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
         let _waiter = DoneWaiter::enter();
         let (lock, done) = &DONE;
         let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut said = Duration::from_secs(60);
-        while p.made.get().is_none() {
+        while !p.is_settled() {
             held = done.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
             if started.elapsed() >= said {
                 said *= 2;
@@ -1198,7 +1475,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
             being_made = waiting(),
             shaders = ?p.shaders,
             key = %p.key(),
-            prior_draw = prior_draws().contains(p.key()),
+            prior_draw = super::created::hex16(p.key()).is_some_and(|k| prior_draws().contains(&k)),
             tier = p.preload_tier(),
             warmed = p.warmed.load(Ordering::Relaxed),
             "pipeline: stall on draw/dispatch"
@@ -1474,7 +1751,7 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
     }
     #[cfg(feature = "diagnostics")]
     p.evidence.budget_wait_us.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
-    let kept = p.made.get().is_some();
+    let kept = p.is_settled();
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         tracing::debug!(
@@ -1495,14 +1772,14 @@ static KEPT_MS: AtomicU64 = AtomicU64::new(0);
 
 /// Waits until `p` is made or `left` has passed.
 fn until_made(p: &Pending, left: Duration) {
-    if p.made.get().is_some() {
+    if p.is_settled() {
         return;
     }
     let started = Instant::now();
     let _waiter = DoneWaiter::enter();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() {
+    while !p.is_settled() {
         let rest = left.saturating_sub(started.elapsed());
         if rest.is_zero() {
             break;
@@ -1552,14 +1829,14 @@ fn lazy_pipelines() -> bool {
 /// Share one snapshot with the list reader. A title creation can win the
 /// race with listed() and put a pipeline on the workers' queue first.
 /// Mark it *before* either path can warm and discard a previously used PSO.
-fn prior_draws() -> &'static HashSet<String> {
-    static DRAWN: OnceLock<HashSet<String>> = OnceLock::new();
-    DRAWN.get_or_init(super::created::drawn)
+fn prior_draws() -> &'static super::created::KeySet {
+    static DRAWN: OnceLock<Arc<super::created::KeySet>> = OnceLock::new();
+    DRAWN.get_or_init(super::created::drawn).as_ref()
 }
 
-fn prior_quads() -> &'static HashSet<String> {
-    static QUADS: OnceLock<HashSet<String>> = OnceLock::new();
-    QUADS.get_or_init(super::created::quads)
+fn prior_quads() -> &'static super::created::KeySet {
+    static QUADS: OnceLock<Arc<super::created::KeySet>> = OnceLock::new();
+    QUADS.get_or_init(super::created::quads).as_ref()
 }
 
 // Whiskey v0.1.1 (@frizzynero) identified these exact stage pairs and
@@ -1702,7 +1979,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     });
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
-    if !p.computes() && prior_draws().contains(p.key()) {
+    if !p.computes() && super::created::hex16(p.key()).is_some_and(|k| prior_draws().contains(&k)) {
         p.mark_preload_drawn();
     } else if plan.cuts {
         mark_prediction(&p, lazy, true, false, &CUTS);
@@ -1710,7 +1987,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     if preload_on_creation(lazy, p.computes(), p.preload_tier()) {
         queue(&p);
     }
-    if lazy && !p.computes() && prior_quads().contains(p.key()) {
+    if lazy && !p.computes() && super::created::hex16(p.key()).is_some_and(|k| prior_quads().contains(&k)) {
         let q = shared(Pending::quad_of(&p));
         q.mark_preload_drawn();
         queue(&q);
@@ -1732,17 +2009,24 @@ fn listed_quad_key<'a>(recorded: &[(&str, String)], p: &'a Pending) -> Cow<'a, s
 
 /// A quad draw also uses the base pipeline. Older histories may contain
 /// just the base in quad-pipelines.txt or just the variant's drawn key.
-fn drawn_history(key: &str, drawn: &HashSet<String>, quads: &HashSet<String>) -> (bool, bool) {
-    let variant = quads.contains(key) || drawn.contains(&quad_key(key));
-    (variant || drawn.contains(key), variant)
+fn drawn_history(
+    key: &str,
+    drawn: &super::created::KeySet,
+    quads: &super::created::KeySet,
+) -> (bool, bool) {
+    let base = super::created::hex16(key);
+    let in_quads = base.is_some_and(|k| quads.contains(&k));
+    let variant = in_quads
+        || super::created::hex16(&quad_key(key)).is_some_and(|k| drawn.contains(&k));
+    (variant || base.is_some_and(|k| drawn.contains(&k)), variant)
 }
 
 /// Select by recorded stage names and original state before resolving any
 /// containers. Exact history never consumes the optional prediction budget.
 fn select_lazy(
     list: &mut Vec<super::created::Listed>,
-    history: Option<(&HashSet<String>, &HashSet<String>)>,
-    siblings: &HashSet<String>,
+    history: Option<(&super::created::KeySet, &super::created::KeySet)>,
+    siblings: &super::created::KeySet,
     predict_cuts: bool,
 ) {
     let mut cuts = 0;
@@ -1752,7 +2036,9 @@ fn select_lazy(
         }
         if history.is_some() || !siblings.is_empty() {
             let key = record.key();
-            if siblings.contains(&key) || history.is_some_and(|(drawn, quads)| drawn_history(&key, drawn, quads).0) {
+            if super::created::hex16(&key).is_some_and(|k| siblings.contains(&k))
+                || history.is_some_and(|(drawn, quads)| drawn_history(&key, drawn, quads).0)
+            {
                 return true;
             }
         }
@@ -1808,7 +2094,7 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
         let siblings = if predict && plan.siblings {
             super::created::sibling_keys(&list, drawn_keys, SIBLING_LIMIT)
         } else {
-            HashSet::new()
+            super::created::KeySet::new()
         };
         // Some world geometry is created for the first time mid-drive.
         // Lazy creation alone cannot prepare it before the immediate draw.
@@ -1835,7 +2121,7 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
             let Some(shaders) = shaders else {
                 // Even an unavailable shader can identify targets for other records.
                 if !lazy && !with_variant.is_empty()
-                    && with_variant.contains(&listed.key())
+                    && super::created::hex16(&listed.key()).is_some_and(|k| with_variant.contains(&k))
                     && let Some(g) = listed.graphics()
                 {
                     target_sets.insert(g.target_set());
@@ -1852,7 +2138,8 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
             }
             if !lazy && !with_variant.is_empty()
                 && let Some(g) = &p.graphics
-                && with_variant.contains(listed_quad_key(&listed.shaders, &p).as_ref())
+                && super::created::hex16(listed_quad_key(&listed.shaders, &p).as_ref())
+                    .is_some_and(|k| with_variant.contains(&k))
             {
                 target_sets.insert(g.target_set());
             }
@@ -1860,11 +2147,12 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
         });
         let mut related_preloads = 0;
         let mut enqueue = |p: Arc<Pending>, variant: bool| {
-            if (lazy && variant) || drawn_keys.contains(p.key()) {
+            let key16 = super::created::hex16(p.key());
+            if (lazy && variant) || key16.is_some_and(|k| drawn_keys.contains(&k)) {
                 p.mark_preload_drawn();
                 drawn_marked += 1;
             } else if predict {
-                let sibling = siblings.contains(p.key());
+                let sibling = key16.is_some_and(|k| siblings.contains(&k));
                 mark_prediction(&p, lazy, plan.cuts, sibling, &CUTS);
                 if sibling && p.preload_tier() == TIER_PREDICTED {
                     related_preloads += 1;
@@ -1877,7 +2165,7 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
             queued += 1;
             if variant {
                 let q = shared(Pending::quad_of(&p));
-                if lazy || drawn_keys.contains(q.key()) {
+                if lazy || super::created::hex16(q.key()).is_some_and(|k| drawn_keys.contains(&k)) {
                     q.mark_preload_drawn();
                     drawn_marked += 1;
                 }
@@ -2057,7 +2345,7 @@ fn capture_ready_graphics(dir: &std::path::Path) {
     use std::io::Write;
     let mut keys: Vec<_> = SHARED.lock().unwrap_or_else(|e| e.into_inner())
         .iter().flat_map(|map| map.values())
-        .filter(|p| !p.computes() && matches!(p.made.get(), Some(Some(_))))
+        .filter(|p| !p.computes() && p.is_ready())
         .map(|p| p.key().to_owned()).collect();
     keys.sort_unstable();
     let path = dir.join("phase-ready-graphics.txt");
@@ -3527,7 +3815,7 @@ mod tests {
     #[test]
     fn late_drop_and_panicked_make_do_not_strand_diagnostic_records() {
         let late = Pending::new(Vec::new(), None);
-        assert!(late.made.set(None).is_ok());
+        assert!(late.set_failed());
         late.report_drops();
         note_dropped(&late);
         assert!(late.dropped.lock().unwrap().is_none());
@@ -3614,11 +3902,11 @@ mod tests {
                 // A late predicate check alone would pass if nobody notified us.
                 assert!(!timeout.timed_out(), "pipeline completion did not wake its waiter");
                 guard = next;
-                if waiting.made.get().is_some() {
+                if waiting.is_settled() {
                     break;
                 }
             }
-            assert!(matches!(waiting.made.get(), Some(None)));
+            assert!(waiting.is_failed());
         });
         registered.recv_timeout(Duration::from_secs(5)).unwrap();
         // Ensure the waiter actually released the lock to sleep.
@@ -3632,9 +3920,9 @@ mod tests {
         assert_eq!(first.queue_state.load(Ordering::Relaxed), MAKING);
         assert!(peek(&first).is_none());
         worker_makes(&second, Instant::now(), |p| {
-            let _ = p.made.set(None);
+            let _ = p.set_failed();
         });
-        assert!(matches!(second.made.get(), Some(None)));
+        assert!(second.is_failed());
         assert_eq!(WAITING.load(Ordering::Relaxed), 0);
         assert_eq!(BUSY.load(Ordering::Relaxed), 0);
         assert_eq!(FINISHED.load(Ordering::Relaxed), before + 2);
@@ -3743,7 +4031,7 @@ mod tests {
         assert!(p.release_if_unasked());
         assert_eq!(p.pending_state(), None);
         p.queue_state.store(MAKING, Ordering::Relaxed);
-        let _ = p.made.set(None);
+        let _ = p.set_failed();
         assert_eq!(p.pending_state(), None);
     }
 
@@ -3872,7 +4160,8 @@ mod tests {
             stage,
             hash: hash.to_owned(),
             cull: false,
-            container: Vec::new(),
+            container_len: 0,
+            container: Mutex::new(None),
             builder_spilled: OnceLock::new(),
             compile_started: Default::default(),
             translated: OnceLock::new(),
@@ -3891,7 +4180,7 @@ mod tests {
         material.shader(&mesh);
         material.shader(&test_shader("pixel", "84115dd138edbac6"));
         let records = || vec![replay_record(&material), replay_record(&base)];
-        let empty = HashSet::new();
+        let empty = super::super::created::KeySet::new();
         let mut list = records();
         select_lazy(&mut list, None, &empty, false);
         assert!(list.is_empty());
@@ -3901,7 +4190,7 @@ mod tests {
         let live = Pending::new(vec![mesh.clone()], Some(Arc::new(GraphicsState::default())));
         assert_eq!(list[0].key(), live.key());
         let mut list = records();
-        let drawn = HashSet::from([list[0].key()]);
+        let drawn = super::super::created::KeySet::from([super::super::created::hex16(&list[0].key()).unwrap()]);
         select_lazy(&mut list, Some((&drawn, &empty)), &empty, true);
         assert_eq!(list.len(), 2);
     }
@@ -4057,12 +4346,17 @@ mod tests {
 
     #[test]
     fn selective_history_replays_only_exact_prior_bases_and_masks() {
-        let drawn = HashSet::from(["base".to_owned(), quad_key("masked")]);
-        let quads = HashSet::from(["legacy".to_owned()]);
-        assert_eq!(drawn_history("base", &drawn, &quads), (true, false));
-        assert_eq!(drawn_history("masked", &drawn, &quads), (true, true));
-        assert_eq!(drawn_history("legacy", &drawn, &quads), (true, true));
-        assert_eq!(drawn_history("other", &drawn, &quads), (false, false));
+        let base = format!("{:032x}", 1);
+        let masked = format!("{:032x}", 2);
+        let legacy = format!("{:032x}", 3);
+        let other = format!("{:032x}", 4);
+        let h = |s: &str| super::super::created::hex16(s).unwrap();
+        let drawn = super::super::created::KeySet::from([h(&base), h(&quad_key(&masked))]);
+        let quads = super::super::created::KeySet::from([h(&legacy)]);
+        assert_eq!(drawn_history(&base, &drawn, &quads), (true, false));
+        assert_eq!(drawn_history(&masked, &drawn, &quads), (true, true));
+        assert_eq!(drawn_history(&legacy, &drawn, &quads), (true, true));
+        assert_eq!(drawn_history(&other, &drawn, &quads), (false, false));
     }
 
     #[test]
@@ -4389,13 +4683,40 @@ mod tests {
     fn preload_samples_are_shared_by_unseen_tiers_and_expire_after_32_admissions() {
         let checks = PreloadChecks::new();
         let floor = PRELOAD_UNSEEN_FLOOR_BYTES;
-        assert!(checks.allows(TIER_NO_DEPTH_SHADOW, floor, || Some((floor, floor))));
+        let resume = floor + PRELOAD_RECOVERY_MARGIN;
+        assert!(checks.allows(TIER_NO_DEPTH_SHADOW, floor, || Some((resume, resume))));
         for _ in 1..32 {
             assert!(checks.allows(TIER_NO_DEPTH_OTHER, floor, || panic!("sampled too early")));
         }
         assert!(!checks.allows(TIER_NO_DEPTH_OTHER, floor, || Some((floor, floor - 1))));
         assert!(!checks.allows(TIER_NO_DEPTH_SHADOW, floor, || panic!("group already stopped")));
         assert!(checks.allows(TIER_DRAWN, PRELOAD_DRAWN_FLOOR_BYTES, || None));
+    }
+
+    #[test]
+    fn preload_sampling_tightens_to_stride_4_near_the_memory_floor() {
+        let checks = PreloadChecks::new();
+        let floor = PRELOAD_UNSEEN_FLOOR_BYTES;
+        let near = floor + PRELOAD_RECOVERY_MARGIN - 1;
+        assert!(checks.allows(TIER_NO_DEPTH_SHADOW, floor, || Some((near, near))));
+        for _ in 1..4 {
+            assert!(checks.allows(TIER_NO_DEPTH_OTHER, floor, || panic!("sampled before stride 4")));
+        }
+        assert!(!checks.allows(TIER_NO_DEPTH_OTHER, floor, || Some((floor - 1, near))));
+    }
+
+    #[test]
+    fn eviction_never_drops_failed_empty_asked_or_borrowed_pending() {
+        let failed = Pending::new(Vec::new(), None);
+        failed.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(failed.set_failed());
+        assert!(failed.evict_if_unborrowed().is_none());
+        assert!(failed.is_failed());
+
+        let empty = Pending::new(Vec::new(), None);
+        empty.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(empty.evict_if_unborrowed().is_none());
+        assert_eq!(empty.made_state.load(Ordering::Acquire), MADE_EMPTY);
     }
 
     #[test]

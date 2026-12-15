@@ -92,20 +92,65 @@ fn after_code(after: usize) -> Vec<u8> {
     c
 }
 
-/// Our code on a fresh page near `near_to`, made executable.
-fn place(near_to: usize, code: &[u8]) -> Result<usize> {
-    if code.len() > 4096 {
+const SLAB_PAGE: usize = 0x1000;
+const STUB_ALIGN: usize = 16;
+/// Matches `detour.rs`: `tls::near` picks within ±1 GiB, leaving margin inside ±2 GiB `rel32` reach.
+const SLAB_REACH: usize = 0x6000_0000;
+
+struct Slab {
+    page: usize,
+    used: usize,
+}
+
+static SLABS: std::sync::Mutex<Vec<Slab>> = std::sync::Mutex::new(Vec::new());
+
+/// Sub-allocates `code` (16-byte aligned) from a shared slab page within
+/// `rel32` reach of `near_to`. Fresh slabs transition RW -> RX; already-live
+/// slabs transition RX -> RWX -> RX only while copying into unused tail space.
+pub(crate) fn place_near(near_to: usize, code: &[u8]) -> Result<usize> {
+    if code.is_empty() || code.len() > SLAB_PAGE {
         bail!("hook thunk too large");
     }
-    let page = crate::tls::near(near_to, 0)?;
-    // SAFETY: a fresh writable page of ours, 4096 bytes.
-    unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len()) };
-    let mut old = 0;
-    // SAFETY: our page.
-    if unsafe { VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut old) } == 0 {
-        bail!("VirtualProtect(hook thunk) failed: {}", std::io::Error::last_os_error());
+    let slot = code.len().next_multiple_of(STUB_ALIGN);
+    let mut slabs = SLABS.lock().unwrap_or_else(|e| e.into_inner());
+    let fits = |s: &Slab| {
+        s.page.abs_diff(near_to) <= SLAB_REACH
+            && s.used.checked_add(slot).is_some_and(|end| end <= SLAB_PAGE)
+    };
+    let (index, fresh) = match slabs.iter().position(fits) {
+        Some(index) => (index, slabs[index].used == 0),
+        None => {
+            let page = crate::tls::near(near_to, 0)? as usize;
+            slabs.push(Slab { page, used: 0 });
+            (slabs.len() - 1, true)
+        }
+    };
+    let page = slabs[index].page;
+    let used = slabs[index].used;
+    let at = page + used;
+    let mut old = 0u32;
+    // SAFETY: `page` is our slab allocation of `SLAB_PAGE` bytes; `at..at + slot`
+    // is unused tail space disjoint from all previously published stubs.
+    unsafe {
+        if !fresh && VirtualProtect(page as *const _, SLAB_PAGE, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+            bail!("VirtualProtect(hook slab) failed: {}", std::io::Error::last_os_error());
+        }
+        std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len());
+        if code.len() < slot {
+            std::ptr::write_bytes((at + code.len()) as *mut u8, 0xCC, slot - code.len());
+        }
+        if VirtualProtect(page as *const _, SLAB_PAGE, PAGE_EXECUTE_READ, &mut old) == 0 {
+            bail!("VirtualProtect(hook thunk) failed: {}", std::io::Error::last_os_error());
+        }
+        FlushInstructionCache(GetCurrentProcess(), at as *const _, slot);
     }
-    Ok(page as usize)
+    slabs[index].used = used + slot;
+    Ok(at)
+}
+
+/// Our code on a shared executable slab near `near_to`.
+fn place(near_to: usize, code: &[u8]) -> Result<usize> {
+    place_near(near_to, code)
 }
 
 /// Writes `bytes` over the code at `at`.

@@ -54,6 +54,7 @@
 //! compare-and-exchange loop on the pool's globals and may run on any
 //! thread.
 
+use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
@@ -65,6 +66,10 @@ const FRAMES: u64 = 3;
 /// Slots waiting at most. The pool holds 327,680; a driven run frees up to
 /// some 2,800 a frame.
 const LIMIT: usize = 65_536;
+
+/// Capacity floor retained when shrinking `QUEUE.entries`, `WAITING.slots`,
+/// and per-thread drain scratch buffers after a burst.
+const SHRINK_CAP: usize = 4_096;
 
 struct Waiting {
     slot: u64,
@@ -96,11 +101,28 @@ impl Queue {
         self.entries.push_back(Waiting { slot, frame, stamp: 0 });
     }
 
+    fn maybe_shrink(&mut self) {
+        if (self.entries.is_empty() && self.entries.capacity() > SHRINK_CAP)
+            || (self.entries.len() < SHRINK_CAP / 4 && self.entries.capacity() > SHRINK_CAP * 2)
+        {
+            self.entries.shrink_to(SHRINK_CAP);
+        }
+    }
+
     /// Stamps newly eligible entries starting at `self.stamped` and drains all
-    /// entries whose wait is over (or that exceed `LIMIT`).
-    fn take_ready(&mut self, frame: u64, started: u64, finished: u64) -> (Vec<u64>, u64, u64) {
+    /// entries whose wait is over (or that exceed `LIMIT`) into `ready`,
+    /// reusing its allocation across calls.
+    fn take_ready_into(
+        &mut self,
+        frame: u64,
+        started: u64,
+        finished: u64,
+        ready: &mut Vec<u64>,
+    ) -> (u64, u64) {
+        ready.clear();
         if self.entries.is_empty() {
-            return (Vec::new(), 0, 0);
+            self.maybe_shrink();
+            return (0, 0);
         }
         // Oldest first, so the frames and the stamps rise along the queue.
         let stamp_value = started.max(1);
@@ -111,7 +133,6 @@ impl Queue {
             w.stamp = stamp_value;
             self.stamped += 1;
         }
-        let mut ready = Vec::new();
         let mut early = 0u64;
         let mut waited_frames = 0u64;
         while let Some(w) = self.entries.front() {
@@ -128,8 +149,43 @@ impl Queue {
                 self.stamped -= 1;
             }
         }
+        self.maybe_shrink();
+        (early, waited_frames)
+    }
+
+    #[cfg(test)]
+    fn take_ready(&mut self, frame: u64, started: u64, finished: u64) -> (Vec<u64>, u64, u64) {
+        let mut ready = Vec::new();
+        let (early, waited_frames) = self.take_ready_into(frame, started, finished, &mut ready);
         (ready, early, waited_frames)
     }
+}
+
+thread_local! {
+    static READY_SCRATCH: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+}
+
+fn with_ready_scratch<R>(f: impl FnOnce(&mut Vec<u64>) -> R) -> R {
+    let mut ready = READY_SCRATCH
+        .try_with(|cell| {
+            cell.try_borrow_mut()
+                .map(|mut buf| std::mem::take(&mut *buf))
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    let out = f(&mut ready);
+    ready.clear();
+    if ready.capacity() > SHRINK_CAP {
+        ready.shrink_to(SHRINK_CAP);
+    }
+    let _ = READY_SCRATCH.try_with(|cell| {
+        if let Ok(mut buf) = cell.try_borrow_mut()
+            && ready.capacity() > buf.capacity()
+        {
+            *buf = ready;
+        }
+    });
+    out
 }
 
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
@@ -185,6 +241,11 @@ impl Holds {
         }
         if slots.is_empty() {
             self.any.store(false, Release);
+            if slots.capacity() > SHRINK_CAP {
+                slots.shrink_to(SHRINK_CAP);
+            }
+        } else if slots.len() < SHRINK_CAP / 4 && slots.capacity() > SHRINK_CAP * 2 {
+            slots.shrink_to(SHRINK_CAP);
         }
     }
 }
@@ -234,23 +295,25 @@ pub fn defer(slot: u64) {
     clear_record(slot, track_holds().then(|| &*WAITING));
     FRAME[DEFERRED].fetch_add(1, Relaxed);
     let push = PUSH.load(Relaxed);
-    let (ready, early, waited_frames) = {
-        let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        let frame = crate::frame::current();
-        q.push(slot, frame);
-        MOST.fetch_max(q.entries.len() as u64, Relaxed);
-        let out = if push != 0 {
-            let (started, finished) = (crate::host::started(), crate::host::finished());
-            q.take_ready(frame, started, finished)
-        } else {
-            (Vec::new(), 0, 0)
+    with_ready_scratch(|ready| {
+        let (early, waited_frames) = {
+            let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            let frame = crate::frame::current();
+            q.push(slot, frame);
+            MOST.fetch_max(q.entries.len() as u64, Relaxed);
+            let out = if push != 0 {
+                let (started, finished) = (crate::host::started(), crate::host::finished());
+                q.take_ready_into(frame, started, finished, ready)
+            } else {
+                (0, 0)
+            };
+            HAS_WAITING.store(!q.entries.is_empty(), Release);
+            out
         };
-        HAS_WAITING.store(!q.entries.is_empty(), Release);
-        out
-    };
-    if push != 0 {
-        finish_send(push, ready, early, waited_frames);
-    }
+        if push != 0 {
+            finish_send(push, ready, early, waited_frames);
+        }
+    });
 }
 
 /// Pushes the slots whose wait is over (module comment), each after the
@@ -262,24 +325,27 @@ pub(crate) fn send() {
     if push == 0 || !HAS_WAITING.load(Acquire) {
         return;
     }
-    let (ready, early, waited_frames) = {
-        let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        if q.entries.is_empty() {
-            HAS_WAITING.store(false, Release);
-            return;
-        }
-        let frame = crate::frame::current();
-        let (started, finished) = (crate::host::started(), crate::host::finished());
-        let out = q.take_ready(frame, started, finished);
-        if q.entries.is_empty() {
-            HAS_WAITING.store(false, Release);
-        }
-        out
-    };
-    finish_send(push, ready, early, waited_frames);
+    with_ready_scratch(|ready| {
+        let (early, waited_frames) = {
+            let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            if q.entries.is_empty() {
+                q.maybe_shrink();
+                HAS_WAITING.store(false, Release);
+                return;
+            }
+            let frame = crate::frame::current();
+            let (started, finished) = (crate::host::started(), crate::host::finished());
+            let out = q.take_ready_into(frame, started, finished, ready);
+            if q.entries.is_empty() {
+                HAS_WAITING.store(false, Release);
+            }
+            out
+        };
+        finish_send(push, ready, early, waited_frames);
+    });
 }
 
-fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
+fn finish_send(push: usize, ready: &[u64], early: u64, waited_frames: u64) {
     if waited_frames > 0 {
         FRAME[WAITED_FRAMES].fetch_add(waited_frames, Relaxed);
     }
@@ -297,13 +363,13 @@ fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
     }
     FRAME[PUSHED].fetch_add(ready.len() as u64, Relaxed);
     if track_holds() {
-        WAITING.release(&ready);
+        WAITING.release(ready);
     }
     // SAFETY: `desc_view_pool_free(slot)` as it was, for a slot the title
     // freed and nothing has taken since; a compare-and-exchange loop on the
     // pool's list, on any thread.
     let push: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(push) };
-    for slot in ready {
+    for &slot in ready {
         // Before the push: once the pool has the slot, a view written there
         // on another thread is made at once and must find no hold.
         crate::texevents::slot_returning(slot);
@@ -634,5 +700,39 @@ mod tests {
             new_dt.as_secs_f64() * 1e3,
             old_dt.as_secs_f64() / new_dt.as_secs_f64(),
         );
+    }
+
+    #[test]
+    fn queue_holds_and_scratch_shrink_after_burst() {
+        let mut q = Queue::new();
+        let holds = Holds::default();
+        let mut burst = Vec::with_capacity(SHRINK_CAP * 4);
+        for i in 0..(SHRINK_CAP * 4) as u64 {
+            let slot = (i + 1) * 32;
+            q.push(slot, 1);
+            holds.register(slot);
+            burst.push(slot);
+        }
+        assert!(q.entries.capacity() > SHRINK_CAP * 2);
+        assert!(holds.slots.lock().unwrap().capacity() > SHRINK_CAP * 2);
+
+        let mut ready = Vec::new();
+        let (early, _) = q.take_ready_into(1 + FRAMES, 1, 1, &mut ready);
+        assert_eq!(early, 0);
+        assert_eq!(ready.len(), burst.len());
+        assert!(q.entries.is_empty());
+        assert!(q.entries.capacity() <= SHRINK_CAP * 2);
+
+        holds.release(&ready);
+        assert!(!holds.any.load(Acquire));
+        assert!(holds.slots.lock().unwrap().capacity() <= SHRINK_CAP * 2);
+
+        // Reuse check: draining a small batch keeps existing scratch capacity.
+        let mut reused = Vec::with_capacity(64);
+        let ptr_before = reused.as_ptr();
+        q.push(0x100, 1);
+        let _ = q.take_ready_into(1 + FRAMES, 2, 2, &mut reused);
+        assert_eq!(reused, [0x100]);
+        assert_eq!(reused.as_ptr(), ptr_before);
     }
 }

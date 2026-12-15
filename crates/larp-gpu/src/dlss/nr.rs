@@ -790,6 +790,13 @@ struct OwnList {
     sent: u64,
 }
 
+/// Maximum finished command allocators retained in [`State::lists`].
+const MAX_IDLE_LISTS: usize = 6;
+
+/// Consecutive `no_inputs` or `NOT_THIS_PICTURE` frames before retiring the
+/// resident NR feature and textures behind the submission fence.
+const IDLE_EVICT_FRAMES: u32 = 180;
+
 /// Everything neural rendering has on the host, under one lock.
 struct State {
     fence: ID3D12Fence,
@@ -816,6 +823,7 @@ struct State {
     /// the frame before this one.
     gap: bool,
     failures: u32,
+    idle_frames: u32,
 }
 
 // SAFETY: host objects that are free-threaded, used by whoever holds the lock.
@@ -831,6 +839,26 @@ fn reap_completed<T>(finished: u64, retiring: &mut Vec<(u64, T)>) -> Option<u64>
     }
     retiring.retain(|(value, _)| *value > finished);
     Some(finished)
+}
+
+fn trim_idle_lists<T>(
+    lists: &mut Vec<T>,
+    finished: u64,
+    sent_of: impl Fn(&T) -> u64,
+    max_lists: usize,
+) {
+    if finished == u64::MAX || lists.len() <= max_lists {
+        return;
+    }
+    let mut drop_budget = lists.len() - max_lists;
+    let mut i = lists.len();
+    while i > 0 && drop_budget > 0 {
+        i -= 1;
+        if sent_of(&lists[i]) <= finished {
+            lists.swap_remove(i);
+            drop_budget -= 1;
+        }
+    }
 }
 
 impl State {
@@ -858,6 +886,7 @@ impl State {
             timer: timing::Timer::new(host),
             gap: true,
             failures: 0,
+            idle_frames: 0,
         })
     }
 
@@ -873,7 +902,22 @@ impl State {
         if let Some(timer) = &mut self.timer {
             timer.reap(finished);
         }
+        trim_idle_lists(&mut self.lists, finished, |l| l.sent, MAX_IDLE_LISTS);
         finished
+    }
+
+    fn note_idle(&mut self) {
+        self.idle_frames = self.idle_frames.saturating_add(1);
+        if self.idle_frames >= IDLE_EVICT_FRAMES
+            && (self.feature.is_some() || self.textures.is_some())
+        {
+            self.retire_made();
+            self.reap();
+            tracing::info!(
+                idle_frames = self.idle_frames,
+                "DLSS neural rendering: idle; retiring feature and textures behind the submission fence"
+            );
+        }
     }
 
     /// Keeps `thing` until the list of ours run last has finished.
@@ -1230,14 +1274,18 @@ fn evaluate(
     if s.epoch != current {
         s.epoch = current;
         s.gap = true;
+        s.idle_frames = 0;
     }
     let applied = s.resolution.update(scale(), Instant::now());
-    let aside = |s: &mut State, counter: &AtomicU64| {
+    let aside = |s: &mut State, counter: &AtomicU64, idle: bool| {
         counter.fetch_add(1, Relaxed);
         s.gap = true;
+        if idle {
+            s.note_idle();
+        }
     };
     let Some(inputs) = inputs.filter(|i| fresh_dispatch(i.serial, s.last_serial)) else {
-        return aside(s, &NO_INPUTS);
+        return aside(s, &NO_INPUTS, true);
     };
     s.last_serial = inputs.serial;
     // SAFETY: a live resource.
@@ -1261,8 +1309,9 @@ fn evaluate(
                  image, or HDR other than HDR10); such frames are shown as they are (said once; counted)"
             );
         }
-        return aside(s, &NOT_THIS_PICTURE);
+        return aside(s, &NOT_THIS_PICTURE, true);
     };
+    s.idle_frames = 0;
     if s.pass.is_none() {
         match Pass::new(&host.device) {
             Ok(pass) => s.pass = Some(pass),
@@ -1362,7 +1411,7 @@ fn evaluate(
     if !slot_available(next, finished) {
         // This frame's views take the slot of the list sent `VIEW_RING`
         // lists before it, which has not run yet.
-        return aside(s, &BUSY);
+        return aside(s, &BUSY, false);
     }
     let (Some(feature), Some(textures)) = (s.feature.as_ref(), s.textures.as_ref()) else {
         return;
@@ -1588,6 +1637,21 @@ mod tests {
             Some(u64::MAX - 1)
         );
         assert!(retiring.is_empty());
+    }
+
+    #[test]
+    fn idle_list_trim_never_drops_in_flight_or_on_device_removal() {
+        let mut lists = vec![10u64, 5, 2, 12, 3, 4, 1, 6];
+        trim_idle_lists(&mut lists, u64::MAX, |&s| s, MAX_IDLE_LISTS);
+        assert_eq!(lists.len(), 8);
+        trim_idle_lists(&mut lists, 5, |&s| s, MAX_IDLE_LISTS);
+        assert_eq!(lists.len(), MAX_IDLE_LISTS);
+        assert!(lists.contains(&10) && lists.contains(&12));
+        trim_idle_lists(&mut lists, 20, |&s| s, MAX_IDLE_LISTS);
+        assert_eq!(lists.len(), MAX_IDLE_LISTS);
+        let mut busy = vec![10u64, 11, 12, 13, 14, 15, 16, 17];
+        trim_idle_lists(&mut busy, 5, |&s| s, MAX_IDLE_LISTS);
+        assert_eq!(busy.len(), 8);
     }
 
     #[test]

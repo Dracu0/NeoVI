@@ -405,6 +405,61 @@ fn journal_record_range(first: usize, last: usize, now: u64) {
     }
 }
 
+/// Evicts `[start, start + len)` from [`JOURNALS`] and [`SUB_JOURNALS`] after
+/// the underlying virtual range is freed or unmapped.
+///
+/// Only fully covered 64 KiB pages are removed from the maps; overlapping
+/// 2 MiB `cold_skip` chunk marks are conservatively bumped (never reset to `0`)
+/// so a subsequent remapping at the same virtual address cannot spuriously skip
+/// a dirty upload.
+pub(crate) fn evict_range(start: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let end = start.saturating_add(len);
+    if end <= start {
+        return;
+    }
+    let full_first = start.div_ceil(PAGE);
+    let full_last = end / PAGE;
+    let touch_first = start / PAGE;
+    let touch_last = end.div_ceil(PAGE);
+    let s0 = touch_first >> JOURNAL_PAGE_STRIPE_SHIFT;
+    let s1 = (touch_last - 1) >> JOURNAL_PAGE_STRIPE_SHIFT;
+    if s1 - s0 >= JOURNAL_SHARDS {
+        for shard in 0..JOURNAL_SHARDS {
+            {
+                let mut j = journal_shard_write(shard);
+                j.evict_range_wide(full_first, full_last);
+            }
+            if dirty4k() && full_first < full_last {
+                let mut sub = SUB_JOURNALS[shard].write().unwrap_or_else(|e| e.into_inner());
+                sub.retain(|&p, _| !(full_first <= p && p < full_last));
+            }
+        }
+    } else {
+        for stripe in s0..=s1 {
+            let touch_lo = touch_first.max(stripe << JOURNAL_PAGE_STRIPE_SHIFT);
+            let touch_hi = touch_last.min((stripe + 1) << JOURNAL_PAGE_STRIPE_SHIFT);
+            let full_lo = full_first.max(touch_lo);
+            let full_hi = full_last.min(touch_hi);
+            let shard = stripe & (JOURNAL_SHARDS - 1);
+            {
+                let mut j = journal_shard_write(shard);
+                j.evict_range(full_lo, full_hi, touch_lo, touch_hi);
+            }
+            if dirty4k() && full_lo < full_hi {
+                let mut sub = SUB_JOURNALS[shard].write().unwrap_or_else(|e| e.into_inner());
+                let keys: Vec<usize> = sub.range(full_lo..full_hi).map(|(&p, _)| p).collect();
+                for p in keys {
+                    sub.remove(&p);
+                }
+            }
+        }
+    }
+    bump_region_epochs(start, end);
+}
+
 #[cfg(test)]
 fn journal_clear_range(first: usize, last: usize) {
     if first >= last {
@@ -4040,6 +4095,79 @@ mod watch_tests {
             a.kept = prev.2;
             AHEAD_ACTIVE.store(prev.3, Ordering::Release);
         }
+        journal_clear_range(first, last);
+    }
+
+    #[test]
+    fn evict_range_clears_journals_and_advances_cold_skip_marks() {
+        use crate::shadow::cold_skip;
+        let _guard = WATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let first = 0x58_0000usize; // 2 MiB chunk-aligned
+        let last = first + 4;
+        journal_clear_range(first, last);
+
+        let _ = journal_record_and_read(
+            &[(first, 0x0003), (first + 1, 0x000C), (first + 2, 0x0010)],
+            77,
+            first,
+            last,
+            true,
+        );
+        let mut before_marks = Vec::new();
+        let before_pages = journal_read_range_marked(first, last, Some(&mut before_marks));
+        assert_eq!(before_pages.len(), 3);
+        let span = first..first + cold_skip::CHUNK_PAGES;
+        let mut verified = vec![0u64];
+        let mut chunks_before = cold_skip::Chunks::new(&mut verified, span.clone(), &before_marks);
+        chunks_before.walked(&span, true);
+        assert!(chunks_before.unchanged(&span));
+        let epoch_before = region_epoch(first * PAGE, (first + 2) * PAGE);
+
+        evict_range(first * PAGE, 2 * PAGE);
+
+        let mut after_marks = Vec::new();
+        let after_pages = journal_read_range_marked(first, last, Some(&mut after_marks));
+        assert_eq!(after_pages, vec![(first + 2, 77)]);
+        if dirty4k() {
+            let subs = subpages(first * PAGE, last * PAGE);
+            assert!(subs.iter().all(|&(p, _, _, _)| p == first + 2));
+            assert_eq!(subs.len(), 1);
+        }
+        if cold_skip::mode() != 0 {
+            let chunk = first / cold_skip::CHUNK_PAGES;
+            let mark_before = before_marks
+                .iter()
+                .find(|&&(c, _)| c == chunk)
+                .map_or(0, |&(_, m)| m);
+            let mark_after = after_marks
+                .iter()
+                .find(|&&(c, _)| c == chunk)
+                .map_or(0, |&(_, m)| m);
+            assert!(mark_after > mark_before && mark_after != 0);
+            let chunks_after = cold_skip::Chunks::new(&mut verified, span.clone(), &after_marks);
+            assert!(!chunks_after.unchanged(&span));
+        }
+        assert_ne!(region_epoch(first * PAGE, (first + 2) * PAGE), epoch_before);
+
+        // Partial sub-page eviction preserves the surviving 64 KiB page entry
+        // while still conservatively advancing its chunk mark.
+        evict_range((first + 2) * PAGE + 4096, 4096);
+        let mut partial_marks = Vec::new();
+        let partial_pages = journal_read_range_marked(first, last, Some(&mut partial_marks));
+        assert_eq!(partial_pages, vec![(first + 2, 77)]);
+        if cold_skip::mode() != 0 {
+            let chunk = first / cold_skip::CHUNK_PAGES;
+            let mark_prev = after_marks
+                .iter()
+                .find(|&&(c, _)| c == chunk)
+                .map_or(0, |&(_, m)| m);
+            let mark_partial = partial_marks
+                .iter()
+                .find(|&&(c, _)| c == chunk)
+                .map_or(0, |&(_, m)| m);
+            assert!(mark_partial > mark_prev && mark_partial != 0);
+        }
+
         journal_clear_range(first, last);
     }
 }

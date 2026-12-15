@@ -18,6 +18,7 @@ unsafe extern "system" {
     pub fn SetEnvironmentVariableW(k: *const u16, v: *const u16) -> i32;
     pub fn VirtualAlloc(addr: *mut c_void, size: usize, ty: u32, protect: u32) -> *mut c_void;
     pub fn VirtualProtect(addr: *mut c_void, size: usize, new: u32, old: *mut u32) -> i32;
+    pub fn VirtualFree(addr: *mut c_void, size: usize, ty: u32) -> i32;
     pub fn GetCurrentProcessId() -> u32;
     pub fn EnumWindows(f: unsafe extern "system" fn(Hwnd, isize) -> i32, l: isize) -> i32;
     pub fn GetWindowThreadProcessId(h: Hwnd, pid: *mut u32) -> u32;

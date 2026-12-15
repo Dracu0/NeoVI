@@ -867,20 +867,6 @@ static BACKS: [Mutex<Vec<usize>>; 2] = [Mutex::new(Vec::new()), Mutex::new(Vec::
 const BACKS_TRIM_NORMAL: usize = 32;
 const BACKS_TRIM_PRESSURE: usize = 8;
 
-fn split_caps(lens: [usize; 2], total_cap: usize) -> [usize; 2] {
-    if lens[0] + lens[1] <= total_cap {
-        return lens;
-    }
-    let half = total_cap / 2;
-    if lens[0] <= half {
-        [lens[0], (total_cap - lens[0]).min(lens[1])]
-    } else if lens[1] <= half {
-        [(total_cap - lens[1]).min(lens[0]), lens[1]]
-    } else {
-        [total_cap - half, half]
-    }
-}
-
 /// Trims cached back-lists outside the [`BACKS`] locks, keeping the hottest
 /// LIFO tail entries up to an aggregate cap (32 normal, 8 under pressure).
 pub(crate) fn trim_idle() {

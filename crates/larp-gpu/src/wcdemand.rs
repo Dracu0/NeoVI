@@ -28,9 +28,9 @@
 //! page and has the instruction run again, and the count is in the memory
 //! line ([`figures`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_DECOMMIT, VirtualAlloc, VirtualFree};
 
@@ -49,8 +49,25 @@ struct LiveRange {
     committed_bytes: u64,
 }
 
-/// Live allocations by address: their lengths and committed page bytes.
-static LIVE: Mutex<BTreeMap<usize, LiveRange>> = Mutex::new(BTreeMap::new());
+const FAULT_RING_CAP: usize = 1024;
+const FAULT_RING_MASK: usize = FAULT_RING_CAP - 1;
+/// Fault-committed 4 KiB page addresses queued wait-free from `outside()` for
+/// `allocated()` / `freeing()` to adopt or reclaim. `0` means an empty slot.
+static FAULT_RING: [AtomicUsize; FAULT_RING_CAP] = [const { AtomicUsize::new(0) }; FAULT_RING_CAP];
+static FAULT_HEAD: AtomicUsize = AtomicUsize::new(0);
+static FAULT_TAIL: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Default)]
+struct Book {
+    live: BTreeMap<usize, LiveRange>,
+    /// Fault-committed 4 KiB pages drained from [`FAULT_RING`] that are not
+    /// currently owned by a live allocation or decommitted yet.
+    faulted: BTreeSet<usize>,
+}
+
+/// Live allocations by address (their lengths and committed page bytes) and
+/// fault-committed pages drained from [`FAULT_RING`].
+static LIVE: Mutex<Book> = Mutex::new(Book { live: BTreeMap::new(), faulted: BTreeSet::new() });
 /// Bytes committed now and at most, pages committed by the handler, and
 /// commits the host refused; then, since [`figures`] last took them, the
 /// commits of [`allocated`], nanoseconds in them, the decommits of
@@ -91,8 +108,80 @@ fn in_range(at: usize) -> bool {
     base != 0 && base <= at && at < RANGE[1].load(Relaxed)
 }
 
-fn live() -> std::sync::MutexGuard<'static, BTreeMap<usize, LiveRange>> {
+fn live() -> std::sync::MutexGuard<'static, Book> {
     LIVE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Records a fault-committed page from inside the VEH.
+///
+/// Strictly async-signal safe: wait-free (at most 4 CAS attempts), zero locks,
+/// zero heap allocations, and zero non-reentrant calls.
+#[inline]
+fn record_fault_page(page: usize) {
+    if page == 0 {
+        return;
+    }
+    for _ in 0..4 {
+        let head = FAULT_HEAD.load(Relaxed);
+        let tail = FAULT_TAIL.load(Acquire);
+        if head.wrapping_sub(tail) >= FAULT_RING_CAP {
+            return;
+        }
+        if FAULT_HEAD
+            .compare_exchange_weak(head, head.wrapping_add(1), Relaxed, Relaxed)
+            .is_ok()
+        {
+            let slot = head & FAULT_RING_MASK;
+            FAULT_RING[slot].store(page, Release);
+            return;
+        }
+    }
+}
+
+fn is_page_live(live: &BTreeMap<usize, LiveRange>, page: usize) -> bool {
+    let page_end = page.saturating_add(PAGE);
+    live.range(..page_end)
+        .next_back()
+        .is_some_and(|(&a, r)| a.saturating_add(r.len) > page)
+}
+
+fn drain_fault_ring(book: &mut Book) {
+    let head = FAULT_HEAD.load(Acquire);
+    let mut tail = FAULT_TAIL.load(Relaxed);
+    if tail == head {
+        return;
+    }
+    let steps = head.wrapping_sub(tail).min(FAULT_RING_CAP);
+    let mut added = 0u64;
+    for _ in 0..steps {
+        let slot = tail & FAULT_RING_MASK;
+        let page = FAULT_RING[slot].swap(0, Acquire);
+        if page == 0 {
+            // Producer claimed this slot and has not executed its Release store yet;
+            // keep `tail` here so the next drain picks it up without dropping it.
+            break;
+        }
+        tail = tail.wrapping_add(1);
+        if !is_page_live(&book.live, page) && book.faulted.insert(page) {
+            added += PAGE as u64;
+        }
+    }
+    FAULT_TAIL.store(tail, Release);
+    if added > 0 {
+        let now = COUNTS[0].fetch_add(added, Relaxed) + added;
+        COUNTS[1].fetch_max(now, Relaxed);
+    }
+}
+
+fn remove_faulted_in(faulted: &mut BTreeSet<usize>, from: usize, to: usize) -> u64 {
+    if from >= to || faulted.range(from..to).next().is_none() {
+        return 0;
+    }
+    let hits: Vec<usize> = faulted.range(from..to).copied().collect();
+    for p in &hits {
+        faulted.remove(p);
+    }
+    (hits.len() as u64) * (PAGE as u64)
 }
 
 fn page_span(at: usize, len: usize) -> Option<(usize, usize)> {
@@ -113,7 +202,8 @@ pub fn allocated(allocator: usize, at: usize, len: usize) {
         COUNTS[3].fetch_add(1, Relaxed);
         return;
     };
-    let mut live = live();
+    let mut book = live();
+    drain_fault_ring(&mut book);
     let started = std::time::Instant::now();
     // SAFETY: pages of the heap's reservation; committing a committed page
     // leaves it as it is.
@@ -123,14 +213,18 @@ pub fn allocated(allocator: usize, at: usize, len: usize) {
     if done.is_null() {
         let error = std::io::Error::last_os_error();
         COUNTS[3].fetch_add(1, Relaxed);
-        live.insert(at, LiveRange { len, committed_bytes: 0 });
+        book.live.insert(at, LiveRange { len, committed_bytes: 0 });
         tracing::error!(at = format_args!("{at:#x}"), len, %error, "write-combined heap: an allocation's pages could not be committed");
         return;
     }
     let committed_bytes = (to - from) as u64;
-    live.insert(at, LiveRange { len, committed_bytes });
-    let now = COUNTS[0].fetch_add(committed_bytes, Relaxed) + committed_bytes;
-    COUNTS[1].fetch_max(now, Relaxed);
+    let adopted = remove_faulted_in(&mut book.faulted, from, to);
+    book.live.insert(at, LiveRange { len, committed_bytes });
+    let net = committed_bytes.saturating_sub(adopted);
+    if net > 0 {
+        let now = COUNTS[0].fetch_add(net, Relaxed) + net;
+        COUNTS[1].fetch_max(now, Relaxed);
+    }
 }
 
 /// The allocator object `allocator` is about to free the allocation at
@@ -139,22 +233,24 @@ pub fn freeing(allocator: usize, at: usize) {
     if at == 0 || allocator != ALLOCATOR.load(Relaxed) || !in_range(at) {
         return;
     }
-    let mut live = live();
-    let Some(range) = live.remove(&at) else {
+    let mut book = live();
+    drain_fault_ring(&mut book);
+    let Some(range) = book.live.remove(&at) else {
         return;
     };
     let Some((span_from, span_to)) = page_span(at, range.len) else {
         COUNTS[0].fetch_sub(range.committed_bytes, Relaxed);
         return;
     };
-    let below = live.range(..at).next_back().map_or(0, |(&a, r)| a.saturating_add(r.len));
-    let above = live.range(at..).next().map_or(usize::MAX, |(&a, _)| a);
+    let below = book.live.range(..at).next_back().map_or(0, |(&a, r)| a.saturating_add(r.len));
+    let above = book.live.range(at..).next().map_or(usize::MAX, |(&a, _)| a);
     let below_end = below.checked_next_multiple_of(PAGE).unwrap_or(usize::MAX);
     let from = span_from.max(below_end);
     let to = span_to.min(above & !(PAGE - 1));
-    // Subtract only the bytes actually committed for this allocation so a
-    // failed `VirtualAlloc` never underflows `COUNTS[0]`.
-    COUNTS[0].fetch_sub(range.committed_bytes, Relaxed);
+    let overlapped = remove_faulted_in(&mut book.faulted, from, to);
+    // Subtract only the bytes actually committed for this allocation (plus any
+    // tracked fault-committed pages in the decommitted span) so COUNTS[0] never drifts.
+    COUNTS[0].fetch_sub(range.committed_bytes + overlapped, Relaxed);
     if from < to {
         let started = std::time::Instant::now();
         // SAFETY: whole pages of the heap's reservation that no live
@@ -163,6 +259,39 @@ pub fn freeing(allocator: usize, at: usize) {
         unsafe { VirtualFree(from as *mut _, to - from, MEM_DECOMMIT) };
         COUNTS[DECOMMIT_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
         COUNTS[DECOMMITS].fetch_add(1, Relaxed);
+    }
+    if !book.faulted.is_empty() {
+        const RECLAIM_PER_FREE: usize = 64;
+        let mut reclaimed = 0u64;
+        let mut failed = Vec::new();
+        let mut started = None;
+        for _ in 0..RECLAIM_PER_FREE {
+            let Some(page) = book.faulted.pop_first() else {
+                break;
+            };
+            if is_page_live(&book.live, page) {
+                COUNTS[0].fetch_sub(PAGE as u64, Relaxed);
+                continue;
+            }
+            started.get_or_insert_with(std::time::Instant::now);
+            // SAFETY: `page` is a 4 KiB-aligned page inside the heap's reservation
+            // and `is_page_live` confirmed no live allocation overlaps it while `LIVE` is held.
+            if unsafe { VirtualFree(page as *mut _, PAGE, MEM_DECOMMIT) } != 0 {
+                COUNTS[0].fetch_sub(PAGE as u64, Relaxed);
+                reclaimed += 1;
+            } else {
+                failed.push(page);
+            }
+        }
+        if let Some(t) = started {
+            COUNTS[DECOMMIT_NS].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+            if reclaimed > 0 {
+                COUNTS[DECOMMITS].fetch_add(reclaimed, Relaxed);
+            }
+        }
+        for page in failed {
+            book.faulted.insert(page);
+        }
     }
 }
 
@@ -209,6 +338,7 @@ fn install() {
         if unsafe { VirtualAlloc(page as *const _, PAGE, MEM_COMMIT, PROTECT.load(Relaxed) as u32) }.is_null() {
             return EXCEPTION_CONTINUE_SEARCH;
         }
+        record_fault_page(page);
         if COUNTS[2].fetch_add(1, Relaxed) < 8 {
             tracing::warn!(
                 at = format_args!("{at:#x}"),

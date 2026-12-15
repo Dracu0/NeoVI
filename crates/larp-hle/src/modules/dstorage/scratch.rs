@@ -1,12 +1,12 @@
 //! Reuse initialized file and inflate buffers (adapted from eyyun's
 //! larpcity/larp #1544). Archive reads and decoded store hits use the same
-//! slot. Both slots together retain at most the old store reader's allowance.
+//! slot. Both slots together retain at most `RETAIN_CAP` (1 MiB) per thread.
 
 use std::cell::RefCell;
 use std::collections::TryReserveError;
 use std::ops::{Deref, DerefMut};
 
-pub(super) const RETAIN_CAP: usize = 8 << 20;
+pub(super) const RETAIN_CAP: usize = 1 << 20;
 
 #[derive(Clone, Copy)]
 enum Slot {

@@ -246,7 +246,12 @@ impl AtClose {
         self.fills.reuse();
         #[cfg(feature = "diagnostics")]
         {
-            self.kept.reuse();
+            const KEPT_MAX_BYTES: usize = 256 << 10;
+            if self.kept.capacity() > KEPT_MAX_BYTES {
+                self.kept = Vec::new();
+            } else {
+                self.kept.clear();
+            }
             self.copied.reuse();
         }
     }
