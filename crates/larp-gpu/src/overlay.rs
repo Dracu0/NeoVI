@@ -738,6 +738,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         fill(one, one, width.saturating_sub(one), (one + stripe).min(height), p.accent);
     }
     let lin = srgb_to_linear_lut();
+    let to_srgb = linear_to_srgb_lut();
     for (column, top, big, text, colour) in texts {
         let fg_lin = colour.map(|c| lin[usize::from(c)]);
         for (i, c) in text.chars().enumerate() {
@@ -769,7 +770,8 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                             let under = pixels[at];
                             pixels[at] = std::array::from_fn(|n| {
                                 let under_lin = lin[usize::from(under[n])];
-                                linear_to_srgb_u8(under_lin + (fg_lin[n] - under_lin) * c)
+                                let blended = under_lin + (fg_lin[n] - under_lin) * c;
+                                to_srgb[(blended.clamp(0.0, 1.0) * 4095.0).round() as usize]
                             });
                         }
                     }
@@ -811,11 +813,22 @@ fn srgb_to_linear_lut() -> &'static [f32; 256] {
     &LUT
 }
 
+/// Piece-wise IEC 61966-2-1 linear -> 8-bit sRGB lookup table (4096 entries).
+fn linear_to_srgb_lut() -> &'static [u8; 4096] {
+    static LUT: std::sync::LazyLock<[u8; 4096]> = std::sync::LazyLock::new(|| {
+        std::array::from_fn(|i| {
+            let c = i as f32 / 4095.0;
+            let s = if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
+            (s * 255.0).round().clamp(0.0, 255.0) as u8
+        })
+    });
+    &LUT
+}
+
 /// Converts linear light in `[0, 1]` to an 8-bit sRGB code value.
+#[cfg(test)]
 fn linear_to_srgb_u8(v: f32) -> u8 {
-    let c = v.clamp(0.0, 1.0);
-    let s = if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
-    (s * 255.0).round().clamp(0.0, 255.0) as u8
+    linear_to_srgb_lut()[(v.clamp(0.0, 1.0) * 4095.0).round() as usize]
 }
 
 /// A non-negative `f32` as an IEEE 754 binary16 half float with
@@ -880,6 +893,11 @@ fn scrgb_lut(paper_white_nits: f32) -> [u16; 256] {
     std::array::from_fn(|i| half(lin[i] * scale))
 }
 
+thread_local! {
+    static PQ_CACHE: std::cell::RefCell<(f32, crate::host::FastMap<[u8; 3], u32>)> =
+        std::cell::RefCell::new((0.0, crate::host::FastMap::default()));
+}
+
 /// Writes `picture` into `to`, rows `pitch` bytes apart, as `texel`s.
 /// The colours are display values: stored as they are in the eight- and
 /// SDR ten-bit formats (which the title's frame fills with display values),
@@ -891,8 +909,35 @@ fn scrgb_lut(paper_white_nits: f32) -> [u16; 256] {
 /// at least `picture.width * texel.bytes()`.
 pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch: usize) {
     let pq = (texel == Texel::Rgb10a2 && crate::hdr::hdr_active()).then(crate::hdr::paper_white);
-    let mut pq_cache: Option<std::collections::HashMap<[u8; 3], u32>> = None;
-    let scrgb_white = if crate::hdr::display_info().is_some() {
+    if let Some(white) = pq {
+        PQ_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            if cache.0 != white {
+                cache.0 = white;
+                cache.1.clear();
+            }
+            for y in 0..picture.height as usize {
+                let row = &picture.pixels[y * picture.width as usize..(y + 1) * picture.width as usize];
+                // SAFETY: inside the caller's rows.
+                let out = unsafe { to.add(y * pitch) };
+                for (x, &[r, g, b]) in row.iter().enumerate() {
+                    let v = if let Some(&cached) = cache.1.get(&[r, g, b]) {
+                        cached
+                    } else {
+                        let made = crate::hdr::pq_word([r, g, b], white);
+                        if cache.1.len() < 4096 {
+                            cache.1.insert([r, g, b], made);
+                        }
+                        made
+                    };
+                    // SAFETY: as above; `x` is below the width.
+                    unsafe { out.add(4 * x).cast::<u32>().write_unaligned(v) };
+                }
+            }
+        });
+        return;
+    }
+    let scrgb_white = if crate::hdr::scrgb_active() {
         crate::hdr::paper_white()
     } else {
         80.0
@@ -916,14 +961,7 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
                         .cast::<[u8; 4]>()
                         .write_unaligned([b, g, r, 255]),
                     Texel::Rgb10a2 => {
-                        let v = match pq {
-                            Some(white) => *pq_cache
-                                .get_or_insert_with(std::collections::HashMap::new)
-                                .entry([r, g, b])
-                                .or_insert_with(|| crate::hdr::pq_word([r, g, b], white)),
-                            None => rgb10a2_word([r, g, b]),
-                        };
-                        out.add(4 * x).cast::<u32>().write_unaligned(v);
+                        out.add(4 * x).cast::<u32>().write_unaligned(rgb10a2_word([r, g, b]));
                     }
                     Texel::Rgba16f => {
                         if let Some(linear) = &scrgb {
@@ -987,14 +1025,14 @@ mod copy {
                 panel_percent: (place == Place::Corner).then(super::panel_scale),
                 hdr_active: match format {
                     DXGI_FORMAT_R10G10B10A2_UNORM => crate::hdr::hdr_active(),
-                    DXGI_FORMAT_R16G16B16A16_FLOAT => crate::hdr::display_info().is_some(),
+                    DXGI_FORMAT_R16G16B16A16_FLOAT => crate::hdr::scrgb_active(),
                     _ => false,
                 },
             }
         }
     }
 
-    const UPLOAD_RING: usize = 3;
+    const UPLOAD_RING: usize = 6;
 
     #[derive(Default)]
     struct Marks {
@@ -1079,6 +1117,7 @@ mod copy {
             } else if let Some(idx) = pool.iter().position(|s| {
                 Arc::strong_count(&s.hold) == 1
                     && s.marks.lock().unwrap_or_else(|e| e.into_inner()).retired(host_done, fsr_done, sl_done)
+                    && crate::host::references(&s.buffer) == 1
             }) {
                 let old = std::mem::replace(
                     &mut pool[idx],
@@ -1110,7 +1149,8 @@ mod copy {
             while i > 0 {
                 i -= 1;
                 let idle = Arc::strong_count(&pool[i].hold) == 1
-                    && pool[i].marks.lock().unwrap_or_else(|e| e.into_inner()).retired(host_done, fsr_done, sl_done);
+                    && pool[i].marks.lock().unwrap_or_else(|e| e.into_inner()).retired(host_done, fsr_done, sl_done)
+                    && crate::host::references(&pool[i].buffer) == 1;
                 if idle {
                     dropped.push(pool.swap_remove(i));
                 }

@@ -1139,6 +1139,7 @@ struct Context {
     feature: Mutex<FeatureSlot>,
     rr_feature: Mutex<FeatureSlot>,
     rr_streak: AtomicU32,
+    rr_sr_checked: AtomicBool,
     dispatches: AtomicU64,
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
     fsr: Option<crate::fsr::Context>,
@@ -1293,6 +1294,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         feature: Mutex::default(),
         rr_feature: Mutex::default(),
         rr_streak: AtomicU32::new(0),
+        rr_sr_checked: AtomicBool::new(false),
         dispatches: AtomicU64::new(0),
         fsr,
         xess,
@@ -1873,6 +1875,17 @@ fn keep_sr_policy(explicit: Option<bool>, budget: Option<u64>) -> bool {
     explicit.unwrap_or_else(|| budget.is_some_and(|b| b > SMALL_VRAM_KEEP_SR_CEILING))
 }
 
+/// Whether an idle DLSS feature may be retired for VRAM savings. Explicit
+/// `LARP_DLSS_KEEP_SR` / `LARP_RR_PREWARM_SR` overrides win; otherwise require
+/// a known DXGI budget at or below 12 GiB so an unknown budget (`None`) does
+/// not evict live features.
+fn retire_idle_policy(explicit: Option<bool>, budget: Option<u64>) -> bool {
+    match explicit {
+        Some(keep) => !keep,
+        None => budget.is_some_and(|b| b <= SMALL_VRAM_KEEP_SR_CEILING),
+    }
+}
+
 fn rr_prewarm_allowed(explicit: Option<bool>, budget: u64, used: u64, extra: u64) -> bool {
     match explicit {
         Some(false) => false,
@@ -2107,6 +2120,25 @@ float sample_mask(Texture2D<float4> tex, uint2 dst, bool direct, float2 scale, u
     if (direct) {
         uint2 at = min(dst, max_coord);
         value = safe_mask(tex.Load(int3(int(at.x), int(at.y), 0)).r);
+    } else if (scale.x > 2.0 || scale.y > 2.0) {
+        // Use 1e-3 so subtraction stays distinct from 1.0 even near 4K/8K in f32.
+        uint2 lo = (uint2)clamp(floor(float2(dst) * scale), float2(0.0, 0.0), float2(max_coord));
+        uint2 hi = (uint2)clamp(floor((float2(dst) + 1.0) * scale - 1e-3), float2(lo), float2(max_coord));
+        uint2 span = hi - lo + uint2(1u, 1u);
+        uint2 taps = min(span, uint2(4u, 4u));
+        [loop]
+        for (uint ty = 0u; ty < taps.y; ++ty) {
+            uint sy = (taps.y == 1u)
+                ? lo.y
+                : min(lo.y + (ty * (hi.y - lo.y) + (taps.y - 1u) / 2u) / (taps.y - 1u), max_coord.y);
+            [loop]
+            for (uint tx = 0u; tx < taps.x; ++tx) {
+                uint sx = (taps.x == 1u)
+                    ? lo.x
+                    : min(lo.x + (tx * (hi.x - lo.x) + (taps.x - 1u) / 2u) / (taps.x - 1u), max_coord.x);
+                value = max(value, safe_mask(tex.Load(int3(int(sx), int(sy), 0)).r));
+            }
+        }
     } else {
         float2 pos = clamp((float2(dst) + 0.5) * scale - 0.5, float2(0.0, 0.0), float2(max_coord));
         uint2 p0 = min((uint2)floor(pos), max_coord);
@@ -2344,6 +2376,10 @@ void main(uint3 id : SV_DispatchThreadID) {
         .as_ref()
     }
 
+    pub(super) fn is_direct(src: [u32; 2], dst: [u32; 2]) -> bool {
+        src[0] == dst[0] && src[1] == dst[1]
+    }
+
     pub(super) fn combine(
         list: &HostList,
         state: &mut crate::draw::State,
@@ -2390,8 +2426,8 @@ void main(uint3 id : SV_DispatchThreadID) {
         }
         let r_valid = r_size[0] > 0 && r_size[1] > 0;
         let t_valid = t_size[0] > 0 && t_size[1] > 0;
-        let r_direct = r_size[0] >= size[0] && r_size[1] >= size[1];
-        let t_direct = t_size[0] >= size[0] && t_size[1] >= size[1];
+        let r_direct = is_direct(r_size, size);
+        let t_direct = is_direct(t_size, size);
         let flags = u32::from(r_direct)
             | (u32::from(t_direct) << 1)
             | (u32::from(r_valid) << 2)
@@ -2622,7 +2658,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             ran = true;
             let mask_state = (bias_mask::use_title()
                 && !title_mask.is_null()
-                && crate::resource::host_side(title_mask).is_some())
+                && crate::resource::host_copy(title_mask).is_some())
                 .then(|| read::<u32>(desc, MASK_STATE));
             let mask_alias = mask_state.and_then(|_| crate::resource::alias_of(title_mask));
             let (reactive_res, _restore_mask) = reactive_input(
@@ -2634,7 +2670,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             let trans_state = (bias_mask::use_title()
                 && !title_transparency.is_null()
                 && title_transparency != title_mask
-                && crate::resource::host_side(title_transparency).is_some())
+                && crate::resource::host_copy(title_transparency).is_some())
                 .then(|| read::<u32>(desc, TRANSPARENCY_STATE));
             let trans_alias = trans_state.and_then(|_| crate::resource::alias_of(title_transparency));
             let (transparency_res, _restore_transparency) = reactive_input(
@@ -2724,7 +2760,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let exposure = if ctx.flags & FFX_AUTO_EXPOSURE != 0 { None } else { input(list, exposure) };
         let mask_state = (bias_mask::use_title()
             && !title_mask.is_null()
-            && crate::resource::host_side(title_mask).is_some())
+            && crate::resource::host_copy(title_mask).is_some())
             .then(|| read::<u32>(desc, MASK_STATE));
         let mask_alias = mask_state.and_then(|_| crate::resource::alias_of(title_mask));
         let (reactive_res, restore_mask) = reactive_input(
@@ -2736,7 +2772,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let trans_state = (bias_mask::use_title()
             && !title_transparency.is_null()
             && title_transparency != title_mask
-            && crate::resource::host_side(title_transparency).is_some())
+            && crate::resource::host_copy(title_transparency).is_some())
             .then(|| read::<u32>(desc, TRANSPARENCY_STATE));
         let trans_alias = trans_state.and_then(|_| crate::resource::alias_of(title_transparency));
         let (transparency_res, restore_transparency) = reactive_input(
@@ -2772,6 +2808,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             });
         if rr_refused {
             ctx.rr_streak.store(0, Relaxed);
+            ctx.rr_sr_checked.store(false, Relaxed);
             release_idle(&ctx.rr_feature);
             if crate::rr::has_targets() {
                 crate::rr::release_guides();
@@ -2852,12 +2889,20 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                                 }
                             }
                         }
-                    } else if rr_streak >= RR_RETIRE_SR_AFTER
-                        && !keep_sr_policy(effective_keep, crate::cardmem::figures().map(|m| m.budget))
-                    {
-                        // Every in-flight list retains its own `Arc<Feature>` via `list.hold`,
-                        // so NGX release only runs once the last GPU execute finishes.
-                        release_idle(&ctx.feature);
+                    } else if rr_streak >= RR_RETIRE_SR_AFTER && !ctx.rr_sr_checked.swap(true, Relaxed) {
+                        let has_sr = ctx.feature.lock().unwrap_or_else(|e| e.into_inner()).feature.is_some();
+                        if has_sr {
+                            let budget = if effective_keep.is_none() {
+                                crate::cardmem::fresh_figures().map(|m| m.budget)
+                            } else {
+                                None
+                            };
+                            if retire_idle_policy(effective_keep, budget) {
+                                // Every in-flight list retains its own `Arc<Feature>` via `list.hold`,
+                                // so NGX release only runs once the last GPU execute finishes.
+                                release_idle(&ctx.feature);
+                            }
+                        }
                     }
                     crate::rr::took(true);
                     crate::rr::eval_succeeded();
@@ -2876,6 +2921,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
         if evaluated_reset.is_none() {
             ctx.rr_streak.store(0, Relaxed);
+            ctx.rr_sr_checked.store(false, Relaxed);
             if !crate::rr::ready() {
                 if release_idle(&ctx.rr_feature) {
                     crate::rr::release_guides();
@@ -2889,6 +2935,22 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 } else if now_frame.saturating_sub(last) >= RR_IDLE_EVICT_FRAMES {
                     crate::rr::release_guides();
                     RR_LAST_FRAME.store(RR_LAST_UNSET, Relaxed);
+                    let keep_override = keep_sr_override();
+                    let prewarm_override = rr_prewarm_override();
+                    let effective_keep = keep_override.or(prewarm_override.filter(|&v| v));
+                    let has_rr = ctx.rr_feature.lock().unwrap_or_else(|e| e.into_inner()).feature.is_some();
+                    if has_rr {
+                        let budget = if effective_keep.is_none() {
+                            crate::cardmem::fresh_figures().map(|m| m.budget)
+                        } else {
+                            None
+                        };
+                        if retire_idle_policy(effective_keep, budget) {
+                            // Every in-flight list retains its own `Arc<Feature>` via `list.hold`,
+                            // so NGX release only runs once the last GPU execute finishes.
+                            release_idle(&ctx.rr_feature);
+                        }
+                    }
                 }
             }
             list.flush_pending_barriers();
@@ -3323,6 +3385,81 @@ mod tests {
     }
 
     #[test]
+    fn mask_composite_direct_and_downscale_footprint_cover_all_scales() {
+        let coords = |dst: [u32; 2], scale: [f32; 2], max_coord: [u32; 2]| -> Vec<[u32; 2]> {
+            if scale[0] > 2.0 || scale[1] > 2.0 {
+                let lo = [
+                    ((dst[0] as f32 * scale[0]).floor()).clamp(0.0, max_coord[0] as f32) as u32,
+                    ((dst[1] as f32 * scale[1]).floor()).clamp(0.0, max_coord[1] as f32) as u32,
+                ];
+                let hi = [
+                    (((dst[0] as f32 + 1.0) * scale[0] - 1e-3).floor()).clamp(lo[0] as f32, max_coord[0] as f32) as u32,
+                    (((dst[1] as f32 + 1.0) * scale[1] - 1e-3).floor()).clamp(lo[1] as f32, max_coord[1] as f32) as u32,
+                ];
+                let taps = [(hi[0] - lo[0] + 1).min(4), (hi[1] - lo[1] + 1).min(4)];
+                let mut out = Vec::with_capacity((taps[0] * taps[1]) as usize);
+                for ty in 0..taps[1] {
+                    let sy = if taps[1] == 1 {
+                        lo[1]
+                    } else {
+                        (lo[1] + (ty * (hi[1] - lo[1]) + (taps[1] - 1) / 2) / (taps[1] - 1)).min(max_coord[1])
+                    };
+                    for tx in 0..taps[0] {
+                        let sx = if taps[0] == 1 {
+                            lo[0]
+                        } else {
+                            (lo[0] + (tx * (hi[0] - lo[0]) + (taps[0] - 1) / 2) / (taps[0] - 1)).min(max_coord[0])
+                        };
+                        out.push([sx, sy]);
+                    }
+                }
+                out
+            } else {
+                let px = ((dst[0] as f32 + 0.5) * scale[0] - 0.5).clamp(0.0, max_coord[0] as f32);
+                let py = ((dst[1] as f32 + 0.5) * scale[1] - 0.5).clamp(0.0, max_coord[1] as f32);
+                let p0 = [(px.floor() as u32).min(max_coord[0]), (py.floor() as u32).min(max_coord[1])];
+                let p1 = [(p0[0] + 1).min(max_coord[0]), (p0[1] + 1).min(max_coord[1])];
+                vec![p0, [p1[0], p0[1]], [p0[0], p1[1]], p1]
+            }
+        };
+
+        // 1x is direct; any uniform downscale, upscale, or anisotropic mismatch is not.
+        assert!(super::mask_composite::is_direct([1920, 1080], [1920, 1080]));
+        assert!(!super::mask_composite::is_direct([3840, 2160], [1920, 1080]));
+        assert!(!super::mask_composite::is_direct([1920, 1080], [1280, 720]));
+        assert!(!super::mask_composite::is_direct([1280, 720], [1920, 1080]));
+        assert!(!super::mask_composite::is_direct([1920, 720], [1920, 1080]));
+
+        // 1.5x (e.g. 6x6 -> 4x4) and 2x (e.g. 4x4 -> 2x2) stay in the 2x2 max-filter path.
+        assert_eq!(coords([0, 0], [1.5, 1.5], [5, 5]), vec![[0, 0], [1, 0], [0, 1], [1, 1]]);
+        assert_eq!(coords([2, 1], [1.5, 1.5], [5, 5]), vec![[3, 1], [4, 1], [3, 2], [4, 2]]);
+        assert_eq!(coords([1, 1], [2.0, 2.0], [3, 3]), vec![[2, 2], [3, 2], [2, 3], [3, 3]]);
+
+        // 3x Ultra Performance covers every texel in each 3x3 block without skipping the center/edge.
+        let block = coords([1, 2], [3.0, 3.0], [8, 8]);
+        assert_eq!(block.len(), 9);
+        assert_eq!(
+            block,
+            vec![[3, 6], [4, 6], [5, 6], [3, 7], [4, 7], [5, 7], [3, 8], [4, 8], [5, 8]]
+        );
+
+        // 4K edge pixel at 3x stays strictly in bounds despite f32 rounding near 3840.
+        let edge_4k = coords([1279, 719], [3.0, 3.0], [3839, 2159]);
+        assert_eq!(edge_4k.len(), 9);
+        assert_eq!(edge_4k[0], [3837, 2157]);
+        assert_eq!(edge_4k[8], [3839, 2159]);
+
+        // Anisotropic mismatches: 3x on X and 1x or 0.5x on Y avoid redundant Y taps and stay clamped.
+        assert_eq!(coords([1, 2], [3.0, 1.0], [8, 4]), vec![[3, 2], [4, 2], [5, 2]]);
+        assert_eq!(coords([1, 3], [3.0, 0.5], [8, 4]), vec![[3, 1], [4, 1], [5, 1]]);
+        // Large scale (>4x) caps at 4x4 taps while covering both endpoints inside max_coord.
+        let wide = coords([0, 0], [6.0, 6.0], [5, 5]);
+        assert_eq!(wide.len(), 16);
+        assert_eq!(wide[0], [0, 0]);
+        assert_eq!(wide[15], [5, 5]);
+    }
+
+    #[test]
     fn late_rr_creation_only_prepares_a_vacant_non_refused_sr_request() {
         let output = [1920, 1080];
         let sr = feature_request(Console::SeriesX, None, output, [1280, 720], output, true);
@@ -3367,6 +3504,13 @@ mod tests {
         assert!(super::rr_prewarm_allowed(Some(true), 11 << 30, 9 << 30, 0));
         assert!(!super::rr_prewarm_allowed(Some(true), 11 << 30, 9 << 30, super::RR_UNTRACKED_GUARD));
         assert!(!super::rr_prewarm_allowed(Some(false), 24 << 30, 4 << 30, 0));
+
+        assert!(!super::retire_idle_policy(None, None));
+        assert!(super::retire_idle_policy(None, Some(8 << 30)));
+        assert!(super::retire_idle_policy(None, Some(12 << 30)));
+        assert!(!super::retire_idle_policy(None, Some(16 << 30)));
+        assert!(!super::retire_idle_policy(Some(true), Some(8 << 30)));
+        assert!(super::retire_idle_policy(Some(false), Some(24 << 30)));
     }
 
     #[test]
