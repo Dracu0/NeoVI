@@ -3651,7 +3651,7 @@ fn worker_count() -> WorkerPlan {
     let in_world = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
         .ok().and_then(|n| n.trim().parse::<usize>().ok());
     let recover = startup_active()
-        && std::env::var_os("LARP_PIPELINE_RECOVERY").is_some_and(|v| v == "1")
+        && crate::enabled_by_default("LARP_PIPELINE_RECOVERY")
         && !QUEUE.lock().unwrap_or_else(|e| e.into_inner()).reserves_retired;
     let plan = worker_plan(logical, ram_gib, asked, larp_shader::emit::host_is_amd(), avail_phys, in_world, recover);
     tracing::info!(

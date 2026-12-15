@@ -2624,7 +2624,7 @@ impl Store {
         self.limit = kept_limit(f.target(), kept_cap());
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
-        let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
+        let asked = trim_asked_bytes(f, crate::cardmem::placement_cap_now(f));
         if asked == 0 {
             return;
         }
@@ -2715,6 +2715,20 @@ impl Store {
         }
         Some(s.bytes)
     }
+}
+
+/// Bytes of free texture-heap space [`Store::trim`] asks to reclaim: enough to
+/// keep `used + reserve` under `target`, and also reclaim kept textures once
+/// `used` crosses `placement_cap` so shadow windows and staging buffers do not
+/// spill into shared system RAM while unused kept textures sit in VRAM.
+fn trim_asked_bytes(f: crate::cardmem::Figures, placement_cap: u64) -> u64 {
+    let over_target = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
+    let over_placement = if f.budget != 0 {
+        f.used.saturating_sub(placement_cap)
+    } else {
+        0
+    };
+    over_target.max(over_placement)
 }
 
 /// An explicit launch limit takes precedence over the target-based ceiling.
@@ -4759,6 +4773,29 @@ mod kept_limit_tests {
         assert_eq!(kept_limit(u64::MAX, None), 512 << 20);
         assert_eq!(kept_limit(7680 << 20, Some(0)), 0);
         assert_eq!(kept_limit(7680 << 20, Some(1024 << 20)), 1024 << 20);
+    }
+
+    #[test]
+    fn trim_asked_bytes_reclaims_kept_textures_past_placement_cap_before_target() {
+        use super::trim_asked_bytes;
+        let budget = 7u64 << 30;
+        let cap = (budget / 10 * 8) - (512 << 20); // 8 GB card with FG/RR (~5.1 GiB)
+        let f_under = Figures { budget, system: budget, used: cap };
+        assert_eq!(trim_asked_bytes(f_under, cap), 0);
+
+        // Above placement cap (5.7 GiB > 5.1 GiB) but still below target (~6.8 GiB):
+        // actively reclaim kept textures instead of letting shadow copies spill to shared RAM.
+        let used = cap + (600 << 20);
+        let f_spill = Figures { budget, system: budget, used };
+        assert!(used + f_spill.reserve() < f_spill.target());
+        assert_eq!(trim_asked_bytes(f_spill, cap), 600 << 20);
+
+        // When over-target demand exceeds placement-cap overrun, take the larger demand.
+        let f_high = Figures { budget, system: budget, used: budget };
+        assert_eq!(
+            trim_asked_bytes(f_high, cap),
+            (f_high.used + f_high.reserve() - f_high.target()).max(f_high.used - cap)
+        );
     }
 
     #[test]
