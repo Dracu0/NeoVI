@@ -541,10 +541,69 @@ impl Shader {
             None
         };
         self.m.pair_lanes(counter)?;
+        self.m.lane_pairs = true;
         self.threads = Some([group / 2, 1, 1]);
         self.wave_size = Some(32);
         self.flags |= flags::WAVE_OPS;
         Ok(())
+    }
+
+    pub(crate) fn sync_lds_global(&mut self) {
+        match self.m.resolve_lds_state() {
+            super::bitcode::LdsState::Valid { global, dwords } => {
+                self.lds = Some(global);
+                self.lds_dwords = dwords;
+            }
+            super::bitcode::LdsState::Absent => {
+                if self.lds.take().is_some() {
+                    self.lds_dwords = 0;
+                }
+            }
+            super::bitcode::LdsState::Unsupported => {}
+        }
+    }
+
+    pub(crate) fn try_fold_mesh_wave32(&mut self, passes: u32) -> bool {
+        if passes & super::bitcode::opt::FOLD == 0
+            || !super::w14_mesh_workgroup_fold_enabled()
+            || !super::host_uses_wave32()
+        {
+            return false;
+        }
+        let Some(mesh) = self.mesh else {
+            return false;
+        };
+        if mesh.topology != 2 || self.lds_dwords != 0 || self.lds.is_some() {
+            return false;
+        }
+        if self.wave_size.is_some_and(|w| w != 32) {
+            return false;
+        }
+        let Some([threads, 1, 1]) = self.threads else {
+            return false;
+        };
+        if threads <= 32 || threads % 32 != 0 || threads > 128 {
+            return false;
+        }
+        let fold_passes = threads / 32;
+        if let Some((preheader, header, latch)) = self.m.fold_mesh_wave32_ex(fold_passes, self.t.i32) {
+            if super::w14_mesh_workgroup_fold_v2_enabled() {
+                self.m.hoist_folded_mesh_reads_at(preheader, header, latch);
+            }
+            if super::mesh_fold_dyn() {
+                let post = passes
+                    & (super::bitcode::opt::FOLD
+                        | super::bitcode::opt::DEAD
+                        | super::bitcode::opt::LOADS);
+                if post != 0 {
+                    self.m.optimise_cleanup(post);
+                }
+            }
+            self.threads = Some([32, 1, 1]);
+            true
+        } else {
+            false
+        }
     }
 
     /// The thread-group shared memory: `[lds_dwords x i32]` in address
@@ -1051,8 +1110,74 @@ impl Shader {
         // Keep non-uniform marks across all stages on AMD (larp-amd 9fc9808c00).
         self.m.set_keep_non_uniform(amd_heap_forms);
         let passes = super::shader_opt() & (super::bitcode::opt::MODULE | super::bitcode::opt::OPT_IN);
+        let mut rewrote = false;
+        if super::rayquery_dead_lds_enabled()
+            && self.mesh.is_none()
+            && !self.pixel
+            && self.geometry.is_none()
+            && self.threads.is_some()
+            && self.lds_dwords > 0
+        {
+            let new_lds = self.m.strip_dead_lds(self.lds_dwords);
+            if new_lds != self.lds_dwords {
+                rewrote = true;
+            }
+            self.lds_dwords = new_lds;
+            self.sync_lds_global();
+        }
+        let preloaded = if super::w5_e2_lds_preload_enabled()
+            && !self.pixel
+            && self.mesh.is_none()
+            && let Some(ht) = self.host_threads()
+        {
+            self.m
+                .preload_loop_uniform_lds(ht, &mut self.lds, &mut self.lds_dwords)
+        } else {
+            false
+        };
+        rewrote |= preloaded;
         if passes != 0 {
-            self.m.optimise(passes);
+            let ctx = super::bitcode::opt::OptContext {
+                is_compute: self.threads.is_some()
+                    && self.mesh.is_none()
+                    && self.geometry.is_none(),
+                is_mesh: self.mesh.is_some(),
+                threads: self.threads,
+                wave_size: self.wave_size,
+                host_wave: if super::host_uses_wave32() { 32 } else { 64 },
+                title_lds_dwords: self.lds_dwords,
+                total_lds_dwords: self.lds_dwords,
+            };
+            if passes & super::bitcode::opt::LOADS != 0 && !self.m.lane_pairs {
+                self.m.checked_rewrite(|m| m.join_table_words() != 0);
+            }
+            self.m.optimise_with(passes, &ctx);
+            self.sync_lds_global();
+            let cleanup = passes & (super::bitcode::opt::DEAD | super::bitcode::opt::FOLD);
+            if preloaded && cleanup != 0 {
+                self.m.optimise_cleanup(cleanup);
+                self.sync_lds_global();
+            }
+            if self.mesh.is_some()
+                && passes & super::bitcode::opt::FOLD != 0
+                && self.m.checked_rewrite(|m| m.merge_mesh_guards())
+            {
+                self.m.optimise_cleanup(cleanup);
+                self.sync_lds_global();
+            }
+            let exact = self.m.exact_mesh_counts
+                && !self.m.lane_pairs
+                && self.mesh.is_some_and(|mesh| mesh.topology == 2)
+                && passes & super::bitcode::opt::FOLD != 0;
+            let mesh_folded = self.try_fold_mesh_wave32(passes);
+            if exact
+                && !mesh_folded
+                && self.threads == Some([128, 1, 1])
+                && self.lds_dwords == 0
+                && self.m.checked_rewrite(|m| m.early_mesh_counts())
+            {
+                self.m.optimise_cleanup(cleanup);
+            }
             if (self.threads.is_some() || self.pixel)
                 && self.mesh.is_none()
                 && self.geometry.is_none()
@@ -1060,6 +1185,9 @@ impl Shader {
             {
                 self.m.guard_material_work();
             }
+            rewrote |= mesh_folded;
+        }
+        if passes != 0 || rewrote {
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::ROVS, used.rovs),

@@ -7,6 +7,7 @@
 //! console-only intrinsics, so the GFX10 code is translated in general.
 
 pub mod bvh;
+pub mod det;
 pub mod dxbc;
 pub mod dxil;
 pub mod emit;
@@ -17,6 +18,7 @@ pub mod native;
 pub mod resource;
 pub mod spill;
 pub mod structure;
+mod tile_alloc;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
@@ -69,19 +71,37 @@ pub enum ShaderError {
 pub fn sources() -> &'static [&'static str] {
     &[
         include_str!("bvh.rs"),
+        include_str!("det.rs"),
         include_str!("dxbc.rs"),
         include_str!("dxil.rs"),
         include_str!("emit/abi.rs"),
         include_str!("emit/alike.rs"),
         include_str!("emit/bitcode.rs"),
+        include_str!("emit/bitcode/lds_preload.rs"),
+        include_str!("emit/bitcode/load_vec.rs"),
         include_str!("emit/bitcode/loops.rs"),
+        include_str!("emit/bitcode/mesh_fold.rs"),
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/opt/amd_branches.rs"),
+        include_str!("emit/bitcode/opt/bounded_loops.rs"),
+        include_str!("emit/bitcode/opt/cbv_remat.rs"),
+        include_str!("emit/bitcode/opt/finite_legacy_mul.rs"),
+        include_str!("emit/bitcode/opt/flm3.rs"),
+        include_str!("emit/bitcode/opt/flm_bounds.rs"),
+        include_str!("emit/bitcode/opt/gfx_flow.rs"),
         include_str!("emit/bitcode/opt/guarded.rs"),
         include_str!("emit/bitcode/opt/guarded_facts.rs"),
+        include_str!("emit/bitcode/opt/mesh_fold_v2.rs"),
+        include_str!("emit/bitcode/opt/pressure.rs"),
+        include_str!("emit/bitcode/opt/trial.rs"),
+        include_str!("emit/bitcode/opt/vodka_passes.rs"),
         // A single-wave compute group with a divergent loop barrier can need
         // lane pairs even without an entry in the rules by hash.
         include_str!("emit/bitcode/pairs.rs"),
+        include_str!("emit/bitcode/reuse.rs"),
+        include_str!("emit/bitcode/structural.rs"),
+        include_str!("emit/bitcode/uniform_analysis.rs"),
+        include_str!("emit/bitcode/uniformity.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
         include_str!("emit/counted.rs"),
@@ -104,6 +124,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/shader/nonuniform.rs"),
         include_str!("emit/sites.rs"),
         include_str!("emit/threading.rs"),
+        include_str!("emit/tile_balance.rs"),
         include_str!("emit/validator.rs"),
         include_str!("emit/wave.rs"),
         include_str!("gfx10/fields.rs"),
@@ -117,6 +138,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("resource.rs"),
         include_str!("spill.rs"),
         include_str!("structure.rs"),
+        include_str!("tile_alloc.rs"),
     ]
 }
 
@@ -132,17 +154,24 @@ pub const SWITCHES: &[&str] = &[
     "LARP_ABI_WIDE_LOADS",
     "LARP_ADA_FEEDBACK",
     "LARP_BINDLESS_WIDE",
+    "LARP_BOUNDED_LOOPS",
     "LARP_BOUNDED_ROOT_BYTES",
     "LARP_BUNDLE_TABLE_SRVS",
     "LARP_BVH_FENCES",
     "LARP_CLASSIFIER_UINT",
     "LARP_COHERENT_VIEWS",
     "LARP_COMMITTED_GUARD",
+    "LARP_E3_FMAD_CONTRACT",
+    "LARP_E3_LOAD_VEC_WIDE",
+    "LARP_E3_MESH_FOLD_DYN",
+    "LARP_E3_UNIFORM_VIEWID",
     "LARP_EARLY_DEPTH_RECOVER",
     "LARP_EXACT_VIEW_ID",
     "LARP_EXEC_CLEANUP",
     "LARP_EXEC_EDGES",
     "LARP_F16_NATIVE",
+    "LARP_FLM3",
+    "LARP_FLM_FMAD",
     "LARP_FORWARD_RAW_LANES",
     "LARP_GFX_REG_OPT",
     "LARP_HALF_INDEX",
@@ -152,6 +181,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_INPUT_CASTS",
     "LARP_INTERP_HIGH_HALF",
     "LARP_JOINED_TABLES",
+    "LARP_LEGACY_MUL_ZERO_SIGN",
     "LARP_LIGHTING_GATES",
     "LARP_LOCAL_INPUTS",
     "LARP_LOCAL_LANE_READS",
@@ -166,6 +196,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_MESH_THREAD_BOUNDS",
     "LARP_NEXTGEN_CODEGEN",
     "LARP_NO_LIVE_QUADS",
+    "LARP_OPT_ACTIVE",
     "LARP_PACKED_SHIFTS",
     "LARP_PAIRED_SHADOWS",
     "LARP_PINGPONG_EXCHANGE",
@@ -187,7 +218,10 @@ pub const SWITCHES: &[&str] = &[
     "LARP_SMEM_PACK",
     "LARP_SMEM_RANGE",
     "LARP_STAGE_WEIGHTS",
+    "LARP_TILE_ALLOC_PATCH",
+    "LARP_TILE_BALANCE_CLAMP",
     "LARP_UNIFIED_ABI_PLANNER",
+    "LARP_W32_CBV_REMAT",
     "LARP_WAVE32_INTRINSICS",
     "LARP_WAVE_FAST_SKIP",
     "LARP_WAVE_UNIFORM_OPT",

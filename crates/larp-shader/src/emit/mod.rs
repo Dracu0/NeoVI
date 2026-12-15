@@ -125,6 +125,7 @@ mod rect;
 mod sampler;
 mod shader;
 mod threading;
+pub(crate) mod tile_balance;
 pub mod validator;
 mod wave;
 
@@ -642,6 +643,7 @@ fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
     // reads it: every form and retry below starts from this program (as Darner's
     // `translate_plain`).
     postfx::apply(&mut native);
+    tile_balance::apply(c.raw, &mut native);
     let p = crate::spill::build(&native)?;
     // Host ray queries in place of listed structure walks ([`sites`]); as before if that
     // form does not translate.
@@ -1621,6 +1623,30 @@ fn choose_form(
             }
         }
     }
+    if native.stage == HwStage::Cs
+        && !host_uses_wave32()
+        && matches!(&original, Some(Err(ShaderError::Unsupported { what, .. })) if lower::needs_every_lane(what))
+    {
+        let form = |p: Option<ir::Program>| {
+            p.and_then(|p| {
+                let st = structure::structure(&p).ok()?;
+                let io = io::raise(&p, native).ok()?;
+                let res = resource::track(&p, &native.layout, native.stage, Some(&st)).ok()?;
+                Some((p, st, io, res))
+            })
+        };
+        let kept = ir::with_gone(true, || {
+            [ir::without_early_outs(p), ir::without_skips(p, false)]
+                .into_iter()
+                .find_map(|again| {
+                    let (p, st, io, res) = form(again)?;
+                    emit_program(c, native, &p, &st, &io, &res, meta.idle_lds).ok()
+                })
+        });
+        if let Some((shader, _)) = kept {
+            return Ok(shader);
+        }
+    }
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
     // trace programs), or a scalar descriptor joined there (`lower::Lower::split_join`): right
     // once the wave takes that skip together ([`widen_seeded`]; the lowering has named the
@@ -2590,4 +2616,284 @@ mod paired_retry_tests {
         let result = paired_or_refused(Ok(host_shader()), paired, 0x1234, false);
         assert!(matches!(result, Ok(shader) if shader.stage == HwStage::Cs));
     }
+}
+
+thread_local! {
+    static W14_FINITE_LEGACY_MUL_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static E3_FMAD_CONTRACT_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static E3_UNIFORM_VIEWID_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static FLM_FMAD_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static LEGACY_MUL_ZERO_SIGN_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static LOAD_VECTORIZE_ALIGN_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static E3_LOAD_VEC_WIDE_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static W14_MESH_FOLD_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static W14_MESH_FOLD_V2_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static E3_MESH_FOLD_DYN_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static W5_E2_LDS_PRELOAD_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static RAYQUERY_DEAD_LDS_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static W32_CBV_REMAT_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn parse_opt_active_flag_default(raw: &str, name: &str, default: bool) -> bool {
+    let mut out = default;
+    for tok in raw.split(|c: char| c == ',' || c == ';' || c.is_ascii_whitespace()) {
+        let tok = tok.trim();
+        let Some((k, v)) = tok.split_once('=') else {
+            continue;
+        };
+        if k.trim().eq_ignore_ascii_case(name) {
+            let vl = v.trim().to_ascii_lowercase();
+            if matches!(vl.as_str(), "0" | "off" | "false" | "no") {
+                out = false;
+            } else if matches!(vl.as_str(), "1" | "on" | "true" | "yes") {
+                out = true;
+            }
+        }
+    }
+    out
+}
+
+fn parse_env_or_opt_flag(env_var: &str, opt_name: &str, default: bool) -> bool {
+    if let Ok(v) = std::env::var(env_var) {
+        let vl = v.trim().to_ascii_lowercase();
+        if matches!(vl.as_str(), "0" | "off" | "false" | "no") {
+            return false;
+        }
+        if matches!(vl.as_str(), "1" | "on" | "true" | "yes") {
+            return true;
+        }
+    }
+    parse_opt_active_flag_default(
+        &std::env::var("LARP_OPT_ACTIVE").unwrap_or_default(),
+        opt_name,
+        default,
+    )
+}
+
+fn with_opt_override<R>(
+    slot: &'static std::thread::LocalKey<std::cell::Cell<Option<bool>>>,
+    on: bool,
+    f: impl FnOnce() -> R,
+) -> R {
+    crate::with_translation_setting(slot, Some(on), f)
+}
+
+pub(crate) fn flm3_enabled() -> bool {
+    static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    match *ENV.get_or_init(|| {
+        std::env::var("LARP_FLM3")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(|v| {
+                !matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "0" | "off" | "false" | "no"
+                )
+            })
+    }) {
+        Some(v) => v,
+        None => !w14_finite_legacy_mul_enabled(),
+    }
+}
+
+pub fn w14_finite_legacy_mul_enabled() -> bool {
+    if let Some(v) = W14_FINITE_LEGACY_MUL_OVR.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_opt_active_flag_default(
+            &std::env::var("LARP_OPT_ACTIVE").unwrap_or_default(),
+            "W14-FINITE-LEGACY-MUL",
+            false,
+        )
+    })
+}
+
+pub fn with_w14_finite_legacy_mul<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    with_opt_override(&W14_FINITE_LEGACY_MUL_OVR, on, f)
+}
+
+pub fn e3_fmad_contract_enabled() -> bool {
+    if let Some(v) = E3_FMAD_CONTRACT_OVR.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_env_or_opt_flag("LARP_E3_FMAD_CONTRACT", "E3-FMAD-CONTRACT", true))
+}
+
+pub fn with_e3_fmad_contract<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    with_opt_override(&E3_FMAD_CONTRACT_OVR, on, f)
+}
+
+pub fn flm_fmad_enabled() -> bool {
+    if let Some(v) = FLM_FMAD_OVR.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_env_or_opt_flag("LARP_FLM_FMAD", "FLM-FMAD", false))
+}
+
+pub fn with_flm_fmad<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    with_opt_override(&FLM_FMAD_OVR, on, f)
+}
+
+pub fn legacy_mul_zero_sign_enabled() -> bool {
+    if let Some(v) = LEGACY_MUL_ZERO_SIGN_OVR.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_env_or_opt_flag("LARP_LEGACY_MUL_ZERO_SIGN", "LEGACY-MUL-ZERO-SIGN", false)
+    })
+}
+
+pub fn with_legacy_mul_zero_sign<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    with_opt_override(&LEGACY_MUL_ZERO_SIGN_OVR, on, f)
+}
+
+pub(crate) fn bounded_loops_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_BOUNDED_LOOPS")
+            .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"))
+    })
+}
+
+pub fn e3_uniform_viewid_enabled() -> bool {
+    if let Some(v) = E3_UNIFORM_VIEWID_OVR.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_env_or_opt_flag("LARP_E3_UNIFORM_VIEWID", "E3-UNIFORM-VIEWID", false))
+}
+
+pub fn with_e3_uniform_viewid<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    with_opt_override(&E3_UNIFORM_VIEWID_OVR, on, f)
+}
+
+pub fn load_vectorize_align_enabled() -> bool {
+    if let Some(v) = LOAD_VECTORIZE_ALIGN_OVR.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_opt_active_flag_default(
+            &std::env::var("LARP_OPT_ACTIVE").unwrap_or_default(),
+            "W5-LOAD-VECTORIZE-ALIGN",
+            true,
+        )
+    })
+}
+
+pub fn with_load_vectorize_align<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    with_opt_override(&LOAD_VECTORIZE_ALIGN_OVR, on, f)
+}
+
+pub fn e3_load_vec_wide_enabled() -> bool {
+    if let Some(v) = E3_LOAD_VEC_WIDE_OVR.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_env_or_opt_flag("LARP_E3_LOAD_VEC_WIDE", "E3-LOAD-VEC-WIDE", false))
+}
+
+pub fn w14_mesh_workgroup_fold_enabled() -> bool {
+    if let Some(v) = W14_MESH_FOLD_OVR.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_opt_active_flag_default(
+            &std::env::var("LARP_OPT_ACTIVE").unwrap_or_default(),
+            "W14-MESH-WORKGROUP-FOLD",
+            true,
+        )
+    })
+}
+
+pub fn with_w14_mesh_workgroup_fold<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    with_opt_override(&W14_MESH_FOLD_OVR, on, f)
+}
+
+pub fn w14_mesh_workgroup_fold_v2_enabled() -> bool {
+    if let Some(v) = W14_MESH_FOLD_V2_OVR.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_opt_active_flag_default(
+            &std::env::var("LARP_OPT_ACTIVE").unwrap_or_default(),
+            "W14-MESH-WORKGROUP-FOLD-V2",
+            true,
+        )
+    })
+}
+
+pub fn with_w14_mesh_workgroup_fold_v2<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    with_opt_override(&W14_MESH_FOLD_V2_OVR, on, f)
+}
+
+pub fn e3_mesh_fold_dyn_enabled() -> bool {
+    if let Some(v) = E3_MESH_FOLD_DYN_OVR.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_env_or_opt_flag("LARP_E3_MESH_FOLD_DYN", "E3-MESH-FOLD-DYN", true))
+}
+
+pub fn with_e3_mesh_fold_dyn<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    with_opt_override(&E3_MESH_FOLD_DYN_OVR, on, f)
+}
+
+pub(crate) fn mesh_fold_dyn() -> bool {
+    e3_mesh_fold_dyn_enabled()
+}
+
+pub fn w5_e2_lds_preload_enabled() -> bool {
+    if let Some(v) = W5_E2_LDS_PRELOAD_OVR.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_opt_active_flag_default(
+            &std::env::var("LARP_OPT_ACTIVE").unwrap_or_default(),
+            "W5-E2-LDS-PRELOAD",
+            false,
+        )
+    })
+}
+
+pub fn with_w5_e2_lds_preload<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    with_opt_override(&W5_E2_LDS_PRELOAD_OVR, on, f)
+}
+
+pub fn rayquery_dead_lds_enabled() -> bool {
+    if let Some(v) = RAYQUERY_DEAD_LDS_OVR.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_opt_active_flag_default(
+            &std::env::var("LARP_OPT_ACTIVE").unwrap_or_default(),
+            "W5-RAYQUERY-DEAD-LDS",
+            false,
+        )
+    })
+}
+
+pub fn with_rayquery_dead_lds<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    with_opt_override(&RAYQUERY_DEAD_LDS_OVR, on, f)
+}
+
+pub fn w32_cbv_remat_enabled() -> bool {
+    if let Some(v) = W32_CBV_REMAT_OVR.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_env_or_opt_flag("LARP_W32_CBV_REMAT", "W32-CBV-REMAT", false))
+}
+
+pub fn with_w32_cbv_remat<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    with_opt_override(&W32_CBV_REMAT_OVR, on, f)
 }

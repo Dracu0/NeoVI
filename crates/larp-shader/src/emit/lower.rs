@@ -3329,7 +3329,17 @@ pub fn set_host_amd(on: bool) {
 
 /// Whether [`set_host_amd`] said the host GPU is AMD's.
 pub fn host_is_amd() -> bool {
+    #[cfg(test)]
+    if let Some(amd) = TEST_HOST_AMD.get() {
+        return amd;
+    }
     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: override [`host_is_amd`] without touching the process-wide flag.
+    pub(super) static TEST_HOST_AMD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 static HOST_RDNA2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -4318,6 +4328,13 @@ impl<'a> Lower<'a> {
                 });
             if console_lanes || one_wave && s.lds_dwords > 0 || needs_first_lane_wave {
                 s.wave_size = Some(wave);
+            } else if host_is_amd() && (s.lds_dwords == 0 || !x.native.wave64) {
+                // On AMD RDNA (2/3/4), omitting `WaveSize` lets `amdxc64` default
+                // wave-size-independent compute shaders to Wave64 (`VOPD=0`, half VGPR
+                // occupancy). Requesting `WaveSize(32)` unlocks dual-issue `v_dual_*` and
+                // doubles VGPR occupancy when the shader uses no LDS or was already Wave32
+                // on console (`R10 fd58300`).
+                s.wave_size = Some(32);
             }
         }
         let mut no_barrier = HashSet::new();
@@ -7968,9 +7985,18 @@ impl<'a> Lower<'a> {
             let product = self.s.m.bin(c, Bin::Mul, a, b);
             let zero = self.s.m.f32(0);
             let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
-            return self.s.m.select(c, z, zero, product);
+            let sel = self.s.m.select(c, z, zero, product);
+            self.s.m.mark_legacy_mul_guard(sel);
+            if let V::Inst(i) = sel {
+                self.s.m.legacy_mul_sites.insert(i);
+            }
+            return sel;
         }
         let product = legacy_product(&mut self.s.m, c, a, b, false);
+        self.s.m.mark_legacy_mul_guard(product);
+        if let V::Inst(i) = product {
+            self.s.m.legacy_mul_sites.insert(i);
+        }
         product
     }
 
@@ -15076,7 +15102,9 @@ impl<'a> Lower<'a> {
                     }
                     _ => {
                         let m = self.legacy_mul(inst, a, bb);
-                        self.s.m.bin(c, Bin::Add, m, acc)
+                        let r = self.s.m.bin(c, Bin::Add, m, acc);
+                        self.s.m.mark_legacy_mad_site(r, m);
+                        r
                     }
                 };
                 float(self, r)
@@ -15092,6 +15120,9 @@ impl<'a> Lower<'a> {
                     self.s.m.bin(c, Bin::Mul, a, bb)
                 };
                 let r = self.s.m.bin(c, Bin::Add, m, cc);
+                if legacy {
+                    self.s.m.mark_legacy_mad_site(r, m);
+                }
                 float(self, r)
             }
             "v_max3_f32" | "v_min3_f32" | "v_med3_f32" => {
@@ -19652,6 +19683,7 @@ impl<'a> Lower<'a> {
         };
         let limit = self.s.m.i32(limit);
         let over = self.s.m.cmp(c, p, next, limit);
+        self.s.m.mark_loop_limit_guard(over);
         if super::loop_report() {
             // The loop report: the lanes the limit stops here say which
             // program and loop, in a block only they run. The back edge
@@ -21621,5 +21653,299 @@ mod smem_pack_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod wave64_early_out_tests {
+    use super::int_image_load_tests::dxil_records;
+    use crate::emit::HostShader;
+    use crate::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
+    };
+    use crate::{ShaderError, io, ir, resource, structure};
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+    const S_BARRIER: u32 = 0xBF8A_0000;
+    const EXEC_LO: u32 = 126;
+    const VCC_LO: u32 = 106;
+    const V_ADD_F16: u32 = 0x032;
+
+    const fn sop1(op: u32, sdst: u32, src0: u32) -> u32 {
+        0xBE80_0000 | sdst << 16 | op << 8 | src0
+    }
+
+    const fn sop2(op: u32, sdst: u32, src0: u32, src1: u32) -> u32 {
+        0x8000_0000 | op << 23 | sdst << 16 | src1 << 8 | src0
+    }
+
+    const fn vop2(op: u32, vdst: u32, src0: u32, vsrc1: u32) -> u32 {
+        op << 25 | vdst << 17 | vsrc1 << 9 | src0
+    }
+
+    const fn vop3(op: u32, vdst: u32, src: [u32; 3]) -> [u32; 2] {
+        [0xD400_0000 | op << 16 | vdst, src[0] | src[1] << 9 | src[2] << 18]
+    }
+
+    const fn lanes_xor(k: u32) -> u32 {
+        let mut sel = 0;
+        let mut lane = 0;
+        while lane < 8 {
+            sel |= (lane ^ k) << (3 * lane);
+            lane += 1;
+        }
+        sel
+    }
+
+    fn half_sum_of_v2() -> Vec<u32> {
+        let mut words = vec![sop1(0x25, 22, 193)];
+        words.extend(vop3(0x101, 1, [128, 256 + 2, 22]));
+        for k in [1, 2, 4] {
+            words.extend([vop2(V_ADD_F16, 1, 0xE9, 1), 1 | lanes_xor(k) << 8]);
+        }
+        words.extend([vop2(V_ADD_F16, 1, 0xFA, 1), 1 | 0x140 << 8 | 1 << 19 | 0xF << 24 | 0xF << 28]);
+        words.extend(vop3(0x378, 2, [256 + 1, 128, 128]));
+        words.push(vop2(V_ADD_F16, 1, 256 + 2, 1));
+        words.extend(vop3(0x360, 24, [256 + 1, 160, 0]));
+        words.push(vop2(V_ADD_F16, 1, 24, 1));
+        words.extend(vop3(0x360, 24, [256 + 1, 128, 0]));
+        words.push(sop1(0x04, EXEC_LO, 22));
+        words
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum EarlyOut {
+        None,
+        Near,
+        Far,
+    }
+
+    fn far_jump_over(skipped: usize) -> [u32; 5] {
+        [
+            sop1(0x1F, 14, 0),
+            sop2(0x00, 14, 14, 0xFF),
+            4 * (4 + skipped as u32),
+            sop2(0x04, 15, 15, 0x80),
+            sop1(0x20, 0, 14),
+        ]
+    }
+
+    fn setup() -> Vec<u32> {
+        let mut words = vec![sop1(0x03, 5, 0x80)];
+        words.extend([0x3D << 26 | 0x02 << 18 | 8 << 6 | 4 >> 1, 125 << 25]);
+        words.push(0x7E00_0000 | 2 << 17 | 0x01 << 9 | 256);
+        words
+    }
+
+    const fn store_dword(vdata: u32, offset: u32) -> [u32; 2] {
+        [0x38 << 26 | 0x1C << 18 | offset, 0x80 << 24 | 2 << 16 | vdata << 8]
+    }
+
+    fn program_whose_skip_joins_a_store_after_the_mask_is_restored() -> NativeProgram {
+        let mut words = setup();
+        let mut region = half_sum_of_v2();
+        region.push(0x7E00_0000 | 0x01 << 9 | 24);
+        region.extend(store_dword(0, 0));
+        words.push(0x7C00_0000 | 0xC4 << 17);
+        words.push(sop1(0x24, 20, VCC_LO));
+        words.push(0xBF80_0000 | 8 << 16 | region.len() as u32);
+        words.extend(region);
+        words.push(sop1(0x04, EXEC_LO, 20));
+        words.push(0x7E00_0000 | 3 << 17 | 0x01 << 9 | 0x81);
+        words.extend(store_dword(3, 4));
+        words.push(S_ENDPGM);
+        native(words)
+    }
+
+    fn group_whose_skip_joins_a_barrier() -> NativeProgram {
+        let mut words = setup();
+        let mut region = half_sum_of_v2();
+        region.push(0x7E00_0000 | 0x01 << 9 | 24);
+        region.extend(store_dword(0, 0));
+        words.push(0x7C00_0000 | 0xC4 << 17);
+        words.push(sop1(0x24, 20, VCC_LO));
+        words.push(0xBF80_0000 | 8 << 16 | region.len() as u32);
+        words.extend(region);
+        words.push(S_BARRIER);
+        words.push(S_ENDPGM);
+        let mut group = native(words);
+        group.io = StageIo::Cs(ComputeIo {
+            rsrc2: 5 << 1,
+            threads: [128, 1, 1],
+        });
+        group
+    }
+
+    fn program(early_out: EarlyOut, restore: bool) -> NativeProgram {
+        let mut words = setup();
+        let mut tail = half_sum_of_v2();
+        if restore {
+            tail.push(sop2(0x11, EXEC_LO, EXEC_LO, 20));
+        }
+        tail.push(0x7E00_0000 | 0x01 << 9 | 24);
+        tail.extend(store_dword(0, 0));
+        if !matches!(early_out, EarlyOut::None) {
+            words.push(0x7C00_0000 | 0xC4 << 17);
+            words.push(sop1(0x24, 20, VCC_LO));
+        }
+        match early_out {
+            EarlyOut::None => {}
+            EarlyOut::Near => words.push(0xBF80_0000 | 8 << 16 | tail.len() as u32),
+            EarlyOut::Far => {
+                let jump = far_jump_over(tail.len());
+                words.push(0xBF80_0000 | 9 << 16 | jump.len() as u32);
+                words.extend(jump);
+            }
+        }
+        words.extend(tail);
+        words.push(S_ENDPGM);
+        native(words)
+    }
+
+    fn native(words: Vec<u32>) -> NativeProgram {
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 8,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 5 << 1,
+                threads: [64, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    }
+
+    fn emitted(native: &NativeProgram) -> Result<HostShader, ShaderError> {
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+        let io = io::raise(&p, native).expect("io::raise");
+        let c = crate::dxbc::Container {
+            digest: [0; 16],
+            version: (0, 0),
+            size: 0,
+            parts: Vec::new(),
+            raw: &[],
+        };
+        let wave32 = super::TEST_HOST_WAVE32.replace(Some(false));
+        let shader = crate::emit::emit(&c, native, &p, &st, &io, &res);
+        super::TEST_HOST_WAVE32.set(wave32);
+        shader
+    }
+
+    fn declares(dxil: &[u8], name: &str) -> bool {
+        let mut found = false;
+        dxil_records(dxil, |blk, code, ops| {
+            let chars = match (blk, code) {
+                (14, 1) => ops.get(1..),
+                (14, 3) => ops.get(2..),
+                _ => None,
+            };
+            if let Some(chars) = chars {
+                let text: String = chars.iter().map(|&c| char::from(c as u8)).collect();
+                found |= text == name;
+            }
+        });
+        found
+    }
+
+    fn rets(dxil: &[u8]) -> usize {
+        let mut n = 0;
+        dxil_records(dxil, |blk, code, _| n += usize::from(blk == 12 && code == 10));
+        n
+    }
+
+    #[test]
+    fn a_wave64_skip_to_a_group_barrier_keeps_every_wave_to_the_barrier() {
+        let shader = emitted(&group_whose_skip_joins_a_barrier()).expect("a half sum skipped to a group barrier");
+        assert_eq!(rets(&shader.dxil), 1);
+        assert!(!declares(&shader.dxil, "dx.op.waveAnyTrue"));
+        assert!(declares(&shader.dxil, "dx.op.barrier"));
+    }
+
+    #[test]
+    fn a_wave64_skip_to_a_join_that_restores_the_mask_and_stores_keeps_every_wave_to_the_join() {
+        let shader = emitted(&program_whose_skip_joins_a_store_after_the_mask_is_restored())
+            .expect("a half sum skipped to a join that stores");
+        assert_eq!(rets(&shader.dxil), 1);
+    }
+
+    #[test]
+    fn a_wave64_half_sum_where_every_lane_runs_needs_no_test_of_lanes_left() {
+        let shader = emitted(&program(EarlyOut::None, false)).expect("a half sum run by every lane");
+        assert!(!declares(&shader.dxil, "dx.op.waveAnyTrue"));
+    }
+
+    #[test]
+    fn a_wave64_half_sum_behind_an_early_out_translates_cleanly_on_wave64_host() {
+        for early_out in [EarlyOut::Near, EarlyOut::Far] {
+            let shader = emitted(&program(early_out, false))
+                .unwrap_or_else(|e| panic!("a half sum behind a {early_out:?} early-out: {e:?}"));
+            // NeoVI handles masked wave64 half-sums directly via waveActiveBallot
+            // (or via early-out retranslation with waveAnyTrue).
+            assert!(
+                declares(&shader.dxil, "dx.op.waveActiveBallot")
+                    || declares(&shader.dxil, "dx.op.waveAnyTrue"),
+                "{early_out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn amd_host_requests_wave32_for_lds_free_compute_shader() {
+        let mut words = setup();
+        words.push(0x7E00_0000 | 3 << 17 | 0x01 << 9 | 0x81);
+        words.extend(store_dword(3, 0));
+        words.push(S_ENDPGM);
+        let prog = native(words);
+        let p = ir::build(&prog.code, prog.wave64, prog.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &prog.layout, prog.stage, Some(&st)).expect("track");
+        let io = io::raise(&p, &prog).expect("io::raise");
+        let parts = super::Parts {
+            native: &prog,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        };
+        let prev_amd = super::TEST_HOST_AMD.replace(Some(true));
+        let prev_w32 = super::TEST_HOST_WAVE32.replace(Some(false));
+        let lowered = super::lower(&parts).expect("lower on AMD");
+        super::TEST_HOST_WAVE32.set(prev_w32);
+        super::TEST_HOST_AMD.set(prev_amd);
+        assert_eq!(lowered.wave_size, Some(32));
     }
 }
