@@ -1143,4 +1143,9 @@ export default {
   "Lazy On": "الكسولة مفعّلة",
   "Lazy Off": "الكسولة معطّلة",
   "{0} threads": "{0} خيوط",
+  "5x": "5x",
+  "6x": "6x",
+  "Frame Warp reach": "مدى Frame Warp",
+  "Falling rain": "المطر المتساقط",
+  "Intel XeSS Frame Generation supports up to 4×.": "تدعم Intel XeSS لتوليد الإطارات حتى 4×.",
 } satisfies Record<string, string>

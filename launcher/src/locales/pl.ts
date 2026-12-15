@@ -1143,4 +1143,9 @@ export default {
   "Lazy On": "Leniwa Wł.",
   "Lazy Off": "Leniwa Wył.",
   "{0} threads": "{0} wątków",
+  "5x": "5x",
+  "6x": "6x",
+  "Frame Warp reach": "Zasięg Frame Warp",
+  "Falling rain": "Padający deszcz",
+  "Intel XeSS Frame Generation supports up to 4×.": "Intel XeSS Frame Generation obsługuje do 4×.",
 } satisfies Record<string, string>

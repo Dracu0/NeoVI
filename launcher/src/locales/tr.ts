@@ -1143,4 +1143,9 @@ export default {
   "Lazy On": "Tembel Açık",
   "Lazy Off": "Tembel Kapalı",
   "{0} threads": "{0} iş parçacığı",
+  "5x": "5x",
+  "6x": "6x",
+  "Frame Warp reach": "Frame Warp menzili",
+  "Falling rain": "Yağan yağmur",
+  "Intel XeSS Frame Generation supports up to 4×.": "Intel XeSS Kare Üretimi en fazla 4× destekler.",
 } satisfies Record<string, string>

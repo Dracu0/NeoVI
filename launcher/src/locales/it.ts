@@ -1143,4 +1143,9 @@ export default {
   "Lazy On": "Differita Attiva",
   "Lazy Off": "Differita Off",
   "{0} threads": "{0} thread",
+  "5x": "5x",
+  "6x": "6x",
+  "Frame Warp reach": "Portata di Frame Warp",
+  "Falling rain": "Pioggia",
+  "Intel XeSS Frame Generation supports up to 4×.": "Intel XeSS Frame Generation supporta fino a 4×.",
 } satisfies Record<string, string>

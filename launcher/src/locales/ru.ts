@@ -1403,4 +1403,9 @@ export default {
   "Lazy On": "Отложенная вкл.",
   "Lazy Off": "Отложенная выкл.",
   "{0} threads": "{0} потоков",
+  "5x": "5x",
+  "6x": "6x",
+  "Frame Warp reach": "Охват Frame Warp",
+  "Falling rain": "Дождь",
+  "Intel XeSS Frame Generation supports up to 4×.": "Intel XeSS Frame Generation поддерживает до 4×.",
 } satisfies Record<string, string>

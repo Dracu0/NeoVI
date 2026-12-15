@@ -1344,4 +1344,9 @@ export default {
   "Lazy On": "延迟开启",
   "Lazy Off": "延迟关闭",
   "{0} threads": "{0} 线程",
+  "5x": "5x",
+  "6x": "6x",
+  "Frame Warp reach": "Frame Warp 范围",
+  "Falling rain": "降雨",
+  "Intel XeSS Frame Generation supports up to 4×.": "Intel XeSS 帧生成最高支持 4×。",
 } satisfies Record<string, string>

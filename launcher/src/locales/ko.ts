@@ -1359,4 +1359,9 @@ export default {
   "Lazy On": "지연 켜짐",
   "Lazy Off": "지연 꺼짐",
   "{0} threads": "스레드 {0}개",
+  "5x": "5x",
+  "6x": "6x",
+  "Frame Warp reach": "Frame Warp 범위",
+  "Falling rain": "내리는 비",
+  "Intel XeSS Frame Generation supports up to 4×.": "Intel XeSS 프레임 생성은 최대 4×까지 지원합니다.",
 } satisfies Record<string, string>

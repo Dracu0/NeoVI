@@ -521,6 +521,7 @@ export const postfxFields: string[] = [
   'aim_vignette',
   'dark_edges',
   'heat_haze',
+  'rain_fix',
 ]
 
 /** World detail & population: lower to cut CPU load in the city (applied live). */
@@ -537,6 +538,7 @@ export const upscalingTabFields: string[] = [
   'useMfgUnlocker',
   'reflex',
   'frame_warp',
+  'frame_warp_reach',
   'neural_rendering',
   'neural_rendering_scale',
 ]
@@ -666,6 +668,8 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: '2x', label: '2×' },
     { value: '3x', label: '3×' },
     { value: '4x', label: '4×' },
+    { value: '5x', label: '5×' },
+    { value: '6x', label: '6×' },
   ],
   frame_generator: [
     { value: 'default', label: 'Auto' },

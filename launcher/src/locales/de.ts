@@ -1143,4 +1143,9 @@ export default {
   "Lazy On": "Verzögert Ein",
   "Lazy Off": "Verzögert Aus",
   "{0} threads": "{0} Threads",
+  "5x": "5x",
+  "6x": "6x",
+  "Frame Warp reach": "Frame-Warp-Reichweite",
+  "Falling rain": "Fallender Regen",
+  "Intel XeSS Frame Generation supports up to 4×.": "Intel XeSS Frame Generation unterstützt bis zu 4×.",
 } satisfies Record<string, string>
