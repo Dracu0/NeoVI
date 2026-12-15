@@ -642,10 +642,11 @@ mod player {
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
-    use windows::Win32::Foundation::PROPERTYKEY;
+    use windows::Win32::Foundation::{HANDLE, PROPERTYKEY};
     use windows::Win32::Media::Audio::{
-        AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE, IAudioClient, IAudioRenderClient, IMMDevice,
-        IMMDeviceEnumerator, MMDeviceEnumerator, eRender,
+        AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, DEVICE_STATE_ACTIVE,
+        IAudioClient, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
+        eRender,
     };
     use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
     use windows::Win32::System::Com::{
@@ -804,10 +805,50 @@ mod player {
             let channels = usize::from(f.nChannels);
             let rate = f.nSamplesPerSec;
             let bits = f.wBitsPerSample;
-            let result =
-                client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, BUFFER_HNS, 0, format, None);
+            let mut event = {
+                struct EventGuard(windows_sys::Win32::Foundation::HANDLE);
+                impl Drop for EventGuard {
+                    fn drop(&mut self) {
+                        if !self.0.is_null() {
+                            // SAFETY: `self.0` is an owned event handle from `CreateEventW`.
+                            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+                        }
+                    }
+                }
+                let h = windows_sys::Win32::System::Threading::CreateEventW(
+                    std::ptr::null(),
+                    0,
+                    0,
+                    std::ptr::null(),
+                );
+                (!h.is_null()).then_some(EventGuard(h))
+            };
+            let result = if event.is_some() {
+                let r = client.Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                    BUFFER_HNS,
+                    0,
+                    format,
+                    None,
+                );
+                if r.is_err() {
+                    event = None;
+                    client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, BUFFER_HNS, 0, format, None)
+                } else {
+                    r
+                }
+            } else {
+                client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, BUFFER_HNS, 0, format, None)
+            };
             CoTaskMemFree(Some(format as *const _));
             result?;
+            if let Some(ev) = &event {
+                if let Err(e) = client.SetEventHandle(HANDLE(ev.0)) {
+                    tracing::debug!(error = %e, "haptics: SetEventHandle failed; falling back to sleep polling");
+                    event = None;
+                }
+            }
             if !(float && bits == 32 || !float && bits == 16) {
                 tracing::warn!(
                     bits,
@@ -840,7 +881,12 @@ mod player {
             let mut logged = Instant::now();
             let (mut played, mut starved) = (0u64, 0u64);
             while !STOPPING.load(Ordering::Acquire) {
-                std::thread::sleep(Duration::from_millis(3));
+                if let Some(ev) = &event {
+                    let timeout_ms = if applied.enabled() { 25 } else { 50 };
+                    windows_sys::Win32::System::Threading::WaitForSingleObject(ev.0, timeout_ms);
+                } else {
+                    std::thread::sleep(Duration::from_millis(3));
+                }
                 if STOPPING.load(Ordering::Acquire) {
                     break;
                 }

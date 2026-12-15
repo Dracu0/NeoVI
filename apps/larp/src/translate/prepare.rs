@@ -488,7 +488,7 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
             while let Some((bytes, hash)) = queue.take(&slots) {
                 let size = bytes.capacity();
                 let before = Instant::now();
-                let mut shader = d3d12x::warm_container(&bytes);
+                let mut shader = d3d12x::warm_container_with_hash(&bytes, hash);
                 let shader_time = before.elapsed();
                 let mut pipeline_time = Duration::ZERO;
                 let mut check = PipelineCheck::NotRequested;

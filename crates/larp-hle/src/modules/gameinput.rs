@@ -2638,6 +2638,34 @@ mod host {
         }
     }
 
+    /// Known unassigned or reserved Windows virtual-key codes in `0x08..=0xFE`
+    /// (plus `0x10..=0x12`, which are reported via left/right VKs only).
+    const fn is_pollable_vk(vk: u8) -> bool {
+        !matches!(
+            vk,
+            0x0A..=0x0B
+                | 0x0E..=0x0F
+                | 0x10..=0x12
+                | 0x3A..=0x40
+                | 0x5E
+                | 0x97..=0x9F
+                | 0xB8..=0xB9
+                | 0xD8..=0xDA
+                | 0xE0
+                | 0xE8
+        )
+    }
+
+    fn scan_code_lut() -> &'static [u32; 256] {
+        static LUT: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
+        LUT.get_or_init(|| {
+            std::array::from_fn(|vk| {
+                // SAFETY: plain query for a single virtual-key code in 0..256.
+                unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC_EX) }
+            })
+        })
+    }
+
     /// Keys held down while our process has focus, none without it.
     pub(super) fn keys() -> Vec<KeyState> {
         if !focused() {
@@ -2645,7 +2673,7 @@ mod host {
         }
         // Left/right modifier keys only, as devices report them; no mouse buttons (below 0x08).
         let held = (0x08..=0xFE_u8)
-            .filter(|vk| !(0x10..=0x12).contains(vk))
+            .filter(|&vk| is_pollable_vk(vk))
             // SAFETY: plain queries.
             .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0);
         key_states(held)
@@ -2668,12 +2696,9 @@ mod host {
     }
 
     fn key_states(held: impl Iterator<Item = u8>) -> Vec<KeyState> {
+        let lut = scan_code_lut();
         held.map(|vk| KeyState {
-            // SAFETY: plain query.
-            scan_code: super::extended_scan_code(
-                vk,
-                unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
-            ),
+            scan_code: super::extended_scan_code(vk, lut[usize::from(vk)]),
             virtual_key: vk,
             // shortcut: no characters (code point 0);
             // the title reads scan codes and virtual keys only.
@@ -2684,12 +2709,15 @@ mod host {
 
     /// The foreground window is one of ours (the title's or our fallback).
     fn focused() -> bool {
+        static PID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        // SAFETY: plain query.
+        let our_pid = *PID.get_or_init(|| unsafe { GetCurrentProcessId() });
         let mut process = 0;
         // SAFETY: plain queries; a null window gives process 0.
         unsafe {
             GetWindowThreadProcessId(GetForegroundWindow(), &mut process);
-            process == GetCurrentProcessId()
         }
+        process == our_pid
     }
 
 }

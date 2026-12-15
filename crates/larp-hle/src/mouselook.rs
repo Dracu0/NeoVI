@@ -852,10 +852,12 @@ fn raw_input(lparam: isize) {
         // Accumulate raw motion within a 250 ms window so a resting mouse sensor
         // jitter or desk bump never steals live button prompts from a controller
         // (`larp-amd` issue 1108).
-        if PROMPT_MOTION
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .moved(mouse.lLastX, mouse.lLastY, std::time::Instant::now())
+        if crate::modules::gameinput::last_input()
+            != Some(crate::modules::gameinput::LastInput::KeyboardMouse)
+            && PROMPT_MOTION
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .moved(mouse.lLastX, mouse.lLastY, std::time::Instant::now())
         {
             crate::modules::gameinput::note_input(crate::modules::gameinput::LastInput::KeyboardMouse);
         }

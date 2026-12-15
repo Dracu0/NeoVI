@@ -3,8 +3,9 @@
 //! already in the OS cache. BCPack uses the separate persistent store.
 use super::{HRESULT, MEMORY_SOURCE, Request, Scratch, SourceBytes, ZLIB};
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 const SHARDS: usize = 16;
 const MIB: usize = 1 << 20;
@@ -84,9 +85,18 @@ impl Shard {
                 self.used -= old.capacity();
             }
         }
+        if target_bytes == 0 && self.data.is_empty() {
+            if self.data.capacity() > 0 {
+                self.data.shrink_to_fit();
+            }
+            if self.order.capacity() > 0 {
+                self.order.shrink_to_fit();
+            }
+        }
     }
 }
 
+#[cfg(test)]
 fn shrink_decoded(data: &mut Vec<u8>, requested: usize) {
     let n = data.len();
     if n * 4 < requested * 3 || requested.saturating_sub(n) > 4096 {
@@ -133,10 +143,43 @@ fn shard(key: &Key) -> &'static Mutex<Shard> {
     &shards[(seed.wrapping_mul(0x9e3779b97f4a7c15) >> 60) as usize]
 }
 
+const PRESSURE_CHECK_MS: u64 = 1000;
+
+/// Mirrors `larp_gpu::heaps::ram_pressure` hysteresis (2 GiB low / 3 GiB recovery),
+/// since `larp_gpu::heaps::low_ram()` is `pub(crate)`.
+fn ram_pressure(previous: bool, headroom: Option<(u64, u64)>) -> bool {
+    let Some((commit, physical)) = headroom else {
+        return previous;
+    };
+    commit.min(physical) < if previous { 3 << 30 } else { 2 << 30 }
+}
+
+/// Checks OS RAM/commit headroom at most once per second; trims the cache and
+/// returns `true` while under pressure so callers bypass insertion.
+fn maybe_trim_under_pressure() -> bool {
+    static START: OnceLock<Instant> = OnceLock::new();
+    static LAST_CHECK_MS: AtomicU64 = AtomicU64::new(0);
+    static LOW_RAM: AtomicBool = AtomicBool::new(false);
+
+    let now = (START.get_or_init(Instant::now).elapsed().as_millis() as u64).saturating_add(1);
+    let last = LAST_CHECK_MS.load(Relaxed);
+    if (last == 0 || now.saturating_sub(last) >= PRESSURE_CHECK_MS)
+        && LAST_CHECK_MS
+            .compare_exchange(last, now, Relaxed, Relaxed)
+            .is_ok()
+    {
+        let low = ram_pressure(LOW_RAM.load(Relaxed), super::memory_headroom());
+        LOW_RAM.store(low, Relaxed);
+        if low {
+            trim_under_pressure();
+        }
+        return low;
+    }
+    LOW_RAM.load(Relaxed)
+}
+
 /// Evicts cached decoded zlib entries down to `target_bytes` across all shards
-/// (split evenly per shard). Ready to be called from `dstorage.rs` on
-/// `larp_gpu::heaps::low_ram()`.
-#[allow(dead_code)]
+/// (split evenly per shard).
 pub fn trim_to(target_bytes: usize) {
     let Some(shards) = CACHE.get() else {
         return;
@@ -151,7 +194,6 @@ pub fn trim_to(target_bytes: usize) {
 }
 
 /// Evicts the decoded zlib working set under host RAM pressure.
-#[allow(dead_code)]
 pub fn trim_under_pressure() {
     trim_to(0);
 }
@@ -215,7 +257,13 @@ impl Entry<'_> {
 /// handle. A new open always receives a fresh generation, even at the same
 /// path and object address. Memory sources can be overwritten between reads.
 pub(super) fn serve(request: &Request) -> Option<Result<Entry<'_>, HRESULT>> {
-    serve_with_limit(request, budget())
+    let limit = budget();
+    let effective = if limit > 0 && maybe_trim_under_pressure() {
+        0
+    } else {
+        limit
+    };
+    serve_with_limit(request, effective)
 }
 
 fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Entry<'_>, HRESULT>> {
@@ -269,15 +317,29 @@ fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Entry<'_>,
     // successful results, and never remember uninitialised destination tails.
     Some((|| {
         let compressed = super::unpacked_source(request, 0)?;
-        let mut data = vec![0; size as usize];
+        let mut scratch = match Scratch::intermediate(size as usize) {
+            Ok(s) => s,
+            Err(_) => {
+                trim_under_pressure();
+                Scratch::intermediate(size as usize).map_err(|_| {
+                    super::fail(request, super::E_OUTOFMEMORY, "allocating zlib output")
+                })?
+            }
+        };
         // #820/#827: a decoder may have written part of a block when it
         // fails, with no reliable byte count. Keep the same source alive
         // through recovery and any final replay inside into_destination.
-        let Ok(n) = super::inflate(&compressed, &mut data) else {
+        let Ok(n) = super::inflate(&compressed, &mut scratch) else {
             return Ok(Entry::Replay(compressed));
         };
-        data.truncate(n);
-        shrink_decoded(&mut data, size as usize);
+        let mut data = Vec::new();
+        if data.try_reserve_exact(n).is_err() {
+            trim_under_pressure();
+            data.try_reserve_exact(n).map_err(|_| {
+                super::fail(request, super::E_OUTOFMEMORY, "allocating zlib output")
+            })?;
+        }
+        data.extend_from_slice(&scratch[..n]);
 
         let decoded = Arc::new(data);
         bucket

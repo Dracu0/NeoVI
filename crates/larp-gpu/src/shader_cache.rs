@@ -128,7 +128,15 @@ pub fn pipeline_host() -> Result<larp_shader::emit::host::Host, String> {
 /// Translates `container` through the disk shader cache using the exact same
 /// cache key as `larp run`.
 pub fn warm_container(container: &[u8]) -> Result<HostShader, String> {
-    let hex = blake3::hash(container).to_hex();
+    warm_container_with_hash(container, blake3::hash(container))
+}
+
+/// Like [`warm_container`], reusing a precomputed BLAKE3 `hash` of `container`.
+pub fn warm_container_with_hash(
+    container: &[u8],
+    hash: blake3::Hash,
+) -> Result<HostShader, String> {
+    let hex = hash.to_hex();
     if replacement_abi(container, &hex[..16], None) {
         host_shader_unpromoted(container)
     } else {

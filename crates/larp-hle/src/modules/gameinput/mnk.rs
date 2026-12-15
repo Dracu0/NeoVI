@@ -1428,11 +1428,24 @@ fn watch_bindings() {
     let worker = std::thread::Builder::new().name("bindings-watch".into()).spawn(move || {
         let Some(live) = store() else { return };
         let path = &live.path;
+        let mut last_meta: Option<(Option<std::time::SystemTime>, u64)> = None;
         let mut watch = BindingWatch::default();
         loop {
             std::thread::sleep(Duration::from_millis(300));
             let revision = CONFIG_REV.load(Acquire);
-            let Some(text) = watch.observe(revision, std::fs::read_to_string(path).ok()) else {
+            let meta = std::fs::metadata(path)
+                .ok()
+                .map(|m| (m.modified().ok(), m.len()));
+            let text = if meta == last_meta && revision == watch.revision && !watch.pending {
+                continue;
+            } else if meta.is_none() {
+                last_meta = None;
+                None
+            } else {
+                last_meta = meta;
+                std::fs::read_to_string(path).ok()
+            };
+            let Some(text) = watch.observe(revision, text) else {
                 continue;
             };
             let mut raw = live.raw_text.lock().unwrap_or_else(|e| e.into_inner());
