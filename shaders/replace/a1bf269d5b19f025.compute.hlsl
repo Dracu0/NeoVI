@@ -107,8 +107,6 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     uint t = (g << 8u) + index;                 // v7, 0x24
     uint t4 = t << 2u;                          // v5, 0x40
 
-    lds_st(t4, 0u);                             // 0x54
-
     // 0x60: the count, the dword at byte g * 32 of table 1 +0x0's buffer.
     uint ce = table_entry(ud[1].y, 0u);
     uint shift = view_shifts.Load(min(ce, 2097151u) << 2u);
@@ -116,8 +114,22 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     uint off = g << 5u;
     uint at = off + shift;
     uint n = counts.Load((min(at < shift ? off : at, MAX_BYTE) >> 2u) << 2u);
+
+    // Uniform early exit: empty lists do nothing; for g > 0 and n <= 134,234,112,
+    // chunk * t never wraps past 2^32 so every thread's range is empty.
+    if (n == 0u || (g != 0u && n <= 134234112u))
+        return;
+
     uint list_a = min(table_entry(ud[1].y, 0x20u), NULL_SLOT);   // 0x44
     uint list_b = min(table_entry(ud[1].y, 0x40u), NULL_SLOT);   // 0x4c
+    // Hoist RWBuffer<float4> heap handles once outside all four loops.
+    RWBuffer<float4> buf_a = ResourceDescriptorHeap[list_a];
+    RWBuffer<float4> buf_b = ResourceDescriptorHeap[list_b];
+
+    if (g == 0u)
+        lds[index] = 0u;
+    else
+        lds_st(t4, 0u);                         // 0x54
     GroupMemoryBarrierWithGroupSync();          // 0x6c
 
     // 0x74-0x90: the list's first element, c0 * g * c1.
@@ -138,98 +150,154 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     {
         for (uint i = first;;)
         {
-            uint x = asuint(list_load(list_b, base + i).x);              // 0xf0
-            InterlockedAdd(lds[(~(x >> 16u)) & 0xFFu], 1u);              // 0xfc-0x10c
-            if (++i == end) break;                                        // 0x114
+            uint x = asuint(buf_b[min(base + i, MAX_ELEMENT)].x);       // 0xf0
+            InterlockedAdd(lds[(~(x >> 16u)) & 0xFFu], 1u);             // 0xfc-0x10c
+            if (++i == end) break;                                       // 0x114
         }
     }
     GroupMemoryBarrierWithGroupSync();            // 0x128
 
-    // The scan (0x12c-0x268).
-    uint bin = lds_ld(t4);                      // 0x12c
-    uint below = 0u;                            // 0x138-0x1a8
-    for (uint j = t & ~63u; j != t; ++j) below += lds_ld(j << 2u);
-    GroupMemoryBarrierWithGroupSync();
-    if ((t & 63u) == 63u) lds_st(1028u + ((t >> 6u) << 2u), below + bin);   // 0x1c0-0x1d4
-    GroupMemoryBarrierWithGroupSync();            // 0x1e4
-    if (t == 0u)                                // 0x1e8-0x240
+    // Wave-independent 16x16 two-level exclusive prefix sum (matching b1317a69b11072be).
+    if (g == 0u)
     {
-        lds[256] = 0u;
-        uint sum = 0u;
-        for (uint k = 1u;;)
+        if (index < 16u)
         {
-            sum += lds[256u + k];
-            lds[256u + k] = sum;
-            if (++k > 3u) break;
+            uint sbase = index << 4u;
+            uint sum = 0u;
+            [unroll]
+            for (uint j = 0u; j < 16u; ++j)
+            {
+                uint cnt = lds[sbase + j];
+                lds[320u + sbase + j] = sum;
+                sum += cnt;
+            }
+            lds[256u + index] = sum;
         }
+        GroupMemoryBarrierWithGroupSync();
+        uint blk = index >> 4u;
+        uint blk_prefix = 0u;
+        [loop]
+        for (uint bk = 0u; bk < blk; ++bk) blk_prefix += lds[256u + bk];
+        lds[320u + index] += blk_prefix;
+        GroupMemoryBarrierWithGroupSync();
     }
-    GroupMemoryBarrierWithGroupSync();            // 0x250
-    lds_st(1280u + t4, lds_ld(1024u + ((t >> 6u) << 2u)) + below);       // 0x258-0x268
-    GroupMemoryBarrierWithGroupSync();            // 0x274
+    else
+    {
+        // Preserves console wrap semantics when g != 0 && n > 134,234,112.
+        uint bin = lds_ld(t4);
+        uint below = 0u;
+        for (uint j = t & ~63u; j != t; ++j) below += lds_ld(j << 2u);
+        GroupMemoryBarrierWithGroupSync();
+        if ((t & 63u) == 63u) lds_st(1028u + ((t >> 6u) << 2u), below + bin);
+        GroupMemoryBarrierWithGroupSync();
+        if (t == 0u)
+        {
+            lds[256] = 0u;
+            uint sum = 0u;
+            for (uint k = 1u;;)
+            {
+                sum += lds[256u + k];
+                lds[256u + k] = sum;
+                if (++k > 3u) break;
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+        lds_st(1280u + t4, lds_ld(1024u + ((t >> 6u) << 2u)) + below);
+        GroupMemoryBarrierWithGroupSync();
+    }
 
-    // Pass 1, scatter of B into A (0x27c-0x308).
+    // Pass 1, scatter of B into A (0x27c-0x308), preserving e.yzw.
     if (mine)
     {
         for (uint i = first;;)
         {
-            uint x = asuint(list_load(list_b, base + i).x);              // 0x2b0
+            uint x = asuint(buf_b[min(base + i, MAX_ELEMENT)].x);       // 0x2b0
             uint o;
-            InterlockedAdd(lds[320u + ((~(x >> 16u)) & 0xFFu)], 1u, o);  // 0x2bc-0x2cc
-            uint p = base + o;                                            // 0x2d8
-            float4 e = list_load(list_a, p);                             // 0x2dc
-            list_store(list_a, p, float4(asfloat(x), e.y, e.z, e.w));   // 0x2f4
-            if (++i == end) break;                                        // 0x2fc
+            InterlockedAdd(lds[320u + ((~(x >> 16u)) & 0xFFu)], 1u, o); // 0x2bc-0x2cc
+            uint p = min(base + o, MAX_ELEMENT);                         // 0x2d8
+            float4 e = buf_a[p];                                         // 0x2dc
+            buf_a[p] = float4(asfloat(x), e.y, e.z, e.w);                // 0x2f4
+            if (++i == end) break;                                       // 0x2fc
         }
     }
-    lds_st(t4, 0u);                             // 0x31c
-    AllMemoryBarrierWithGroupSync();            // 0x328-0x32c
+    if (g == 0u)
+        lds[index] = 0u;
+    else
+        lds_st(t4, 0u);                         // 0x31c
+    AllMemoryBarrierWithGroupSync();            // 0x328-0x32c (pass 1 -> pass 2)
 
     // Pass 2, histogram of byte 3 of the inverted word of A (0x330-0x38c).
     if (mine)
     {
         for (uint i = first;;)
         {
-            uint x = asuint(list_load(list_a, base + i).x);              // 0x360
-            InterlockedAdd(lds[((~(x >> 22u)) & 0x3FCu) >> 2u], 1u);     // 0x36c-0x37c
-            if (++i == end) break;                                        // 0x384
+            uint x = asuint(buf_a[min(base + i, MAX_ELEMENT)].x);       // 0x360
+            InterlockedAdd(lds[((~(x >> 22u)) & 0x3FCu) >> 2u], 1u);    // 0x36c-0x37c
+            if (++i == end) break;                                       // 0x384
         }
     }
     GroupMemoryBarrierWithGroupSync();            // 0x398
 
-    // The scan again (0x39c-0x4a8).
-    bin = lds_ld(t4);                           // 0x39c
-    below = 0u;                                 // 0x3a4-0x414
-    for (uint j2 = t & ~63u; j2 != t; ++j2) below += lds_ld(j2 << 2u);
-    GroupMemoryBarrierWithGroupSync();
-    if ((t & 63u) == 63u) lds_st(1028u + ((t >> 6u) << 2u), below + bin);   // 0x41c-0x424
-    GroupMemoryBarrierWithGroupSync();            // 0x434
-    if (t == 0u)                                // 0x438-0x48c
+    // Pass 2 exclusive prefix sum.
+    if (g == 0u)
     {
-        lds[256] = 0u;
-        uint sum = 0u;
-        for (uint k = 1u;;)
+        if (index < 16u)
         {
-            sum += lds[256u + k];
-            lds[256u + k] = sum;
-            if (++k > 3u) break;
+            uint sbase = index << 4u;
+            uint sum = 0u;
+            [unroll]
+            for (uint j = 0u; j < 16u; ++j)
+            {
+                uint cnt = lds[sbase + j];
+                lds[320u + sbase + j] = sum;
+                sum += cnt;
+            }
+            lds[256u + index] = sum;
         }
+        GroupMemoryBarrierWithGroupSync();
+        uint blk = index >> 4u;
+        uint blk_prefix = 0u;
+        [loop]
+        for (uint bk = 0u; bk < blk; ++bk) blk_prefix += lds[256u + bk];
+        lds[320u + index] += blk_prefix;
+        GroupMemoryBarrierWithGroupSync();
     }
-    GroupMemoryBarrierWithGroupSync();            // 0x494
-    lds_st(1280u + t4, lds_ld(1024u + ((t >> 6u) << 2u)) + below);       // 0x498-0x4a8
-    GroupMemoryBarrierWithGroupSync();            // 0x4b4
+    else
+    {
+        uint bin = lds_ld(t4);
+        uint below = 0u;
+        for (uint j2 = t & ~63u; j2 != t; ++j2) below += lds_ld(j2 << 2u);
+        GroupMemoryBarrierWithGroupSync();
+        if ((t & 63u) == 63u) lds_st(1028u + ((t >> 6u) << 2u), below + bin);
+        GroupMemoryBarrierWithGroupSync();
+        if (t == 0u)
+        {
+            lds[256] = 0u;
+            uint sum = 0u;
+            for (uint k = 1u;;)
+            {
+                sum += lds[256u + k];
+                lds[256u + k] = sum;
+                if (++k > 3u) break;
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+        lds_st(1280u + t4, lds_ld(1024u + ((t >> 6u) << 2u)) + below);
+        GroupMemoryBarrierWithGroupSync();
+    }
 
-    // Pass 2, scatter of A into B (0x4b8-0x534).
+    // Pass 2, scatter of A into B (0x4b8-0x534), preserving e.yzw.
     if (mine)
     {
         for (uint i = first;;)
         {
-            uint x = asuint(list_load(list_a, base + i).x);              // 0x4e0
+            uint x = asuint(buf_a[min(base + i, MAX_ELEMENT)].x);       // 0x4e0
             uint o;
-            InterlockedAdd(lds[320u + (((~(x >> 22u)) & 0x3FCu) >> 2u)], 1u, o);   // 0x4ec-0x4fc
-            uint p = base + o;                                            // 0x508
-            float4 e = list_load(list_b, p);                             // 0x50c
-            list_store(list_b, p, float4(asfloat(x), e.y, e.z, e.w));   // 0x524
-            if (++i == end) break;                                        // 0x52c
+            InterlockedAdd(lds[320u + (((~(x >> 22u)) & 0x3FCu) >> 2u)], 1u, o); // 0x4ec-0x4fc
+            uint p = min(base + o, MAX_ELEMENT);                         // 0x508
+            float4 e = buf_b[p];                                         // 0x50c
+            buf_b[p] = float4(asfloat(x), e.y, e.z, e.w);                // 0x524
+            if (++i == end) break;                                       // 0x52c
         }
     }
 }

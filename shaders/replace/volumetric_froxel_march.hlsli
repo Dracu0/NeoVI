@@ -486,8 +486,6 @@ void intersect_shape2(
         float t0 = mul_legacy(-qb - sq, iq);
         float t1 = mul_legacy(sq - qb, iq);
         float3 pb = float3(-px - ldir_w.x * hc, -py - ldir_w.y * hc, -pz - mul_legacy(ldir_w.z, hc));
-        float inv_r2 = rcp(r2);
-        float z0 = mad(mul_legacy((sq - (-qb)) == 0 ? 0.0f : t0, 1.0f), dd, od);
         // Use exact %1355, %1356:
         float u0 = mad(mul_legacy(-qb - sq, iq), dd, od);
         float u1 = mad(mul_legacy(sq - qb, iq), dd, od);
@@ -599,7 +597,7 @@ void intersect_shape3(
     float3 n_rg   = mad(s_axis,    sn3, mad((1.0f - cs3) * dot_u_nl, u_v,    cs3 * (-ldir_w)));
 
     float w44_lo = f16tof32(lh.w32_44.w & 65535u);
-    float w44_hi = asfloat(WaveReadLaneFirst(asuint(f16tof32(lh.w32_44.w >> 16u))));
+    float w44_hi = f16tof32(lh.w32_44.w >> 16u);
     float3 p_n0 = mad(u_v,     w44_lo, lh.pos_yxz.yxz);
     float3 p_n1 = mad(u_v,    -w44_lo, lh.pos_yxz.yxz);
     float3 p_l0 = mad(s_axis, -w44_hi, lh.pos_yxz.yxz);
@@ -682,7 +680,7 @@ void march_segment(
     else
     {
         float s0_len = mad(sqrt(saturate(mul_legacy(asfloat(0x3e4ccccdu), proj_t0))), -20.0f, 32.0f);
-        float s1_len = ceil(mul_legacy(100.0f, proj_dt));
+        float s1_len = ceil(100.0f * proj_dt);
         float target_steps = max(4.0f, min(s1_len, s0_len));
 
         float luma = mad(asfloat(0x3d93a92au), lh.color_w.z,
@@ -739,7 +737,7 @@ void march_segment(
                 float attk = d2k * inv_r2_16;
                 float fallk = saturate(mad(-attk, attk, 1.0f));
                 float invk = rcp(w80_lo_sq + d2k);
-                float clk = (k == 8u) ? saturate(mul_legacy(10000.0f, d2k)) : saturate(10000.0f * d2k);
+                float clk = (k == 8u) ? saturate(10000.0f * d2k) : saturate(10000.0f * d2k);
                 sum_inv = mad(w80_lo_sq, invk, sum_inv);
                 sum_fall = mad(fallk * fallk, clk, sum_fall);
                 if (k == 8u)
@@ -789,7 +787,7 @@ void march_segment(
         }
         else if (shape == 2u)
         {
-            float half_c = mul_legacy(cap_len, 0.5f);
+            float half_c = cap_len * 0.5f;
             float3 cap_a = float3(mad(half_c, -ldir_w.x, lh.pos_yxz.y),
                                   mad(half_c, -ldir_w.y, lh.pos_yxz.x),
                                   mad(half_c, -ldir_w.z, lh.pos_yxz.z));
@@ -809,7 +807,7 @@ void march_segment(
                 float d2k = dot(cp, cp);
                 float attk = d2k * inv_r2_16;
                 float fallk = saturate(mad(-attk, attk, 1.0f));
-                float clk = (k == 9u) ? saturate(mul_legacy(10000.0f, d2k)) : saturate(10000.0f * d2k);
+                float clk = (k == 9u) ? saturate(10000.0f * d2k) : saturate(10000.0f * d2k);
                 sum_inv = mad(w80_lo_sq, rcp(d2k), sum_inv);
                 sum_fall = mad(fallk * fallk, clk, sum_fall);
             }
@@ -827,7 +825,7 @@ void march_segment(
             float d2 = dot(cp, cp);
             float att = d2 * inv_r2_16;
             float fall = saturate(mad(-att, att, 1.0f));
-            float cl = saturate(mul_legacy(10000.0f, d2));
+            float cl = saturate(10000.0f * d2);
             pre_last_z = -d0.z;
             float t2 = mul_legacy(rcp(d2), lum_val);
             integral_w = mul_legacy(t2, (fall * fall) * cl);
@@ -931,9 +929,9 @@ void march_segment(
     bool is_type_2 = (shape == 2u);
 
     float3 cap_half = float3(
-        lh.pos_yxz.y - mul_legacy(0.5f, cap_len) * ldir_w.x,
-        lh.pos_yxz.x - mul_legacy(0.5f, cap_len) * ldir_w.y,
-        lh.pos_yxz.z - mul_legacy(0.5f, cap_len) * ldir_w.z);
+        lh.pos_yxz.y - (0.5f * cap_len) * ldir_w.x,
+        lh.pos_yxz.x - (0.5f * cap_len) * ldir_w.y,
+        lh.pos_yxz.z - (0.5f * cap_len) * ldir_w.z);
     float3 cap_vec = ldir_w * cap_len;
     float cap_len2 = dot(cap_vec, cap_vec);
 
@@ -1064,7 +1062,7 @@ void march_segment(
 
         if (grid_w < asfloat(0x3f800001u))
         {
-            uint z_idx = (uint)mul_legacy(32.0f, grid_w);
+            uint z_idx = (uint)(32.0f * grid_w);
             uint z_base = z_idx * 6u;
             uint hdr_word = g.t0_tex3d_u232.Load(int4(g.depth_uv_i.x, g.depth_uv_i.y, (int)(z_base + 5u), 0)).x;
             uint wave_hdr = WaveActiveBitOr(hdr_word);
@@ -1109,7 +1107,7 @@ void march_segment(
                         float m_rad_s = (m_box3.z != 0.0f) ? m_box3.z : 1e-4f;
                         uint m_shape = (m_3_tail.z >> 2u) & 1u;
                         float disc_b = mad(-m_box3.z, m_local.y, mad(m_box3.y, m_local.x, 1.0f));
-                        float disc = mad(mul_legacy(4.0f, m_local.y), m_rad_s, disc_b * disc_b);
+                        float disc = mad(4.0f * m_local.y, m_rad_s, disc_b * disc_b);
                         float u_m = mul_legacy(sqrt(disc) - disc_b, rcp(2.0f * m_rad_s));
                         float v_m = mul_legacy(m_local.x, rcp(mad(u_m, m_box3.z, 1.0f)));
                         float w_m = mul_legacy(m_local.z, rcp(mad(m_box3.x, v_m, mad(u_m, m_box3.w, 1.0f))));
@@ -1356,7 +1354,7 @@ void march_segment(
                                                     mad(qh.y, mul_legacy(-lx * c0_s.x, inv_z), 0.5f));
                                 acc_c0 += c0.SampleLevel(s3, uv0, 0.0f).xyz;
                             }
-                            c0_rgb = float3(mul_legacy(0.25f, acc_c0.x), mul_legacy(0.25f, acc_c0.y), mul_legacy(0.25f, acc_c0.z));
+                            c0_rgb = float3(0.25f * acc_c0.x, 0.25f * acc_c0.y, 0.25f * acc_c0.z);
                         }
                         if (has_cookie1)
                         {
@@ -1388,7 +1386,7 @@ void march_segment(
                         if (has_cookie1)
                         {
                             TextureCube<float4> cb1 = ResourceDescriptorHeap[cookie1_idx];
-                            c1_rgb = cb1.SampleLevel(s4, cube_d, mul_legacy(40.0f, w44_lo)).xyz;
+                            c1_rgb = cb1.SampleLevel(s4, cube_d, 40.0f * w44_lo).xyz;
                         }
                     }
                     else if (is_type_2)
@@ -1417,7 +1415,7 @@ void march_segment(
                         if (has_cookie1)
                         {
                             TextureCube<float4> cb1 = ResourceDescriptorHeap[cookie1_idx];
-                            c1_rgb = cb1.SampleLevel(s4, cube_d, mul_legacy(40.0f, w44_lo)).xyz;
+                            c1_rgb = cb1.SampleLevel(s4, cube_d, 40.0f * w44_lo).xyz;
                         }
                     }
                     else
@@ -1513,7 +1511,7 @@ void march_segment(
         {
             float g_eff = mad(-phase_param, sc_phase, sc_phase);
             float cos_theta = dot(avg_l_dir, g.ray_dir);
-            float hg_denom = mad(mul_legacy(-2.0f, cos_theta), g_eff, mad(g_eff, g_eff, 1.0f));
+            float hg_denom = mad(-2.0f * cos_theta, g_eff, mad(g_eff, g_eff, 1.0f));
             float hg = mul_legacy(mad(-g_eff, g_eff, 1.0f), rcp(exp2(mul_legacy(1.5f, log2(hg_denom)))));
             float pf = mul_legacy(asfloat(0x3da2f983u), hg);
             float3 a_l = float3(mul_legacy(lit_rgb.x, att_light),
@@ -1829,13 +1827,9 @@ void main(uint3 gid3 : SV_GroupID, uint lane_id : SV_GroupIndex)
             uint4 hdr16 = g.lights_a.Load4(raw_addr_g(g.lights_a_off, light_base + 16u));
             lh.w16 = hdr16.x; lh.w20 = hdr16.y; lh.w24 = hdr16.z; lh.w28 = hdr16.w;
             lh.w32_44 = g.lights_a.Load4(raw_addr_g(g.lights_a_off, light_base + 32u));
-            lh.w48_60 = g.lights_a.Load4(raw_addr_g(g.lights_a_off, light_base + 48u));
             lh.w64_76 = g.lights_a.Load4(raw_addr_g(g.lights_a_off, light_base + 64u));
-            lh.w80_92 = g.lights_a.Load4(raw_addr_g(g.lights_a_off, light_base + 80u));
-            lh.w96_100 = g.lights_a.Load2(raw_addr_g(g.lights_a_off, light_base + 96u));
             lh.w112_124 = g.lights_a.Load4(raw_addr_g(g.lights_a_off, light_base + 112u));
             lh.w132 = g.lights_a.Load(raw_addr_g(g.lights_a_off, light_base + 132u));
-            lh.color_w = asfloat(light_col_buf.Load4(((lh.w16 & 511u) << 4u) + light_col_off));
 
             float ax_x = f16tof32(lh.w20 & 65535u);
             float ax_y = f16tof32(lh.w20 >> 16u);
@@ -1847,7 +1841,7 @@ void main(uint3 gid3 : SV_GroupID, uint lane_id : SV_GroupIndex)
                 asfloat(WaveReadLaneFirst(asuint(ax_inv * ax_z))));
 
             float w44_lo = f16tof32(lh.w32_44.w & 65535u);
-            float w44_hi = asfloat(WaveReadLaneFirst(asuint(f16tof32(lh.w32_44.w >> 16u))));
+            float w44_hi = f16tof32(lh.w32_44.w >> 16u);
             float w80_lo_sq = asfloat(WaveReadLaneFirst(asuint(w44_lo * w44_lo)));
 
             float r_max = f16tof32(lh.w112_124.w & 65535u);
@@ -1888,7 +1882,7 @@ void main(uint3 gid3 : SV_GroupID, uint lane_id : SV_GroupIndex)
 
             if ((lh.w24 & 150994944u) == 16777216u)
             {
-                uint c_hdr = lh.w48_60.w;
+                uint c_hdr = g.lights_a.Load(raw_addr_g(g.lights_a_off, light_base + 60u));
                 if (c_hdr >= 16777216u)
                 {
                     uint p_cnt = c_hdr >> 24u;
@@ -1911,16 +1905,25 @@ void main(uint3 gid3 : SV_GroupID, uint lane_id : SV_GroupIndex)
                 }
             }
 
-            [unroll] for (uint tk = 0u; tk < 8u; ++tk) st.tail_acc[tk] = 0.0f;
-
-            [loop]
-            for (uint seg = 0u; seg < 2u; ++seg)
+            bool any_seg = (t1_a > max(0.0f, t0_a)) || (is_type_1 && (t1_b > max(0.0f, t0_b)));
+            if (any_seg)
             {
-                float s_t0 = (seg == 0u) ? t0_a : t0_b;
-                float s_t1 = (seg == 0u) ? t1_a : t1_b;
-                march_segment(s_t0, s_t1, light_idx, light_base, chunk_idx,
-                              g, lh, ldir_w, l_inv_r2, r_max, w44_hi, w80_lo_sq,
-                              f16tof32(lh.w32_44.z >> 16u), shape, is_type_1, has_shape, st, global_dens);
+                lh.w48_60 = g.lights_a.Load4(raw_addr_g(g.lights_a_off, light_base + 48u));
+                lh.w80_92 = g.lights_a.Load4(raw_addr_g(g.lights_a_off, light_base + 80u));
+                lh.w96_100 = g.lights_a.Load2(raw_addr_g(g.lights_a_off, light_base + 96u));
+                lh.color_w = asfloat(light_col_buf.Load4(raw_addr_g(light_col_off, (lh.w16 & 511u) << 4u)));
+                [unroll] for (uint tk = 0u; tk < 8u; ++tk) st.tail_acc[tk] = 0.0f;
+
+                uint seg_count = is_type_1 ? 2u : 1u;
+                [loop]
+                for (uint seg = 0u; seg < seg_count; ++seg)
+                {
+                    float s_t0 = (seg == 0u) ? t0_a : t0_b;
+                    float s_t1 = (seg == 0u) ? t1_a : t1_b;
+                    march_segment(s_t0, s_t1, light_idx, light_base, chunk_idx,
+                                  g, lh, ldir_w, l_inv_r2, r_max, w44_hi, w80_lo_sq,
+                                  f16tof32(lh.w32_44.z >> 16u), shape, is_type_1, has_shape, st, global_dens);
+                }
             }
 
             active_mask ^= light_bit;

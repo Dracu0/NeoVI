@@ -409,7 +409,8 @@ void main(
     uint   meshletCount = meshletHdr0 & 131071u;
 
     uint baseMeshlet = gid;
-    uint meshletSlot = gid;
+    uint meshletSlotV = gid;
+    uint meshletSlotP = gid;
     uint subV = 0u;
     uint subP = 0u;
 
@@ -421,11 +422,9 @@ void main(
         uint packP = ((packWord >> 7) & 127u) + 1u;
         subV = tid / packV;
         subP = tid / packP;
-        meshletSlot = baseMeshlet + subV;
+        meshletSlotV = baseMeshlet + subV;
+        meshletSlotP = baseMeshlet + subP;
     }
-
-    uint instSlot   = meshletSlot / meshletCount;
-    uint subMeshlet = meshletSlot % meshletCount;
 
     uint totalPacked = 0u;
     if (((packedCmd & 0x08000000u) != 0u) && (packShift != 0u))
@@ -435,45 +434,68 @@ void main(
         totalPacked = listWord >> 15;
     }
 
-    uint  idxByteBase = meshletBuf.buf.Load(meshletBuf.base + 4u);
-    uint2 mDesc       = meshletBuf.buf.Load2(safe_addr(meshletBuf.base, 12u + (subMeshlet << 4)));
-    uint  mVertCount  = (mDesc.x & 127u) + 1u;
-    uint  mPrimCount  = ((mDesc.x >> 7) & 127u) + 1u;
-    uint  vertListIdx = (mDesc.y & 65535u) | ((mDesc.x << 2) & 65536u);
-    uint  primListIdx = (mDesc.y >> 16) | ((mDesc.x << 1) & 65536u);
-
-    uint primSectionBase = ((meshletHdr0 << 4) & 0x1ffff0u) | 12u;
-    uint vertSectionBase = primSectionBase + (idxByteBase << 2);
-    uint vertStreamOff   = vertSectionBase + (vertListIdx << 1);
-
-    uint totalVerts   = mVertCount;
-    uint totalPrims   = mPrimCount;
-    uint localV       = tid;
-    uint localP       = tid;
+    bool emptyBatch = (meshletCount == 0u) || ((packShift != 0u) && (totalPacked <= baseMeshlet));
+    uint instSlot = 0u;
+    uint subMeshletV = 0u;
+    uint subMeshletP = 0u;
+    uint mVertCount = 0u;
+    uint mPrimCount = 0u;
+    uint vertStreamOff = 0u;
+    uint primSectionBase = 0u;
+    uint primListIdx = 0u;
+    uint totalVerts = 0u;
+    uint totalPrims = 0u;
+    uint localV = tid;
+    uint localP = tid;
     uint primVertBase = 0u;
+    uint outV = 0u;
+    uint outP = 0u;
 
-    if (packShift != 0u)
+    if (!emptyBatch)
     {
-        uint packCount = min(baseMeshlet + (1u << packShift), totalPacked) - baseMeshlet;
-        totalVerts   = packCount * mVertCount;
-        totalPrims   = packCount * mPrimCount;
-        localV       = tid - subV * mVertCount;
-        localP       = tid - subP * mPrimCount;
-        primVertBase = subP * mVertCount;
+        instSlot    = meshletSlotV / meshletCount;
+        subMeshletV = meshletSlotV % meshletCount;
+        subMeshletP = meshletSlotP % meshletCount;
+
+        uint  idxByteBase = meshletBuf.buf.Load(meshletBuf.base + 4u);
+        uint2 mDescV      = meshletBuf.buf.Load2(safe_addr(meshletBuf.base, 12u + (subMeshletV << 4)));
+        uint2 mDescP      = (subMeshletP == subMeshletV) ? mDescV
+                            : meshletBuf.buf.Load2(safe_addr(meshletBuf.base, 12u + (subMeshletP << 4)));
+        mVertCount        = (mDescV.x & 127u) + 1u;
+        mPrimCount        = ((mDescP.x >> 7) & 127u) + 1u;
+        uint pVertCount   = (mDescP.x & 127u) + 1u;
+        uint vertListIdx  = (mDescV.y & 65535u) | ((mDescV.x << 2) & 65536u);
+        primListIdx       = (mDescP.y >> 16) | ((mDescP.x << 1) & 65536u);
+
+        primSectionBase   = ((meshletHdr0 << 4) & 0x1ffff0u) | 12u;
+        uint vertSectionBase = primSectionBase + (idxByteBase << 2);
+        vertStreamOff     = vertSectionBase + (vertListIdx << 1);
+
+        totalVerts = mVertCount;
+        totalPrims = mPrimCount;
+        if (packShift != 0u)
+        {
+            uint packCount = min(baseMeshlet + (1u << packShift), totalPacked) - baseMeshlet;
+            totalVerts   = packCount * mVertCount;
+            totalPrims   = packCount * mPrimCount;
+            localV       = tid - subV * mVertCount;
+            localP       = tid - subP * mPrimCount;
+            primVertBase = subP * pVertCount;
+        }
+
+        outV = totalVerts;
+        outP = totalPrims;
+        if (packShift != 0u)
+        {
+            if (tid == 0u)
+                gs_meshCounts = uint2(totalVerts, totalPrims);
+            GroupMemoryBarrierWithGroupSync();
+            outV = gs_meshCounts.x;
+            outP = gs_meshCounts.y;
+        }
     }
 
-    uint outV = totalVerts;
-    uint outP = totalPrims;
-    if (packShift != 0u)
-    {
-        if (tid == 0u)
-            gs_meshCounts = uint2(totalVerts, totalPrims);
-        GroupMemoryBarrierWithGroupSync();
-        outV = gs_meshCounts.x;
-        outP = gs_meshCounts.y;
-    }
-
-    bool invalid = (outV == 0u) || (outP == 0u) || (outV > 128u) || (outP > 128u);
+    bool invalid = emptyBatch || (outV == 0u) || (outP == 0u) || (outV > 128u) || (outP > 128u);
     SetMeshOutputCounts(invalid ? 0u : outV, invalid ? 0u : outP);
     if (invalid)
         return;
