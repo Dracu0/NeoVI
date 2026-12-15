@@ -15,14 +15,21 @@ mod updater;
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use anyhow::{Context, Result, ensure};
 use config::{Config, LaunchOptions, validate_path};
 use serde::Serialize;
 use settings::Values;
-use tauri::{AppHandle, Manager, State, WindowEvent, async_runtime};
+use tauri::{
+    AppHandle, Manager, RunEvent, State, WindowEvent, async_runtime,
+    menu::{Menu, MenuItem, PredefinedMenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+};
 
 #[derive(Clone)]
 struct Launcher {
@@ -30,6 +37,8 @@ struct Launcher {
     operations: Arc<Mutex<()>>,
     settings_io: Arc<Mutex<bool>>,
     runner: process::Runner,
+    in_tray: Arc<AtomicBool>,
+    tray_stop_item: Arc<Mutex<Option<MenuItem<tauri::Wry>>>>,
     preloaded_bootstrap: Arc<Mutex<Option<async_runtime::JoinHandle<Bootstrap>>>>,
     preloaded_hardware: Arc<Mutex<Option<async_runtime::JoinHandle<hardware::Hardware>>>>,
 }
@@ -266,6 +275,11 @@ fn start_process(
 #[tauri::command]
 fn stop_process(state: State<'_, Launcher>) -> Reply<()> {
     reply(state.runner.stop())
+}
+
+#[tauri::command]
+fn process_snapshot(state: State<'_, Launcher>) -> process::Snapshot {
+    state.runner.snapshot()
 }
 
 #[tauri::command]
@@ -562,6 +576,142 @@ fn webview_guidance_only_appears_when_runtime_detection_fails() {
     assert!(!other.contains("WebView2"));
 }
 
+const TRAY_ID: &str = "main-tray";
+
+pub(crate) fn is_in_tray(app: &AppHandle) -> bool {
+    app.try_state::<Launcher>()
+        .is_some_and(|state| state.in_tray.load(Ordering::Acquire))
+}
+
+fn build_main_window(app: &AppHandle) -> tauri::Result<tauri::WebviewWindow> {
+    let base = app.state::<Launcher>().base.clone();
+    let webview_data = base.join("webview");
+    let _ = fs::create_dir_all(&webview_data);
+    let window = &app.config().app.windows[0];
+    let result = tauri::WebviewWindowBuilder::from_config(app, window)?
+        .data_directory(webview_data)
+        .build();
+    #[cfg(windows)]
+    if let Err(error) = &result {
+        show_window_error(error);
+    }
+    result
+}
+
+pub(crate) fn open_main_window(app: &AppHandle) {
+    if let Some(state) = app.try_state::<Launcher>() {
+        state.in_tray.store(false, Ordering::Release);
+    }
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(window) = handle.get_webview_window("main") {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+        } else if let Ok(window) = build_main_window(&handle) {
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+    });
+}
+
+pub(crate) fn enter_tray_mode(app: &AppHandle) {
+    if let Some(state) = app.try_state::<Launcher>() {
+        state.in_tray.store(true, Ordering::Release);
+    }
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(window) = handle.get_webview_window("main") {
+            let _ = window.destroy();
+        }
+    });
+}
+
+pub(crate) fn sync_tray_state(app: &AppHandle, active: bool, playing: bool) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(state) = handle.try_state::<Launcher>()
+            && let Some(item) = state
+                .tray_stop_item
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+        {
+            let _ = item.set_enabled(active);
+            let _ = item.set_text(if playing { "Stop Game" } else { "Stop Operation" });
+        }
+        if let Some(tray) = handle.tray_by_id(TRAY_ID) {
+            let tooltip = if playing {
+                "NeoVI — Game running (click to open)"
+            } else if active {
+                "NeoVI — Working… (click to open)"
+            } else {
+                "NeoVI"
+            };
+            let _ = tray.set_tooltip(Some(tooltip));
+        }
+    });
+}
+
+fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
+    let open = MenuItem::with_id(app, "tray-open", "Open NeoVI", true, None::<&str>)?;
+    let stop = MenuItem::with_id(app, "tray-stop", "Stop Game", false, None::<&str>)?;
+    let logs = MenuItem::with_id(app, "tray-logs", "Open Logs Folder", true, None::<&str>)?;
+    let sep = PredefinedMenuItem::separator(app)?;
+    let quit = MenuItem::with_id(app, "tray-quit", "Quit NeoVI", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&open, &stop, &logs, &sep, &quit])?;
+
+    *app.state::<Launcher>()
+        .tray_stop_item
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(stop);
+
+    let mut builder = TrayIconBuilder::with_id(TRAY_ID)
+        .tooltip("NeoVI")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "tray-open" => open_main_window(app),
+            "tray-stop" => {
+                let _ = app.state::<Launcher>().runner.stop();
+            }
+            "tray-logs" => {
+                let logs = app.state::<Launcher>().base.join("logs");
+                let _ = fs::create_dir_all(&logs).and_then(|_| {
+                    open_directory(&logs).map_err(std::io::Error::other)
+                });
+            }
+            "tray-quit" => {
+                if !updater::begin_close() {
+                    return;
+                }
+                let state = app.state::<Launcher>();
+                state.in_tray.store(false, Ordering::Release);
+                let _ = state.runner.stop();
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| match event {
+            TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            }
+            | TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            } => open_main_window(tray.app_handle()),
+            _ => {}
+        });
+
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon);
+    }
+    builder.build(app)?;
+    Ok(())
+}
+
 fn main() {
     // Keep the release identity in stripped ELF binaries under linker GC.
     #[cfg(target_os = "linux")]
@@ -604,27 +754,29 @@ fn main() {
                 operations: Arc::default(),
                 settings_io: Arc::default(),
                 runner: process::Runner::default(),
+                in_tray: Arc::new(AtomicBool::new(false)),
+                tray_stop_item: Arc::new(Mutex::new(None)),
                 preloaded_bootstrap: Arc::new(Mutex::new(Some(preloaded_bootstrap))),
                 preloaded_hardware: Arc::new(Mutex::new(Some(preloaded_hardware))),
             });
-            let window = &app.config().app.windows[0];
-            let result = tauri::WebviewWindowBuilder::from_config(app, window)?
-                .data_directory(webview_data)
-                .build();
-            #[cfg(windows)]
-            if let Err(error) = &result {
-                show_window_error(error);
-            }
-            result?;
+            let _ = setup_tray(app);
+            build_main_window(app.handle())?;
             Ok(())
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
+                let state = window.state::<Launcher>();
+                if state.runner.playing() {
+                    api.prevent_close();
+                    enter_tray_mode(window.app_handle());
+                    return;
+                }
                 if !updater::begin_close() {
                     api.prevent_close();
                     return;
                 }
-                let _ = window.state::<Launcher>().runner.stop();
+                state.in_tray.store(false, Ordering::Release);
+                let _ = state.runner.stop();
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -641,6 +793,7 @@ fn main() {
             reset_bindings,
             start_process,
             stop_process,
+            process_snapshot,
             runtime_status,
             install_runtimes,
             import_runtime,
@@ -661,8 +814,16 @@ fn main() {
             find_saves,
             import_saves,
         ])
-        .run(tauri::generate_context!())
-        .expect("NeoVI Launcher failed to start");
+        .build(tauri::generate_context!())
+        .expect("NeoVI Launcher failed to start")
+        .run(|app, event| {
+            if let RunEvent::ExitRequested { api, code, .. } = event
+                && code.is_none()
+                && is_in_tray(app)
+            {
+                api.prevent_exit();
+            }
+        });
 }
 
 // Preserve existing installations without selecting a developer-specific drive

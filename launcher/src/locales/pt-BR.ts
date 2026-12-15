@@ -1150,4 +1150,5 @@ export default {
   "Frame Warp reach": "Alcance do Frame Warp",
   "Falling rain": "Chuva",
   "Intel XeSS Frame Generation supports up to 4×.": "A geração de quadros Intel XeSS suporta até 4×.",
+  "Closes the launcher UI to a lightweight system tray icon while playing to save RAM and GPU, and restores it when you quit the game.": "Fecha a interface do launcher para um ícone leve na bandeja do sistema durante o jogo para economizar RAM e GPU, e a restaura ao sair do jogo.",
 } satisfies Record<string, string>

@@ -1150,4 +1150,5 @@ export default {
   "Frame Warp reach": "مدى Frame Warp",
   "Falling rain": "المطر المتساقط",
   "Intel XeSS Frame Generation supports up to 4×.": "تدعم Intel XeSS لتوليد الإطارات حتى 4×.",
+  "Closes the launcher UI to a lightweight system tray icon while playing to save RAM and GPU, and restores it when you quit the game.": "يغلق واجهة المشغّل إلى أيقونة خفيفة في شريط المهام أثناء اللعب لتوفير الذاكرة ومعالج الرسوميات، ويعيد فتحها عند الخروج من اللعبة.",
 } satisfies Record<string, string>

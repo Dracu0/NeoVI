@@ -1,4 +1,5 @@
 use std::{
+    collections::VecDeque,
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -41,7 +42,7 @@ impl Kind {
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Status {
+pub struct Status {
     kind: Kind,
     active: bool,
     message: String,
@@ -58,6 +59,64 @@ pub struct Line {
     pub text: String,
 }
 
+#[derive(Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Snapshot {
+    pub status: Option<Status>,
+    pub started_at_ms: Option<u64>,
+    pub lines: Vec<Line>,
+}
+
+const HISTORY_MAX_LINES: usize = 500;
+const HISTORY_MAX_BYTES: usize = 256 * 1024;
+
+#[derive(Default)]
+struct History {
+    status: Option<Status>,
+    started_at_ms: Option<u64>,
+    lines: VecDeque<Line>,
+    bytes: usize,
+}
+
+impl History {
+    fn reset(&mut self, status: Status, started_at_ms: u64) {
+        self.status = Some(status);
+        self.started_at_ms = Some(started_at_ms);
+        self.lines.clear();
+        self.bytes = 0;
+    }
+
+    fn set_status(&mut self, status: Status) {
+        if !status.active {
+            self.started_at_ms = None;
+        }
+        self.status = Some(status);
+    }
+
+    fn push_lines(&mut self, lines: &[Line]) {
+        for line in lines {
+            let line_bytes = line.source.len() + line.text.len();
+            self.lines.push_back(line.clone());
+            self.bytes += line_bytes;
+        }
+        while self.lines.len() > HISTORY_MAX_LINES || (self.bytes > HISTORY_MAX_BYTES && self.lines.len() > 1) {
+            if let Some(removed) = self.lines.pop_front() {
+                self.bytes = self.bytes.saturating_sub(removed.source.len() + removed.text.len());
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            status: self.status.clone(),
+            started_at_ms: self.started_at_ms,
+            lines: self.lines.iter().cloned().collect(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Active {
     kind: Option<Kind>,
@@ -68,6 +127,7 @@ struct Active {
 #[derive(Clone, Default)]
 pub struct Runner {
     active: Arc<Mutex<Active>>,
+    history: Arc<Mutex<History>>,
 }
 
 pub fn command(path: impl AsRef<std::ffi::OsStr>) -> Command {
@@ -1005,19 +1065,32 @@ struct Output {
     app: AppHandle,
     log: File,
     status: Status,
+    history: Arc<Mutex<History>>,
 }
 
 impl Output {
     fn message(&mut self, message: impl Into<String>) {
         self.status.message = message.into();
-        let _ = self.app.emit("process-status", &self.status);
+        self.history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_status(self.status.clone());
+        if self.app.get_webview_window("main").is_some() {
+            let _ = self.app.emit("process-status", &self.status);
+        }
     }
 
     fn lines(&mut self, lines: &[Line]) {
         for line in lines {
             let _ = writeln!(self.log, "[{}] {}", line.source, line.text);
         }
-        let _ = self.app.emit("process-log", lines);
+        self.history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_lines(lines);
+        if self.app.get_webview_window("main").is_some() {
+            let _ = self.app.emit("process-log", lines);
+        }
     }
 
     fn note(&mut self, text: impl Into<String>) {
@@ -1031,6 +1104,17 @@ impl Output {
 impl Runner {
     pub fn busy(&self) -> bool {
         self.active.lock().unwrap().kind.is_some()
+    }
+
+    pub fn playing(&self) -> bool {
+        self.active.lock().unwrap().kind == Some(Kind::Play)
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        self.history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot()
     }
 
     pub fn stop(&self) -> Result<()> {
@@ -1078,19 +1162,29 @@ impl Runner {
             .create(true)
             .append(true)
             .open(logs.join("launcher.log"))?;
+        let initial_status = Status {
+            kind,
+            active: true,
+            message: String::new(),
+            done: None,
+            total: None,
+            failed: false,
+            cancelled: false,
+            startup_error: None,
+        };
+        let started_at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        self.history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset(initial_status.clone(), started_at_ms);
         let mut output = Output {
             app,
             log,
-            status: Status {
-                kind,
-                active: true,
-                message: String::new(),
-                done: None,
-                total: None,
-                failed: false,
-                cancelled: false,
-                startup_error: None,
-            },
+            status: initial_status,
+            history: Arc::clone(&self.history),
         };
         *active = Active {
             kind: Some(kind),
@@ -1099,6 +1193,7 @@ impl Runner {
         };
         drop(active);
         let runner = self.clone();
+        crate::sync_tray_state(&output.app, true, kind == Kind::Play);
         output.message(format!("Starting {}", kind.label()));
         thread::spawn(move || {
             output.note(format!(
@@ -1107,12 +1202,6 @@ impl Runner {
                 config.paths.larp_exe.display()
             ));
             let result = runner.run(first, &config, &root, nvidia, &mut output);
-            if kind == Kind::Play && config.launch.auto_minimize {
-                if let Some(window) = output.app.get_webview_window("main") {
-                    let _ = window.unminimize();
-                    let _ = window.set_focus();
-                }
-            }
             let mut active = runner.active.lock().unwrap();
             output.status.active = false;
             output.status.cancelled = active.cancelled;
@@ -1157,6 +1246,11 @@ impl Runner {
             output.note(&message);
             output.message(message);
             *active = Active::default();
+            drop(active);
+            crate::sync_tray_state(&output.app, false, false);
+            if kind == Kind::Play && (config.launch.auto_minimize || crate::is_in_tray(&output.app)) {
+                crate::open_main_window(&output.app);
+            }
         });
         Ok(())
     }
@@ -1259,9 +1353,7 @@ impl Runner {
         if output.status.kind == Kind::Play {
             output.message("Game running");
             if minimize_window {
-                if let Some(window) = output.app.get_webview_window("main") {
-                    let _ = window.minimize();
-                }
+                crate::enter_tray_mode(&output.app);
             }
         } else if output.status.kind == Kind::Profile {
             output.message("Applying NVIDIA shader profile");
@@ -2638,5 +2730,38 @@ mod tests {
         // U+201A and U+201B, and reads a doubled one as that character.
         assert_eq!(ps_single_quote("C:\\O\u{2019}Brien"), "'C:\\O\u{2019}\u{2019}Brien'");
         assert_eq!(ps_single_quote("\u{2018}a\u{201A}b\u{201B}"), "'\u{2018}\u{2018}a\u{201A}\u{201A}b\u{201B}\u{201B}'");
+    }
+
+    #[test]
+    fn history_ring_buffer_caps_lines_and_clears_started_at_on_exit() {
+        let mut history = History::default();
+        let active = Status {
+            kind: Kind::Play,
+            active: true,
+            message: "Game running".into(),
+            done: None,
+            total: None,
+            failed: false,
+            cancelled: false,
+            startup_error: None,
+        };
+        history.reset(active.clone(), 123_456);
+        let batch: Vec<Line> = (0..(HISTORY_MAX_LINES + 25))
+            .map(|i| Line { source: "stdout", text: format!("line-{i}") })
+            .collect();
+        history.push_lines(&batch);
+        let snap = history.snapshot();
+        assert_eq!(snap.started_at_ms, Some(123_456));
+        assert_eq!(snap.lines.len(), HISTORY_MAX_LINES);
+        assert_eq!(snap.lines.first().unwrap().text, "line-25");
+        assert_eq!(snap.lines.last().unwrap().text, format!("line-{}", HISTORY_MAX_LINES + 24));
+
+        let mut finished = active;
+        finished.active = false;
+        finished.message = "Play finished".into();
+        history.set_status(finished);
+        let snap = history.snapshot();
+        assert_eq!(snap.started_at_ms, None);
+        assert_eq!(snap.status.unwrap().message, "Play finished");
     }
 }

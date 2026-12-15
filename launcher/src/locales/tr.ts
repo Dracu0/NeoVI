@@ -1150,4 +1150,5 @@ export default {
   "Frame Warp reach": "Frame Warp menzili",
   "Falling rain": "Yağan yağmur",
   "Intel XeSS Frame Generation supports up to 4×.": "Intel XeSS Kare Üretimi en fazla 4× destekler.",
+  "Closes the launcher UI to a lightweight system tray icon while playing to save RAM and GPU, and restores it when you quit the game.": "Oynarken RAM ve GPU tasarrufu için başlatıcı arayüzünü hafif bir sistem tepsisi simgesine kapatır ve oyundan çıktığınızda geri yükler.",
 } satisfies Record<string, string>

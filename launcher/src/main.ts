@@ -82,6 +82,7 @@ import type {
   Paths,
   PresetId,
   ProcessKind,
+  ProcessSnapshot,
   ProcessStatus,
   PromptStyle,
   RuntimeProgress,
@@ -5329,7 +5330,7 @@ function wireEvents(): void {
   }, 2500)
 
   window.setInterval(() => {
-    if (!process?.active || !telemetry.startedAt) return
+    if (document.hidden || !process?.active || !telemetry.startedAt) return
     updateTopbarLiveChip()
     updateHeroLiveReadout()
     updateShaderDrawer()
@@ -5459,84 +5460,93 @@ async function main(): Promise<void> {
   void syncWindowMaxState()
   void applyUiScale()
 
-  void Promise.all([
-    listen<ProcessStatus>('process-status', ({ payload }) => {
-      const wasActive = !!process?.active
-      process = payload
-      if (tab === 'Mods' && wasActive !== process.active) renderPane()
-      if (process.active && !wasActive) resetLiveMetrics(process.kind)
-      if (!process.active) {
-        stopping = false
-        if (process.kind === 'shaders') shaderResult = { interrupted: process.cancelled || process.failed }
-        telemetry.startedAt = null
-        if (process.failed && process.message) {
-          const refined = refineFailureNotice(process)
-          setNotice(refined.text, true, refined.actions)
+  const applyProcessStatus = (payload: ProcessStatus, startedAtMs?: number | null) => {
+    const wasActive = !!process?.active
+    process = payload
+    if (tab === 'Mods' && wasActive !== process.active) renderPane()
+    if (process.active && !wasActive) {
+      resetLiveMetrics(process.kind)
+      if (typeof startedAtMs === 'number' && startedAtMs > 0) {
+        telemetry.startedAt = startedAtMs
+      }
+    }
+    if (!process.active) {
+      stopping = false
+      if (process.kind === 'shaders') shaderResult = { interrupted: process.cancelled || process.failed }
+      telemetry.startedAt = null
+      if (process.failed && process.message) {
+        const refined = refineFailureNotice(process)
+        setNotice(refined.text, true, refined.actions)
+      } else if (process.message) {
+        setNotice(process.message, process.failed)
+      }
+      if (process.kind === 'play') void refreshSettings()
+    }
+    updateChrome()
+  }
+
+  const appendProcessLogBatch = (payload: LogLine[]) => {
+    if (!payload.length) return
+    const ts = formatTimestamp()
+    const currentKind = process?.kind
+    const stamped: ConsoleLogEntry[] = []
+    for (let i = 0; i < payload.length; i++) {
+      const line = payload[i]
+      ingestLogMetrics(line)
+      const looksShader =
+        currentKind === 'shaders' ||
+        /^(?:PROGRESS |programs\s+\d+|containers\s+\d+|DXIL\s+|replaced\s+\d+)/i.test(line.text.trim())
+      const category = looksShader ? 'shaders' : 'game'
+      const text = truncateLogText(line.text)
+      const base: StoredLogLine = { source: line.source, text, category, timestamp: ts }
+      const searchText = formatPlainLog(base).toLowerCase()
+      const bytes = (base.timestamp.length + base.source.length + base.text.length + searchText.length) * 2
+      const entry: ConsoleLogEntry = { ...base, searchText, bytes }
+      stamped.push(entry)
+      logLines.push(entry)
+      logTotalBytes += entry.bytes
+      if (category === 'shaders') logShaderCount++
+      else logGameCount++
+    }
+    let dropCount = 0
+    while (
+      dropCount < logLines.length &&
+      (logLines.length - dropCount > MAX_LOG_LINES || logTotalBytes > MAX_LOG_BYTES)
+    ) {
+      const evicted = logLines[dropCount]
+      logTotalBytes -= evicted.bytes
+      if (evicted.category === 'shaders') logShaderCount--
+      else logGameCount--
+      dropCount++
+    }
+    let expiredMatches = 0
+    if (dropCount > 0) {
+      if (tab === 'Console') {
+        const query = logQuery.trim().toLowerCase()
+        if (logFilter === 'all' && !query) {
+          expiredMatches = dropCount
         } else {
-          setNotice(process.message, process.failed)
-        }
-        if (process.kind === 'play') void refreshSettings()
-      }
-      updateChrome()
-    }),
-    listen<LogLine[]>('process-log', ({ payload }) => {
-      if (!payload.length) return
-      const ts = formatTimestamp()
-      const currentKind = process?.kind
-      const stamped: ConsoleLogEntry[] = []
-      for (let i = 0; i < payload.length; i++) {
-        const line = payload[i]
-        ingestLogMetrics(line)
-        const looksShader =
-          currentKind === 'shaders' ||
-          /^(?:PROGRESS |programs\s+\d+|containers\s+\d+|DXIL\s+|replaced\s+\d+)/i.test(line.text.trim())
-        const category = looksShader ? 'shaders' : 'game'
-        const text = truncateLogText(line.text)
-        const base: StoredLogLine = { source: line.source, text, category, timestamp: ts }
-        const searchText = formatPlainLog(base).toLowerCase()
-        const bytes = (base.timestamp.length + base.source.length + base.text.length + searchText.length) * 2
-        const entry: ConsoleLogEntry = { ...base, searchText, bytes }
-        stamped.push(entry)
-        logLines.push(entry)
-        logTotalBytes += entry.bytes
-        if (category === 'shaders') logShaderCount++
-        else logGameCount++
-      }
-      let dropCount = 0
-      while (
-        dropCount < logLines.length &&
-        (logLines.length - dropCount > MAX_LOG_LINES || logTotalBytes > MAX_LOG_BYTES)
-      ) {
-        const evicted = logLines[dropCount]
-        logTotalBytes -= evicted.bytes
-        if (evicted.category === 'shaders') logShaderCount--
-        else logGameCount--
-        dropCount++
-      }
-      let expiredMatches = 0
-      if (dropCount > 0) {
-        if (tab === 'Console') {
-          const query = logQuery.trim().toLowerCase()
-          if (logFilter === 'all' && !query) {
-            expiredMatches = dropCount
-          } else {
-            for (let i = 0; i < dropCount; i++) {
-              if (matchesLogFilter(logLines[i], query)) expiredMatches++
-            }
+          for (let i = 0; i < dropCount; i++) {
+            if (matchesLogFilter(logLines[i], query)) expiredMatches++
           }
         }
-        if (dropCount >= logLines.length) {
-          logLines.length = 0
-          logTotalBytes = 0
-          logGameCount = 0
-          logShaderCount = 0
-        } else {
-          logLines.splice(0, dropCount)
-        }
       }
-      updateConsoleFilterCounts()
-      if (tab === 'Console') appendConsoleLines(stamped, false, expiredMatches)
-    }),
+      if (dropCount >= logLines.length) {
+        logLines.length = 0
+        logTotalBytes = 0
+        logGameCount = 0
+        logShaderCount = 0
+      } else {
+        logLines.splice(0, dropCount)
+      }
+    }
+    updateConsoleFilterCounts()
+    if (tab === 'Console') appendConsoleLines(stamped, false, expiredMatches)
+  }
+
+  void Promise.all([
+    listen<ProcessStatus>('process-status', ({ payload }) => applyProcessStatus(payload)),
+    listen<LogLine[]>('process-log', ({ payload }) => appendProcessLogBatch(payload)),
     listen<RuntimeProgress>('runtime-progress', ({ payload }) => {
       runtimeProgress = payload
       updateTopbarLiveChip()
@@ -5546,7 +5556,19 @@ async function main(): Promise<void> {
       updateProgress = payload
       drawUpdateUi()
     }),
-  ])
+  ]).then(async () => {
+    try {
+      const snapshot = await invoke<ProcessSnapshot>('process_snapshot')
+      if (snapshot.status && !process) {
+        applyProcessStatus(snapshot.status, snapshot.startedAtMs)
+      }
+      if (snapshot.lines.length && logLines.length === 0) {
+        appendProcessLogBatch(snapshot.lines)
+      }
+    } catch {
+      // Ignore snapshot hydration failure on older backends.
+    }
+  })
 
   window.addEventListener('resize', () => {
     void syncWindowMaxState()

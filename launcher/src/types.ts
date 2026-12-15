@@ -165,6 +165,12 @@ export interface LogLine {
   text: string
 }
 
+export interface ProcessSnapshot {
+  status: ProcessStatus | null
+  startedAtMs: number | null
+  lines: LogLine[]
+}
+
 export interface StoredLogLine extends LogLine {
   category: 'game' | 'shaders'
   timestamp: string

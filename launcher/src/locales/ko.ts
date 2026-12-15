@@ -1366,4 +1366,5 @@ export default {
   "Frame Warp reach": "Frame Warp 범위",
   "Falling rain": "내리는 비",
   "Intel XeSS Frame Generation supports up to 4×.": "Intel XeSS 프레임 생성은 최대 4×까지 지원합니다.",
+  "Closes the launcher UI to a lightweight system tray icon while playing to save RAM and GPU, and restores it when you quit the game.": "플레이 중 런처 UI를 가벼운 시스템 트레이 아이콘으로 닫아 RAM과 GPU 사용량을 줄이고, 게임을 종료하면 다시 복원합니다.",
 } satisfies Record<string, string>
