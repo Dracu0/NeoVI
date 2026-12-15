@@ -46,7 +46,7 @@ enum Held {
     /// The queue waits for the fence to reach the value.
     Wait(crate::fence::FenceWait),
     /// A list of the next submission waits for a memory value.
-    Value(crate::list::ValueWait),
+    Value(crate::list::PendingWait),
     /// A submission: the lists' host sides, taken from the title's lists
     /// (which it may reset meanwhile), and the order they run in; and per
     /// host queue (`crate::queues`) the fence value from which the card has
@@ -1192,7 +1192,7 @@ extern "system" fn present(
             && !plane.resources.is_null()
             // SAFETY: the plane lists `count` resources.
             && let resource = unsafe { *plane.resources }
-            && let Some((texture, _)) = crate::resource::host_side(resource)
+            && let Some(texture) = crate::resource::host_copy(resource)
             && let Some(host) = crate::host::host()
         {
             #[cfg(feature = "diagnostics")]

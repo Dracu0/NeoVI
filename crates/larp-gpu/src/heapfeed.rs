@@ -54,6 +54,8 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use smallvec::SmallVec;
+
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::{CopyClass, CopyUp};
@@ -894,10 +896,26 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
         dropped.extend(feed.staging.trim(finished, now));
         trim_feed_buffers(&mut feed, target_zero);
     }
-    for shard in shards() {
-        if let Ok(mut shard) = shard.try_lock() {
-            dropped.extend(shard.staging.trim(finished, now));
-            trim_shard_buffers(&mut shard, target_zero);
+    if !direct::in_use() || SHARDS_USED.swap(false, Ordering::AcqRel) {
+        let mut keep_trimming = false;
+        for shard in shards() {
+            if let Ok(mut shard) = shard.try_lock() {
+                let before = dropped.len();
+                dropped.extend(shard.staging.trim(finished, now));
+                trim_shard_buffers(&mut shard, target_zero);
+                if dropped.len() > before
+                    || !shard.queued.is_empty()
+                    || !shard.pending_small.is_empty()
+                    || shard.scratch.capacity() > 0
+                {
+                    keep_trimming = true;
+                }
+            } else {
+                keep_trimming = true;
+            }
+        }
+        if keep_trimming {
+            SHARDS_USED.store(true, Ordering::Release);
         }
     }
     if let Ok(mut sc) = SUBMIT_COALESCE.try_lock() {
@@ -1695,6 +1713,8 @@ const MAX_SHARDS: usize = 32;
 /// Whether [`CARDS_OWN`] holds any range: when not, an announcement skips it.
 static CARDS_OWN_ANY: AtomicBool = AtomicBool::new(false);
 
+static SHARDS_USED: AtomicBool = AtomicBool::new(false);
+
 fn shards() -> &'static [Mutex<Shard>] {
     static SHARDS: OnceLock<Box<[Mutex<Shard>]>> = OnceLock::new();
     SHARDS.get_or_init(|| {
@@ -1779,6 +1799,7 @@ fn written_sharded(address: usize, end: usize, start: usize, stop: usize, event:
     if from >= to {
         return true;
     }
+    SHARDS_USED.store(true, Ordering::Release);
     // The usual case, no card's own range met: one piece, nothing allocated.
     let split = if CARDS_OWN_ANY.load(Ordering::Acquire) {
         cards_own_mine(|own| {
@@ -2496,12 +2517,29 @@ pub fn written(address: usize, len: usize, event: Event) {
         // `LARP_HEAP_DIRECT`: the bytes taken in place, with no feed lock
         // held but serialized against each other in announcement order.
         if let Some((ticket, direct_epoch)) = direct {
-            let turn = direct::wait_write_ticket(ticket);
+            // Decrement `WRITING[epoch & 1]` (+ `SFENCE` on x86_64) strictly
+            // before `WriteTurn::drop` advances `WRITE_TURN`, including on panic.
+            struct DirectWriteGuard {
+                epoch: u64,
+                count: usize,
+                turn: Option<direct::WriteTurn>,
+            }
+            impl Drop for DirectWriteGuard {
+                fn drop(&mut self) {
+                    direct::written(self.epoch, self.count);
+                    drop(self.turn.take());
+                }
+            }
+            let mut guard = DirectWriteGuard {
+                epoch: direct_epoch,
+                count: in_place.len(),
+                turn: None,
+            };
+            guard.turn = Some(direct::wait_write_ticket(ticket));
             for &(from, dst, len) in &in_place {
                 take(from, dst, len);
             }
-            direct::written(direct_epoch, in_place.len());
-            drop(turn);
+            drop(guard);
             in_place.clear();
         }
         // Made for a range that came out otherwise: dropped unlocked.

@@ -3882,6 +3882,7 @@ fn take_card_const_slab(host: &Host, size: u64) -> Option<ID3D12Resource> {
     }
     let buffer = host.uav_buffer(Pool::Bind, size)?;
     name(&buffer, || "list constants on the card".into());
+    CARD_CONST_ACTIVE.store(true, Ordering::Relaxed);
     Some(buffer)
 }
 
@@ -4019,6 +4020,7 @@ fn take_indirect_args(host: &Host, size: u64) -> Option<(ID3D12Resource, u64)> {
     )
     .or_else(|| host.uav_buffer(Pool::Bind, size))?;
     name(&buffer, || format!("indirect arguments {size:#x}"));
+    INDIRECT_ARGS_ACTIVE.store(true, Ordering::Relaxed);
     Some((buffer, size))
 }
 
@@ -4684,6 +4686,7 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         return Some(chunk);
     }
     let (buffer, data) = scratch_buffer(host, size)?;
+    SPARE_ACTIVE.store(true, Ordering::Relaxed);
     name(&buffer, || "list scratch".into());
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -4999,7 +5002,9 @@ fn trim_card_work() {
     } else {
         u64::MAX
     };
-    if RELAY_FETCH_BYTES.load(Ordering::Acquire) > relay_limit {
+    if relay_limit == u64::MAX {
+        RELAY_FETCH_TRIM_TO.store(u64::MAX, Ordering::Release);
+    } else if RELAY_FETCH_BYTES.load(Ordering::Acquire) > relay_limit {
         RELAY_FETCH_TRIM_TO.fetch_min(relay_limit, Ordering::Release);
         RELAY_MOVED.notify_one();
     }
@@ -5882,6 +5887,10 @@ struct Deferred {
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
+    /// Whether `harvest_budget_notes` has been registered for this recording,
+    /// tracked independently of `budget_zeroed` so calling `budget_with_notes(false)`
+    /// then `budget_with_notes(true)` still registers the harvest step.
+    budget_harvest_registered: bool,
     /// The bytes of the indirect scratch buffer the clamps of this
     /// recording wrote, from its start ([`HostList::indirect_slot`]).
     indirect_used: u64,
@@ -6001,6 +6010,7 @@ impl Deferred {
             readbacks,
             readback_backs,
             budget_zeroed,
+            budget_harvest_registered,
             indirect_used,
             open_uses,
             at_close,
@@ -6030,6 +6040,7 @@ impl Deferred {
         readbacks.reuse();
         readback_backs.reuse();
         *budget_zeroed = false;
+        *budget_harvest_registered = false;
         *indirect_used = 0;
         open_uses.reuse();
         at_close.reuse();
@@ -11316,6 +11327,9 @@ impl Host {
             );
         }
         RELAY_FETCH_USED.store(true, Ordering::Relaxed);
+        if !crate::cardmem::under_pressure() && !crate::heaps::low_ram() {
+            RELAY_FETCH_TRIM_TO.store(u64::MAX, Ordering::Release);
+        }
         let Some((buffer, data, _)) = f.buffer.clone() else {
             fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes)"));
         };
@@ -15433,16 +15447,23 @@ impl HostList {
         }
         let mapped = mapped?;
         let mut deferred = self.deferred();
-        if !deferred.budget_zeroed {
+        let need_zero = !deferred.budget_zeroed;
+        let need_harvest = !deferred.budget_harvest_registered;
+        if need_zero || need_harvest {
             deferred.budget_zeroed = true;
-            let at = mapped.data();
-            // SAFETY: the list's own mapped slot, kept alive by `self.budget_slots`
-            // until `clear()` drops `deferred.copies` and returns the slot.
-            deferred.copies.push(Step::Host(Box::new(move || unsafe {
-                harvest_budget_notes(at);
-            })));
+            deferred.budget_harvest_registered = true;
+            if need_harvest {
+                let at = mapped.data();
+                // SAFETY: the list's own mapped slot, kept alive by `self.budget_slots`
+                // until `clear()` drops `deferred.copies` and returns the slot.
+                deferred.copies.push(Step::Host(Box::new(move || unsafe {
+                    harvest_budget_notes(at);
+                })));
+            }
             drop(deferred);
-            if let Some(card) = card.as_ref() {
+            if need_zero
+                && let Some(card) = card.as_ref()
+            {
                 self.zero_card_budget(card);
             }
         }
@@ -18713,7 +18734,8 @@ impl Host {
                 .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    b.Map(0, None, Some(&mut data))
+                    let read = D3D12_RANGE::default();
+                    b.Map(0, Some(&raw const read), Some(&mut data))
                 })
         };
         match made {

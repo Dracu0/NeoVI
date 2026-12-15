@@ -2875,6 +2875,7 @@ mod direct_slab {
     use crate::host::host;
 
     const SLAB_BYTES: u64 = 4 << 20;
+    const SLAB_FALLBACK_BYTES: u64 = 1 << 20;
     const SLAB_MAX: u64 = 1 << 20;
     const SLAB_ALIGN: u64 = 64 << 10;
     const SLAB_IDLE_MS: u64 = 15_000;
@@ -2912,6 +2913,8 @@ mod direct_slab {
         offset: u64,
         bytes: u64,
         fence: u64,
+        next_check_frame: u64,
+        checks: u8,
     }
 
     pub(super) struct Slot {
@@ -2940,6 +2943,8 @@ mod direct_slab {
                 offset: self.offset,
                 bytes: self.bytes,
                 fence,
+                next_check_frame: 0,
+                checks: 0,
             });
             HAS_RETIRED.store(true, Ordering::Release);
             HAS_SLABS.store(true, Ordering::Release);
@@ -3016,17 +3021,20 @@ mod direct_slab {
 
     /// Two-phase reclaim: `slab.retired_count` stays elevated while entries are
     /// inspected and dropped outside `SLABS`, preventing concurrent `trim_idle`
-    /// from releasing the slab early.
-    fn reclaim_retired(finished: u64) {
+    /// from releasing the slab early. `force` bypasses per-entry frame backoff
+    /// (used by `trim_idle`).
+    fn reclaim_retired(finished: u64, force: bool) {
         if !HAS_RETIRED.load(Ordering::Acquire) {
             return;
         }
+        let frame = crate::frame::current();
         let due = {
             let mut state = SLABS.lock().unwrap_or_else(|e| e.into_inner());
             let mut due = Vec::new();
             let mut i = 0;
             while i < state.retired.len() {
-                if state.retired[i].fence <= finished {
+                let entry = &state.retired[i];
+                if entry.fence <= finished && (force || entry.next_check_frame <= frame) {
                     due.push(state.retired.swap_remove(i));
                 } else {
                     i += 1;
@@ -3042,12 +3050,15 @@ mod direct_slab {
         }
         let mut reclaimed = Vec::new();
         let mut still_held = Vec::new();
-        for entry in due {
+        for mut entry in due {
             if crate::host::references(&entry.buffer) == 1 {
                 let (slab_id, offset, bytes) = (entry.slab_id, entry.offset, entry.bytes);
                 drop(entry.buffer);
                 reclaimed.push((slab_id, offset, bytes));
             } else {
+                let backoff = 1u64 << entry.checks.min(3);
+                entry.checks = entry.checks.saturating_add(1).min(3);
+                entry.next_check_frame = frame.saturating_add(backoff);
                 still_held.push(entry);
             }
         }
@@ -3071,7 +3082,7 @@ mod direct_slab {
         if !host.card_mapped_supported() {
             return None;
         }
-        reclaim_retired(crate::host::finished());
+        reclaim_retired(crate::host::finished(), false);
         let existing = {
             let mut state = SLABS.lock().unwrap_or_else(|e| e.into_inner());
             take_free_locked(&mut state, size)
@@ -3080,22 +3091,46 @@ mod direct_slab {
         let (slab_id, heap, offset) = match existing {
             Some(found) => found,
             None => {
-                let place = crate::cardmem::reserve_place(SLAB_BYTES)?;
-                let desc = D3D12_HEAP_DESC {
-                    SizeInBytes: SLAB_BYTES,
-                    Properties: D3D12_HEAP_PROPERTIES {
-                        Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
-                        ..Default::default()
-                    },
-                    Alignment: 0,
-                    Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+                // Try a 4 MiB slab first; fall back to 1 MiB when headroom is tight
+                // to avoid per-object committed WDDM alignment bloat.
+                let mut slab_bytes = SLAB_BYTES;
+                let mut place = crate::cardmem::reserve_place(slab_bytes);
+                if place.is_none() && size <= SLAB_FALLBACK_BYTES {
+                    slab_bytes = SLAB_FALLBACK_BYTES;
+                    place = crate::cardmem::reserve_place(slab_bytes);
+                }
+                let mut place = place?;
+                let make_heap = |bytes: u64| -> Option<ID3D12Heap> {
+                    let desc = D3D12_HEAP_DESC {
+                        SizeInBytes: bytes,
+                        Properties: D3D12_HEAP_PROPERTIES {
+                            Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+                            ..Default::default()
+                        },
+                        Alignment: 0,
+                        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+                    };
+                    let mut new_heap: Option<ID3D12Heap> = None;
+                    // SAFETY: plain heap creation in GPU-upload memory.
+                    unsafe { host.device.CreateHeap(&desc, &mut new_heap) }
+                        .ok()
+                        .and(new_heap)
                 };
-                let mut new_heap: Option<ID3D12Heap> = None;
-                // SAFETY: plain heap creation in GPU-upload memory.
-                let made = unsafe { host.device.CreateHeap(&desc, &mut new_heap) };
-                let Some(new_heap) = made.ok().and(new_heap) else {
-                    crate::cardmem::release_place(place);
-                    return None;
+                let (new_heap, slab_bytes) = match make_heap(slab_bytes) {
+                    Some(h) => (h, slab_bytes),
+                    None if slab_bytes > SLAB_FALLBACK_BYTES && size <= SLAB_FALLBACK_BYTES => {
+                        crate::cardmem::release_place(place);
+                        place = crate::cardmem::reserve_place(SLAB_FALLBACK_BYTES)?;
+                        let Some(h) = make_heap(SLAB_FALLBACK_BYTES) else {
+                            crate::cardmem::release_place(place);
+                            return None;
+                        };
+                        (h, SLAB_FALLBACK_BYTES)
+                    }
+                    None => {
+                        crate::cardmem::release_place(place);
+                        return None;
+                    }
                 };
                 let (picked, discarded_heap) = {
                     let mut state = SLABS.lock().unwrap_or_else(|e| e.into_inner());
@@ -3105,8 +3140,8 @@ mod direct_slab {
                         let id = state.next_id;
                         state.next_id += 1;
                         let mut free = Vec::new();
-                        if size < SLAB_BYTES {
-                            free.push((size, SLAB_BYTES - size));
+                        if size < slab_bytes {
+                            free.push((size, slab_bytes - size));
                         }
                         let heap_clone = new_heap.clone();
                         state.slabs.push(Slab {
@@ -3127,9 +3162,9 @@ mod direct_slab {
                     crate::cardmem::release_place(place);
                 } else {
                     created_place = Some(place);
-                    crate::made::at("card buffer", SLAB_BYTES);
+                    crate::made::at("card buffer", slab_bytes);
                     crate::hostmem::heap(crate::hostmem::Pool::Copies, &picked.1);
-                    crate::residency::set_heap(
+                    crate::residency::set_heap_tiered(
                         &host.device,
                         &picked.1,
                         crate::residency::Priority::Elevated,
@@ -3167,15 +3202,15 @@ mod direct_slab {
             abort(heap, created_place);
             return None;
         }
-        // Clear padded bytes after `len` so reused slots never expose a prior object's tail.
-        let tail_end = len.next_multiple_of(256).min(size);
-        if tail_end > len {
-            // SAFETY: `data` maps `size` writable bytes and `len < tail_end <= size`.
+        // Reused slab slots must zero `[len, size)` to preserve `Shadow::uploaded_copy`'s
+        // zeroed-to-64-KiB contract; fresh `CreateHeap` memory is already D3D12-zeroed.
+        if created_place.is_none() && size > len {
+            // SAFETY: `data` maps `size` writable bytes and `len < size`.
             unsafe {
                 std::ptr::write_bytes(
                     data.cast::<u8>().add(len as usize),
                     0,
-                    (tail_end - len) as usize,
+                    (size - len) as usize,
                 );
             }
         }
@@ -3192,7 +3227,7 @@ mod direct_slab {
         if !HAS_SLABS.load(Ordering::Acquire) {
             return;
         }
-        reclaim_retired(finished);
+        reclaim_retired(finished, true);
         let pressure = crate::cardmem::under_pressure() || crate::heaps::low_ram();
         let dropped_heaps = {
             let mut state = SLABS.lock().unwrap_or_else(|e| e.into_inner());

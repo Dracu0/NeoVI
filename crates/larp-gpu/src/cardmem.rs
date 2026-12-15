@@ -623,8 +623,27 @@ fn texture_heap_room_for(heaps: u64, taken: u64, block: u64) -> u64 {
     heaps.saturating_sub(taken).saturating_sub(retained_empty_blocks(block))
 }
 
+#[cfg(windows)]
+unsafe extern "C" {
+    fn larp_d3d12ma_sample_empty_bytes();
+    fn larp_d3d12ma_last_empty_bytes(valid: *mut u8) -> u64;
+}
+
 fn texture_heap_room() -> u64 {
+    #[cfg(windows)]
+    // SAFETY: requests extra statistics on this thread's next allocator snapshot.
+    unsafe { larp_d3d12ma_sample_empty_bytes() };
     crate::texheap::bytes().map_or(0, |[heaps, taken]| {
+        #[cfg(windows)]
+        {
+            let mut valid = 0u8;
+            // SAFETY: called immediately after `crate::texheap::bytes()` on the
+            // same thread, which populates the thread-local exact empty-block count.
+            let empty = unsafe { larp_d3d12ma_last_empty_bytes(&mut valid) };
+            if valid != 0 {
+                return heaps.saturating_sub(taken).saturating_sub(empty);
+            }
+        }
         texture_heap_room_for(heaps, taken, crate::texheap::block())
     })
 }
@@ -757,19 +776,22 @@ pub fn texture_drop_status() -> String {
 pub(crate) fn may_grow(bytes: u64) -> bool {
     let (Some(f), grown, expected_look) = snapshot_with_texheap() else { return true };
     let placed = placed_bytes_for_look(&PLACED_SINCE, expected_look);
+    let grow_reserved = GROW_RESERVED.load(Acquire).saturating_mul(PLACED_UNIT);
     f.used
         .saturating_add(grown)
         .saturating_add(placed)
+        .saturating_add(grow_reserved)
         .saturating_add(bytes)
         <= f.target()
 }
 
 /// Reserves `bytes` for a texture-pool heap growth against the card's target,
-/// sharing [`PLACED_SINCE`] and `texheap` growth accounting with
-/// [`reserve_place`]. Release the returned token with [`release_place`] after
-/// `AllocateMemory` finishes.
+/// tracked in [`GROW_RESERVED`] separately from [`PLACED_SINCE`] so an
+/// in-flight grow whose heap already landed in `texheap_delta` cannot be
+/// double-counted by `carry_units_for_refresh`. Release the returned token with
+/// [`release_place`] after `AllocateMemory` finishes.
 pub(crate) fn reserve_grow(bytes: u64) -> Option<PlaceReservation> {
-    reserve_against_cap_with(&PLACED_SINCE, snapshot_with_texheap, |f| f.target(), bytes)
+    reserve_grow_with(&PLACED_SINCE, &GROW_RESERVED, snapshot_with_texheap, |f| f.target(), bytes)
 }
 
 /// Reserves `bytes` against the card-memory placement budget (accounting for
@@ -788,10 +810,13 @@ pub(crate) fn reserve_place(bytes: u64) -> Option<PlaceReservation> {
     )
 }
 
-/// Releases an unused placement reservation back into [`PLACED_SINCE`] if the
-/// look active when it was reserved is still current.
+/// Releases an unused placement or grow reservation back to its tracker.
 pub(crate) fn release_place(res: PlaceReservation) {
-    release_place_word(&PLACED_SINCE, res);
+    if res.grow {
+        release_grow_word(&GROW_RESERVED, res);
+    } else {
+        release_place_word(&PLACED_SINCE, res);
+    }
 }
 
 fn placed_bytes_for_look(placed: &impl PlacedWord, expected_look: u64) -> u64 {
@@ -823,7 +848,7 @@ fn try_reserve_for_look(
     let Some(f) = figures else {
         let live_look = (placed.load_acquire() >> PLACED_UNITS_BITS) & PLACED_LOOK_MASK;
         return if live_look == expected_look {
-            ReserveAttempt::Reserved(PlaceReservation { look: expected_look, units: 0 })
+            ReserveAttempt::Reserved(PlaceReservation { look: expected_look, units: 0, grow: false })
         } else {
             ReserveAttempt::StaleLook
         };
@@ -832,7 +857,9 @@ fn try_reserve_for_look(
     if units > PLACED_UNITS_MASK {
         return ReserveAttempt::OverBudget;
     }
-    let base_used = f.used.saturating_add(grown);
+    let _reservation = RESERVATION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let grow_reserved = GROW_RESERVED.load(Acquire).saturating_mul(PLACED_UNIT);
+    let base_used = f.used.saturating_add(grown).saturating_add(grow_reserved);
     let mut saw_stale = false;
     let updated = placed.update(|cur| {
         let look = (cur >> PLACED_UNITS_BITS) & PLACED_LOOK_MASK;
@@ -849,10 +876,54 @@ fn try_reserve_for_look(
         (total <= cap).then_some((look << PLACED_UNITS_BITS) | new_units)
     });
     match updated {
-        Ok(_) => ReserveAttempt::Reserved(PlaceReservation { look: expected_look, units }),
+        Ok(_) => ReserveAttempt::Reserved(PlaceReservation { look: expected_look, units, grow: false }),
         Err(_) if saw_stale => ReserveAttempt::StaleLook,
         Err(_) => ReserveAttempt::OverBudget,
     }
+}
+
+fn reserve_grow_with<W: PlacedWord>(
+    placed: &W,
+    grow_word: &AtomicU64,
+    mut snapshot: impl FnMut() -> (Option<Figures>, u64, u64),
+    cap_for: impl Fn(Figures) -> u64,
+    bytes: u64,
+) -> Option<PlaceReservation> {
+    let units = bytes.div_ceil(PLACED_UNIT);
+    if units > PLACED_UNITS_MASK {
+        return None;
+    }
+    for _ in 0..8 {
+        let (figures, grown, expected_look) = snapshot();
+        let Some(f) = figures else {
+            return Some(PlaceReservation { look: expected_look & PLACED_LOOK_MASK, units: 0, grow: true });
+        };
+        let cap = cap_for(f);
+        let _reservation = RESERVATION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let placed_bytes = placed_bytes_for_look(placed, expected_look);
+        let base_used = f.used.saturating_add(grown).saturating_add(placed_bytes);
+        let updated = grow_word.fetch_update(AcqRel, Acquire, |cur| {
+            let new_units = cur.checked_add(units).filter(|&u| u <= PLACED_UNITS_MASK)?;
+            let total = base_used.saturating_add(new_units.saturating_mul(PLACED_UNIT));
+            (total <= cap).then_some(new_units)
+        });
+        if updated.is_err() {
+            return None;
+        }
+        let live_look = (placed.load_acquire() >> PLACED_UNITS_BITS) & PLACED_LOOK_MASK;
+        if live_look == (expected_look & PLACED_LOOK_MASK) {
+            return Some(PlaceReservation { look: expected_look & PLACED_LOOK_MASK, units, grow: true });
+        }
+        let _ = grow_word.fetch_update(std::sync::atomic::Ordering::Release, Relaxed, |cur| Some(cur.saturating_sub(units)));
+    }
+    None
+}
+
+fn release_grow_word(grow_word: &AtomicU64, res: PlaceReservation) {
+    if res.units == 0 {
+        return;
+    }
+    let _ = grow_word.fetch_update(std::sync::atomic::Ordering::Release, Relaxed, |cur| Some(cur.saturating_sub(res.units)));
 }
 
 fn reserve_against_cap_with<W: PlacedWord>(
@@ -1480,11 +1551,22 @@ impl PlacedWord for AtomicU64 {
 pub(crate) struct PlaceReservation {
     look: u64,
     units: u64,
+    grow: bool,
 }
 
 /// The current look generation (upper 24 bits) and [`PLACED_UNIT`]s reserved
 /// since the last look at the system (lower 40 bits).
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
+
+/// Active in-flight texture-pool grow reservations in [`PLACED_UNIT`]s, kept
+/// separate from [`PLACED_SINCE`] so `carry_units_for_refresh` never
+/// double-counts them alongside `texheap_delta`.
+static GROW_RESERVED: AtomicU64 = AtomicU64::new(0);
+
+// Serialize admission across the two counters so concurrent growth and
+// placement cannot both claim the same headroom. Sample LOOK and D3D12MA
+// before taking this lock. Releases only reduce the total.
+static RESERVATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Computes how many units of new within-look spend (reservations added during
 /// the closing look beyond `prev_carried_units`, plus `texheap_delta`) DXGI has
@@ -2086,7 +2168,7 @@ mod tests {
     fn reserve_place_without_figures_allows_placement_and_ignores_release() {
         let placed = AtomicU64::new(0);
         let res = reserve_place_with(&placed, || (None, 0), false, 32 << 20).expect("no-figures path permits placement");
-        assert_eq!(res, PlaceReservation { look: 0, units: 0 });
+        assert_eq!(res, PlaceReservation { look: 0, units: 0, grow: false });
         assert_eq!(placed.load(Relaxed), 0);
         release_place_word(&placed, res);
         assert_eq!(placed.load(Relaxed), 0);
@@ -2188,6 +2270,24 @@ mod tests {
             "8 MiB fits within remaining target headroom"
         );
         release_place_word(&placed, place_res);
+    }
+
+    #[test]
+    fn grow_reservation_does_not_double_count_in_look_refresh_carry() {
+        let placed = AtomicU64::new(0);
+        let grow = AtomicU64::new(0);
+        let budget = 8u64 << 30;
+        let f0 = Some(Figures { system: budget, budget, used: 5 * GIB });
+        let grow_res = reserve_grow_with(&placed, &grow, || (f0, 0, 0), |f| f.target(), 32 << 20)
+            .expect("32 MiB grow fits");
+        assert_eq!(grow.load(Relaxed).saturating_mul(PLACED_UNIT), 32 << 20);
+        // Simulate heap landing in texheap_delta before release_grow runs.
+        let (_, carry) = reset_placed_word_with_carry(&placed, |cur_units| {
+            carry_units_for_refresh(Some(5 * GIB), Some(5 * GIB), 0, cur_units, 32 << 20)
+        });
+        assert_eq!(carry.saturating_mul(PLACED_UNIT), 32 << 20, "must carry texheap_delta once, not 64 MiB");
+        release_grow_word(&grow, grow_res);
+        assert_eq!(grow.load(Relaxed), 0, "grow release succeeds across look rollover");
     }
 
     #[test]

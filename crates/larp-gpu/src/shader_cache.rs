@@ -32,6 +32,7 @@ struct ShaderCache {
     hits: AtomicU64,
     misses: AtomicU64,
     store_failures: AtomicU64,
+    persist_epoch: AtomicU64,
     warn_open: Once,
     warn_write: Once,
 }
@@ -43,6 +44,7 @@ impl ShaderCache {
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             store_failures: AtomicU64::new(0),
+            persist_epoch: AtomicU64::new(0),
             warn_open: Once::new(),
             warn_write: Once::new(),
         }
@@ -81,6 +83,12 @@ pub(crate) fn counts() -> (u64, u64) {
 /// could not be opened. Running without requesting a cache is not a failure.
 pub fn store_failures() -> u64 {
     CACHE.store_failures.load(Ordering::Relaxed)
+}
+
+/// Monotonic counter bumped whenever a shader cache entry is successfully
+/// written to disk so `pipeline::shed_dxil` retries previously pinned entries.
+pub(crate) fn persist_epoch() -> u64 {
+    CACHE.persist_epoch.load(Ordering::Acquire)
 }
 
 /// Resolve the same adapter, wave width and heap limits as Play before
@@ -677,6 +685,247 @@ fn cache_key(
     CacheKey::from_parts(id, 2, &[build, &flags, rules, container])
 }
 
+trait Vsh5Cursor {
+    fn remaining_u64(&self) -> u64;
+    fn word(&mut self) -> Option<u32>;
+    fn skip_bytes(&mut self, n: u64) -> Option<()>;
+    fn take_list(&mut self) -> Option<Vec<u8>>;
+}
+
+struct Vsh5Meta {
+    user_data: Vec<UserData>,
+    samplers: Vec<[u32; 4]>,
+    static_samplers: Vec<StaticSampler>,
+    root_cbvs: Vec<u8>,
+    root_srvs: Vec<u8>,
+    root_uavs: Vec<u8>,
+    root_indexed_views: Vec<RootIndexedView>,
+    half_views: Vec<(u8, u32)>,
+    half_accesses: u32,
+    lds_meetings: [u32; 2],
+    constant_reads: Vec<(u8, u32, u32, u32)>,
+    slot_views: Vec<(u8, u32)>,
+    promoted_cbvs: Vec<(u8, u8, u32)>,
+    promoted_srvs: Vec<(u8, u8, u32, u32)>,
+    promoted_table_srvs: Vec<(u8, u8, u32, u8)>,
+    promoted_bundle: u8,
+    promoted_samplers: Vec<(u8, u8, u32, u8)>,
+    promoted_table_uavs: Vec<(u8, u8, u32, u8)>,
+    packed_shifts: bool,
+    raw_uav_shift_base: u8,
+}
+
+fn read_vsh5_list<const KEEP: bool, C: Vsh5Cursor>(c: &mut C) -> Option<Vec<u8>> {
+    if KEEP {
+        c.take_list()
+    } else {
+        let len = u64::from(c.word()?);
+        c.skip_bytes(len)?;
+        Some(Vec::new())
+    }
+}
+
+/// Single shared `VSH5` metadata parser/validator used by both `decode()`
+/// (`KEEP = true`) and `verify_shader_dxil()` (`KEEP = false`) so schema
+/// drift can never silently disable DXIL shedding.
+fn parse_vsh5_meta<const KEEP: bool, C: Vsh5Cursor>(c: &mut C) -> Option<Option<Vsh5Meta>> {
+    let check_len = |n: u64, stride: u64, rem: u64| -> Option<usize> {
+        if n.checked_mul(stride)? > rem {
+            return None;
+        }
+        usize::try_from(n).ok()
+    };
+
+    let n = check_len(u64::from(c.word()?), 16, c.remaining_u64())?;
+    let mut user_data = if KEEP { Vec::with_capacity(n.min(256)) } else { Vec::new() };
+    for _ in 0..n {
+        let index = c.word()?;
+        let slot = u8::try_from(c.word()?).ok()?;
+        let root = c.word()?;
+        let dword = c.word()?;
+        if KEEP {
+            user_data.push(UserData { index, slot, root: root_type(root), dword });
+        }
+    }
+
+    let n = check_len(u64::from(c.word()?), 16, c.remaining_u64())?;
+    let mut samplers = if KEEP { Vec::with_capacity(n.min(256)) } else { Vec::new() };
+    if KEEP {
+        for _ in 0..n {
+            samplers.push([c.word()?, c.word()?, c.word()?, c.word()?]);
+        }
+    } else {
+        c.skip_bytes((n as u64).checked_mul(16)?)?;
+    }
+
+    let n = check_len(u64::from(c.word()?), 40, c.remaining_u64())?;
+    let mut static_samplers = if KEEP { Vec::with_capacity(n.min(256)) } else { Vec::new() };
+    if KEEP {
+        for _ in 0..n {
+            static_samplers.push(StaticSampler {
+                filter: c.word()?,
+                address: [c.word()?, c.word()?, c.word()?],
+                mip_lod_bias: f32::from_bits(c.word()?),
+                max_anisotropy: c.word()?,
+                comparison: c.word()?,
+                border: c.word()?,
+                min_lod: f32::from_bits(c.word()?),
+                max_lod: f32::from_bits(c.word()?),
+            });
+        }
+    } else {
+        c.skip_bytes((n as u64).checked_mul(40)?)?;
+    }
+
+    let root_cbvs = read_vsh5_list::<KEEP, _>(c)?;
+    let root_srvs = read_vsh5_list::<KEEP, _>(c)?;
+    let root_uavs = read_vsh5_list::<KEEP, _>(c)?;
+
+    let n = check_len(u64::from(c.word()?), 20, c.remaining_u64())?;
+    let mut root_indexed_views = if KEEP { Vec::with_capacity(n.min(256)) } else { Vec::new() };
+    for _ in 0..n {
+        let table_slot = u8::try_from(c.word()?).ok()?;
+        let constant_slot = u8::try_from(c.word()?).ok()?;
+        let constant_dword = c.word()?;
+        let byte_offset = c.word()?;
+        let shift = u8::try_from(c.word()?).ok().filter(|&s| s < 32)?;
+        if KEEP {
+            root_indexed_views.push(RootIndexedView {
+                table_slot,
+                constant_slot,
+                constant_dword,
+                byte_offset,
+                shift,
+            });
+        }
+    }
+
+    let n = check_len(u64::from(c.word()?), 8, c.remaining_u64())?;
+    let mut half_views = if KEEP { Vec::with_capacity(n.min(256)) } else { Vec::new() };
+    for _ in 0..n {
+        let slot = u8::try_from(c.word()?).ok()?;
+        let dword = c.word()?;
+        if KEEP {
+            half_views.push((slot, dword));
+        }
+    }
+
+    let half_accesses = c.word()?;
+    let lds_meetings = [c.word()?, c.word()?];
+
+    let n = check_len(u64::from(c.word()?), 16, c.remaining_u64())?;
+    let mut constant_reads = if KEEP { Vec::with_capacity(n.min(256)) } else { Vec::new() };
+    for _ in 0..n {
+        let a = u8::try_from(c.word()?).ok()?;
+        let (b, d, e) = (c.word()?, c.word()?, c.word()?);
+        if KEEP {
+            constant_reads.push((a, b, d, e));
+        }
+    }
+
+    let n = check_len(u64::from(c.word()?), 8, c.remaining_u64())?;
+    let mut slot_views = if KEEP { Vec::with_capacity(n.min(256)) } else { Vec::new() };
+    for _ in 0..n {
+        let a = u8::try_from(c.word()?).ok()?;
+        let b = c.word()?;
+        if KEEP {
+            slot_views.push((a, b));
+        }
+    }
+
+    let n = check_len(u64::from(c.word()?), 12, c.remaining_u64())?;
+    let mut promoted_cbvs = if KEEP { Vec::with_capacity(n.min(64)) } else { Vec::new() };
+    for _ in 0..n {
+        let a = u8::try_from(c.word()?).ok()?;
+        let b = u8::try_from(c.word()?).ok()?;
+        let entry = c.word()?;
+        if KEEP {
+            promoted_cbvs.push((a, b, entry));
+        }
+    }
+
+    let n = check_len(u64::from(c.word()?), 16, c.remaining_u64())?;
+    let mut promoted_srvs = if KEEP { Vec::with_capacity(n.min(64)) } else { Vec::new() };
+    for _ in 0..n {
+        let a = u8::try_from(c.word()?).ok()?;
+        let b = u8::try_from(c.word()?).ok()?;
+        let (entry, max) = (c.word()?, c.word()?);
+        if KEEP {
+            promoted_srvs.push((a, b, entry, max));
+        }
+    }
+
+    let n = check_len(u64::from(c.word()?), 16, c.remaining_u64())?;
+    let mut promoted_table_srvs = if KEEP { Vec::with_capacity(n.min(64)) } else { Vec::new() };
+    for _ in 0..n {
+        let a = u8::try_from(c.word()?).ok()?;
+        let b = u8::try_from(c.word()?).ok()?;
+        let entry = c.word()?;
+        let d = u8::try_from(c.word()?).ok()?;
+        if KEEP {
+            promoted_table_srvs.push((a, b, entry, d));
+        }
+    }
+
+    let promoted_bundle = u8::try_from(c.word()?).ok()?;
+
+    let n = check_len(u64::from(c.word()?), 16, c.remaining_u64())?;
+    let mut promoted_samplers = if KEEP { Vec::with_capacity(n.min(64)) } else { Vec::new() };
+    for _ in 0..n {
+        let a = u8::try_from(c.word()?).ok()?;
+        let b = u8::try_from(c.word()?).ok()?;
+        let first = c.word()?;
+        let d = u8::try_from(c.word()?).ok()?;
+        if KEEP {
+            promoted_samplers.push((a, b, first, d));
+        }
+    }
+
+    let n = check_len(u64::from(c.word()?), 16, c.remaining_u64())?;
+    let mut promoted_table_uavs = if KEEP { Vec::with_capacity(n.min(64)) } else { Vec::new() };
+    for _ in 0..n {
+        let a = u8::try_from(c.word()?).ok()?;
+        let b = u8::try_from(c.word()?).ok()?;
+        let entry = c.word()?;
+        let d = u8::try_from(c.word()?).ok()?;
+        if KEEP {
+            promoted_table_uavs.push((a, b, entry, d));
+        }
+    }
+
+    let packed_shifts = c.word()? != 0;
+    let raw_uav_shift_base = u8::try_from(c.word()?).ok()?;
+    if c.remaining_u64() != 0 {
+        return None;
+    }
+    if KEEP {
+        Some(Some(Vsh5Meta {
+            user_data,
+            samplers,
+            static_samplers,
+            root_cbvs,
+            root_srvs,
+            root_uavs,
+            root_indexed_views,
+            half_views,
+            half_accesses,
+            lds_meetings,
+            constant_reads,
+            slot_views,
+            promoted_cbvs,
+            promoted_srvs,
+            promoted_table_srvs,
+            promoted_bundle,
+            promoted_samplers,
+            promoted_table_uavs,
+            packed_shifts,
+            raw_uav_shift_base,
+        }))
+    } else {
+        Some(None)
+    }
+}
+
 fn verify_shader_dxil(path: &Path, key: &CacheKey, expected_dxil: &[u8]) -> bool {
     use std::io::{BufReader, Read};
     let _zone = larp_tracy::zone!("shader cache: probe");
@@ -725,8 +974,12 @@ fn verify_shader_dxil(path: &Path, key: &CacheKey, expected_dxil: &[u8]) -> bool
         r: &'a mut R,
         hasher: &'a mut blake3::Hasher,
         remaining: u64,
+        buf: &'a mut [u8; 8192],
     }
-    impl<R: Read> Hashed<'_, R> {
+    impl<R: Read> Vsh5Cursor for Hashed<'_, R> {
+        fn remaining_u64(&self) -> u64 {
+            self.remaining
+        }
         fn word(&mut self) -> Option<u32> {
             if self.remaining < 4 {
                 return None;
@@ -737,138 +990,25 @@ fn verify_shader_dxil(path: &Path, key: &CacheKey, expected_dxil: &[u8]) -> bool
             self.remaining -= 4;
             Some(u32::from_le_bytes(b))
         }
-        fn skip(&mut self, mut n: u64, buf: &mut [u8; 8192]) -> Option<()> {
+        fn skip_bytes(&mut self, mut n: u64) -> Option<()> {
             if n > self.remaining {
                 return None;
             }
             self.remaining -= n;
             while n > 0 {
-                let take = (n as usize).min(buf.len());
-                self.r.read_exact(&mut buf[..take]).ok()?;
-                self.hasher.update(&buf[..take]);
+                let take = (n as usize).min(self.buf.len());
+                self.r.read_exact(&mut self.buf[..take]).ok()?;
+                self.hasher.update(&self.buf[..take]);
                 n -= take as u64;
             }
             Some(())
         }
-        fn check_list(&mut self, buf: &mut [u8; 8192]) -> Option<()> {
-            let n = u64::from(self.word()?);
-            self.skip(n, buf)
+        fn take_list(&mut self) -> Option<Vec<u8>> {
+            unreachable!("verify_shader_dxil uses KEEP = false")
         }
     }
-    let valid_meta = (|| -> Option<()> {
-        let mut h = Hashed { r: &mut r, hasher: &mut hasher, remaining };
-        let n = u64::from(h.word()?);
-        if n.checked_mul(16)? > h.remaining {
-            return None;
-        }
-        for _ in 0..n {
-            let _index = h.word()?;
-            u8::try_from(h.word()?).ok()?;
-            let _root = h.word()?;
-            let _dword = h.word()?;
-        }
-        let n = u64::from(h.word()?);
-        h.skip(n.checked_mul(16)?, &mut buf)?;
-        let n = u64::from(h.word()?);
-        h.skip(n.checked_mul(40)?, &mut buf)?;
-        h.check_list(&mut buf)?;
-        h.check_list(&mut buf)?;
-        h.check_list(&mut buf)?;
-        let n = u64::from(h.word()?);
-        if n.checked_mul(20)? > h.remaining {
-            return None;
-        }
-        for _ in 0..n {
-            u8::try_from(h.word()?).ok()?;
-            u8::try_from(h.word()?).ok()?;
-            let _dword = h.word()?;
-            let _offset = h.word()?;
-            let shift = u8::try_from(h.word()?).ok()?;
-            if shift >= 32 {
-                return None;
-            }
-        }
-        let n = u64::from(h.word()?);
-        if n.checked_mul(8)? > h.remaining {
-            return None;
-        }
-        for _ in 0..n {
-            u8::try_from(h.word()?).ok()?;
-            let _dword = h.word()?;
-        }
-        let _half_accesses = h.word()?;
-        let _lds_a = h.word()?;
-        let _lds_b = h.word()?;
-        let n = u64::from(h.word()?);
-        if n.checked_mul(16)? > h.remaining {
-            return None;
-        }
-        for _ in 0..n {
-            u8::try_from(h.word()?).ok()?;
-            let (_d, _e, _c) = (h.word()?, h.word()?, h.word()?);
-        }
-        let n = u64::from(h.word()?);
-        if n.checked_mul(8)? > h.remaining {
-            return None;
-        }
-        for _ in 0..n {
-            u8::try_from(h.word()?).ok()?;
-            let _entry = h.word()?;
-        }
-        let n = u64::from(h.word()?);
-        if n.checked_mul(12)? > h.remaining {
-            return None;
-        }
-        for _ in 0..n {
-            u8::try_from(h.word()?).ok()?;
-            u8::try_from(h.word()?).ok()?;
-            let _entry = h.word()?;
-        }
-        let n = u64::from(h.word()?);
-        if n.checked_mul(16)? > h.remaining {
-            return None;
-        }
-        for _ in 0..n {
-            u8::try_from(h.word()?).ok()?;
-            u8::try_from(h.word()?).ok()?;
-            let (_entry, _max) = (h.word()?, h.word()?);
-        }
-        let n = u64::from(h.word()?);
-        if n.checked_mul(16)? > h.remaining {
-            return None;
-        }
-        for _ in 0..n {
-            u8::try_from(h.word()?).ok()?;
-            u8::try_from(h.word()?).ok()?;
-            let _entry = h.word()?;
-            u8::try_from(h.word()?).ok()?;
-        }
-        u8::try_from(h.word()?).ok()?;
-        let n = u64::from(h.word()?);
-        if n.checked_mul(16)? > h.remaining {
-            return None;
-        }
-        for _ in 0..n {
-            u8::try_from(h.word()?).ok()?;
-            u8::try_from(h.word()?).ok()?;
-            let _first = h.word()?;
-            u8::try_from(h.word()?).ok()?;
-        }
-        let n = u64::from(h.word()?);
-        if n.checked_mul(16)? > h.remaining {
-            return None;
-        }
-        for _ in 0..n {
-            u8::try_from(h.word()?).ok()?;
-            u8::try_from(h.word()?).ok()?;
-            let _entry = h.word()?;
-            u8::try_from(h.word()?).ok()?;
-        }
-        let _packed_shifts = h.word()?;
-        u8::try_from(h.word()?).ok()?;
-        (h.remaining == 0).then_some(())
-    })();
-    if valid_meta.is_none() {
+    let mut h = Hashed { r: &mut r, hasher: &mut hasher, remaining, buf: &mut buf };
+    if parse_vsh5_meta::<false, _>(&mut h).is_none() {
         return false;
     }
     let mut digest = [0u8; blake3::OUT_LEN];
@@ -949,6 +1089,7 @@ impl ShaderCache {
                 );
             });
         } else {
+            self.persist_epoch.fetch_add(1, Ordering::Release);
             tracing::trace!(path = %path.display(), "shader cache: translated and cached");
         }
         Ok(shader)
@@ -1154,10 +1295,19 @@ fn decode(key: &CacheKey, bytes: &[u8]) -> Option<HostShader> {
             self.0 = rest;
             Some(head)
         }
+    }
+    impl Vsh5Cursor for Reader<'_> {
+        fn remaining_u64(&self) -> u64 {
+            self.0.len() as u64
+        }
         fn word(&mut self) -> Option<u32> {
             Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
         }
-        fn list(&mut self) -> Option<Vec<u8>> {
+        fn skip_bytes(&mut self, n: u64) -> Option<()> {
+            self.take(usize::try_from(n).ok()?)?;
+            Some(())
+        }
+        fn take_list(&mut self) -> Option<Vec<u8>> {
             let n = self.word()? as usize;
             Some(self.take(n)?.to_vec())
         }
@@ -1169,142 +1319,31 @@ fn decode(key: &CacheKey, bytes: &[u8]) -> Option<HostShader> {
     }
     let mut r = Reader(payload);
     let stage = *STAGES.get(r.word()? as usize)?;
-    let dxil = r.list()?;
-    let n = r.word()? as usize;
-    let mut user_data = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        user_data.push(UserData {
-            index: r.word()?,
-            slot: u8::try_from(r.word()?).ok()?,
-            root: root_type(r.word()?),
-            dword: r.word()?,
-        });
-    }
-    let n = r.word()? as usize;
-    let mut samplers = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        samplers.push([r.word()?, r.word()?, r.word()?, r.word()?]);
-    }
-    let n = r.word()? as usize;
-    let mut static_samplers = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        static_samplers.push(StaticSampler {
-            filter: r.word()?,
-            address: [r.word()?, r.word()?, r.word()?],
-            mip_lod_bias: f32::from_bits(r.word()?),
-            max_anisotropy: r.word()?,
-            comparison: r.word()?,
-            border: r.word()?,
-            min_lod: f32::from_bits(r.word()?),
-            max_lod: f32::from_bits(r.word()?),
-        });
-    }
-    let root_cbvs = r.list()?;
-    let root_srvs = r.list()?;
-    let root_uavs = r.list()?;
-    let n = r.word()? as usize;
-    let mut root_indexed_views = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        root_indexed_views.push(RootIndexedView {
-            table_slot: u8::try_from(r.word()?).ok()?,
-            constant_slot: u8::try_from(r.word()?).ok()?,
-            constant_dword: r.word()?,
-            byte_offset: r.word()?,
-            shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
-        });
-    }
-    let n = r.word()? as usize;
-    let mut half_views = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        half_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
-    }
-    let half_accesses = r.word()?;
-    let lds_meetings = [r.word()?, r.word()?];
-    let n = r.word()? as usize;
-    let mut constant_reads = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        constant_reads.push((u8::try_from(r.word()?).ok()?, r.word()?, r.word()?, r.word()?));
-    }
-    let n = r.word()? as usize;
-    let mut slot_views = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
-    }
-    let n = r.word()? as usize;
-    let mut promoted_cbvs = Vec::with_capacity(n.min(64));
-    for _ in 0..n {
-        promoted_cbvs.push((
-            u8::try_from(r.word()?).ok()?,
-            u8::try_from(r.word()?).ok()?,
-            r.word()?,
-        ));
-    }
-    let n = r.word()? as usize;
-    let mut promoted_srvs = Vec::with_capacity(n.min(64));
-    for _ in 0..n {
-        promoted_srvs.push((
-            u8::try_from(r.word()?).ok()?,
-            u8::try_from(r.word()?).ok()?,
-            r.word()?,
-            r.word()?,
-        ));
-    }
-    let n = r.word()? as usize;
-    let mut promoted_table_srvs = Vec::with_capacity(n.min(64));
-    for _ in 0..n {
-        promoted_table_srvs.push((
-            u8::try_from(r.word()?).ok()?,
-            u8::try_from(r.word()?).ok()?,
-            r.word()?,
-            u8::try_from(r.word()?).ok()?,
-        ));
-    }
-    let promoted_bundle = u8::try_from(r.word()?).ok()?;
-    let n = r.word()? as usize;
-    let mut promoted_samplers = Vec::with_capacity(n.min(64));
-    for _ in 0..n {
-        promoted_samplers.push((
-            u8::try_from(r.word()?).ok()?,
-            u8::try_from(r.word()?).ok()?,
-            r.word()?,
-            u8::try_from(r.word()?).ok()?,
-        ));
-    }
-    let n = r.word()? as usize;
-    let mut promoted_table_uavs = Vec::with_capacity(n.min(64));
-    for _ in 0..n {
-        promoted_table_uavs.push((
-            u8::try_from(r.word()?).ok()?,
-            u8::try_from(r.word()?).ok()?,
-            r.word()?,
-            u8::try_from(r.word()?).ok()?,
-        ));
-    }
-    let packed_shifts = r.word()? != 0;
-    let raw_uav_shift_base = u8::try_from(r.word()?).ok()?;
-    r.0.is_empty().then_some(HostShader {
+    let dxil = r.take_list()?;
+    let meta = parse_vsh5_meta::<true, _>(&mut r)??;
+    Some(HostShader {
         stage,
         dxil,
-        user_data,
-        samplers,
-        static_samplers,
-        root_cbvs,
-        root_srvs,
-        root_uavs,
-        root_indexed_views,
-        half_views,
-        half_accesses,
-        lds_meetings,
-        constant_reads,
-        slot_views,
-        promoted_cbvs,
-        promoted_srvs,
-        promoted_table_srvs,
-        promoted_bundle,
-        promoted_samplers,
-        promoted_table_uavs,
-        raw_uav_shift_base,
-        packed_shifts,
+        user_data: meta.user_data,
+        samplers: meta.samplers,
+        static_samplers: meta.static_samplers,
+        root_cbvs: meta.root_cbvs,
+        root_srvs: meta.root_srvs,
+        root_uavs: meta.root_uavs,
+        root_indexed_views: meta.root_indexed_views,
+        half_views: meta.half_views,
+        half_accesses: meta.half_accesses,
+        lds_meetings: meta.lds_meetings,
+        constant_reads: meta.constant_reads,
+        slot_views: meta.slot_views,
+        promoted_cbvs: meta.promoted_cbvs,
+        promoted_srvs: meta.promoted_srvs,
+        promoted_table_srvs: meta.promoted_table_srvs,
+        promoted_bundle: meta.promoted_bundle,
+        promoted_samplers: meta.promoted_samplers,
+        promoted_table_uavs: meta.promoted_table_uavs,
+        raw_uav_shift_base: meta.raw_uav_shift_base,
+        packed_shifts: meta.packed_shifts,
     })
 }
 
