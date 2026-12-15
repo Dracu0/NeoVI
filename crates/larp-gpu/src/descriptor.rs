@@ -394,7 +394,12 @@ pub(crate) fn view_slot_returning(handle: u64) {
         && let Some(host) = heap.host.get()
         && (host.amd || host.keeps(index))
     {
-        mirror_now(handle);
+        if waiting_fast() {
+            // The heap is already materialized and the slot is still ours.
+            let _ = host.mirror_by(index, handle, host::By::Drain);
+        } else {
+            mirror_now(handle);
+        }
     }
 }
 
@@ -1423,23 +1428,59 @@ fn wait_for(resource: usize, handle: u64) {
     }
 }
 
+fn waiting_fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::env_flag_default_off("LARP_WAITING_FAST", "VODKA_WAITING_FAST"))
+}
+
+// Stop at the first hit. Mirroring its slots can register a new wait for a
+// resource still in this drain. Bound the lock hold for concurrent writers.
+fn next_waiting(
+    made: &mut impl Iterator<Item = usize>,
+    waiting: &mut std::collections::BTreeMap<usize, Vec<u64>>,
+    limit: usize,
+) -> Option<(usize, Vec<u64>)> {
+    made.take(limit).find_map(|resource| waiting.remove(&resource).map(|h| (resource, h)))
+}
+
+#[test]
+fn waiting_batch_allows_reregistration_between_hits() {
+    let mut made = [1, 2, 3, 2].into_iter();
+    let mut waiting = std::collections::BTreeMap::from([(2, vec![10])]);
+    assert_eq!(next_waiting(&mut made, &mut waiting, 1), None);
+    assert_eq!(next_waiting(&mut made, &mut waiting, 32), Some((2, vec![10])));
+    waiting.insert(2, vec![11]);
+    assert_eq!(next_waiting(&mut made, &mut waiting, 32), Some((2, vec![11])));
+    assert!(waiting.is_empty());
+}
+
 /// Makes the host slots that waited for a texture's host copy, for the
 /// textures made since the last call. Called before a submission runs, by
 /// the thread that submits: a slot is read when a list runs.
 pub(crate) fn make_waiting() {
+    thread_local! {
+        static SPARE: std::cell::Cell<Vec<usize>> = const { std::cell::Cell::new(Vec::new()) };
+    }
+    let fast = waiting_fast();
+    let mut spare = if fast { SPARE.take() } else { Vec::new() };
     // The copies a drain left to this submission ([`stated_late`]), first:
     // each making notes its texture made, for the slots below.
-    let stated = std::mem::take(&mut *STATED_LATE.lock().unwrap_or_else(|e| e.into_inner()));
-    for resource in stated {
+    std::mem::swap(&mut *STATED_LATE.lock().unwrap_or_else(|e| e.into_inner()), &mut spare);
+    for resource in spare.drain(..) {
         crate::resource::host_copy_stated(resource as This);
     }
-    let made = std::mem::take(&mut *MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()));
-    for resource in made {
-        let handles = WAITING
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&resource);
-        for handle in handles.into_iter().flatten() {
+    if !fast {
+        spare = Vec::new();
+    }
+    std::mem::swap(&mut *MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()), &mut spare);
+    let mut made = spare.iter().copied();
+    while made.len() != 0 {
+        let next = {
+            let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+            next_waiting(&mut made, &mut waiting, if fast { 32 } else { 1 })
+        };
+        let Some((resource, handles)) = next else { continue };
+        for handle in handles {
             // Only if the slot still holds a view of that texture: the
             // title may have written it since (and a view of another
             // texture without a host copy must go on waiting).
@@ -1456,6 +1497,10 @@ pub(crate) fn make_waiting() {
                 host.mirror(index, handle, true);
             }
         }
+    }
+    if fast {
+        crate::host::Reuse::reuse(&mut spare);
+        SPARE.set(spare);
     }
 }
 

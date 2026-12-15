@@ -257,6 +257,24 @@ pub(crate) fn explicit_bool_env(name: &str) -> Option<bool> {
     parse_explicit_bool(&raw)
 }
 
+/// Evaluates an opt-in (`=1`, default off) flag with `primary` taking
+/// precedence over `alias`.
+pub(crate) fn env_flag_from(
+    primary: Option<&std::ffi::OsStr>,
+    alias: Option<&std::ffi::OsStr>,
+) -> bool {
+    primary.or(alias).is_some_and(|v| v == "1")
+}
+
+/// Reads an opt-in (`=1`, default off) environment flag, preferring `primary`
+/// (`LARP_*`) over `alias` (`VODKA_*`).
+pub(crate) fn env_flag_default_off(primary: &str, alias: &str) -> bool {
+    env_flag_from(
+        std::env::var_os(primary).as_deref(),
+        std::env::var_os(alias).as_deref(),
+    )
+}
+
 fn parse_explicit_bool(raw: &str) -> Option<bool> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "1" | "on" | "true" | "yes" => Some(true),
@@ -380,5 +398,17 @@ mod rebar_profile_tests {
         assert_eq!(parse_explicit_bool("1"), Some(true));
         assert_eq!(parse_explicit_bool("OFF"), Some(false));
         assert_eq!(parse_explicit_bool("auto"), None);
+    }
+
+    #[test]
+    fn env_flag_prefers_primary_and_defaults_off() {
+        use std::ffi::OsStr;
+        let one = OsStr::new("1");
+        let zero = OsStr::new("0");
+        assert!(!env_flag_from(None, None));
+        assert!(env_flag_from(Some(one), None));
+        assert!(env_flag_from(None, Some(one)));
+        assert!(!env_flag_from(Some(zero), Some(one)));
+        assert!(env_flag_from(Some(one), Some(zero)));
     }
 }
