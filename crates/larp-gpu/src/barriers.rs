@@ -139,7 +139,11 @@ const LAYOUT_SHADING_RATE_SOURCE: u32 = 11;
 const LAYOUT_DIRECT_GENERIC_READ: u32 = 19;
 const LAYOUT_DIRECT_SHADER_RESOURCE: u32 = 21;
 const LAYOUT_COMPUTE_GENERIC_READ: u32 = 25;
+const LAYOUT_COMPUTE_UNORDERED_ACCESS: u32 = 26;
 const LAYOUT_COMPUTE_SHADER_RESOURCE: u32 = 27;
+#[cfg(test)]
+const LAYOUT_COMPUTE_COPY_SOURCE: u32 = 28;
+const LAYOUT_COMPUTE_COPY_DEST: u32 = 29;
 const LAYOUT_DISPLAYED: u32 = 31;
 
 /// The sync bits the title's sync mapping gives (`gctx_state_code_to_barrier_sync`
@@ -249,7 +253,10 @@ pub(crate) const WHOLE: [u32; 6] = [ALL_SUBRESOURCES, 0, 0, 0, 0, 0];
 /// as written for the order between the host queues
 /// (`crate::host::HostList::stated`).
 fn written_layout(layout: u32) -> bool {
-    matches!(layout, 2 | 3 | 4 | 8 | 10 | 20 | 23 | 26 | 29)
+    matches!(
+        layout,
+        2 | 3 | 4 | 8 | 10 | 20 | 23 | LAYOUT_COMPUTE_UNORDERED_ACCESS | LAYOUT_COMPUTE_COPY_DEST
+    )
 }
 
 /// One side of a title texture entry on the host: the layout, access and
@@ -257,7 +264,7 @@ fn written_layout(layout: u32) -> bool {
 /// each). `depth_unordered`: the texture is a depth texture the title also
 /// asks unordered access for.
 fn is_uav_layout(layout: u32) -> bool {
-    matches!(layout, LAYOUT_UNORDERED_ACCESS | 20 | 26)
+    matches!(layout, LAYOUT_UNORDERED_ACCESS | 20 | LAYOUT_COMPUTE_UNORDERED_ACCESS)
 }
 
 fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32, u32) {
@@ -2347,20 +2354,22 @@ fn taken(
     samples: u32,
 ) -> Option<Taken> {
     use windows::Win32::Graphics::Direct3D12::{
-        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     };
     if layout[0] != LAYOUT_UNDEFINED || layout[1] == LAYOUT_UNDEFINED {
         return None;
     }
     let unordered = is_uav_layout(layout[1]);
     let target = made.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    let depth = made.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
     Some(if flags & BARRIER_FLAG_DISCARD == 0 {
         Taken::Kept
     } else if written_layout(layout[1]) && !unordered {
         Taken::Written
     } else if samples > 1 {
         Taken::Samples
-    } else if target && !typeless(format) {
+    } else if target && !depth && clear_format(format).is_some() {
         Taken::Cleared
     } else if !target && made.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
         Taken::Copied
@@ -2393,11 +2402,61 @@ fn note_taken(taken: Taken) {
     }
 }
 
-fn typeless(format: u32) -> bool {
+/// Concrete `DXGI_FORMAT` raw value suitable for a zero `ClearRenderTargetView`
+/// of a colour render target of `format`, or `None` for typeless formats that
+/// cannot take a colour RTV (96-bit RGB, depth-stencil, or BC block-compressed).
+/// All-zero float/UNORM/UINT bit patterns are identical (`0x0000_0000`), so
+/// clearing a typeless render target through a compatible concrete format zeroes
+/// every bit for every subsequent shader view.
+pub(crate) fn clear_format(format: u32) -> Option<u32> {
+    match format {
+        1 => Some(2),   // R32G32B32A32_TYPELESS -> R32G32B32A32_FLOAT
+        9 => Some(10),  // R16G16B16A16_TYPELESS -> R16G16B16A16_FLOAT
+        15 => Some(16), // R32G32_TYPELESS -> R32G32_FLOAT
+        23 => Some(24), // R10G10B10A2_TYPELESS -> R10G10B10A2_UNORM
+        27 => Some(28), // R8G8B8A8_TYPELESS -> R8G8B8A8_UNORM
+        33 => Some(34), // R16G16_TYPELESS -> R16G16_FLOAT
+        39 => Some(41), // R32_TYPELESS -> R32_FLOAT
+        48 => Some(49), // R8G8_TYPELESS -> R8G8_UNORM
+        53 => Some(54), // R16_TYPELESS -> R16_FLOAT
+        60 => Some(61), // R8_TYPELESS -> R8_UNORM
+        90 => Some(87), // B8G8R8A8_TYPELESS -> B8G8R8A8_UNORM
+        92 => Some(88), // B8G8R8X8_TYPELESS -> B8G8R8X8_UNORM
+        5 | 19 | 44 | 70 | 73 | 76 | 79 | 82 | 94 | 97 => None,
+        _ => Some(format),
+    }
+}
+
+/// True when raw `DXGI_FORMAT` `format` is any `DXGI_FORMAT_*_TYPELESS` value.
+pub(crate) const fn is_typeless_format(format: u32) -> bool {
     matches!(
         format,
         1 | 5 | 9 | 15 | 19 | 23 | 27 | 33 | 39 | 44 | 48 | 53 | 60 | 70 | 73 | 76 | 79 | 82 | 90 | 92 | 94 | 97
     )
+}
+
+/// Validates a concrete colour RTV `DXGI_FORMAT` coming from a title's
+/// `D3D12_CLEAR_VALUE.Format`: rejects `UNKNOWN (0)`, typeless formats,
+/// depth-stencil concrete formats, 96-bit RGB, and BC/planar formats so a
+/// typeless render target's non-zero clear uses the title's exact view format.
+#[allow(dead_code)]
+pub(crate) const fn clear_format_from_clear_value(clear_fmt: u32) -> Option<u32> {
+    if clear_fmt == 0 || is_typeless_format(clear_fmt) {
+        return None;
+    }
+    // Reject 96-bit RGB (6..=8), depth-stencil/stencil concrete views (20, 21, 22, 40, 45, 46, 47, 55),
+    // BC compressed formats (71..=84, 95..=99), and video/planar formats (>= 100 except B4G4R4A4=115).
+    if matches!(
+        clear_fmt,
+        6..=8 | 20..=22 | 40 | 45..=47 | 55 | 71..=84 | 95..=99 | 100..=114 | 116..
+    ) {
+        return None;
+    }
+    Some(clear_fmt)
+}
+
+fn typeless(format: u32) -> bool {
+    is_typeless_format(format)
 }
 
 /// Whether a pooled texture of host resource `flags` (the title's `0x1`
@@ -2463,9 +2522,10 @@ fn zeroed_batch(textures: &[Texture], zeroed: &[usize], scratch: &mut BatchScrat
         let Some(last) = chain_end(textures, i) else { continue };
         scratch.cleared.push(i);
         let fin = textures[last];
+        let (after_sync, after_access) = post_zero_after(fin.sync[1], fin.access[1]);
         scratch.then.push(Texture {
-            sync: [SYNC_RENDER_TARGET, fin.sync[1]],
-            access: [ACCESS_RENDER_TARGET, fin.access[1]],
+            sync: [SYNC_RENDER_TARGET, after_sync],
+            access: [ACCESS_RENDER_TARGET, after_access],
             layout: [LAYOUT_RENDER_TARGET, fin.layout[1]],
             resource: t.resource,
             sub: t.sub,
@@ -2514,10 +2574,33 @@ impl BatchScratch {
     }
 }
 
+/// Returns `(SyncAfter, AccessAfter)` for the restore barrier emitted after an
+/// injected `ClearRenderTargetView` or `CopyTextureRegion`. When the title's
+/// discard barrier had `SyncAfter == SYNC_NONE` (layout-only transition), our
+/// injected write still must synchronize against subsequent GPU work so shaders
+/// never race with in-flight clear/copy writes.
+#[inline]
+const fn post_zero_after(sync_after: u32, access_after: u32) -> (u32, u32) {
+    if sync_after == SYNC_NONE {
+        (SYNC_ALL, ACCESS_COMMON)
+    } else {
+        (sync_after, access_after)
+    }
+}
+
 fn chain_end(textures: &[Texture], i: usize) -> Option<usize> {
     let t = textures[i];
     let of = |e: &Texture| e.resource == t.resource;
     if textures.iter().any(|e| of(e) && e.sub != t.sub && ranges_overlap(t.sub, e.sub)) {
+        return None;
+    }
+    // Never inject clears/copies across an entry participating in a split barrier
+    // (`SYNC_SPLIT`): altering intermediate layouts or emitting `-> SYNC_SPLIT`
+    // corrupts the title's split-barrier state machine.
+    if textures
+        .iter()
+        .any(|e| of(e) && e.sub == t.sub && (e.sync[0] == SYNC_SPLIT || e.sync[1] == SYNC_SPLIT))
+    {
         return None;
     }
     let last = textures.iter().rposition(|e| of(e) && e.sub == t.sub)?;
@@ -2539,9 +2622,10 @@ fn copied_batch(textures: &[Texture], copied: &[usize]) -> (Vec<Texture>, Vec<Te
             flags: 0,
             ..t
         });
+        let (after_sync, after_access) = post_zero_after(t.sync[1], t.access[1]);
         back.push(Texture {
-            sync: [SYNC_COPY, t.sync[1]],
-            access: [ACCESS_COPY_DEST, t.access[1]],
+            sync: [SYNC_COPY, after_sync],
+            access: [ACCESS_COPY_DEST, after_access],
             layout: [LAYOUT_COPY_DEST, t.layout[1]],
             flags: 0,
             ..t
@@ -2790,6 +2874,10 @@ fn clear_range(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, sub:
     use windows::Win32::Graphics::Direct3D12::*;
     // SAFETY: plain query on a live resource.
     let desc = unsafe { texture.GetDesc() };
+    let Some(rtv_fmt) = clear_format(desc.Format.0 as u32) else {
+        return;
+    };
+    let rtv_format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(rtv_fmt as i32);
     let mips = u32::from(desc.MipLevels).max(1);
     let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(desc.DepthOrArraySize).max(1) };
     let (mip_range, slice_range) = clear_ranges(mips, slices, sub);
@@ -2812,7 +2900,7 @@ fn clear_range(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, sub:
             for slice in slice_range.clone() {
                 let handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + slot * step as usize };
                 slot += 1;
-                let mut view = D3D12_RENDER_TARGET_VIEW_DESC { Format: desc.Format, ..Default::default() };
+                let mut view = D3D12_RENDER_TARGET_VIEW_DESC { Format: rtv_format, ..Default::default() };
                 match rtv_kind(desc.Dimension, desc.DepthOrArraySize > 1) {
                     Some(RtvKind::Texture3D) => {
                         view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE3D;
@@ -4413,5 +4501,104 @@ mod copy_source_layout_tests {
         let (m, n) = exposure_barriers(ExposureMode::Full, "e622b718b6d9b057");
         assert_eq!((n, m[0]), (1, METER_WAIT));
         assert_eq!(exposure_barriers(ExposureMode::Full, "d511f57ab09c0a90").1, 0);
+    }
+
+    #[test]
+    fn clear_format_maps_all_rtv_typeless_formats_and_rejects_non_rtv() {
+        for (typeless, concrete) in [
+            (1, 2),
+            (9, 10),
+            (15, 16),
+            (23, 24),
+            (27, 28),
+            (33, 34),
+            (39, 41),
+            (48, 49),
+            (53, 54),
+            (60, 61),
+            (90, 87),
+            (92, 88),
+        ] {
+            assert_eq!(clear_format(typeless), Some(concrete), "typeless {typeless}");
+            assert_eq!(clear_format(concrete), Some(concrete), "concrete {concrete}");
+        }
+        for non_rtv in [5, 19, 44, 70, 73, 76, 79, 82, 94, 97] {
+            assert_eq!(clear_format(non_rtv), None, "non-rtv typeless {non_rtv}");
+        }
+    }
+
+    #[test]
+    fn clear_format_from_clear_value_accepts_concrete_color_and_rejects_typeless_depth_bc() {
+        for ok in [2, 10, 16, 24, 26, 28, 29, 34, 41, 49, 54, 61, 87, 88, 91, 93, 115] {
+            assert_eq!(clear_format_from_clear_value(ok), Some(ok), "concrete color {ok}");
+        }
+        for bad in [0, 1, 6, 9, 19, 20, 27, 40, 44, 45, 55, 70, 71, 77, 90, 97, 98, 103] {
+            assert_eq!(clear_format_from_clear_value(bad), None, "rejected clear fmt {bad}");
+        }
+    }
+
+    #[test]
+    fn discard_zero_batches_sync_after_none_and_skip_split_barriers() {
+        let mut layout_only = Texture {
+            sync: [SYNC_NONE, SYNC_NONE],
+            access: [ACCESS_NO_ACCESS, ACCESS_NO_ACCESS],
+            layout: [LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS],
+            resource: 0x3000usize as *mut core::ffi::c_void,
+            sub: WHOLE,
+            flags: BARRIER_FLAG_DISCARD,
+        };
+        let mut scratch = BatchScratch::new();
+        zeroed_batch(&[layout_only], &[0], &mut scratch);
+        assert_eq!(scratch.cleared, vec![0]);
+        assert_eq!(scratch.then.len(), 1);
+        assert_eq!(scratch.then[0].sync, [SYNC_RENDER_TARGET, SYNC_ALL]);
+        assert_eq!(scratch.then[0].access, [ACCESS_RENDER_TARGET, ACCESS_COMMON]);
+
+        let (there, back) = copied_batch(&[layout_only], &[0]);
+        assert_eq!(there.len(), 1);
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].sync, [SYNC_COPY, SYNC_ALL]);
+        assert_eq!(back[0].access, [ACCESS_COPY_DEST, ACCESS_COMMON]);
+
+        // Split barrier begin (`SyncAfter == SYNC_SPLIT`) must NEVER be rewritten by zeroed/copied batches.
+        layout_only.sync = [SYNC_NONE, SYNC_SPLIT];
+        zeroed_batch(&[layout_only], &[0], &mut scratch);
+        assert!(scratch.cleared.is_empty());
+        assert!(scratch.then.is_empty());
+        let (there, back) = copied_batch(&[layout_only], &[0]);
+        assert!(there.is_empty());
+        assert!(back.is_empty());
+    }
+
+    #[test]
+    fn written_layout_and_taken_cover_compute_queue_write_layouts() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        assert!(written_layout(LAYOUT_COMPUTE_UNORDERED_ACCESS));
+        assert!(written_layout(LAYOUT_COMPUTE_COPY_DEST));
+        assert!(!written_layout(LAYOUT_COMPUTE_SHADER_RESOURCE));
+        assert!(!written_layout(LAYOUT_COMPUTE_COPY_SOURCE));
+        assert!(!written_layout(LAYOUT_COMPUTE_GENERIC_READ));
+        // Compute-queue UAV discard classifies as Copied (not Written), matching direct UAV.
+        assert_eq!(
+            taken(
+                [LAYOUT_UNDEFINED, LAYOUT_COMPUTE_UNORDERED_ACCESS],
+                BARRIER_FLAG_DISCARD,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                28,
+                1,
+            ),
+            Some(Taken::Copied)
+        );
+        // Compute-queue COPY_DEST discard classifies as Written.
+        assert_eq!(
+            taken(
+                [LAYOUT_UNDEFINED, LAYOUT_COMPUTE_COPY_DEST],
+                BARRIER_FLAG_DISCARD,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                28,
+                1,
+            ),
+            Some(Taken::Written)
+        );
     }
 }

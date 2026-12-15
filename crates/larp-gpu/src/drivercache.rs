@@ -672,9 +672,30 @@ fn resident(base: usize, len: usize) -> u64 {
     pages * PAGE as u64
 }
 
+/// Poll interval and maximum pause when waiting for active pipeline
+/// compilation to finish before calling `VirtualUnlock` on NVIDIA DXCache
+/// mappings (avoids `NvMemMapStoragex` lock stalls).
+const BUSY_POLL: Duration = Duration::from_millis(50);
+const BUSY_MAX_WAIT: Duration = Duration::from_secs(5);
+
+/// Waits while pipeline workers are actively compiling before issuing
+/// `VirtualUnlock`. Returns `true` when idle, or `false` if compilation
+/// remained active for [`BUSY_MAX_WAIT`].
+fn wait_for_idle(mut is_busy: impl FnMut() -> bool, mut sleep: impl FnMut(Duration)) -> bool {
+    let mut waited = Duration::ZERO;
+    while is_busy() {
+        if waited >= BUSY_MAX_WAIT {
+            return false;
+        }
+        sleep(BUSY_POLL);
+        waited += BUSY_POLL;
+    }
+    true
+}
+
 /// Takes `[base, base + len)` out of the working set, [`PIECE`] bytes at a
 /// time with 2 ms between, each piece only while the range is still that
-/// view. Returns the pieces skipped (must be 0).
+/// view and no pipeline compilation is active. Returns the pieces skipped.
 fn take_out(view: &CacheView) -> u64 {
     use windows_sys::Win32::System::Memory::VirtualUnlock;
     let mut at = view.base;
@@ -683,6 +704,10 @@ fn take_out(view: &CacheView) -> u64 {
     };
     let mut skipped = 0;
     while at < end {
+        if !wait_for_idle(crate::pipeline::make::busy, std::thread::sleep) {
+            skipped += (end - at).div_ceil(PIECE) as u64;
+            break;
+        }
         let n = PIECE.min(end - at);
         if !still_view(view, at, at + n - 1)
             || mapped_path(at).as_deref() != Some(view.path.as_str())
@@ -996,5 +1021,31 @@ mod tests {
         assert!(!is_driver_cache(
             r"\Device\HarddiskVolume3\Users\x\AppData\Local\D3DSCache\31ef\a.dxcache-shm"
         ));
+    }
+
+    #[test]
+    fn virtual_unlock_pauses_while_pipeline_compiler_is_busy() {
+        let mut sleeps = 0u32;
+        assert!(wait_for_idle(|| false, |_| sleeps += 1));
+        assert_eq!(sleeps, 0);
+
+        let mut busy_polls = 3u32;
+        let mut slept = Duration::ZERO;
+        assert!(wait_for_idle(
+            || {
+                if busy_polls > 0 {
+                    busy_polls -= 1;
+                    true
+                } else {
+                    false
+                }
+            },
+            |dt| slept += dt,
+        ));
+        assert_eq!(slept, BUSY_POLL * 3);
+
+        let mut timeout_slept = Duration::ZERO;
+        assert!(!wait_for_idle(|| true, |dt| timeout_slept += dt));
+        assert_eq!(timeout_slept, BUSY_MAX_WAIT);
     }
 }

@@ -173,6 +173,8 @@ pub(crate) struct Shadow {
     held: crate::finals::Held,
     /// Its place in a heap shared with other copies (`crate::ownedslab`).
     slab: Option<crate::ownedslab::Placed>,
+    /// Standing PC-memory slab piece (`crate::copyslab`), returned on drop.
+    copy_slab: Option<crate::copyslab::Slab>,
     pub(crate) place: crate::cardmem::placeline::Mark,
 }
 
@@ -1813,6 +1815,9 @@ const PIECE: usize = 64 << 10;
 
 type Job = Box<dyn FnOnce() + Send>;
 
+mod wide_small;
+pub(crate) use wide_small::Work;
+
 /// Threads kept for [`wide`] / [`wide_for_each`]: pending batches in FIFO
 /// order, and the condvar that wakes sleeping workers.
 struct Workers {
@@ -1953,6 +1958,10 @@ fn peek_batch(
     batches.front().cloned()
 }
 
+fn wide_threads() -> usize {
+    (crate::host::effective_frame_threads() / 4).clamp(2, 6)
+}
+
 fn workers() -> &'static Workers {
     static WORKERS: std::sync::OnceLock<Workers> = std::sync::OnceLock::new();
     static STARTED: std::sync::Once = std::sync::Once::new();
@@ -1961,7 +1970,7 @@ fn workers() -> &'static Workers {
         more: std::sync::Condvar::new(),
     });
     STARTED.call_once(|| {
-        let n = (crate::host::effective_frame_threads() / 4).clamp(2, 6);
+        let n = wide_threads();
         for i in 0..n {
             let _ = std::thread::Builder::new().name(format!("larp-wide-{i}")).spawn(move || {
                 crate::host::frame_thread();
@@ -1992,13 +2001,34 @@ pub(crate) fn wide_for_each<T: Send + 'static, F: Fn(T) + Send + Sync + 'static>
     items: Vec<T>,
     work: F,
 ) {
+    wide_for_each_with(false, Work(u64::MAX), items, work);
+}
+
+/// Like [`wide_for_each`], priced by `estimate`: with `LARP_WIDE_SMALL`
+/// (default ON), work below the fan-out threshold runs inline on the calling
+/// thread, and larger work wakes only as many helpers as the estimate justifies.
+pub(crate) fn wide_for_each_priced<T: Send + 'static, F: Fn(T) + Send + Sync + 'static>(
+    estimate: Work,
+    items: Vec<T>,
+    work: F,
+) {
+    wide_for_each_with(wide_small::on(), estimate, items, work);
+}
+
+fn wide_for_each_with<T: Send + 'static, F: Fn(T) + Send + Sync + 'static>(
+    small: bool,
+    estimate: Work,
+    items: Vec<T>,
+    work: F,
+) {
     let _zone = larp_tracy::zone!("refreshes spread over threads");
-    if items.len() < 2 {
+    let threads = wide_threads();
+    let wide_small::Plan::Wake(wake) = wide_small::plan(small, estimate, items.len(), threads) else {
         for item in items {
             work(item);
         }
         return;
-    }
+    };
     #[cfg(feature = "diagnostics")]
     let behind = WIDE_BEHIND.with(|b| b.get());
     #[cfg(feature = "diagnostics")]
@@ -2008,7 +2038,9 @@ pub(crate) fn wide_for_each<T: Send + 'static, F: Fn(T) + Send + Sync + 'static>
     let batch = Arc::new(WideBatch::new(items, work));
     let task: Arc<dyn WideTask> = batch.clone();
     workers.batches.lock().unwrap_or_else(|e| e.into_inner()).push_back(task.clone());
-    workers.more.notify_all();
+    for _ in 0..wake {
+        workers.more.notify_one();
+    }
 
     while batch.remaining.load(Ordering::Acquire) > 0 {
         let next = peek_batch(&mut workers.batches.lock().unwrap_or_else(|e| e.into_inner()));
@@ -2043,6 +2075,11 @@ fn wide(jobs: Vec<Job>) {
     wide_for_each(jobs, |job| job());
 }
 
+#[cfg(test)]
+fn wide_with(small: bool, work: Work, jobs: Vec<Job>) {
+    wide_for_each_with(small, work, jobs, |job| job());
+}
+
 /// [`wide`], for the host's own work on host copies (a submission's
 /// refreshes, the merge of what shaders wrote to card copies).
 #[allow(dead_code)]
@@ -2070,7 +2107,8 @@ pub(crate) fn take_snapshots() {
     let _timed = Timed(std::time::Instant::now(), 9);
     #[cfg(feature = "diagnostics")]
     SNAP_STATS[8].fetch_add(1, Ordering::Relaxed);
-    wide_for_each(copy_groups(snaps), |group| {
+    let work = Work::bytes(snaps.len(), snaps.iter().map(|s| s.2).sum());
+    wide_for_each_priced(work, copy_groups(snaps), |group| {
         for (src, dst, len) in group {
             // SAFETY: the caller's ranges: a host copy's mapping and
             // its snapshot, which do not overlap.
@@ -2248,7 +2286,13 @@ fn find_pieces(
     }
     let found: Arc<Mutex<Found>> = Arc::default();
     let found_work = found.clone();
-    wide_for_each(groups, move |group| {
+    let total_bytes: usize = groups
+        .iter()
+        .flat_map(|g| g.iter())
+        .map(|p| p.5.saturating_sub(p.4))
+        .sum();
+    let work = Work::bytes(count, total_bytes);
+    wide_for_each_priced(work, groups, move |group| {
         let mut mine: Found = Vec::with_capacity(group.len());
         for (data, before, start, base, from, to, which, place) in group {
             let mut pieces = Vec::new();
@@ -2564,6 +2608,9 @@ pub(crate) fn uploaded_copies() -> [u64; 2] {
 
 impl Drop for Shadow {
     fn drop(&mut self) {
+        if let Some(slab) = self.copy_slab.take() {
+            crate::copyslab::give_back(slab);
+        }
         // Never counted (`Shadow::pieces`).
         if self.pieces {
             return;
@@ -3538,6 +3585,7 @@ impl Shadow {
             readback: None,
             held: Default::default(),
             slab: None,
+            copy_slab: None,
             place: crate::cardmem::placeline::Mark::new(),
         }
     }
@@ -6665,6 +6713,17 @@ fn lookup(address: u64, len: u64, end: u64) -> Result<Option<Arc<Shadow>>, Uploa
             (key, Seen::of(entry), plan)
         };
         let bytes = seen.end - key.0;
+        // `LARP_ONE_MAKER`: deduplicate concurrent copy creation for the same
+        // buffer across recording threads (`Plan::Fed` has its own lock).
+        let _maker = if matches!(plan, Plan::Fed(..)) {
+            None
+        } else {
+            let object = seen.object.as_ref().map_or(0, |o| Arc::as_ptr(o) as usize);
+            match crate::copyslab::turn(key.0, seen.end, object, seen.in_class) {
+                crate::copyslab::Turn::Make(guard) => guard,
+                crate::copyslab::Turn::Waited => continue 'ask,
+            }
+        };
         // Made with no lock held.
         let needs_card = matches!(plan, Plan::Uploaded(_) | Plan::Owned);
         let candidate = match plan {
@@ -6883,6 +6942,13 @@ fn host_ram_floor_preserves_promotion_rollback_and_card_budget_fallback() {
 /// see, the one in the PC's memory then the CPU's side ([`card_for`]).
 fn mirrored(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
     let size = len.next_multiple_of(1 << 16);
+    if !card_only
+        && size < CARD_LEAST
+        && crate::host::shadow_ram_ok()
+        && let Some(slab) = crate::copyslab::take(size)
+    {
+        return Some(slab_copy(start, len, slab));
+    }
     let host = host()?;
     let mut spilled = false;
     let mut slab = None;
@@ -6947,6 +7013,18 @@ fn mirrored(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
         shadow.place.spilled();
     }
     Some(shadow)
+}
+
+fn slab_copy(start: u64, len: u64, slab: crate::copyslab::Slab) -> Shadow {
+    let buffer = slab.resource().clone();
+    let data = slab.data();
+    crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x} (slab)"));
+    // SAFETY: a live placed buffer from our standing slab heap.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+    SMALL[0].fetch_add(1, Ordering::Relaxed);
+    shadow.copy_slab = Some(slab);
+    shadow
 }
 
 /// An ask that no registered title buffer holds (`map`, the table as the

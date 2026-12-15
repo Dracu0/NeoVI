@@ -1058,6 +1058,8 @@ fn sweep() {
     crate::pipeline::evict_cold_psos();
     crate::memory::let_go_idle();
     crate::shadow::let_go_idle();
+    crate::card_pool::trim(2);
+    crate::copyslab::warm();
     crate::rt::trim_live_tables();
     crate::heaps::trim_idle_card_spare();
     crate::shadow::trim_uploads(finished, now);
@@ -11012,7 +11014,9 @@ impl Host {
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
         for (shadow, _) in &declared {
             if shadow.card_make_before(|size| {
-                let before = self.uav_buffer(Pool::Copies, crate::shadow::card_hash_bytes(size))?;
+                let bytes = crate::shadow::card_hash_bytes(size);
+                let before = crate::card_pool::buffer(&self.device, bytes)
+                    .or_else(|| self.uav_buffer(Pool::Copies, bytes))?;
                 name(&before, || "title buffer on the card, hashes of its pieces".into());
                 Some(before)
             }) {
@@ -16610,6 +16614,15 @@ impl Batch {
             let bytes = self.wide_bytes.get_or_insert_with(Default::default);
             let worker_bytes = bytes.clone();
             let copy = move |gathered| Self::update::<true>(gathered, &worker_bytes);
+            let refresh_bytes: usize = self
+                .refreshes
+                .iter()
+                .map(|r| {
+                    r.to.saturating_sub(r.from)
+                        + r.exact.iter().map(|e| e.1.saturating_sub(e.0)).sum::<usize>()
+                })
+                .sum();
+            let work = crate::shadow::Work::refreshes(self.refreshes.len(), refresh_bytes);
             let started = std::time::Instant::now();
             #[cfg(feature = "diagnostics")]
             {
@@ -16620,7 +16633,7 @@ impl Batch {
                 let n = self.refreshes.len() as u64;
                 let items: Vec<_> = self.refreshes.drain(..).collect();
                 let times_work = times.clone();
-                crate::shadow::wide_for_each(items, move |gathered| {
+                crate::shadow::wide_for_each_priced(work, items, move |gathered| {
                     let at = std::time::Instant::now();
                     copy(gathered);
                     let us = at.elapsed().as_micros() as u64;
@@ -16641,7 +16654,7 @@ impl Batch {
             #[cfg(not(feature = "diagnostics"))]
             {
                 let items: Vec<_> = self.refreshes.drain(..).collect();
-                crate::shadow::wide_for_each(items, copy);
+                crate::shadow::wide_for_each_priced(work, items, copy);
             }
             let copied = bytes.swap(0, Ordering::Relaxed);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);

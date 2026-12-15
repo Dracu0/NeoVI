@@ -17,6 +17,9 @@ use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 use crate::shadow::UploadUnavailable;
 
+pub(crate) mod stripes;
+use stripes::Stripes;
+
 pub(crate) struct HostHeap {
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
@@ -826,7 +829,10 @@ impl HostHeap {
             sampler,
             amd: larp_shader::emit::host_is_amd(),
             heap_view: Default::default(),
-            made: crate::renderopt::Made::new(count as usize),
+            made: crate::renderopt::Made::new_with_stripes(
+                count as usize,
+                Stripes::new(count as usize, descriptor_stripes_mode()),
+            ),
             made_ready: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
             mirror: (!sampler).then(|| {
                 let words = if strides.is_some() {
@@ -6045,6 +6051,27 @@ pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     crate::shows::wrote(at, None, "null");
 }
 
+fn parse_descriptor_stripes_mode(raw: Option<&str>) -> u8 {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|v| v.parse::<u8>().ok())
+        .unwrap_or(2)
+}
+
+fn descriptor_stripes_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let raw = std::env::var("LARP_DESCRIPTOR_STRIPES").ok();
+        let mode = parse_descriptor_stripes_mode(raw.as_deref());
+        tracing::info!(
+            mode,
+            raw = raw.as_deref().map(str::trim),
+            "descriptor heaps: lock stripe mode initialized (LARP_DESCRIPTOR_STRIPES)"
+        );
+        mode
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6564,5 +6591,17 @@ mod tests {
         assert_eq!(NeutralKind::UintZero.format(), DXGI_FORMAT_R8G8B8A8_UINT);
         assert_eq!(NeutralKind::SintZero.format(), DXGI_FORMAT_R8G8B8A8_SINT);
         assert_eq!(NeutralKind::FloatZero.format(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+    }
+
+    #[test]
+    fn descriptor_stripes_env_trims_whitespace() {
+        assert_eq!(parse_descriptor_stripes_mode(None), 2);
+        assert_eq!(parse_descriptor_stripes_mode(Some("")), 2);
+        assert_eq!(parse_descriptor_stripes_mode(Some("   ")), 2);
+        assert_eq!(parse_descriptor_stripes_mode(Some("0")), 0);
+        assert_eq!(parse_descriptor_stripes_mode(Some("1")), 1);
+        assert_eq!(parse_descriptor_stripes_mode(Some("2")), 2);
+        assert_eq!(parse_descriptor_stripes_mode(Some(" 2 \r\n")), 2);
+        assert_eq!(parse_descriptor_stripes_mode(Some("invalid")), 2);
     }
 }

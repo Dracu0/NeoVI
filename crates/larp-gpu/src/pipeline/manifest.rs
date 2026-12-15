@@ -252,6 +252,14 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_WAITING_FAST",
     "LARP_TEXTURE_FAST",
     "LARP_MIPS_FAST",
+    // Waves 1B, 2A, 2C runtime switches (inline small flushes, descriptor lock
+    // stripes, device-local/copy slab pools, and single-maker deduplication).
+    "LARP_WIDE_SMALL",
+    "LARP_DESCRIPTOR_STRIPES",
+    "LARP_CARD_POOL",
+    "LARP_COPY_SLABS",
+    "LARP_COPY_SLABS_MB",
+    "LARP_ONE_MAKER",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];

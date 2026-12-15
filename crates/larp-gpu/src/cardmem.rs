@@ -227,6 +227,7 @@ fn look_state() -> (Option<Figures>, u64, u64) {
 fn advise(fresh: Option<Figures>, entered_over: bool) {
     if entered_over {
         crate::texheap::trim_empty();
+        crate::card_pool::trim(2);
     }
     if let Some(f) = fresh {
         advisor::looked(f.system, f.used);

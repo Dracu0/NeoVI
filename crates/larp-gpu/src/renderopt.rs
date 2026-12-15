@@ -41,14 +41,13 @@ pub(crate) fn view_mirror() -> bool {
 }
 
 // Streaming bursts can touch several thousand descriptors in one drain.
-// Allocate the padded locks directly on the heap (256 KiB at most).
-const STRIPES: usize = 4096;
-
+// Allocate the padded locks directly on the heap (up to 1 MiB for 16,384 stripes).
 #[repr(align(64))]
 struct Stripe(Mutex<()>);
 
 pub(crate) struct Striped {
     locks: Box<[Stripe]>,
+    stripes: crate::descriptor::host::stripes::Stripes,
     keys: Box<[AtomicU64]>,
 }
 
@@ -68,19 +67,32 @@ pub(crate) enum MadeSlot<'a> {
 }
 
 impl Made {
+    #[cfg(test)]
     pub(crate) fn new(count: usize) -> Self {
+        Self::new_with_stripes(count, crate::descriptor::host::stripes::Stripes::new(count, 2))
+    }
+
+    pub(crate) fn new_with_stripes(
+        count: usize,
+        stripes: crate::descriptor::host::stripes::Stripes,
+    ) -> Self {
         // Zooming rewrites thousands of texture views while the submission
         // thread drains earlier writes. Serialize by slot, so an unrelated
         // view cannot block the whole heap. Keep the old path for A/B tests.
         static STRIPED: OnceLock<bool> = OnceLock::new();
         let striped = *STRIPED.get_or_init(|| enabled("LARP_VIEW_STRIPES"));
-        Self::with_stripes(count, striped)
+        Self::with_stripes(count, striped, stripes)
     }
 
-    fn with_stripes(count: usize, striped: bool) -> Self {
+    fn with_stripes(
+        count: usize,
+        striped: bool,
+        stripes: crate::descriptor::host::stripes::Stripes,
+    ) -> Self {
         if striped {
             Self::Striped(Box::new(Striped {
-                locks: (0..count.min(STRIPES)).map(|_| Stripe(Mutex::new(()))).collect(),
+                locks: (0..stripes.len()).map(|_| Stripe(Mutex::new(()))).collect(),
+                stripes,
                 keys: (0..count).map(|_| AtomicU64::new(0)).collect(),
             }))
         } else {
@@ -89,23 +101,23 @@ impl Made {
     }
 
     pub(crate) fn lock(&self, index: u32) -> MadeSlot<'_> {
-        let index = index as usize;
+        let slot = index as usize;
         match self {
-            Self::Single(keys) => MadeSlot::Single(lock(keys), index),
+            Self::Single(keys) => MadeSlot::Single(lock(keys), slot),
             Self::Striped(table) => MadeSlot::Striped {
-                _lock: lock(&table.locks[index % STRIPES].0),
-                key: &table.keys[index],
+                _lock: lock(&table.locks[table.stripes.at(index)].0),
+                key: &table.keys[slot],
             },
         }
     }
 
     pub(crate) fn try_lock(&self, index: u32) -> Option<MadeSlot<'_>> {
-        let index = index as usize;
+        let slot = index as usize;
         match self {
-            Self::Single(keys) => Some(MadeSlot::Single(try_lock(keys)?, index)),
+            Self::Single(keys) => Some(MadeSlot::Single(try_lock(keys)?, slot)),
             Self::Striped(table) => Some(MadeSlot::Striped {
-                _lock: try_lock(&table.locks[index % STRIPES].0)?,
-                key: &table.keys[index],
+                _lock: try_lock(&table.locks[table.stripes.at(index)].0)?,
+                key: &table.keys[slot],
             }),
         }
     }
@@ -129,30 +141,31 @@ impl MadeSlot<'_> {
 
 #[cfg(test)]
 mod made_tests {
-    use super::{Made, STRIPES};
+    use super::Made;
+    use crate::descriptor::host::stripes::Stripes;
 
     #[test]
     fn unrelated_slots_can_progress_without_exposing_a_write_in_flight() {
-        let made = Made::with_stripes(STRIPES + 1, true);
+        let made = Made::with_stripes(129, true, Stripes::new(129, 0));
         let mut first = made.lock(0);
         first.set(0x1234_5678_9abc_def0);
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 assert!(made.try_lock(0).is_none());
-                assert!(made.try_lock(STRIPES as u32).is_none());
+                assert!(made.try_lock(64).is_none());
                 made.try_lock(1).expect("independent slot").set(123);
             });
         });
         drop(first);
-        made.lock(STRIPES as u32).set(456);
+        made.lock(64).set(456);
         assert_eq!(made.lock(0).get(), 0x1234_5678_9abc_def0);
         assert_eq!(made.lock(1).get(), 123);
-        assert_eq!(made.lock(STRIPES as u32).get(), 456);
+        assert_eq!(made.lock(64).get(), 456);
     }
 
     #[test]
     fn single_lock_still_serializes_slots_and_preserves_keys() {
-        let made = Made::with_stripes(2, false);
+        let made = Made::with_stripes(2, false, Stripes::new(2, 2));
         let mut first = made.lock(0);
         first.set(42);
         std::thread::scope(|scope| {
