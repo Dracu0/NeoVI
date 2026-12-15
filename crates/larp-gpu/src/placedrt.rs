@@ -176,6 +176,11 @@ pub(crate) fn make(
     };
     match made {
         Ok(p) => {
+            crate::residency::set_heap_tiered(
+                &host.device,
+                &p.heap,
+                crate::residency::Priority::Critical,
+            );
             COUNTS[PLACED].fetch_add(1, Relaxed);
             // SAFETY: a plain query of a live heap.
             COUNTS[BYTES].fetch_add(unsafe { p.heap.GetDesc() }.SizeInBytes, Relaxed);

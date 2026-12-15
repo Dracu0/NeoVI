@@ -92,6 +92,8 @@ unsafe extern "C" {
 /// `larp_d3d12ma_create`'s flags (`d3d12ma/shim.cpp`).
 const INFO_CACHE: u32 = 1;
 const NARROW_SEARCH: u32 = 2;
+const BLOCK_RAMP: u32 = 4;
+const RESIDENCY_TIERS: u32 = 8;
 
 /// Whether the device's answers for a description are kept, and a
 /// texture's bytes taken from its placing.
@@ -106,8 +108,33 @@ fn narrow_search() -> bool {
     crate::perf_flags::env_bool(&ON, "LARP_TEXHEAP_FAST_SEARCH", "placed textures' heap search narrowed")
 }
 
+/// Whether D3D12MA custom pools ramp block sizes from 1/8 up to the configured cap
+/// (`LARP_TEX_BLOCK_RAMP=1`, opt-in; default off until hardware A/B validation).
+fn block_ramp() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_TEX_BLOCK_RAMP");
+        if on {
+            tracing::info!("placed textures: block size ramp-up enabled (LARP_TEX_BLOCK_RAMP)");
+        }
+        on
+    })
+}
+
+fn allocator_flags_for(info_cache: bool, narrow: bool, ramp: bool, residency_tiers: bool) -> u32 {
+    u32::from(info_cache) * INFO_CACHE
+        | u32::from(narrow) * NARROW_SEARCH
+        | u32::from(ramp) * BLOCK_RAMP
+        | u32::from(residency_tiers) * RESIDENCY_TIERS
+}
+
 fn allocator_flags() -> u32 {
-    u32::from(info_cache()) * INFO_CACHE | u32::from(narrow_search()) * NARROW_SEARCH
+    allocator_flags_for(info_cache(), narrow_search(), block_ramp(), false)
+}
+
+fn allocator_flags_for_device(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> u32 {
+    let tiers = crate::residency::tiers_enabled() && crate::residency::enabled_for_device(device);
+    allocator_flags_for(info_cache(), narrow_search(), block_ramp(), tiers)
 }
 
 // Larger blocks amortize driver heap creation, but each size pool can
@@ -174,7 +201,14 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
             let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                 .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
             let mut allocator = std::ptr::null_mut();
-            larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, allocator_flags(), &mut allocator).ok()?;
+            larp_d3d12ma_create(
+                host.device.as_raw(),
+                adapter.as_raw(),
+                block,
+                allocator_flags_for_device(&host.device),
+                &mut allocator,
+            )
+            .ok()?;
             Ok(Allocator { raw: allocator, block })
         })()
     };
@@ -631,5 +665,161 @@ mod tests {
         assert_eq!(select_block_size(Some("auto"), None), BLOCK);
         assert_eq!(select_block_size(Some("7"), small), BLOCK_COMPACT);
         assert_eq!(select_block_size(Some("257"), roomy), BLOCK_STREAMING);
+    }
+
+    #[test]
+    fn allocator_flags_encode_ramp_and_residency_tiers() {
+        assert_eq!(allocator_flags_for(false, false, false, false), 0);
+        assert_eq!(allocator_flags_for(true, false, false, false), INFO_CACHE);
+        assert_eq!(allocator_flags_for(false, true, false, false), NARROW_SEARCH);
+        assert_eq!(allocator_flags_for(false, false, true, false), BLOCK_RAMP);
+        assert_eq!(allocator_flags_for(false, false, false, true), RESIDENCY_TIERS);
+        assert_eq!(
+            allocator_flags_for(true, true, true, true),
+            INFO_CACHE | NARROW_SEARCH | BLOCK_RAMP | RESIDENCY_TIERS
+        );
+    }
+
+    #[test]
+    fn rt_ds_targets_split_into_small_and_large_subpools_and_stay_excluded_from_sparse() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        use windows::Win32::Graphics::Dxgi::CreateDXGIFactory1;
+        // SAFETY: isolated WARP device and shim allocator with live locals.
+        unsafe {
+            let Ok(adapter) =
+                CreateDXGIFactory1::<IDXGIFactory4>().and_then(|f| f.EnumWarpAdapter::<IDXGIAdapter>())
+            else {
+                eprintln!("no WARP adapter: skipped");
+                return;
+            };
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).is_err() {
+                eprintln!("no WARP device: skipped");
+                return;
+            }
+            let device = device.expect("device");
+            let mut heaps = std::ptr::null_mut();
+            larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), BLOCK_COMPACT, allocator_flags(), &mut heaps)
+                .ok()
+                .expect("allocator");
+            let rt_desc = |w: u64, h: u32| D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: w,
+                Height: h,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                ..Default::default()
+            };
+            let make_rt = |desc: &D3D12_RESOURCE_DESC| {
+                let mut texture = std::ptr::null_mut();
+                let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
+                larp_d3d12ma_texture(
+                    heaps,
+                    device.as_raw(),
+                    desc,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET.0,
+                    1,
+                    &mut texture,
+                    &mut bytes,
+                    &mut how,
+                    &mut saved,
+                )
+                .ok()
+                .expect("placed RT");
+                ID3D12Resource::from_raw(texture)
+            };
+            let small_rt = make_rt(&rt_desc(64, 64)); // <= 2 MiB -> pool 1 (8 MiB block)
+            let large_rt = make_rt(&rt_desc(1024, 1024)); // 4 MiB (> 2 MiB) -> pool 5 (32 MiB block)
+            let (mut sh, mut st, mut ss) = (0u64, 0u64, 0u64);
+            let (mut lh, mut lt, mut ls) = (0u64, 0u64, 0u64);
+            larp_d3d12ma_where(heaps, small_rt.as_raw(), &mut sh, &mut st, &mut ss);
+            larp_d3d12ma_where(heaps, large_rt.as_raw(), &mut lh, &mut lt, &mut ls);
+            assert_ne!(sh, 0);
+            assert_ne!(lh, 0);
+            assert_ne!(sh, lh, "small and large RT/DS must reside in distinct sub-pools");
+            assert_eq!(ss, BLOCK_COMPACT / 4, "small RT/DS sub-pool uses 8 MiB on 32 MiB base");
+            assert_eq!(ls, BLOCK_COMPACT, "large RT/DS sub-pool uses 32 MiB on 32 MiB base");
+            assert!(st > 0 && lt > 0);
+            let (mut sparse, mut count, mut free) = ([0u64; 4], 9u64, 9u64);
+            larp_d3d12ma_sparse(heaps, 1000, sparse.as_mut_ptr(), 4, &mut count, &mut free);
+            assert_eq!((count, free), (0, 0), "neither RT/DS sub-pool may be compacted");
+            drop((small_rt, large_rt));
+        }
+    }
+
+    #[test]
+    fn block_ramp_stores_per_heap_block_size_for_where_and_sparse() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        use windows::Win32::Graphics::Dxgi::CreateDXGIFactory1;
+        // SAFETY: isolated WARP device and shim allocator with live locals.
+        unsafe {
+            let Ok(adapter) =
+                CreateDXGIFactory1::<IDXGIFactory4>().and_then(|f| f.EnumWarpAdapter::<IDXGIAdapter>())
+            else {
+                eprintln!("no WARP adapter: skipped");
+                return;
+            };
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).is_err() {
+                eprintln!("no WARP device: skipped");
+                return;
+            }
+            let device = device.expect("device");
+            let mut heaps = std::ptr::null_mut();
+            let flags = allocator_flags_for(false, false, true, false);
+            larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), BLOCK_COMPACT, flags, &mut heaps)
+                .ok()
+                .expect("allocator");
+            // 512x512 RGBA8 = 1 MiB -> pool 0 (max block 16 MiB); with ramp-up D3D12MA allocates 2 MiB (1/8).
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 512,
+                Height: 512,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            let mut texture = std::ptr::null_mut();
+            let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
+            larp_d3d12ma_texture(
+                heaps,
+                device.as_raw(),
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON.0,
+                1,
+                &mut texture,
+                &mut bytes,
+                &mut how,
+                &mut saved,
+            )
+            .ok()
+            .expect("placed texture");
+            let texture = ID3D12Resource::from_raw(texture);
+            let (mut heap, mut taken, mut size) = (0u64, 0u64, 0u64);
+            larp_d3d12ma_where(heaps, texture.as_raw(), &mut heap, &mut taken, &mut size);
+            assert_ne!(heap, 0);
+            assert_eq!(size, (BLOCK_COMPACT / 2) / 8, "ramp-up block ({size}) must start at 1/8 of pool max (2 MiB)");
+            assert!(size >= bytes, "recorded block_size ({size}) must cover allocation ({bytes})");
+            // Using actual `held.block_size` instead of pool max (16 MiB) produces the true
+            // occupancy threshold; using pool max would falsely classify the ramped heap as sparse.
+            let occ_milli = (taken * 1000).div_ceil(size);
+            let pool_max_milli = (taken * 1000) / (BLOCK_COMPACT / 2);
+            assert!(occ_milli > pool_max_milli);
+            let (mut sparse, mut count, mut free) = ([0u64; 4], 9u64, 9u64);
+            larp_d3d12ma_sparse(heaps, occ_milli.saturating_sub(1), sparse.as_mut_ptr(), 4, &mut count, &mut free);
+            assert_eq!(count, 0, "sparse() must compare against held.block_size, not pool max size");
+            larp_d3d12ma_sparse(heaps, occ_milli, sparse.as_mut_ptr(), 4, &mut count, &mut free);
+            assert_eq!(count, 1, "at exact occupancy threshold the ramped heap is included");
+            drop(texture);
+        }
     }
 }

@@ -413,9 +413,16 @@ pub(crate) fn trim_idle() {
     let excess: Vec<Layer> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         if spare.len() <= SPARE_KEEP {
+            if spare.capacity() > 64 {
+                spare.shrink_to(SPARE_KEEP);
+            }
             return;
         }
-        spare.drain(SPARE_KEEP..).collect()
+        let excess = spare.drain(SPARE_KEEP..).collect();
+        if spare.capacity() > 64 {
+            spare.shrink_to(SPARE_KEEP);
+        }
+        excess
     };
     drop(excess);
 }

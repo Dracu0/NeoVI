@@ -139,14 +139,58 @@ struct Layout {
     released: Vec<u64>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Refused {
+    range: (usize, usize),
+    placement: u64,
+    /// `Some(deadline_ms)` for bounded transient `E_OUTOFMEMORY` retries; `None`
+    /// once retries are exhausted or for non-transient heap errors.
+    retry_at_ms: Option<u64>,
+    attempts: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NotNeeded {
+    range: (usize, usize),
+    placement: u64,
+    own: u64,
+    budget: Option<u64>,
+}
+
+const MAX_REFUSED_RETRIES: u32 = 3;
+const REFUSED_RETRY_MS: u64 = 1_000;
+
+fn is_transient_heap_error(hr: Option<windows::core::HRESULT>) -> bool {
+    hr == Some(windows::core::HRESULT(crate::object::E_OUTOFMEMORY))
+}
+
+fn next_refusal(
+    range: (usize, usize),
+    placement: u64,
+    hr: Option<windows::core::HRESULT>,
+    prev_attempts: u32,
+    now_ms: u64,
+) -> Refused {
+    let attempts = prev_attempts.saturating_add(1);
+    let retry_at_ms = (is_transient_heap_error(hr) && attempts <= MAX_REFUSED_RETRIES)
+        .then(|| now_ms.saturating_add(REFUSED_RETRY_MS << prev_attempts.min(5)));
+    Refused { range, placement, retry_at_ms, attempts }
+}
+
+fn budget_dropped(recorded: Option<u64>, current: Option<u64>) -> bool {
+    current.is_some_and(|b| recorded.is_none_or(|prev| b < prev))
+}
+
 #[derive(Default)]
 struct State {
     /// By address.
     members: BTreeMap<usize, Member>,
     layouts: Vec<Layout>,
-    /// Reservations (with their placement) no heap could be made for: not
-    /// tried again.
-    refused: Vec<(usize, usize, u64)>,
+    /// Reservations (with their placement) whose heap creation failed.
+    refused: Vec<Refused>,
+    /// Reservations skipped because sharing was not needed at `budget`;
+    /// re-evaluated if `share_pool()` flips true or DXGI budget drops.
+    not_needed: Vec<NotNeeded>,
     reset: ResetViews,
 }
 // SAFETY: D3D12 objects are free-threaded.
@@ -345,7 +389,8 @@ fn prune_layouts(s: &mut State, placement: u64, live: &[(usize, usize)], frame: 
         }
     }
     RESET_AFTER.store(s.reset.after, Release);
-    s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
+    s.refused.retain(|r| r.placement == placement && live.contains(&r.range));
+    s.not_needed.retain(|n| n.placement == placement && live.contains(&n.range));
     dead
 }
 
@@ -357,11 +402,20 @@ pub(crate) fn sweep() {
     {
         let mut g = state();
         let Some(s) = g.as_mut() else { return };
-        if !s.layouts.is_empty() || !s.refused.is_empty() {
+        if !s.layouts.is_empty() || !s.refused.is_empty() || !s.not_needed.is_empty() {
             let placement = crate::regions::pool_placements();
             let live = crate::regions::pool_ranges();
             let frame = crate::frame::current();
             dead = prune_layouts(s, placement, &live, frame);
+        }
+        if s.layouts.is_empty() && s.layouts.capacity() > 16 {
+            s.layouts.shrink_to_fit();
+        }
+        if s.refused.is_empty() && s.refused.capacity() > 16 {
+            s.refused.shrink_to_fit();
+        }
+        if s.not_needed.is_empty() && s.not_needed.capacity() > 16 {
+            s.not_needed.shrink_to_fit();
         }
         for layout in &mut s.layouts {
             if layout.released.len() > 1 {
@@ -386,29 +440,57 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
         return None;
     }
     let placement = crate::regions::pool_placements();
-    // Named binding declared before `g` so any dropped `ID3D12Heap`s drop
+    // Named bindings declared before `g` so any dropped `ID3D12Heap`s drop
     // strictly after `STATE` unlocks on every return path.
     let mut _dead: Vec<Layout> = Vec::new();
+    let mut _dead_heaps: Vec<ID3D12Heap> = Vec::new();
     let mut g = state();
     let s = g.as_mut()?;
     if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
         let live = crate::regions::pool_ranges();
         let frame = crate::frame::current();
         _dead = prune_layouts(s, placement, &live, frame);
-        if s.refused.contains(&(range.0, range.1, placement)) {
-            return None;
+        let now_ms = crate::host::now_ms();
+        let mut prev_attempts = 0u32;
+        if let Some(pos) = s.refused.iter().position(|r| r.range == range && r.placement == placement) {
+            let entry = s.refused[pos];
+            if entry.retry_at_ms.is_some_and(|deadline| now_ms >= deadline) {
+                prev_attempts = entry.attempts;
+                s.refused.swap_remove(pos);
+            } else {
+                return None;
+            }
         }
-        match lay_out(&s.members, range, placement) {
+        if let Some(pos) = s.not_needed.iter().position(|n| n.range == range && n.placement == placement) {
+            if crate::cardmem::share_pool() {
+                s.not_needed.swap_remove(pos);
+            } else {
+                let current_budget = crate::cardmem::figures().map(|f| f.budget);
+                let entry = &mut s.not_needed[pos];
+                if !budget_dropped(entry.budget, current_budget) {
+                    return None;
+                }
+                if crate::cardmem::share_pool_of(entry.own, current_budget).is_some() {
+                    s.not_needed.swap_remove(pos);
+                } else {
+                    entry.budget = current_budget;
+                    return None;
+                }
+            }
+        }
+        match lay_out(&s.members, range, placement, &mut _dead_heaps) {
             Ok(layout) => s.layouts.push(layout),
             Err(Why::Busy) => {
                 COUNT[BUSY].fetch_add(1, Relaxed);
                 return None;
             }
-            Err(err_kind @ (Why::NoHeap | Why::NotNeeded)) => {
-                if matches!(err_kind, Why::NoHeap) {
-                    COUNT[NO_HEAP].fetch_add(1, Relaxed);
-                }
-                s.refused.push((range.0, range.1, placement));
+            Err(Why::NotNeeded { own, budget }) => {
+                s.not_needed.push(NotNeeded { range, placement, own, budget });
+                return None;
+            }
+            Err(Why::NoHeap { hr }) => {
+                COUNT[NO_HEAP].fetch_add(1, Relaxed);
+                s.refused.push(next_refusal(range, placement, hr, prev_attempts, now_ms));
                 return None;
             }
         }
@@ -508,11 +590,15 @@ pub(crate) fn send(host: &crate::host::Host) {
         return;
     }
     host.tiles_send(false, |queue| {
+        let mut starts: Vec<u32> = Vec::new();
+        let mut counts: Vec<u32> = Vec::new();
         for m in &mappings {
             let first = [D3D12_TILED_RESOURCE_COORDINATE::default()];
             let size = [D3D12_TILE_REGION_SIZE { NumTiles: m.tiles, UseBox: false.into(), ..Default::default() }];
-            let starts: Vec<u32> = m.ranges.iter().map(|r| r.0).collect();
-            let counts: Vec<u32> = m.ranges.iter().map(|r| r.1).collect();
+            starts.clear();
+            counts.clear();
+            starts.extend(m.ranges.iter().map(|r| r.0));
+            counts.extend(m.ranges.iter().map(|r| r.1));
             // SAFETY: our queue, a live reserved resource and heap; one
             // region of every tile of the resource, from its first, in the
             // resource's tile order; ranges as many as their arrays, inside
@@ -542,8 +628,8 @@ pub(crate) fn send(host: &crate::host::Host) {
 
 enum Why {
     Busy,
-    NoHeap,
-    NotNeeded,
+    NoHeap { hr: Option<windows::core::HRESULT> },
+    NotNeeded { own: u64, budget: Option<u64> },
 }
 
 /// Adapted from ka1qux/clancy-larp adae0edb. Even a whole-page overlap
@@ -676,17 +762,22 @@ fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
 
 /// The layout of reservation `range`, the pool's `placement`th, for
 /// `members` (module comment).
-fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: u64) -> Result<Layout, Why> {
+fn lay_out(
+    members: &BTreeMap<usize, Member>,
+    range: (usize, usize),
+    placement: u64,
+    dropped: &mut Vec<ID3D12Heap>,
+) -> Result<Layout, Why> {
     let policy = AliasPolicy::current();
-    match try_layout(members, range, placement, policy) {
-        Err(Why::NoHeap) if policy.automatic
+    match try_layout(members, range, placement, policy, dropped) {
+        Err(Why::NoHeap { .. }) if policy.automatic
             && members.range(range.0..range.1).any(|(_, m)| policy.own.contains(&m.desc.Format.0)) =>
         {
             // Retry before publishing any places. Never fall straight to
             // a committed allocation for *every* member on an 8 GiB card.
             tracing::warn!("alias pool: retrying without automatic R11G11B10 isolation");
             let fallback = AliasPolicy { own: Vec::new(), automatic: false, ..policy.clone() };
-            try_layout(members, range, placement, &fallback)
+            try_layout(members, range, placement, &fallback, dropped)
         }
         result => result,
     }
@@ -697,8 +788,9 @@ fn try_layout(
     range: (usize, usize),
     placement: u64,
     policy: &AliasPolicy,
+    dropped: &mut Vec<ID3D12Heap>,
 ) -> Result<Layout, Why> {
-    let host = crate::host::host().ok_or(Why::NoHeap)?;
+    let host = crate::host::host().ok_or(Why::Busy)?;
     let pages = crate::regions::pool_pages(range.0, range.1).ok_or(Why::Busy)?;
     // (The pages come in address order.)
     let under = |from: usize, to: usize| {
@@ -729,9 +821,13 @@ fn try_layout(
     // Tiles (module comment, "Tiled"): one heap of any resource, every tile
     // of a reserved texture mapped (3D textures need the third tier).
     let tier = options.TiledResourcesTier.0;
-    // (Measured on Windows NVIDIA only: AMD and Wine keep the placed layout
+    // (Measured on Windows NVIDIA only: AMD, Intel and Wine keep the placed layout
     // until they are tried, CONTRIBUTING.md Rule 2.)
-    let tiled = alias_tiled() && one_heap && tier >= D3D12_TILED_RESOURCES_TIER_2.0 && !host.is_amd() && !crate::host::on_wine();
+    let tiled = alias_tiled()
+        && one_heap
+        && tier >= D3D12_TILED_RESOURCES_TIER_2.0
+        && larp_shader::emit::host_nvidia()
+        && !crate::host::on_wine();
     let mut ones: Vec<One> = Vec::new();
     let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
     // Each member's pages, in address order, each once.
@@ -786,8 +882,9 @@ fn try_layout(
     }
     if !crate::cardmem::share_pool() {
         let own = ones.iter().fold(0u64, |acc, o| acc.saturating_add(o.size));
-        if crate::cardmem::share_pool_of(own, crate::cardmem::figures().map(|f| f.budget)).is_none() {
-            return Err(Why::NotNeeded);
+        let budget = crate::cardmem::figures().map(|f| f.budget);
+        if crate::cardmem::share_pool_of(own, budget).is_none() {
+            return Err(Why::NotNeeded { own, budget });
         }
     }
     let formats: Vec<_> = ones.iter().map(|o| o.desc.Format.0).collect();
@@ -825,7 +922,7 @@ fn try_layout(
             let conflict = if tiled {
                 incompatible_tiled_2d_pair((&a.desc, a.bytes), (&b.desc, b.bytes), || common_bytes(a, b))
             } else {
-                is_shoreline_float_pair(&a.desc, &b.desc)
+                (is_shoreline_float_pair(&a.desc, &b.desc) || is_r16_hdr_float_pair(&a.desc, &b.desc))
                     && incompatible_float_alias((&a.desc, a.bytes), (&b.desc, b.bytes), common_bytes(a, b))
             };
             if !conflict {
@@ -955,7 +1052,7 @@ fn try_layout(
         let memory = crate::cardmem::fresh_figures();
         if !policy.fits(memory, bytes) {
             tracing::info!(bytes, ?memory, "alias pool: isolated layout cannot confirm streaming headroom");
-            return Err(Why::NoHeap);
+            return Err(Why::NoHeap { hr: None });
         }
     }
     let mut heaps: Vec<ID3D12Heap> = Vec::new();
@@ -972,12 +1069,16 @@ fn try_layout(
         // SAFETY: plain creation.
         let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
         let Some(heap) = made.as_ref().ok().and(heap) else {
+            let err = made.err();
+            let hr = err.as_ref().map(|e| e.code());
             tracing::warn!(
-                error = ?made.err(),
+                error = ?err,
                 bytes = desc.SizeInBytes,
                 "alias pool: could not allocate the shared heap"
             );
-            return Err(Why::NoHeap);
+            // Release any partial Tier-1 heaps strictly outside `STATE`.
+            dropped.extend(heaps);
+            return Err(Why::NoHeap { hr });
         };
         crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
         crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
@@ -1305,10 +1406,43 @@ fn is_shoreline_float_pair(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> 
         && target.Flags == rt_uav
 }
 
+fn is_hdr_float_rw(d: &D3D12_RESOURCE_DESC) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+    };
+    let rw = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    (d.Flags & rw).0 != 0
+        && matches!(
+            d.Format,
+            DXGI_FORMAT_R11G11B10_FLOAT
+                | DXGI_FORMAT_R16G16B16A16_FLOAT
+                | DXGI_FORMAT_R32G32B32A32_FLOAT
+        )
+}
+
+/// Cross-format 2D HDR pair involving `R16G16B16A16_FLOAT` with
+/// `R11G11B10_FLOAT` or `R32G32B32A32_FLOAT`, matching tiled mode `#729`
+/// foliage/water fringe safety on placed heaps (AMD/Intel/Wine / `LARP_ALIAS_TILED=0`).
+fn is_r16_hdr_float_pair(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT;
+    a.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && b.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && a.Format != b.Format
+        && (a.Format == DXGI_FORMAT_R16G16B16A16_FLOAT || b.Format == DXGI_FORMAT_R16G16B16A16_FLOAT)
+        && is_hdr_float_rw(a)
+        && is_hdr_float_rw(b)
+}
+
 /// The shoreline pass writes an RGBA32F UAV (691c456b95e4519f) and later
 /// samples it (ee153b918d4ef2c9). A packed-float render target aliases
 /// part of it on the console. On D3D12 those textures have opaque native
 /// layouts: even matching the guest page offsets left a blue fringe (#322).
+/// Placed heaps also reject partially overlapping `R16G16B16A16_FLOAT` pairs
+/// with `R11G11B10_FLOAT` or `R32G32B32A32_FLOAT` (`#729` foliage/water safety).
 fn incompatible_float_alias(
     (a, bytes_a): (&D3D12_RESOURCE_DESC, u64),
     (b, bytes_b): (&D3D12_RESOURCE_DESC, u64),
@@ -1317,7 +1451,7 @@ fn incompatible_float_alias(
     if common >= bytes_a && common >= bytes_b {
         return false;
     }
-    is_shoreline_float_pair(a, b)
+    is_shoreline_float_pair(a, b) || is_r16_hdr_float_pair(a, b)
 }
 
 /// Cross-format HDR writes through partially shared tiles can leave bright
@@ -1328,29 +1462,13 @@ fn incompatible_tiled_2d_pair(
     (b, bytes_b): (&D3D12_RESOURCE_DESC, u64),
     common: impl FnOnce() -> u64,
 ) -> bool {
-    use windows::Win32::Graphics::Direct3D12::{
-        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-    };
-    use windows::Win32::Graphics::Dxgi::Common::{
-        DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
-    };
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D;
     if a.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || b.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
         return false;
     }
     if a.Format == b.Format {
         return false;
     }
-    let rw = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-    let is_hdr_float_rw = |d: &D3D12_RESOURCE_DESC| {
-        (d.Flags & rw).0 != 0
-            && matches!(
-                d.Format,
-                DXGI_FORMAT_R11G11B10_FLOAT
-                    | DXGI_FORMAT_R16G16B16A16_FLOAT
-                    | DXGI_FORMAT_R32G32B32A32_FLOAT
-            )
-    };
     is_hdr_float_rw(a) && is_hdr_float_rw(b) && (bytes_a != bytes_b || common() < bytes_a)
 }
 
@@ -1517,15 +1635,46 @@ mod reset_tests {
             places: HashMap::new(),
             released: vec![33],
         });
-        s.refused.push((0, PAGE, 1));
-        s.refused.push((PAGE, 2 * PAGE, 2));
+        s.refused.push(Refused { range: (0, PAGE), placement: 1, retry_at_ms: None, attempts: 1 });
+        s.refused.push(Refused { range: (PAGE, 2 * PAGE), placement: 2, retry_at_ms: None, attempts: 1 });
+        s.not_needed.push(NotNeeded { range: (0, PAGE), placement: 1, own: 100, budget: Some(1000) });
+        s.not_needed.push(NotNeeded { range: (PAGE, 2 * PAGE), placement: 2, own: 100, budget: Some(1000) });
         let dead = prune_layouts(&mut s, 2, &[(PAGE, 2 * PAGE)], 10);
         assert_eq!(dead.len(), 2);
         assert_eq!(s.layouts.len(), 1);
         assert_eq!(s.layouts[0].range, (PAGE, 2 * PAGE));
-        assert_eq!(s.refused, vec![(PAGE, 2 * PAGE, 2)]);
+        assert_eq!(s.refused, vec![Refused { range: (PAGE, 2 * PAGE), placement: 2, retry_at_ms: None, attempts: 1 }]);
+        assert_eq!(
+            s.not_needed,
+            vec![NotNeeded { range: (PAGE, 2 * PAGE), placement: 2, own: 100, budget: Some(1000) }]
+        );
         assert_eq!(s.reset.after, 13);
         assert_eq!(s.reset.keys, HashSet::from([11]));
+    }
+
+    #[test]
+    fn transient_oom_refusals_retry_with_capped_backoff_and_budget_drop_rechecks_not_needed() {
+        let oom = Some(windows::core::HRESULT(crate::object::E_OUTOFMEMORY));
+        let invalid = Some(windows::core::HRESULT(0x8007_0057_u32 as i32));
+        let r1 = next_refusal((0, PAGE), 1, oom, 0, 100);
+        assert_eq!((r1.attempts, r1.retry_at_ms), (1, Some(1_100)));
+        let r2 = next_refusal((0, PAGE), 1, oom, r1.attempts, 1_100);
+        assert_eq!((r2.attempts, r2.retry_at_ms), (2, Some(3_100)));
+        let r3 = next_refusal((0, PAGE), 1, oom, r2.attempts, 3_100);
+        assert_eq!((r3.attempts, r3.retry_at_ms), (3, Some(7_100)));
+        let r4 = next_refusal((0, PAGE), 1, oom, r3.attempts, 7_100);
+        assert_eq!((r4.attempts, r4.retry_at_ms), (4, None));
+        let perm = next_refusal((0, PAGE), 1, invalid, 0, 100);
+        assert_eq!(perm.retry_at_ms, None);
+        let no_hr = next_refusal((0, PAGE), 1, None, 0, 100);
+        assert_eq!(no_hr.retry_at_ms, None);
+
+        assert!(!budget_dropped(Some(12 << 30), Some(12 << 30)));
+        assert!(!budget_dropped(Some(12 << 30), Some(13 << 30)));
+        assert!(!budget_dropped(Some(12 << 30), None));
+        assert!(budget_dropped(Some(12 << 30), Some(11 << 30)));
+        assert!(budget_dropped(None, Some(11 << 30)));
+        assert!(!budget_dropped(None, None));
     }
 }
 
@@ -1621,8 +1770,63 @@ mod overlap_tests {
         for other in [r8, sampled, volume] {
             assert!(!incompatible_tiled_2d_pair((&hdr16, full), (&other, full), || panic!("unneeded page scan")));
         }
-        // Placed heaps retain the narrower shoreline rule.
-        assert!(!incompatible_float_alias((&hdr16, full), (&hdr11, part), part));
+        // Placed heaps also reject partially overlapping R16G16B16A16_FLOAT HDR pairs.
+        assert!(incompatible_float_alias((&hdr16, full), (&hdr11, part), part));
+    }
+
+    #[test]
+    fn placed_r16_hdr_float_cross_format_pairs_cannot_partially_alias() {
+        use super::{pack, Packed};
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let hdr16 = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let hdr11 = D3D12_RESOURCE_DESC {
+            Format: DXGI_FORMAT_R11G11B10_FLOAT,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..hdr16
+        };
+        let hdr32 = D3D12_RESOURCE_DESC {
+            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..hdr16
+        };
+        let full = 4 << 20;
+        let part = 1 << 20;
+        // Partial overlap rejected in either order for unequal and equal sizes.
+        assert!(incompatible_float_alias((&hdr16, full), (&hdr11, part), part));
+        assert!(incompatible_float_alias((&hdr11, part), (&hdr16, full), part));
+        assert!(incompatible_float_alias((&hdr16, full), (&hdr11, full), part));
+        assert!(incompatible_float_alias((&hdr16, full), (&hdr32, part), part));
+        assert!(incompatible_float_alias((&hdr32, part), (&hdr16, full), part));
+        assert!(incompatible_float_alias((&hdr32, full), (&hdr16, full), part));
+        // Same-page zero-common-byte pair stays rejected so LARP_ALIAS_OVERLAP_LIMIT=0 cannot overlap it.
+        assert!(incompatible_float_alias((&hdr16, full), (&hdr11, part), 0));
+        // Full overlap, exact same format, and non-HDR / non-RW / 3D partners are accepted.
+        assert!(!incompatible_float_alias((&hdr16, full), (&hdr11, full), full));
+        assert!(!incompatible_float_alias((&hdr16, full), (&hdr32, full), full));
+        assert!(!incompatible_float_alias((&hdr16, full), (&hdr16, part), part));
+        assert!(!incompatible_float_alias((&hdr11, full), (&hdr11, part), part));
+        assert!(!incompatible_float_alias((&hdr32, full), (&hdr32, part), part));
+        let r8 = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R8G8B8A8_UNORM, ..hdr11 };
+        let sampled = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_NONE, ..hdr11 };
+        let volume = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, ..hdr11 };
+        for other in [r8, sampled, volume] {
+            assert!(!incompatible_float_alias((&hdr16, full), (&other, part), part));
+        }
+        // Non-sharing members stay disjoint when placed.
+        let p = PAGE as u64;
+        let ones = [
+            Packed { size: 2 * p, alignment: p, heap: 0, address: 0 },
+            Packed { size: p, alignment: p, heap: 0, address: 1 },
+        ];
+        let shares = vec![vec![false; 2]; 2];
+        let (offsets, _) = pack(&ones, &shares, 1);
+        assert_eq!(offsets, [0, 2 * p]);
     }
 
     #[test]

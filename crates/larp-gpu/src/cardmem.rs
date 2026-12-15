@@ -595,13 +595,32 @@ pub(crate) fn pressure_tick(frame: u64) {
 }
 
 /// Free space in the texture heaps the pool's next textures are placed in,
-/// less the empty blocks D3D12MA's five size pools can retain (3.25 base
-/// blocks): room under the card's target for the elastic budget
-/// (`crate::pager`).
+/// less the empty blocks D3D12MA's six size pools can retain (matching
+/// `d3d12ma/shim.cpp` `block_for_pool`): room under the card's target for the
+/// elastic budget (`crate::pager`).
 /// (LarpCity PR #5691.)
+fn retained_empty_blocks(block: u64) -> u64 {
+    let tiny_block = if block >= (16 << 20) { block / 4 } else { block };
+    let rt_small_block = if block >= (32 << 20) {
+        block / 4
+    } else if block >= (16 << 20) {
+        block / 2
+    } else {
+        block
+    };
+    let med_block = if block >= (16 << 20) { block / 2 } else { block };
+    let xlarge_cap = if block > (32 << 20) { 32 << 20 } else { 64 << 20 };
+    let xlarge_block = block.min(xlarge_cap);
+    med_block
+        .saturating_add(rt_small_block)
+        .saturating_add(tiny_block)
+        .saturating_add(med_block)
+        .saturating_add(xlarge_block)
+        .saturating_add(block)
+}
+
 fn texture_heap_room_for(heaps: u64, taken: u64, block: u64) -> u64 {
-    let retained = block.saturating_mul(13) / 4;
-    heaps.saturating_sub(taken).saturating_sub(retained)
+    heaps.saturating_sub(taken).saturating_sub(retained_empty_blocks(block))
 }
 
 fn texture_heap_room() -> u64 {
@@ -620,9 +639,8 @@ const SUMMARY_FRAMES: u64 = 900;
 /// (LarpCity PR #5691.)
 fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, interval: BudgetWindow) {
     let mb = |b: u64| b >> 20;
-    let (heaps, taken) = crate::texheap::blocks()
-        .zip(crate::texheap::bytes())
-        .map_or((0, 0), |([_, pooled, all], [_, taken])| (pooled, taken.saturating_sub(all.saturating_sub(pooled))));
+    let (heaps, taken) = crate::texheap::block_usage()
+        .map_or((0, 0), |[_, pooled, all, taken]| (pooled, taken.saturating_sub(all.saturating_sub(pooled))));
     let [moved, moved_bytes, dropped, no_room] = crate::mips::compacted();
     let a = crate::hostmem::now();
     let pools = a
@@ -917,6 +935,7 @@ fn placement_room() -> u64 {
 struct AdapterInfo {
     adapter: Option<IDXGIAdapter3>,
     discrete_nvidia: bool,
+    discrete_any: bool,
     uma: bool,
 }
 
@@ -926,8 +945,13 @@ unsafe impl Send for AdapterInfo {}
 unsafe impl Sync for AdapterInfo {}
 
 #[inline]
+const fn is_discrete_desc(dedicated_vram: u64, uma: bool) -> bool {
+    dedicated_vram > 0 && !uma
+}
+
+#[inline]
 const fn is_discrete_nvidia_desc(vendor_id: u32, dedicated_vram: u64, uma: bool) -> bool {
-    vendor_id == 0x10de && dedicated_vram > 0 && !uma
+    vendor_id == 0x10de && is_discrete_desc(dedicated_vram, uma)
 }
 
 fn query_adapter_info(device: &ID3D12Device) -> AdapterInfo {
@@ -950,13 +974,18 @@ fn query_adapter_info(device: &ID3D12Device) -> AdapterInfo {
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok()
     };
-    let discrete_nvidia = adapter
+    let desc = adapter
         .as_ref()
         // SAFETY: plain descriptor query on a live `IDXGIAdapter3`.
-        .and_then(|a| unsafe { a.GetDesc1() }.ok())
+        .and_then(|a| unsafe { a.GetDesc1() }.ok());
+    let discrete_nvidia = desc
+        .as_ref()
         .is_some_and(|d| is_discrete_nvidia_desc(d.VendorId, d.DedicatedVideoMemory as u64, uma));
+    let discrete_any = desc
+        .as_ref()
+        .is_some_and(|d| is_discrete_desc(d.DedicatedVideoMemory as u64, uma));
 
-    AdapterInfo { adapter, discrete_nvidia, uma }
+    AdapterInfo { adapter, discrete_nvidia, discrete_any, uma }
 }
 
 fn adapter_info(device: &ID3D12Device) -> &'static AdapterInfo {
@@ -967,11 +996,14 @@ fn adapter_info(device: &ID3D12Device) -> &'static AdapterInfo {
 /// `LARP_ALIAS_SHARE` policy: defaults to `Need` (with hardened `#6271`
 /// discard-zeroing in `barriers.rs`, `#6272` auto-shares on discrete NVIDIA
 /// `< 16 GiB` when unshared pool exceeds 25% of budget — saving ~2.5 GB VRAM
-/// at 4K on RTX 3080 12 GB). `0`/`off` disables; `all`/`1`/`on` forces on.
+/// at 4K on RTX 3080 12 GB). `need_all` opts native Windows AMD and Intel
+/// 10–15.9 GiB discrete GPUs into placed `may_share_by_need()`; `0`/`off`
+/// disables; `all`/`1`/`on` forces on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AliasShareMode {
     Off,
     Need,
+    NeedAll,
     All,
 }
 
@@ -982,9 +1014,10 @@ fn parse_alias_share(value: Option<&OsStr>) -> AliasShareMode {
     match larp_core::switch::word_in(
         "LARP_ALIAS_SHARE",
         Some(raw),
-        &["need", "all", "1", "true", "on", "yes", "0", "false", "off", "no"],
+        &["need", "need_all", "all", "1", "true", "on", "yes", "0", "false", "off", "no"],
     ) {
         Some("0" | "false" | "off" | "no") => AliasShareMode::Off,
+        Some("need_all") => AliasShareMode::NeedAll,
         Some("all" | "1" | "true" | "on" | "yes") => AliasShareMode::All,
         _ => AliasShareMode::Need,
     }
@@ -1043,7 +1076,7 @@ fn share_decision(
             source: if explicit { ShareSource::Override } else { ShareSource::OptInOff },
         }),
         AliasShareMode::All => Some(ShareDecision { share: true, source: ShareSource::Override }),
-        AliasShareMode::Need => {
+        AliasShareMode::Need | AliasShareMode::NeedAll => {
             if uma {
                 return Some(ShareDecision { share: true, source: ShareSource::Uma });
             }
@@ -1072,34 +1105,37 @@ fn by_card() -> Option<&'static str> {
         return why;
     }
     let (mode, explicit) = share_mode();
-    let host = if mode == AliasShareMode::Need {
-        // Under `need`, wait until `Host` exists before checking UMA/budget so
-        // pre-host callers do not permanently cache `None` or re-enter `HOST`.
+    let need_mode = matches!(mode, AliasShareMode::Need | AliasShareMode::NeedAll);
+    let host = if need_mode {
+        // Under `need`/`need_all`, wait until `Host` exists before checking
+        // UMA/budget so pre-host callers do not permanently cache `None` or
+        // re-enter `HOST`.
         Some(crate::host::host()?)
     } else {
         None
     };
-    let uma = mode == AliasShareMode::Need && host.is_some_and(|h| adapter_info(&h.device).uma);
-    let budget = if mode == AliasShareMode::Need && !uma {
+    let uma = need_mode && host.is_some_and(|h| adapter_info(&h.device).uma);
+    let budget = if need_mode && !uma {
         figures().map(|f| f.budget)
     } else {
         None
     };
     let decision = share_decision(mode, explicit, uma, budget, crate::host::on_wine())?;
+    let mode_label = if mode == AliasShareMode::NeedAll { "need_all" } else { "need" };
     *DECIDED.get_or_init(|| {
         match decision.source {
             ShareSource::OptInOff => tracing::info!(
-                "alias pool: host memory sharing off by default (opt-in via LARP_ALIAS_SHARE=need or 1)"
+                "alias pool: host memory sharing off by default (opt-in via LARP_ALIAS_SHARE=need, need_all or 1)"
             ),
             ShareSource::Override => tracing::info!(
                 "alias pool: host memory sharing {} (LARP_ALIAS_SHARE set)",
                 if decision.share { "on" } else { "off" }
             ),
             ShareSource::Uma => tracing::info!(
-                "alias pool: host memory sharing on (UMA host, LARP_ALIAS_SHARE=need); LARP_ALIAS_SHARE=0 turns it off"
+                "alias pool: host memory sharing on (UMA host, LARP_ALIAS_SHARE={mode_label}); LARP_ALIAS_SHARE=0 turns it off"
             ),
             ShareSource::Budget { budget, threshold } => tracing::info!(
-                "alias pool: host memory sharing {} (LARP_ALIAS_SHARE=need, card budget {} MB, threshold {} MB, wine {}){}",
+                "alias pool: host memory sharing {} (LARP_ALIAS_SHARE={mode_label}, card budget {} MB, threshold {} MB, wine {}){}",
                 if decision.share { "on" } else { "off" },
                 budget >> 20,
                 threshold >> 20,
@@ -1127,14 +1163,36 @@ pub(crate) fn share_pool_why() -> Option<&'static str> {
     by_card().or_else(|| BY_NEED.get().copied())
 }
 
+#[inline]
+const fn may_share_by_need_for(
+    mode: AliasShareMode,
+    has_figures: bool,
+    on_wine: bool,
+    discrete_nvidia: bool,
+    discrete_any: bool,
+) -> bool {
+    if !has_figures || on_wine {
+        return false;
+    }
+    match mode {
+        AliasShareMode::Need => discrete_nvidia,
+        AliasShareMode::NeedAll => discrete_any,
+        AliasShareMode::Off | AliasShareMode::All => false,
+    }
+}
+
 /// Whether [`share_pool`] may still become true by what a placement of the
-/// pool needs ([`share_pool_of`]): only under `LARP_ALIAS_SHARE=need` on a
-/// discrete NVIDIA adapter on Windows once budget figures exist.
+/// pool needs ([`share_pool_of`]): under `LARP_ALIAS_SHARE=need` on a discrete
+/// NVIDIA adapter on Windows, or under opt-in `LARP_ALIAS_SHARE=need_all` on
+/// any discrete adapter (NVIDIA, AMD, Intel) on Windows once budget figures exist.
 pub(crate) fn may_share_by_need() -> bool {
-    share_mode().0 == AliasShareMode::Need
-        && figures().is_some()
-        && !crate::host::on_wine()
-        && crate::host::host().is_some_and(|h| adapter_info(&h.device).discrete_nvidia)
+    let mode = share_mode().0;
+    if !matches!(mode, AliasShareMode::Need | AliasShareMode::NeedAll) || crate::host::on_wine() {
+        return false;
+    }
+    let Some(host) = crate::host::host() else { return false };
+    let info = adapter_info(&host.device);
+    may_share_by_need_for(mode, figures().is_some(), false, info.discrete_nvidia, info.discrete_any)
 }
 
 /// Whether the members of a placement of the pool share memory, whose host
@@ -1482,8 +1540,8 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let named: u64 = by.iter().sum();
     by[Class::Required as usize] += f.used.saturating_sub(named);
     let classes = CLASSES.iter().map(|&(class, name)| format!("{name} {}", mb(by[class as usize]))).collect::<Vec<_>>().join(", ");
-    let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
-        let taken = crate::texheap::bytes().map_or(0, |[_, taken]| taken.saturating_sub(all.saturating_sub(pooled)));
+    let heaps = crate::texheap::block_usage().map_or(String::new(), |[blocks, pooled, all, taken]| {
+        let taken = taken.saturating_sub(all.saturating_sub(pooled));
         let [moved, moved_bytes, dropped, no_room] = crate::mips::compacted();
         format!(
             "; the streamed textures' heaps: {blocks} blocks ({} MB pooled, {} MB of them taken), {} MB in heaps of one \
@@ -1827,6 +1885,9 @@ mod tests {
         for need in ["need", "NEED", " need "] {
             assert_eq!(parse_alias_share(Some(OsStr::new(need))), AliasShareMode::Need, "{need:?}");
         }
+        for need_all in ["need_all", "NEED_ALL", " need_all "] {
+            assert_eq!(parse_alias_share(Some(OsStr::new(need_all))), AliasShareMode::NeedAll, "{need_all:?}");
+        }
         for all in ["all", "ALL", "1", "on", "ON", "true", "Yes", " 1 "] {
             assert_eq!(parse_alias_share(Some(OsStr::new(all))), AliasShareMode::All, "{all:?}");
         }
@@ -1842,18 +1903,28 @@ mod tests {
         // Forced All shares regardless of card budget.
         assert!(share_decision(AliasShareMode::All, true, false, Some(24 * GIB), false).unwrap().share);
 
-        // `need`: UMA shares.
-        let uma = share_decision(AliasShareMode::Need, true, true, None, false).unwrap();
-        assert!(uma.share);
-        assert_eq!(uma.source, ShareSource::Uma);
+        // `need` and `need_all` share on UMA and under budget thresholds.
+        for mode in [AliasShareMode::Need, AliasShareMode::NeedAll] {
+            let uma = share_decision(mode, true, true, None, false).unwrap();
+            assert!(uma.share);
+            assert_eq!(uma.source, ShareSource::Uma);
+            assert!(share_decision(mode, true, false, Some(9 * GIB), false).unwrap().share);
+            assert!(!share_decision(mode, true, false, Some(11 * GIB), false).unwrap().share);
+            assert!(share_decision(mode, true, false, Some(14 * GIB), true).unwrap().share);
+            assert!(!share_decision(mode, true, false, Some(16 * GIB), true).unwrap().share);
+        }
 
-        // `need`: < 10 GiB native and < 16 GiB Wine share by budget.
-        assert!(share_decision(AliasShareMode::Need, true, false, Some(9 * GIB), false).unwrap().share);
-        assert!(!share_decision(AliasShareMode::Need, true, false, Some(11 * GIB), false).unwrap().share);
-        assert!(share_decision(AliasShareMode::Need, true, false, Some(14 * GIB), true).unwrap().share);
-        assert!(!share_decision(AliasShareMode::Need, true, false, Some(16 * GIB), true).unwrap().share);
+        // `may_share_by_need_for`: `need` is NVIDIA-only; `need_all` opts in AMD & Intel discrete GPUs.
+        assert!(may_share_by_need_for(AliasShareMode::Need, true, false, true, true));
+        assert!(!may_share_by_need_for(AliasShareMode::Need, true, false, false, true));
+        assert!(may_share_by_need_for(AliasShareMode::NeedAll, true, false, false, true));
+        assert!(!may_share_by_need_for(AliasShareMode::NeedAll, true, false, false, false));
+        assert!(!may_share_by_need_for(AliasShareMode::NeedAll, true, true, false, true));
+        assert!(!may_share_by_need_for(AliasShareMode::NeedAll, false, false, true, true));
+        assert!(!may_share_by_need_for(AliasShareMode::Off, true, false, true, true));
+        assert!(!may_share_by_need_for(AliasShareMode::All, true, false, true, true));
 
-        // `need` size threshold (`shares_by_need`): discrete NVIDIA < 16 GiB & > 25% of budget.
+        // `need`/`need_all` size threshold (`shares_by_need`): < 16 GiB & > 25% of budget.
         let b11 = 11 * GIB;
         assert!(shares_by_need(true, b11, b11 / 4 + (1 << 20)).is_some());
         assert!(shares_by_need(true, b11, b11 / 4).is_none());
@@ -1868,6 +1939,9 @@ mod tests {
         assert!(!is_discrete_nvidia_desc(0x10de, 0, false));
         assert!(!is_discrete_nvidia_desc(0x1002, 8 << 30, false));
         assert!(!is_discrete_nvidia_desc(0x8086, 8 << 30, false));
+        assert!(is_discrete_desc(8 << 30, false));
+        assert!(!is_discrete_desc(8 << 30, true));
+        assert!(!is_discrete_desc(0, false));
     }
 
     #[test]
@@ -1969,14 +2043,19 @@ mod tests {
     }
 
     #[test]
-    fn texture_heap_room_subtracts_five_pool_empty_retention() {
-        let block = 64 << 20;
-        let retained = (block * 13) / 4; // 208 MiB (3.25 * 64 MiB)
-        assert_eq!(texture_heap_room_for(512 << 20, 200 << 20, block), (312 << 20) - retained);
-        assert_eq!(texture_heap_room_for(300 << 20, 100 << 20, block), 0);
-        assert_eq!(texture_heap_room_for(100 << 20, 200 << 20, block), 0);
+    fn texture_heap_room_subtracts_six_pool_empty_retention() {
+        let block64 = 64 << 20;
+        let retained64 = retained_empty_blocks(block64); // 32+16+16+32+32+64 = 192 MiB
+        assert_eq!(retained64, 192 << 20);
+        assert_eq!(texture_heap_room_for(512 << 20, 200 << 20, block64), (312 << 20) - retained64);
+        assert_eq!(texture_heap_room_for(250 << 20, 100 << 20, block64), 0);
+        assert_eq!(texture_heap_room_for(100 << 20, 200 << 20, block64), 0);
         let block32 = 32 << 20;
-        assert_eq!(texture_heap_room_for(200 << 20, 0, block32), (200 << 20) - (104 << 20));
+        let retained32 = retained_empty_blocks(block32); // 16+8+8+16+32+32 = 112 MiB
+        assert_eq!(retained32, 112 << 20);
+        assert_eq!(texture_heap_room_for(200 << 20, 0, block32), (200 << 20) - retained32);
+        let block128 = 128 << 20;
+        assert_eq!(retained_empty_blocks(block128), 352 << 20); // 64+32+32+64+32+128
     }
 
     #[test]

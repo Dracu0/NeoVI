@@ -81,6 +81,28 @@ const DECOMMIT_NS: usize = 7;
 /// Frames presented when [`figures`] last took the per-frame counts.
 static FIGURES_FRAME: AtomicU64 = AtomicU64::new(0);
 
+const OUTSIDE_LOG_CAP: usize = 8;
+static OUTSIDE_LOG_AT: [AtomicUsize; OUTSIDE_LOG_CAP] = [const { AtomicUsize::new(0) }; OUTSIDE_LOG_CAP];
+static OUTSIDE_LOG_CODE: [AtomicUsize; OUTSIDE_LOG_CAP] = [const { AtomicUsize::new(0) }; OUTSIDE_LOG_CAP];
+static OUTSIDE_LOG_WRITE: [AtomicUsize; OUTSIDE_LOG_CAP] = [const { AtomicUsize::new(0) }; OUTSIDE_LOG_CAP];
+static OUTSIDE_LOG_READY: [AtomicUsize; OUTSIDE_LOG_CAP] = [const { AtomicUsize::new(0) }; OUTSIDE_LOG_CAP];
+
+fn flush_outside_logs() {
+    for i in 0..OUTSIDE_LOG_CAP {
+        if OUTSIDE_LOG_READY[i].swap(0, Acquire) != 0 {
+            let at = OUTSIDE_LOG_AT[i].load(Relaxed);
+            let code = OUTSIDE_LOG_CODE[i].load(Relaxed);
+            let write = OUTSIDE_LOG_WRITE[i].load(Relaxed) != 0;
+            tracing::warn!(
+                at = format_args!("{at:#x}"),
+                code = format_args!("{code:#x}"),
+                write,
+                "write-combined heap: an access outside a live allocation, its page committed"
+            );
+        }
+    }
+}
+
 /// The detours on the allocator's entries are in place for the allocator
 /// object at `allocator`: from now on the heap's reservation is not
 /// committed. Call before the title runs.
@@ -305,6 +327,7 @@ pub(crate) fn figures() -> Option<([u64; 4], [f64; 4])> {
     if RANGE[0].load(Relaxed) == 0 {
         return None;
     }
+    flush_outside_logs();
     let now = crate::queue::presented();
     let frames = now.saturating_sub(FIGURES_FRAME.swap(now, Relaxed)).max(1) as f64;
     let per_frame = [COMMITS, COMMIT_NS, DECOMMITS, DECOMMIT_NS].map(|i| {
@@ -339,13 +362,13 @@ fn install() {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         record_fault_page(page);
-        if COUNTS[2].fetch_add(1, Relaxed) < 8 {
-            tracing::warn!(
-                at = format_args!("{at:#x}"),
-                code = format_args!("{:#x}", r.ExceptionAddress as usize),
-                write = what == 1,
-                "write-combined heap: an access outside a live allocation, its page committed"
-            );
+        let idx = COUNTS[2].fetch_add(1, Relaxed);
+        if idx < OUTSIDE_LOG_CAP as u64 {
+            let i = idx as usize;
+            OUTSIDE_LOG_AT[i].store(at, Relaxed);
+            OUTSIDE_LOG_CODE[i].store(r.ExceptionAddress as usize, Relaxed);
+            OUTSIDE_LOG_WRITE[i].store(usize::from(what == 1), Relaxed);
+            OUTSIDE_LOG_READY[i].store(1, Release);
         }
         EXCEPTION_CONTINUE_EXECUTION
     }

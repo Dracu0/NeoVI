@@ -241,7 +241,7 @@ static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &COUNTS, now
 static SHARED: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &SHARED_COUNTS, now: None, idle_since: None });
 
 fn allow_card_grow(tight: bool, figures: Option<crate::cardmem::Figures>) -> bool {
-    !(tight && figures.is_some_and(|f| f.used.saturating_add(HEAP) > f.target()))
+    !(tight && figures.is_some_and(|f| f.budget != 0 && f.used.saturating_add(HEAP) > f.target()))
 }
 
 fn trim_slabs<H>(slabs: &Mutex<Slabs<H>>, pressure: bool, now: u64, idle_ms: u64) -> Option<H> {
@@ -284,10 +284,13 @@ fn enabled() -> bool {
 
 /// A fresh range for an owned copy, or None to commit on its own.
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
+    if !enabled() {
+        return None;
+    }
     let tight = crate::cardmem::tight_budget();
     let allow_grow = allow_card_grow(tight, crate::cardmem::figures());
     let slack = if tight { TIGHT_SLACK } else { SLACK };
-    place_owned(&SLABS, size, enabled(), allow_grow, slack, || make(false))
+    place_owned(&SLABS, size, true, allow_grow, slack, || make(false))
 }
 
 fn place_owned<H: Clone>(
@@ -374,6 +377,12 @@ fn make(shared: bool) -> Option<ID3D12Heap> {
     };
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
     crate::host::name(&heap, || if shared { "shared buffer copies".to_owned() } else { "GPU buffer copies".to_owned() });
+    let priority = if shared {
+        crate::residency::Priority::Low
+    } else {
+        crate::residency::Priority::Elevated
+    };
+    crate::residency::set_heap_tiered(&host.device, &heap, priority);
     tracing::debug!(
         shared,
         live_mb = counts.live.load(Relaxed) >> 20,
@@ -623,6 +632,7 @@ mod tests {
         assert!(allow_card_grow(true, Some(Figures { used: target - HEAP, ..f })));
         assert!(!allow_card_grow(true, Some(Figures { used: target - HEAP + 1, ..f })));
         assert!(!allow_card_grow(true, Some(Figures { used: u64::MAX, ..f })));
+        assert!(allow_card_grow(true, Some(Figures { budget: 0, system: 0, used: u64::MAX })));
         assert!(allow_card_grow(false, Some(Figures { used: target, ..f })));
     }
 

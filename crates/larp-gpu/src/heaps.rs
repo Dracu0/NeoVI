@@ -639,6 +639,12 @@ fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     crate::made::at("heap of placed buffers", size);
     crate::hostmem::heap_of_pieces(kind.place(), size);
     crate::host::name(&heap, || heap_name(kind, size));
+    let priority = match kind {
+        Kind::CardTilesFixed => crate::residency::Priority::Critical,
+        Kind::Card => crate::residency::Priority::Elevated,
+        Kind::Upload | Kind::ReadBack | Kind::Shared => crate::residency::Priority::Low,
+    };
+    crate::residency::set_heap_tiered(device, &heap, priority);
     let mut free = BTreeMap::new();
     if free_bytes > 0 {
         free.insert(len, free_bytes);

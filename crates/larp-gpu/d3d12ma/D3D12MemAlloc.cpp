@@ -4846,6 +4846,9 @@ void BlockMetadata_TLSF::GetAllocationInfo(AllocHandle allocHandle, VIRTUAL_ALLO
 // larp: the worst case of `CreateAllocationRequest` below searches only the lists that can hold
 // the allocation (`larp_d3d12ma_create`, LARP_TEXHEAP_FAST_SEARCH); false: every list, as released.
 std::atomic<bool> g_LarpTlsfNarrowSearch{true};
+// larp: when true, pools with a 512 KiB-aligned `BlockSize` ramp block sizes up from 1/8 to 1x
+// while keeping `m_Desc.BlockSize != 0` so `SupportsCommittedAllocations()` stays false.
+std::atomic<bool> g_LarpBlockRamp{false};
 
 bool BlockMetadata_TLSF::CreateAllocationRequest(
     UINT64 allocSize,
@@ -9856,8 +9859,11 @@ PoolPimpl::PoolPimpl(AllocatorPimpl* allocator, const POOL_DESC& desc)
     m_BlockVector(NULL),
     m_Name(NULL)
 {
-    const bool explicitBlockSize = desc.BlockSize != 0;
-    const UINT64 preferredBlockSize = explicitBlockSize ? desc.BlockSize : D3D12MA_DEFAULT_BLOCK_SIZE;
+    const bool canRamp = g_LarpBlockRamp.load(std::memory_order_relaxed) &&
+        desc.BlockSize != 0 &&
+        (desc.BlockSize & ((512ULL << 10) - 1)) == 0;
+    const bool explicitBlockSize = (desc.BlockSize != 0) && !canRamp;
+    const UINT64 preferredBlockSize = desc.BlockSize != 0 ? desc.BlockSize : D3D12MA_DEFAULT_BLOCK_SIZE;
     UINT maxBlockCount = desc.MaxBlockCount != 0 ? desc.MaxBlockCount : UINT_MAX;
 
 #ifndef __ID3D12Device4_INTERFACE_DEFINED__

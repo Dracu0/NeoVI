@@ -506,6 +506,45 @@ pub(crate) fn enabled() -> bool {
     enabled_for(None)
 }
 
+/// Checks whether tiered residency tagging is allowed for `device` (honoring
+/// `LARP_RESIDENCY_PRIORITY` and the `<7 GiB` guard).
+#[inline]
+pub(crate) fn enabled_for_device(device: &ID3D12Device) -> bool {
+    enabled_for(Some(device))
+}
+
+/// Whether opt-in heap residency tier tagging (`LARP_RESIDENCY_TIERS=1`) is
+/// enabled for `placedrt`, `heaps`, `ownedslab`, and D3D12MA RT/DS pools.
+/// Defaults to `false` until hardware A/B validation completes.
+#[inline]
+pub(crate) fn tiers_enabled() -> bool {
+    static TIERS: OnceLock<bool> = OnceLock::new();
+    *TIERS.get_or_init(|| {
+        let on = flag_setting(
+            "LARP_RESIDENCY_TIERS",
+            std::env::var_os("LARP_RESIDENCY_TIERS").as_deref(),
+        )
+        .unwrap_or(false);
+        if on {
+            tracing::info!(
+                on,
+                "residency: opt-in tiered heap priorities enabled (LARP_RESIDENCY_TIERS)"
+            );
+        }
+        on
+    })
+}
+
+/// Sets the WDDM residency priority of an `ID3D12Heap` only when opt-in
+/// `LARP_RESIDENCY_TIERS=1` is active (and `enabled_for_device(device)` allows it).
+#[inline]
+pub(crate) fn set_heap_tiered(device: &ID3D12Device, heap: &ID3D12Heap, priority: Priority) {
+    if !tiers_enabled() {
+        return;
+    }
+    set_heap(device, heap, priority);
+}
+
 /// Whether the shared alias pool's heaps (`crate::poolheap`) are tagged
 /// [`Priority::Critical`] (`LARP_RESIDENCY_ALIAS_POOL`, default on when
 /// tiered residency is active; `0` turns it off).
@@ -716,6 +755,23 @@ mod tests {
             assert!(
                 !flag_setting("LARP_RESIDENCY_ALIAS_POOL", Some(OsStr::new(off))).unwrap_or(true),
                 "{off:?} should leave the alias pool's priority alone"
+            );
+        }
+    }
+
+    #[test]
+    fn residency_tiers_switch_is_opt_in_and_parses_overrides() {
+        assert!(!flag_setting("LARP_RESIDENCY_TIERS", None).unwrap_or(false));
+        for off in ["", "   ", "0", "off", "OFF", "false", "no", " 0 "] {
+            assert!(
+                !flag_setting("LARP_RESIDENCY_TIERS", Some(OsStr::new(off))).unwrap_or(false),
+                "{off:?} should leave residency tiers disabled"
+            );
+        }
+        for on in ["1", "on", "ON", "true", "Yes", " 1 "] {
+            assert!(
+                flag_setting("LARP_RESIDENCY_TIERS", Some(OsStr::new(on))).unwrap_or(false),
+                "{on:?} should enable residency tiers"
             );
         }
     }
