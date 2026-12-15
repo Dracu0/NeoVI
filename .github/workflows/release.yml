@@ -1,9 +1,8 @@
 name: Release
 
+# Manual fallback release workflow; primary Windows releases are built locally
+# and published via `.\scripts\release.ps1 -Publish`.
 on:
-  push:
-    tags:
-      - 'v[0-9]+.[0-9]+.[0-9]+'
   workflow_dispatch:
     inputs:
       draft:
