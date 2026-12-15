@@ -164,35 +164,29 @@ impl<S: CopyHandle> Copies<S> {
         (self.entries[at], self.entries[at + 1])
     }
 
-    /// Fills directory entry `page`: the offset first, then the number, so
-    /// that a shader that sees the number sees the offset too (the fence
-    /// keeps the order for a directory in the card's memory, whose mapping
-    /// combines writes).
+    /// Fills directory entry `page` with `(n, offset)` as a single 64-bit
+    /// write so a shader never observes a torn pair.
     fn fill(&mut self, page: u64, n: u32, offset: u32) {
         let at = page as usize * 2;
         self.entries[at + 1] = offset;
         self.entries[at] = n;
-        // SAFETY: inside the directory's mapping.
+        // SAFETY: `self.directory_ptr` is 8-byte aligned (64 KiB-aligned D3D12
+        // buffer, or `u64`-aligned test backing) and `at` is even.
         unsafe {
-            let entry = self.directory_ptr.add(at);
-            entry.add(1).write_volatile(offset);
-            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-            entry.write_volatile(n);
+            let entry = self.directory_ptr.add(at).cast::<u64>();
+            entry.write_volatile(u64::from(n) | (u64::from(offset) << 32));
         }
     }
 
-    /// Empties directory entry `page`: the number first, so that a shader
-    /// that sees no number reads no offset.
+    /// Empties directory entry `page` with a single 64-bit zero write.
     fn empty(&mut self, page: u64) {
         let at = page as usize * 2;
         self.entries[at] = 0;
         self.entries[at + 1] = 0;
-        // SAFETY: inside the directory's mapping.
+        // SAFETY: `self.directory_ptr` is 8-byte aligned and `at` is even.
         unsafe {
-            let entry = self.directory_ptr.add(at);
-            entry.write_volatile(0);
-            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-            entry.add(1).write_volatile(0);
+            let entry = self.directory_ptr.add(at).cast::<u64>();
+            entry.write_volatile(0u64);
         }
     }
 
@@ -933,8 +927,8 @@ mod tests {
     #[test]
     fn evict_idle_drops_stale_copies_and_keeps_active_ones() {
         const PAGES: u64 = 16;
-        let mut backing = vec![0u32; (PAGES as usize) * 2];
-        let mut copies = Copies::<Arc<u32>>::new(backing.as_mut_ptr(), PAGES);
+        let mut backing = vec![0u64; PAGES as usize];
+        let mut copies = Copies::<Arc<u32>>::new(backing.as_mut_ptr().cast::<u32>(), PAGES);
 
         let idle_shadow = Arc::new(10u32);
         let active_shadow = Arc::new(20u32);
@@ -963,8 +957,8 @@ mod tests {
         assert!(copies.slots[active_slot].is_some());
         assert_eq!(copies.entry(1), (0, 0));
         assert_eq!(copies.entry(2), (0, 0));
+        assert_eq!(backing[1], 0);
         assert_eq!(backing[2], 0);
-        assert_eq!(backing[4], 0);
         assert_eq!(copies.entry(4), (2, 0));
         assert_eq!(copies.entry(5), (2, PAGE as u32));
         assert!(!copies.by_shadow.contains_key(&(idle_shadow.copy_ptr(), u64::MAX)));
@@ -987,8 +981,8 @@ mod tests {
     #[test]
     fn evict_idle_handles_now_before_used_and_preserves_directory_owned_by_other_slot() {
         const PAGES: u64 = 8;
-        let mut backing = vec![0u32; (PAGES as usize) * 2];
-        let mut copies = Copies::<Arc<u32>>::new(backing.as_mut_ptr(), PAGES);
+        let mut backing = vec![0u64; PAGES as usize];
+        let mut copies = Copies::<Arc<u32>>::new(backing.as_mut_ptr().cast::<u32>(), PAGES);
 
         let a = Arc::new(1u32);
         let b = Arc::new(2u32);
@@ -1006,7 +1000,7 @@ mod tests {
         // Directory entry 2 now belongs to slot_b, so evicting slot_a must not clear it.
         assert_eq!(copies.entry(2), (slot_b as u32 + 1, 0));
         assert_eq!(copies.entry(3), (slot_b as u32 + 1, 0));
-        assert_eq!(backing[4], slot_b as u32 + 1);
+        assert_eq!(backing[2], u64::from(slot_b as u32 + 1));
     }
 
     #[test]

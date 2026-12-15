@@ -589,16 +589,62 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
     out
 }
 
+fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                pResource: std::mem::ManuallyDrop::new(None),
+            }),
+        },
+    }
+}
+
+fn resource_uav_barrier(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: the barrier borrows the live resource for its call.
+                pResource: std::mem::ManuallyDrop::new(unsafe { std::mem::transmute_copy(resource) }),
+            }),
+        },
+        ..uav_barrier()
+    }
+}
+
 /// Records `copies` on `list`, behind what the submission's shaders wrote.
 pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
+    use windows::core::Interface;
+
     if copies.is_empty() {
         return;
     }
+    let mut keys = [0usize; 8];
+    let mut barriers = std::array::from_fn::<_, 8, _>(|_| uav_barrier());
+    let mut len = 0usize;
+    let mut overflow = false;
+    for c in copies {
+        let key = c.shadow.buffer.as_raw() as usize;
+        if keys[..len].contains(&key) {
+            continue;
+        }
+        if len < barriers.len() {
+            keys[len] = key;
+            barriers[len] = resource_uav_barrier(&c.shadow.buffer);
+            len += 1;
+        } else {
+            overflow = true;
+            break;
+        }
+    }
+    let global = uav_barrier();
+    let slice = if overflow { std::slice::from_ref(&global) } else { &barriers[..len] };
     // SAFETY: an open list; the card buffers and read-back buffers are live
     // (the copies hold them); each range lies inside both (the read-back
     // buffer has the object's size, the card buffer at least that).
     unsafe {
-        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+        list.ResourceBarrier(slice);
         for c in copies {
             for &(from, to) in &c.ranges {
                 list.CopyBufferRegion(&c.buffer, from as u64, &c.shadow.buffer, from as u64, (to - from) as u64);
@@ -640,13 +686,21 @@ pub(super) fn recorded(last: &HostList, copies: Vec<Copy>, frame: u64) {
 
 /// The hash of the object's title memory now; `None` if not readable.
 fn title_hash(rb: &Readback) -> Option<[u8; 32]> {
+    const SCRATCH_KEEP: usize = 256 << 10;
+    const SCRATCH_SHRINK_AT: usize = 1 << 20;
     thread_local! {
         static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     SCRATCH.with(|s| {
         let mut s = s.borrow_mut();
         s.resize(rb.len, 0);
-        crate::host::read_title(rb.start as *const u8, &mut s).then(|| *blake3::hash(&s).as_bytes())
+        let hash =
+            crate::host::read_title(rb.start as *const u8, &mut s).then(|| *blake3::hash(&s).as_bytes());
+        if s.capacity() > SCRATCH_SHRINK_AT && rb.len <= SCRATCH_KEEP {
+            s.clear();
+            s.shrink_to(SCRATCH_KEEP);
+        }
+        hash
     })
 }
 

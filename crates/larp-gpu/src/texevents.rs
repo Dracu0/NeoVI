@@ -4517,15 +4517,16 @@ pub(crate) fn take(number: u64) -> Option<Drained> {
             Ok(taken) => break taken?,
             Err(unread) => {
                 let began = crate::cut_trace().then(std::time::Instant::now);
-                // Do useful pending detiles first while the texture thread
+                // Do useful pending detiles in parallel while the texture thread
                 // finishes its current read. The final pass still waits for
                 // every outstanding read before taking the queue.
-                if crate::cut_batch() && unread.len() > 1 {
-                    for late in &unread {
-                        if matches!(*late.state(), Bytes::Waiting) {
-                            read_late(late, true);
-                        }
-                    }
+                if unread.len() >= 2 {
+                    let waiting: Vec<_> = unread
+                        .iter()
+                        .filter(|late| matches!(*late.state(), Bytes::Waiting))
+                        .cloned()
+                        .collect();
+                    crate::shadow::wide_for_each(waiting, |late| read_late(&late, true));
                 }
                 for late in &unread {
                     read_late(late, true);
