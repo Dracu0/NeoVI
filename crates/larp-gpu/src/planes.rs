@@ -99,7 +99,10 @@ float4 decode_ui_linear(float4 raw, bool is_linear) {
     float3 base_lin = (alpha > 1e-4)
         ? srgb_to_linear(saturate(base_srgb / max(alpha, 1e-4))) * alpha
         : float3(0.0, 0.0, 0.0);
-    float3 add_lin = srgb_to_linear(saturate(add_srgb));
+    float3 add_lin = float3(0.0, 0.0, 0.0);
+    if (any(add_srgb > 0.0)) {
+        add_lin = srgb_to_linear(saturate(add_srgb));
+    }
     return float4(base_lin + add_lin, alpha);
 }
 void downscale_params(float2 ratio, out uint2 taps, out float2 span) {
@@ -172,7 +175,12 @@ float4 sample_ui_bilinear(float2 uv, float2 src_size, bool is_linear) {
     }
     return result;
 }
-float4 sample_ui_linear(float2 uv, float2 src_size, float2 dst_size, bool is_linear) {
+float4 sample_ui_linear(int2 id, float2 uv, float2 src_size, float2 dst_size, bool is_linear) {
+    if (src_size.x == dst_size.x && src_size.y == dst_size.y) {
+        int2 max_coord = max(int2(src_size) - 1, int2(0, 0));
+        int2 at = clamp(id, int2(0, 0), max_coord);
+        return decode_ui_linear(plane.Load(int3(at.x, at.y, 0)), is_linear);
+    }
     float2 ratio = src_size / max(dst_size, 1.0);
     float4 result = float4(0.0, 0.0, 0.0, 0.0);
     if (ratio.x <= 1.05 && ratio.y <= 1.05) {
@@ -215,7 +223,7 @@ float4 texel(Corner c) : SV_Target {
     // flags & 8: encode linear UNORM_SRGB sample to sRGB for non-sRGB SDR RTV.
     if ((flags & 2u) != 0u) {
         bool is_linear = (flags & 4u) != 0u;
-        float4 ui = sample_ui_linear(c.uv, src_size, dst_size, is_linear);
+        float4 ui = sample_ui_linear(int2(c.at.xy), c.uv, src_size, dst_size, is_linear);
         float4 dst = backdrop.Load(int3(int2(c.at.xy), 0));
         if (ui.a <= 0.0 && all(ui.rgb <= 0.0)) {
             return dst;
@@ -227,10 +235,10 @@ float4 texel(Corner c) : SV_Target {
         return float4(linear_to_pq(out_nits), out_a);
     }
     if ((flags & 1u) != 0u) {
-        return sample_ui_linear(c.uv, src_size, dst_size, false);
+        return sample_ui_linear(int2(c.at.xy), c.uv, src_size, dst_size, false);
     }
     float4 sampled = sample_plane(c.uv, src_size, dst_size);
-    if ((flags & 8u) != 0u) {
+    if ((flags & 8u) != 0u && (sampled.a > 0.0 || any(sampled.rgb > 0.0))) {
         sampled.rgb = linear_to_srgb(sampled.rgb);
     }
     return sampled;

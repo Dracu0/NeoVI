@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
-    DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM,
+    DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_TYPE, DXGI_FORMAT,
+    DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_HDR_METADATA_HDR10, DXGI_HDR_METADATA_TYPE_HDR10,
@@ -25,6 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProces
 use windows::core::{BOOL, Interface};
 
 static HDR_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SCRGB_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Setting override from `settings.ini` (`0` = unset, `1` = off, `2` = on).
 static HDR_ASKED: AtomicU8 = AtomicU8::new(0);
 
@@ -54,6 +56,16 @@ fn asked_on(value: &str) -> bool {
 /// Whether the swap chain is currently presenting in HDR10 (PQ / BT.2020).
 pub fn hdr_active() -> bool {
     HDR_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Whether the swap chain is currently presenting in linear scRGB
+/// (`DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709` on `DXGI_FORMAT_R16G16B16A16_FLOAT`).
+pub(crate) fn scrgb_active() -> bool {
+    SCRGB_ACTIVE.load(Ordering::Relaxed)
+}
+
+fn scrgb_for_color_space(format: DXGI_FORMAT, cs: DXGI_COLOR_SPACE_TYPE, ok: bool) -> bool {
+    ok && format == DXGI_FORMAT_R16G16B16A16_FLOAT && cs == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
 }
 
 /// Status string for the in-game F10 settings menu.
@@ -348,6 +360,8 @@ pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT
     };
     let ok = unsafe { swap_chain.SetColorSpace1(cs) }.is_ok();
     let now_hdr = want_hdr && ok;
+    let now_scrgb = scrgb_for_color_space(format, cs, ok);
+    SCRGB_ACTIVE.store(now_scrgb, Ordering::Relaxed);
     let was_hdr = HDR_ACTIVE.swap(now_hdr, Ordering::Relaxed);
     if now_hdr {
         if let (Some(info), Ok(sc4)) = (info, swap_chain.cast::<IDXGISwapChain4>()) {
@@ -417,6 +431,35 @@ mod tests {
             assert_eq!(channel, 594);
         }
         assert_eq!(pq_word([0, 0, 0], 203.0), 3 << 30);
+    }
+
+    #[test]
+    fn scrgb_active_requires_rgba16f_g10_and_success() {
+        assert!(scrgb_for_color_space(
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
+            true,
+        ));
+        assert!(!scrgb_for_color_space(
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
+            false,
+        ));
+        assert!(!scrgb_for_color_space(
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+            true,
+        ));
+        assert!(!scrgb_for_color_space(
+            DXGI_FORMAT_R10G10B10A2_UNORM,
+            DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+            true,
+        ));
+        assert!(!scrgb_for_color_space(
+            DXGI_FORMAT_R10G10B10A2_UNORM,
+            DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
+            true,
+        ));
     }
 
     #[test]

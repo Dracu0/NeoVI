@@ -45,12 +45,22 @@ cbuffer Size : register(b0) {
 Texture2D<float4> uiColorAlpha : register(t0);
 RWTexture2D<float> uiAlphaOut : register(u0);
 
+float linear_to_srgb(float v) {
+    v = saturate(v);
+    float lo = v * 12.92;
+    float hi = 1.055 * pow(max(v, 1e-12), 1.0 / 2.4) - 0.055;
+    return (v <= 0.0031308) ? lo : hi;
+}
+
 [numthreads(8, 8, 1)]
 void main(uint3 tid : SV_DispatchThreadID) {
     if (tid.x >= extent.x || tid.y >= extent.y) return;
     float4 ui = uiColorAlpha.Load(int3(tid.xy, 0));
     // Preserve coverage alpha and protect additive glow pixels (a == 0, rgb > 0).
-    float glow = max(ui.r, max(ui.g, ui.b));
+    // `uiColorAlpha` uses R8G8B8A8_UNORM_SRGB, so hardware decodes rgb to linear
+    // light while alpha stays linear; re-encode glow to sRGB so dim glow is not
+    // weakened (~6x at sRGB 0.2) before merging with alpha.
+    float glow = linear_to_srgb(max(ui.r, max(ui.g, ui.b)));
     uiAlphaOut[tid.xy] = saturate(max(ui.a, glow));
 }
 "#;
@@ -486,15 +496,30 @@ mod tests {
 
     #[test]
     fn alpha_extract_preserves_coverage_and_additive_glow() {
-        let extract = |[r, g, b, a]: [f32; 4]| a.max(r.max(g.max(b))).clamp(0.0, 1.0);
+        let srgb_to_linear = |v: f32| {
+            let v = v.clamp(0.0, 1.0);
+            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        let linear_to_srgb = |v: f32| {
+            let v = v.clamp(0.0, 1.0);
+            if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }
+        };
+        // Model R8G8B8A8_UNORM_SRGB SRV read: rgb decoded to linear, alpha stays linear.
+        let extract = |[sr, sg, sb, a]: [f32; 4]| {
+            let [r, g, b] = [sr, sg, sb].map(srgb_to_linear);
+            let glow = linear_to_srgb(r.max(g.max(b)));
+            a.max(glow).clamp(0.0, 1.0)
+        };
         // Empty scene pixel -> 0.
         assert_eq!(extract([0.0, 0.0, 0.0, 0.0]), 0.0);
         // Normal premultiplied HUD pixel -> exact alpha.
         assert_eq!(extract([0.2, 0.3, 0.4, 0.5]), 0.5);
         // Opaque NeoVI overlay panel -> 1.0.
         assert_eq!(extract([0.1, 0.1, 0.1, 1.0]), 1.0);
-        // Additive glow pixel (alpha == 0, rgb > 0) -> non-zero protection.
-        assert_eq!(extract([0.0, 0.4, 0.2, 0.0]), 0.4);
+        // Additive glow pixels (alpha == 0, sRGB rgb > 0) round-trip back to sRGB magnitude.
+        assert!((extract([0.0, 0.2, 0.1, 0.0]) - 0.2).abs() < 1e-5);
+        assert!((extract([0.0, 0.5, 0.2, 0.0]) - 0.5).abs() < 1e-5);
+        assert!((extract([1.0, 0.0, 0.0, 0.0]) - 1.0).abs() < 1e-5);
     }
 
     #[test]

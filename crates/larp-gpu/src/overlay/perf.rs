@@ -284,6 +284,13 @@ mod cpu {
         None
     }
 
+    fn busiest_thread_delta(prev: &[(u32, u64)], curr: &[(u32, u64)]) -> Option<u64> {
+        let before: crate::host::FastMap<u32, u64> = prev.iter().copied().collect();
+        curr.iter()
+            .filter_map(|&(id, t)| before.get(&id).map(|&old| t.saturating_sub(old)))
+            .max()
+    }
+
     /// CPU use over the last second or more: this process's and the whole PC's,
     /// in percent of all the PC's logical processors, and the busiest thread of
     /// this process, in percent of one processor (near 100% that thread is what
@@ -301,10 +308,7 @@ mod cpu {
                     let busy = total.saturating_sub(now.idle.saturating_sub(before.idle));
                     let process = now.process.saturating_sub(before.process);
                     let pct = |part: u64| (part as f64 * 100.0 / total as f64).clamp(0.0, 100.0) as f32;
-                    let busiest = threads
-                        .iter()
-                        .filter_map(|&(id, t)| last.2.iter().find(|p| p.0 == id).map(|p| t.saturating_sub(p.1)))
-                        .max();
+                    let busiest = busiest_thread_delta(&last.2, &threads);
                     let one_core = busiest.map(|t| (t as f64 * 100.0 / wall).clamp(0.0, 100.0) as f32);
                     last.1 = Some((pct(process), pct(busy), one_core));
                 }
@@ -318,6 +322,16 @@ mod cpu {
             }
         }
         last.1
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn busiest_thread_delta_matches_common_ids_and_saturates() {
+        let prev = [(10, 100), (20, 500), (30, 50)];
+        let curr = [(20, 400), (30, 120), (40, 999)];
+        assert_eq!(busiest_thread_delta(&prev, &curr), Some(70));
+        assert_eq!(busiest_thread_delta(&prev, &[(99, 10)]), None);
+        assert_eq!(busiest_thread_delta(&[], &curr), None);
     }
 }
 
