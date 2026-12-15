@@ -92,7 +92,7 @@ jobs:
       - name: Build and smoke-test an opt-in candidate from this checkout
         run: |
           bash linux/build-native.sh
-          native="$CARGO_TARGET_DIR/release/larp-launcher"
+          native="$CARGO_TARGET_DIR/release/neovi-launcher"
           hash=$(sha256sum < "$native")
           dbus-run-session -- xvfb-run -a python3 -B linux/tests/native_smoke.py \
             "$native" "$GITHUB_SHA" "$NEOVI_BUILD_ID" "${hash%% *}"

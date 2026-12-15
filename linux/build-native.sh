@@ -12,7 +12,7 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/launcher/src-tauri/target}"
 pnpm --dir launcher install --frozen-lockfile
 pnpm --dir launcher build
 cargo build --release --locked --manifest-path launcher/src-tauri/Cargo.toml
-native=$CARGO_TARGET_DIR/release/larp-launcher
+native=$CARGO_TARGET_DIR/release/neovi-launcher
 [[ -f $native && ! -L $native && -x $native ]] || { echo 'Missing native executable.' >&2; exit 1; }
 [[ $(git rev-parse HEAD) == "$commit" && -z $(git status --porcelain --untracked-files=all) ]] ||
     { echo 'The checkout changed during the build.' >&2; exit 1; }
