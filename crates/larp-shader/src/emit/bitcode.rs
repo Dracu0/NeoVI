@@ -731,6 +731,18 @@ impl Module {
         self.wave_uniform = Some((on, nvidia));
     }
 
+    fn is_nonneg_prod_not_nan(&self, a: V, b: V, depth: u32) -> bool {
+        if a == b && self.is_provably_finite(a, depth) {
+            return true;
+        }
+        let a_pos = self.f32_value(a).is_some_and(|k| k.is_finite() && k >= f32::MIN_POSITIVE);
+        let b_pos = self.f32_value(b).is_some_and(|k| k.is_finite() && k >= f32::MIN_POSITIVE);
+        if !self.is_nonneg_not_nan(a, depth) || !self.is_nonneg_not_nan(b, depth) {
+            return false;
+        }
+        a_pos || b_pos || (self.is_provably_finite(a, depth) && self.is_provably_finite(b, depth))
+    }
+
     /// Proves `v >= 0.0` (possibly `+Inf`, never negative and never `NaN`).
     pub(crate) fn is_nonneg_not_nan(&self, v: V, depth: u32) -> bool {
         if let Some(x) = self.f32_value(v) {
@@ -742,8 +754,7 @@ impl Module {
         match &inst.op {
             Op::Cast(Cast::UiToFp, _) => true,
             Op::Bin(Bin::Mul, a, b) if matches!(self.types[inst.ty.0 as usize], TypeDef::Float) => {
-                (*a == *b && self.is_provably_finite(*a, next))
-                    || (self.is_nonneg_not_nan(*a, next) && self.is_nonneg_not_nan(*b, next))
+                self.is_nonneg_prod_not_nan(*a, *b, next)
             }
             Op::Bin(Bin::Add, a, b) if matches!(self.types[inst.ty.0 as usize], TypeDef::Float) => {
                 self.is_nonneg_not_nan(*a, next) && self.is_nonneg_not_nan(*b, next)
@@ -765,10 +776,8 @@ impl Module {
                     }
                     ("dx.op.tertiary.f32", Some(46)) => {
                         if let [_, a, b, c] = args.as_slice() {
-                            let prod_nonneg = (*a == *b && self.is_provably_finite(*a, next))
-                                || (self.is_nonneg_not_nan(*a, next)
-                                    && self.is_nonneg_not_nan(*b, next));
-                            prod_nonneg && self.is_nonneg_not_nan(*c, next)
+                            self.is_nonneg_prod_not_nan(*a, *b, next)
+                                && self.is_nonneg_not_nan(*c, next)
                         } else {
                             false
                         }
@@ -796,10 +805,16 @@ impl Module {
                 self.is_nonneg_not_nan(*b, next)
             }
             Op::Bin(Bin::Mul, a, b) if matches!(self.types[inst.ty.0 as usize], TypeDef::Float) => {
-                (self.f32_value(*a).is_some_and(|k| k.is_finite() && k <= 0.0)
-                    && self.is_nonneg_not_nan(*b, next))
-                    || (self.f32_value(*b).is_some_and(|k| k.is_finite() && k <= 0.0)
-                        && self.is_nonneg_not_nan(*a, next))
+                (self.f32_value(*a).is_some_and(|k| {
+                    k.is_finite()
+                        && (k <= -f32::MIN_POSITIVE
+                            || (k <= 0.0 && self.is_provably_finite(*b, next)))
+                }) && self.is_nonneg_not_nan(*b, next))
+                    || (self.f32_value(*b).is_some_and(|k| {
+                        k.is_finite()
+                            && (k <= -f32::MIN_POSITIVE
+                                || (k <= 0.0 && self.is_provably_finite(*a, next)))
+                    }) && self.is_nonneg_not_nan(*a, next))
             }
             Op::Select(_, t, f) => self.is_nonpos_not_nan(*t, next) && self.is_nonpos_not_nan(*f, next),
             Op::Call(f, args)
@@ -867,7 +882,10 @@ impl Module {
                 let TypeDef::Int(bits) = self.types[self.type_of(*x).0 as usize] else {
                     return None;
                 };
-                let hi = if bits >= 32 { 4_294_967_296.0f32 } else { ((1u64 << bits) - 1) as f32 };
+                if bits == 0 || bits > 32 {
+                    return None;
+                }
+                let hi = if bits == 32 { 4_294_967_296.0f32 } else { ((1u64 << bits) - 1) as f32 };
                 let lo = if let V::Inst(xi) = *x
                     && let Op::Bin(Bin::Or, oa, ob) = self.insts[xi as usize].op
                     && (self.int_k(oa).is_some_and(|(_, k)| k != 0)
@@ -883,7 +901,10 @@ impl Module {
                 let TypeDef::Int(bits) = self.types[self.type_of(*x).0 as usize] else {
                     return None;
                 };
-                let hi = if bits >= 32 { 2_147_483_648.0f32 } else { (1u64 << (bits - 1)) as f32 };
+                if bits == 0 || bits > 32 {
+                    return None;
+                }
+                let hi = if bits == 32 { 2_147_483_648.0f32 } else { (1u64 << (bits - 1)) as f32 };
                 Some((-hi, hi))
             }
             Op::Select(_, t, f) if matches!(self.types[inst.ty.0 as usize], TypeDef::Float) => {
@@ -1028,10 +1049,7 @@ impl Module {
                         if let [_, a, b, c] = args.as_slice()
                             && let Some(e) = self.min_positive_bound(*c, next)
                         {
-                            let prod_nonneg = (*a == *b && self.is_provably_finite(*a, next))
-                                || (self.is_nonneg_not_nan(*a, next)
-                                    && self.is_nonneg_not_nan(*b, next));
-                            if prod_nonneg {
+                            if self.is_nonneg_prod_not_nan(*a, *b, next) {
                                 return Some(e);
                             }
                         }

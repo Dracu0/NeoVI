@@ -199,10 +199,9 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
             exit: Exit::End,
         })
         .collect();
-    let next_offsets: Vec<Option<usize>> = (0..list.len())
-        .map(|i| list.get(i + 1).map(|n| n.offset))
-        .collect();
-    for (n, ((machine, flow), next)) in list.into_iter().zip(flows).zip(next_offsets).enumerate() {
+    let mut iter = list.into_iter().zip(flows).enumerate().peekable();
+    while let Some((n, (machine, flow))) = iter.next() {
+        let next = iter.peek().map(|(_, (m, _))| m.offset);
         let b = leaders.partition_point(|&l| l <= machine.offset) - 1;
         let name = machine.name().ok_or(ShaderError::Unsupported {
             offset: machine.offset,
@@ -1082,10 +1081,17 @@ pub(crate) fn rebuilt(
     p: &Program,
     edit: impl FnOnce(&mut Vec<Block>) -> Result<(), &'static str>,
 ) -> Result<Program, ShaderError> {
-    let mut blocks = p.blocks.clone();
-    for block in &mut blocks {
-        block.phis.clear();
-    }
+    let mut blocks: Vec<Block> = p
+        .blocks
+        .iter()
+        .map(|b| Block {
+            offset: b.offset,
+            preds: Vec::new(),
+            phis: Vec::new(),
+            insts: b.insts.clone(),
+            exit: b.exit,
+        })
+        .collect();
     edit(&mut blocks).map_err(|what| ShaderError::Unsupported { offset: 0, what })?;
     link(&mut blocks);
     split_irreducible(&mut blocks)?;
@@ -1120,10 +1126,17 @@ pub(crate) fn thread_edges(
     p: &Program,
     edges: &[(usize, usize, usize)],
 ) -> Result<Program, ShaderError> {
-    let mut blocks = p.blocks.clone();
-    for block in &mut blocks {
-        block.phis.clear();
-    }
+    let mut blocks: Vec<Block> = p
+        .blocks
+        .iter()
+        .map(|b| Block {
+            offset: b.offset,
+            preds: Vec::new(),
+            phis: Vec::new(),
+            insts: b.insts.clone(),
+            exit: b.exit,
+        })
+        .collect();
     for &(pred, join, dest) in edges {
         let mut copy = blocks[join].clone();
         copy.exit = Exit::Jump(dest);

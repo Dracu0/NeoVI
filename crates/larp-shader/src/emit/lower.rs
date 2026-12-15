@@ -6635,6 +6635,457 @@ impl<'a> Lower<'a> {
         )
     }
 
+    /// Exact IEEE-754 binary32 fused multiply-add (round-to-nearest-even) in pure 32-bit
+    /// integer arithmetic: avoids DXIL `FMad` unfusing and requires neither `INT64` nor
+    /// `DOUBLES`. Every shift count is clamped to `0..=31` on all lanes.
+    fn fma_f32_exact(&mut self, a: V, b: V, cc: V) -> V {
+        let c = self.cur;
+        let (ai, bi, ci) = (self.as_int(a), self.as_int(b), self.as_int(cc));
+        self.s.m.note_class_input(ai);
+        self.s.m.note_class_input(bi);
+        self.s.m.note_class_input(ci);
+
+        let k0 = self.s.m.i32(0);
+        let k_true = self.s.m.bool(true);
+        let k1 = self.s.m.i32(1);
+        let k3 = self.s.m.i32(3);
+        let k4 = self.s.m.i32(4);
+        let k5 = self.s.m.i32(5);
+        let k7 = self.s.m.i32(7);
+        let k8 = self.s.m.i32(8);
+        let k12 = self.s.m.i32(12);
+        let k13 = self.s.m.i32(13);
+        let k19 = self.s.m.i32(19);
+        let k20 = self.s.m.i32(20);
+        let k23 = self.s.m.i32(23);
+        let k24 = self.s.m.i32(24);
+        let k27 = self.s.m.i32(27);
+        let k28 = self.s.m.i32(28);
+        let k31 = self.s.m.i32(31);
+        let k32 = self.s.m.i32(32);
+        let k63 = self.s.m.i32(63);
+        let k64 = self.s.m.i32(64);
+        let k118 = self.s.m.i32(118);
+        let k126 = self.s.m.i32(126);
+        let k127 = self.s.m.i32(127);
+        let k255 = self.s.m.i32(0xFF);
+        let k_sign = self.s.m.i32(0x8000_0000);
+        let k_abs = self.s.m.i32(0x7FFF_FFFF);
+        let k_inf = self.s.m.i32(0x7F80_0000);
+        let k_frac = self.s.m.i32(0x007F_FFFF);
+        let k_imp = self.s.m.i32(0x0080_0000);
+        let k_qnan_bit = self.s.m.i32(0x0040_0000);
+        let k_neg_qnan = self.s.m.i32(0xFFC0_0000);
+        let k_lo12 = self.s.m.i32(0xFFF);
+        let k_sig_ovf = self.s.m.i32(0x0100_0000);
+        let neg_118 = self.s.m.bin(c, Bin::Sub, k0, k118);
+        let neg_126 = self.s.m.bin(c, Bin::Sub, k0, k126);
+
+        let clz32 = |s: &mut Shader, x: V| -> V {
+            let rev = s.op(c, "unary.i32", Attr::ReadNone, s.t.i32, 30, &[x]);
+            let flo = s.op(c, "unaryBits.i32", Attr::ReadNone, s.t.i32, 32, &[rev]);
+            let is_z = s.m.cmp(c, pred::EQ, x, k0);
+            s.m.select(c, is_z, k32, flo)
+        };
+
+        let unpack = |s: &mut Shader, x: V| {
+            let sign = s.m.bin(c, Bin::And, x, k_sign);
+            let abs = s.m.bin(c, Bin::And, x, k_abs);
+            let sh = s.m.bin(c, Bin::LShr, x, k23);
+            let exp_raw = s.m.bin(c, Bin::And, sh, k255);
+            let frac = s.m.bin(c, Bin::And, x, k_frac);
+            let is_nan = s.m.cmp(c, pred::IUGT, abs, k_inf);
+            let is_inf = s.m.cmp(c, pred::EQ, abs, k_inf);
+            let is_zero = s.m.cmp(c, pred::EQ, abs, k0);
+            let exp_zero = s.m.cmp(c, pred::EQ, exp_raw, k0);
+            let lz = clz32(s, frac);
+            let lz_gt8 = s.m.cmp(c, pred::IUGT, lz, k8);
+            let sub_sh = {
+                let d = s.m.bin(c, Bin::Sub, lz, k8);
+                s.m.select(c, lz_gt8, d, k0)
+            };
+            let mant_sub = s.m.bin(c, Bin::Shl, frac, sub_sh);
+            let mant_norm = s.m.bin(c, Bin::Or, frac, k_imp);
+            let mant_nz = s.m.select(c, exp_zero, mant_sub, mant_norm);
+            let mant = s.m.select(c, is_zero, k0, mant_nz);
+            let exp_sub = s.m.bin(c, Bin::Sub, neg_118, lz);
+            let exp_norm = s.m.bin(c, Bin::Sub, exp_raw, k127);
+            let exp = s.m.select(c, exp_zero, exp_sub, exp_norm);
+            (sign, is_nan, is_inf, is_zero, mant, exp)
+        };
+
+        let (sa, a_nan, a_inf, a_zero, ma, ea) = unpack(&mut self.s, ai);
+        let (sb_in, b_nan, b_inf, b_zero, mb, eb_in) = unpack(&mut self.s, bi);
+        let (sc, c_nan, c_inf, c_zero, mc, ec) = unpack(&mut self.s, ci);
+
+        let a_or_b_inf = self.s.m.bin(c, Bin::Or, a_inf, b_inf);
+        let a_or_b_zero = self.s.m.bin(c, Bin::Or, a_zero, b_zero);
+        let prod_invalid = {
+            let i0 = self.s.m.bin(c, Bin::And, a_inf, b_zero);
+            let i1 = self.s.m.bin(c, Bin::And, a_zero, b_inf);
+            self.s.m.bin(c, Bin::Or, i0, i1)
+        };
+        let not_inv = self.s.m.bin(c, Bin::Xor, prod_invalid, k_true);
+        let p_inf = self.s.m.bin(c, Bin::And, a_or_b_inf, not_inv);
+        let not_p_inf = self.s.m.bin(c, Bin::Xor, p_inf, k_true);
+        let p_zero = {
+            let t = self.s.m.bin(c, Bin::And, a_or_b_zero, not_inv);
+            self.s.m.bin(c, Bin::And, t, not_p_inf)
+        };
+        let p_sign = self.s.m.bin(c, Bin::Xor, sa, sb_in);
+
+        // Exact 24x24 -> 48-bit unsigned product in 32-bit halves (12-bit splits avoid overflow).
+        let ma_lo = self.s.m.bin(c, Bin::And, ma, k_lo12);
+        let ma_hi = self.s.m.bin(c, Bin::LShr, ma, k12);
+        let mb_lo = self.s.m.bin(c, Bin::And, mb, k_lo12);
+        let mb_hi = self.s.m.bin(c, Bin::LShr, mb, k12);
+        let p0 = self.s.m.bin(c, Bin::Mul, ma_lo, mb_lo);
+        let p1 = self.s.m.bin(c, Bin::Mul, ma_lo, mb_hi);
+        let p2 = self.s.m.bin(c, Bin::Mul, ma_hi, mb_lo);
+        let p3 = self.s.m.bin(c, Bin::Mul, ma_hi, mb_hi);
+        let mid_lo = {
+            let t0 = self.s.m.bin(c, Bin::And, p1, k_lo12);
+            let t1 = self.s.m.bin(c, Bin::And, p2, k_lo12);
+            let t2 = self.s.m.bin(c, Bin::LShr, p0, k12);
+            let t = self.s.m.bin(c, Bin::Add, t0, t1);
+            self.s.m.bin(c, Bin::Add, t, t2)
+        };
+        let mid_hi = {
+            let t0 = self.s.m.bin(c, Bin::LShr, p1, k12);
+            let t1 = self.s.m.bin(c, Bin::LShr, p2, k12);
+            let t2 = self.s.m.bin(c, Bin::LShr, mid_lo, k12);
+            let t = self.s.m.bin(c, Bin::Add, t0, t1);
+            self.s.m.bin(c, Bin::Add, t, t2)
+        };
+        let p_lo = {
+            let t0 = self.s.m.bin(c, Bin::And, p0, k_lo12);
+            let t1 = self.s.m.bin(c, Bin::And, mid_lo, k_lo12);
+            let t1 = self.s.m.bin(c, Bin::Shl, t1, k12);
+            self.s.m.bin(c, Bin::Or, t0, t1)
+        };
+        let p_hi = self.s.m.bin(c, Bin::Add, p3, mid_hi);
+
+        // Normalize P and C with their MSB at bit 59 (bit 27 of `hi`).
+        let bit47 = {
+            let b = self.s.m.bin(c, Bin::And, p_hi, k_imp);
+            self.s.m.cmp(c, pred::NE, b, k0)
+        };
+        let eab = self.s.m.bin(c, Bin::Add, ea, eb_in);
+        let eab1 = self.s.m.bin(c, Bin::Add, eab, k1);
+        let ep = self.s.m.select(c, bit47, eab1, eab);
+        let phi_47 = {
+            let a = self.s.m.bin(c, Bin::Shl, p_hi, k4);
+            let b = self.s.m.bin(c, Bin::LShr, p_lo, k20);
+            self.s.m.bin(c, Bin::Or, a, b)
+        };
+        let plo_47 = self.s.m.bin(c, Bin::Shl, p_lo, k12);
+        let phi_46 = {
+            let a = self.s.m.bin(c, Bin::Shl, p_hi, k5);
+            let b = self.s.m.bin(c, Bin::LShr, p_lo, k19);
+            self.s.m.bin(c, Bin::Or, a, b)
+        };
+        let plo_46 = self.s.m.bin(c, Bin::Shl, p_lo, k13);
+        let phi = {
+            let t = self.s.m.select(c, bit47, phi_47, phi_46);
+            self.s.m.select(c, p_zero, k0, t)
+        };
+        let plo = {
+            let t = self.s.m.select(c, bit47, plo_47, plo_46);
+            self.s.m.select(c, p_zero, k0, t)
+        };
+        let chi = {
+            let t = self.s.m.bin(c, Bin::Shl, mc, k4);
+            self.s.m.select(c, c_zero, k0, t)
+        };
+        let clo = k0;
+
+        // Order so Big >= Small.
+        let p_ge_c = {
+            let ep_gt = self.s.m.cmp(c, pred::SGT, ep, ec);
+            let ep_eq = self.s.m.cmp(c, pred::EQ, ep, ec);
+            let hi_gt = self.s.m.cmp(c, pred::IUGT, phi, chi);
+            let hi_eq = self.s.m.cmp(c, pred::EQ, phi, chi);
+            let lo_ge = self.s.m.cmp(c, pred::IUGE, plo, clo);
+            let eq_hi = self.s.m.bin(c, Bin::And, hi_eq, lo_ge);
+            let hi_or_lo = self.s.m.bin(c, Bin::Or, hi_gt, eq_hi);
+            let eq_exp = self.s.m.bin(c, Bin::And, ep_eq, hi_or_lo);
+            let mag_ge = self.s.m.bin(c, Bin::Or, ep_gt, eq_exp);
+            let not_p_zero = self.s.m.bin(c, Bin::Xor, p_zero, k_true);
+            let t = self.s.m.bin(c, Bin::And, not_p_zero, mag_ge);
+            self.s.m.bin(c, Bin::Or, c_zero, t)
+        };
+        let sb = self.s.m.select(c, p_ge_c, p_sign, sc);
+        let eb = self.s.m.select(c, p_ge_c, ep, ec);
+        let es = self.s.m.select(c, p_ge_c, ec, ep);
+        let bhi = self.s.m.select(c, p_ge_c, phi, chi);
+        let blo = self.s.m.select(c, p_ge_c, plo, clo);
+        let shi = self.s.m.select(c, p_ge_c, chi, phi);
+        let slo = self.s.m.select(c, p_ge_c, clo, plo);
+
+        // Right-shift Small by `d = eb - es` with sticky ORed into bit 0.
+        let small_zero = self.s.m.bin(c, Bin::Or, p_zero, c_zero);
+        let d_raw = self.s.m.bin(c, Bin::Sub, eb, es);
+        let d = self.s.m.select(c, small_zero, k0, d_raw);
+        let d_is_0 = self.s.m.cmp(c, pred::EQ, d, k0);
+        let d_lt_32 = self.s.m.cmp(c, pred::IULT, d, k32);
+        let d_ge_64 = self.s.m.cmp(c, pred::IUGE, d, k64);
+        let d_gt_63 = self.s.m.cmp(c, pred::IUGT, d, k63);
+
+        let d_lo = self.s.m.select(c, d_lt_32, d, k31);
+        let d_lo_nz = self.s.m.select(c, d_is_0, k1, d_lo);
+        let d_lo_inv = self.s.m.bin(c, Bin::Sub, k32, d_lo_nz);
+        let rem_lo = {
+            let t = self.s.m.bin(c, Bin::Shl, slo, d_lo_inv);
+            self.s.m.select(c, d_is_0, k0, t)
+        };
+        let stk_lo = {
+            let nz = self.s.m.cmp(c, pred::NE, rem_lo, k0);
+            self.s.m.select(c, nz, k1, k0)
+        };
+        let nlo_lo = {
+            let a = self.s.m.bin(c, Bin::LShr, slo, d_lo);
+            let b = self.s.m.bin(c, Bin::Shl, shi, d_lo_inv);
+            let t = self.s.m.bin(c, Bin::Or, a, b);
+            let t = self.s.m.bin(c, Bin::Or, t, stk_lo);
+            self.s.m.select(c, d_is_0, slo, t)
+        };
+        let nhi_lo = self.s.m.bin(c, Bin::LShr, shi, d_lo);
+
+        let d_m32 = {
+            let sub = self.s.m.bin(c, Bin::Sub, d, k32);
+            let clamped = self.s.m.select(c, d_gt_63, k31, sub);
+            self.s.m.select(c, d_lt_32, k0, clamped)
+        };
+        let d_m32_z = self.s.m.cmp(c, pred::EQ, d_m32, k0);
+        let d_m32_nz = self.s.m.select(c, d_m32_z, k1, d_m32);
+        let d_m32_inv = self.s.m.bin(c, Bin::Sub, k32, d_m32_nz);
+        let rem_mid = {
+            let sh = self.s.m.bin(c, Bin::Shl, shi, d_m32_inv);
+            let t = self.s.m.select(c, d_m32_z, k0, sh);
+            self.s.m.bin(c, Bin::Or, slo, t)
+        };
+        let stk_mid = {
+            let nz = self.s.m.cmp(c, pred::NE, rem_mid, k0);
+            self.s.m.select(c, nz, k1, k0)
+        };
+        let nlo_mid = {
+            let a = self.s.m.bin(c, Bin::LShr, shi, d_m32);
+            self.s.m.bin(c, Bin::Or, a, stk_mid)
+        };
+        let small_nz = {
+            let any = self.s.m.bin(c, Bin::Or, shi, slo);
+            let nz = self.s.m.cmp(c, pred::NE, any, k0);
+            self.s.m.select(c, nz, k1, k0)
+        };
+        let nhi = {
+            let t = self.s.m.select(c, d_lt_32, nhi_lo, k0);
+            self.s.m.select(c, d_ge_64, k0, t)
+        };
+        let nlo = {
+            let t = self.s.m.select(c, d_lt_32, nlo_lo, nlo_mid);
+            self.s.m.select(c, d_ge_64, small_nz, t)
+        };
+
+        // Add or subtract magnitudes.
+        let same_sign = self.s.m.cmp(c, pred::EQ, p_sign, sc);
+        let add_lo = self.s.m.bin(c, Bin::Add, blo, nlo);
+        let add_c = {
+            let lt = self.s.m.cmp(c, pred::IULT, add_lo, blo);
+            self.s.m.select(c, lt, k1, k0)
+        };
+        let add_hi = {
+            let t = self.s.m.bin(c, Bin::Add, bhi, nhi);
+            self.s.m.bin(c, Bin::Add, t, add_c)
+        };
+        let sub_b = {
+            let lt = self.s.m.cmp(c, pred::IULT, blo, nlo);
+            self.s.m.select(c, lt, k1, k0)
+        };
+        let sub_lo = self.s.m.bin(c, Bin::Sub, blo, nlo);
+        let sub_hi = {
+            let t = self.s.m.bin(c, Bin::Sub, bhi, nhi);
+            self.s.m.bin(c, Bin::Sub, t, sub_b)
+        };
+        let rhi = self.s.m.select(c, same_sign, add_hi, sub_hi);
+        let rlo = self.s.m.select(c, same_sign, add_lo, sub_lo);
+        let r_zero = {
+            let any = self.s.m.bin(c, Bin::Or, rhi, rlo);
+            self.s.m.cmp(c, pred::EQ, any, k0)
+        };
+
+        // Normalize so bit 59 (bit 27 of `hi`) is set.
+        let rhi_nz = self.s.m.cmp(c, pred::NE, rhi, k0);
+        let lz_hi = clz32(&mut self.s, rhi);
+        let carry_hi = self.s.m.cmp(c, pred::EQ, lz_hi, k3);
+        let rhi_shr1 = self.s.m.bin(c, Bin::LShr, rhi, k1);
+        let rlo_shr1 = {
+            let a = self.s.m.bin(c, Bin::LShr, rlo, k1);
+            let b = self.s.m.bin(c, Bin::Shl, rhi, k31);
+            let st = self.s.m.bin(c, Bin::And, rlo, k1);
+            let t = self.s.m.bin(c, Bin::Or, a, b);
+            self.s.m.bin(c, Bin::Or, t, st)
+        };
+        let s_left = {
+            let gt4 = self.s.m.cmp(c, pred::IUGT, lz_hi, k4);
+            let d4 = self.s.m.bin(c, Bin::Sub, lz_hi, k4);
+            let raw = self.s.m.select(c, gt4, d4, k0);
+            let gt27 = self.s.m.cmp(c, pred::IUGT, raw, k27);
+            self.s.m.select(c, gt27, k27, raw)
+        };
+        let s_left_z = self.s.m.cmp(c, pred::EQ, s_left, k0);
+        let s_left_nz = self.s.m.select(c, s_left_z, k1, s_left);
+        let s_left_inv = self.s.m.bin(c, Bin::Sub, k32, s_left_nz);
+        let rhi_l = {
+            let a = self.s.m.bin(c, Bin::Shl, rhi, s_left);
+            let b = self.s.m.bin(c, Bin::LShr, rlo, s_left_inv);
+            let t = self.s.m.bin(c, Bin::Or, a, b);
+            self.s.m.select(c, s_left_z, rhi, t)
+        };
+        let rlo_l = self.s.m.bin(c, Bin::Shl, rlo, s_left);
+        let nhi_h = self.s.m.select(c, carry_hi, rhi_shr1, rhi_l);
+        let nlo_h = self.s.m.select(c, carry_hi, rlo_shr1, rlo_l);
+        let er_h = {
+            let up = self.s.m.bin(c, Bin::Add, eb, k1);
+            let dn = self.s.m.bin(c, Bin::Sub, eb, s_left);
+            self.s.m.select(c, carry_hi, up, dn)
+        };
+
+        let lz_lo = clz32(&mut self.s, rlo);
+        let lz_lo_ge4 = self.s.m.cmp(c, pred::IUGE, lz_lo, k4);
+        let s1 = {
+            let d4 = self.s.m.bin(c, Bin::Sub, lz_lo, k4);
+            let gt28 = self.s.m.cmp(c, pred::IUGT, d4, k28);
+            let clamped = self.s.m.select(c, gt28, k28, d4);
+            self.s.m.select(c, lz_lo_ge4, clamped, k0)
+        };
+        let s2 = {
+            let d4 = self.s.m.bin(c, Bin::Sub, k4, lz_lo);
+            self.s.m.select(c, lz_lo_ge4, k0, d4)
+        };
+        let s2_z = self.s.m.cmp(c, pred::EQ, s2, k0);
+        let s2_nz = self.s.m.select(c, s2_z, k1, s2);
+        let s2_inv = self.s.m.bin(c, Bin::Sub, k32, s2_nz);
+        let nhi_l = {
+            let a = self.s.m.bin(c, Bin::Shl, rlo, s1);
+            let b = self.s.m.bin(c, Bin::LShr, rlo, s2);
+            self.s.m.select(c, lz_lo_ge4, a, b)
+        };
+        let nlo_l = {
+            let a = self.s.m.bin(c, Bin::Shl, rlo, s2_inv);
+            let a = self.s.m.select(c, s2_z, k0, a);
+            self.s.m.select(c, lz_lo_ge4, k0, a)
+        };
+        let er_l = {
+            let sh = self.s.m.bin(c, Bin::Add, k28, lz_lo);
+            self.s.m.bin(c, Bin::Sub, eb, sh)
+        };
+        let rhi_n = self.s.m.select(c, rhi_nz, nhi_h, nhi_l);
+        let rlo_n = self.s.m.select(c, rhi_nz, nlo_h, nlo_l);
+        let er = self.s.m.select(c, rhi_nz, er_h, er_l);
+
+        // Subnormal alignment and round-to-nearest-even.
+        let is_sub_out = self.s.m.cmp(c, pred::SLT, er, neg_126);
+        let sub_sh = self.s.m.bin(c, Bin::Sub, neg_126, er);
+        let sub_gt_24 = self.s.m.cmp(c, pred::IUGT, sub_sh, k24);
+        let underflow_zero = self.s.m.bin(c, Bin::And, is_sub_out, sub_gt_24);
+        let s_sub = {
+            let eq0 = self.s.m.cmp(c, pred::EQ, sub_sh, k0);
+            let lo = self.s.m.select(c, eq0, k1, sub_sh);
+            let clamped = self.s.m.select(c, sub_gt_24, k24, lo);
+            self.s.m.select(c, is_sub_out, clamped, k1)
+        };
+        let s_sub_inv = self.s.m.bin(c, Bin::Sub, k32, s_sub);
+        let sub_stk = {
+            let rem = self.s.m.bin(c, Bin::Shl, rlo_n, s_sub_inv);
+            let nz = self.s.m.cmp(c, pred::NE, rem, k0);
+            self.s.m.select(c, nz, k1, k0)
+        };
+        let rhi_sub = self.s.m.bin(c, Bin::LShr, rhi_n, s_sub);
+        let rlo_sub = {
+            let a = self.s.m.bin(c, Bin::LShr, rlo_n, s_sub);
+            let b = self.s.m.bin(c, Bin::Shl, rhi_n, s_sub_inv);
+            let t = self.s.m.bin(c, Bin::Or, a, b);
+            self.s.m.bin(c, Bin::Or, t, sub_stk)
+        };
+        let rhi_r = self.s.m.select(c, is_sub_out, rhi_sub, rhi_n);
+        let rlo_r = self.s.m.select(c, is_sub_out, rlo_sub, rlo_n);
+
+        let sig = self.s.m.bin(c, Bin::LShr, rhi_r, k4);
+        let round_on = {
+            let a = self.s.m.bin(c, Bin::LShr, rhi_r, k3);
+            let b = self.s.m.bin(c, Bin::And, a, k1);
+            self.s.m.cmp(c, pred::NE, b, k0)
+        };
+        let sticky_on = {
+            let a = self.s.m.bin(c, Bin::And, rhi_r, k7);
+            let b = self.s.m.bin(c, Bin::Or, a, rlo_r);
+            self.s.m.cmp(c, pred::NE, b, k0)
+        };
+        let odd_on = {
+            let a = self.s.m.bin(c, Bin::And, sig, k1);
+            self.s.m.cmp(c, pred::NE, a, k0)
+        };
+        let inc = {
+            let tie = self.s.m.bin(c, Bin::Or, sticky_on, odd_on);
+            let up = self.s.m.bin(c, Bin::And, round_on, tie);
+            self.s.m.select(c, up, k1, k0)
+        };
+        let sig_r = self.s.m.bin(c, Bin::Add, sig, inc);
+
+        let norm_carry = self.s.m.cmp(c, pred::EQ, sig_r, k_sig_ovf);
+        let er_f = {
+            let up = self.s.m.bin(c, Bin::Add, er, k1);
+            self.s.m.select(c, norm_carry, up, er)
+        };
+        let frac_f = {
+            let m = self.s.m.bin(c, Bin::And, sig_r, k_frac);
+            self.s.m.select(c, norm_carry, k0, m)
+        };
+        let ovf = self.s.m.cmp(c, pred::SGT, er_f, k127);
+        let exp_bits = {
+            let e = self.s.m.bin(c, Bin::Add, er_f, k127);
+            self.s.m.bin(c, Bin::Shl, e, k23)
+        };
+        let norm_bits = {
+            let t = self.s.m.bin(c, Bin::Or, sb, exp_bits);
+            let t = self.s.m.bin(c, Bin::Or, t, frac_f);
+            let inf_s = self.s.m.bin(c, Bin::Or, sb, k_inf);
+            self.s.m.select(c, ovf, inf_s, t)
+        };
+        let sub_bits = {
+            let t = self.s.m.bin(c, Bin::Or, sb, sig_r);
+            self.s.m.select(c, underflow_zero, sb, t)
+        };
+        let fin = {
+            let t = self.s.m.select(c, is_sub_out, sub_bits, norm_bits);
+            self.s.m.select(c, r_zero, k0, t)
+        };
+
+        // Special inputs (lowest to highest priority).
+        let inf_minus_inf = {
+            let both = self.s.m.bin(c, Bin::And, p_inf, c_inf);
+            let opp = self.s.m.cmp(c, pred::NE, p_sign, sc);
+            self.s.m.bin(c, Bin::And, both, opp)
+        };
+        let invalid = self.s.m.bin(c, Bin::Or, inf_minus_inf, prod_invalid);
+        let both_zero = self.s.m.bin(c, Bin::And, p_zero, c_zero);
+        let zero_sign = self.s.m.bin(c, Bin::And, p_sign, sc);
+        let p_inf_bits = self.s.m.bin(c, Bin::Or, p_sign, k_inf);
+        let a_qnan = self.s.m.bin(c, Bin::Or, ai, k_qnan_bit);
+        let b_qnan = self.s.m.bin(c, Bin::Or, bi, k_qnan_bit);
+        let c_qnan = self.s.m.bin(c, Bin::Or, ci, k_qnan_bit);
+
+        let r = self.s.m.select(c, p_zero, ci, fin);
+        let r = self.s.m.select(c, both_zero, zero_sign, r);
+        let r = self.s.m.select(c, c_inf, ci, r);
+        let r = self.s.m.select(c, p_inf, p_inf_bits, r);
+        let r = self.s.m.select(c, invalid, k_neg_qnan, r);
+        let r = self.s.m.select(c, c_nan, c_qnan, r);
+        let r = self.s.m.select(c, b_nan, b_qnan, r);
+        let r = self.s.m.select(c, a_nan, a_qnan, r);
+        self.as_float(r)
+    }
+
     /// `f` narrowed to an f16 in the low bits as the console's 16-bit float results are:
     /// rounded as MODE's field for them says at this point ([`round16`]), toward zero
     /// where the program set that (the title does around its 16-bit interpolation), else
@@ -14113,7 +14564,7 @@ impl<'a> Lower<'a> {
                     .and_then(|v| self.x.st.masks.get(&v).copied())
                     .ok_or("v_div_fmas_f32 without VCC")?;
                 let vcc = self.boolean(m, c)?;
-                let tmp = self.fmad(a, bb, cc);
+                let tmp = self.fma_f32_exact(a, bb, cc);
                 let ci = self.as_int(cc);
                 self.s.m.note_class_input(ci);
                 let (k23, k255, k128) = (self.s.m.i32(23), self.s.m.i32(0xFF), self.s.m.i32(128));

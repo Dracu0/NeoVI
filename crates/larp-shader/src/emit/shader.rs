@@ -1122,29 +1122,31 @@ impl Shader {
                     dxil_kind: 13,
                 });
             }
-            let blob = self.m.array(16384, self.t.i32);
-            let ty = self.m.named_struct("RootCbv", vec![blob]);
-            let p = self.m.ptr(ty);
-            let u = self.m.undef(p);
-            for i in 0..self.root_cbvs.len() {
-                let slot = self.root_cbvs[i].0;
-                let ops = vec![
-                    Some(i32c(&mut self, cbv_list.len() as u32)),
-                    Some(self.m.md_value(u)),
-                    Some(empty),
-                    Some(i32c(&mut self, ROOT_CBV_SPACE)),
-                    Some(i32c(&mut self, u32::from(slot))),
-                    Some(i32c(&mut self, 1)),
-                    Some(i32c(&mut self, 65536)),
-                    None,
-                ];
-                cbv_list.push(Some(self.m.md_node(ops)));
-                bindings.push(Binding {
-                    kind: 2,
-                    space: ROOT_CBV_SPACE,
-                    register: u32::from(slot),
-                    dxil_kind: 13,
-                });
+            if !self.root_cbvs.is_empty() {
+                let blob = self.m.array(16384, self.t.i32);
+                let ty = self.m.named_struct("RootCbv", vec![blob]);
+                let p = self.m.ptr(ty);
+                let u = self.m.undef(p);
+                for i in 0..self.root_cbvs.len() {
+                    let slot = self.root_cbvs[i].0;
+                    let ops = vec![
+                        Some(i32c(&mut self, cbv_list.len() as u32)),
+                        Some(self.m.md_value(u)),
+                        Some(empty),
+                        Some(i32c(&mut self, ROOT_CBV_SPACE)),
+                        Some(i32c(&mut self, u32::from(slot))),
+                        Some(i32c(&mut self, 1)),
+                        Some(i32c(&mut self, 65536)),
+                        None,
+                    ];
+                    cbv_list.push(Some(self.m.md_node(ops)));
+                    bindings.push(Binding {
+                        kind: 2,
+                        space: ROOT_CBV_SPACE,
+                        register: u32::from(slot),
+                        dxil_kind: 13,
+                    });
+                }
             }
             if !cbv_list.is_empty() {
                 cbvs = Some(self.m.md_node(cbv_list));
@@ -1671,6 +1673,12 @@ impl Shader {
     }
 
     fn fix_user_data_size(&mut self, size: u32) {
+        // Non-test callers of `user_data_handle()` always set `self.user_data >= 1`
+        // (`lower.rs::user_at` and `emit/mod.rs`), and nothing else emits annotation
+        // `(13, u32::MAX)`.
+        if self.user_data == 0 {
+            return;
+        }
         let old = [self.m.i32(13), self.m.i32(u32::MAX)];
         let old = self.m.aggregate(self.t.props, &old);
         let new = [self.m.i32(13), self.m.i32(size)];

@@ -862,6 +862,11 @@ impl Bools {
     /// `2` = forced true, `0` = not forced. Returns `None` when `known == Bool::FALSE`
     /// (every variable is implied true by `FALSE`) or empty vec when `known == Bool::TRUE`.
     fn forced_vars(&self, known: Bool) -> Option<Vec<u8>> {
+        let mut scratch = ForcedScratch::default();
+        self.forced_vars_into(known, &mut scratch)
+    }
+
+    fn forced_vars_into(&self, known: Bool, scratch: &mut ForcedScratch) -> Option<Vec<u8>> {
         if known == Bool::FALSE {
             return None;
         }
@@ -873,16 +878,19 @@ impl Bools {
             return Some(Vec::new());
         }
         let root_v = self.nodes[known.0 as usize].0 as usize;
-        let mut branch_seen = vec![0u8; n];
-        let mut diff = vec![0i32; n + 1];
+        scratch.branch_seen.clear();
+        scratch.branch_seen.resize(n, 0);
+        scratch.diff.clear();
+        scratch.diff.resize(n + 1, 0);
         if root_v > 0 {
-            diff[0] += 1;
-            diff[root_v] -= 1;
+            scratch.diff[0] += 1;
+            scratch.diff[root_v] -= 1;
         }
-        let mut visited: Set<Bool> = Set::default();
-        let mut stack = vec![known];
-        visited.insert(known);
-        while let Some(u) = stack.pop() {
+        scratch.visited.clear();
+        scratch.stack.clear();
+        scratch.stack.push(known);
+        scratch.visited.insert(known);
+        while let Some(u) = scratch.stack.pop() {
             let (v, lo, hi) = self.nodes[u.0 as usize];
             if v == TERMINAL {
                 continue;
@@ -892,35 +900,38 @@ impl Bools {
                 if child == Bool::FALSE {
                     continue;
                 }
-                branch_seen[vu] |= bit;
+                scratch.branch_seen[vu] |= bit;
                 let cv = if child == Bool::TRUE {
                     n
                 } else {
-                    if visited.insert(child) {
-                        stack.push(child);
+                    if scratch.visited.insert(child) {
+                        scratch.stack.push(child);
                     }
                     self.nodes[child.0 as usize].0 as usize
                 };
                 if vu + 1 < cv {
-                    diff[vu + 1] += 1;
-                    diff[cv] -= 1;
+                    scratch.diff[vu + 1] += 1;
+                    scratch.diff[cv] -= 1;
                 }
             }
         }
-        let mut forced = vec![0u8; n];
         let mut skipped = 0i32;
-        let mut any = false;
+        let mut last: Option<usize> = None;
         for v in 0..n {
-            skipped += diff[v];
-            if skipped == 0 {
-                let s = branch_seen[v];
-                if s == 1 || s == 2 {
-                    forced[v] = s;
-                    any = true;
-                }
-            }
+            skipped += scratch.diff[v];
+            let s = if skipped == 0 { scratch.branch_seen[v] } else { 0 };
+            let f = if s == 1 || s == 2 {
+                last = Some(v);
+                s
+            } else {
+                0
+            };
+            scratch.branch_seen[v] = f;
         }
-        if any { Some(forced) } else { Some(Vec::new()) }
+        match last {
+            Some(i) => Some(scratch.branch_seen[..=i].to_vec()),
+            None => Some(Vec::new()),
+        }
     }
 
     fn restrict_many(&mut self, b: Bool, forced: &[u8], memo: &mut Map<Bool, Bool>) -> Bool {
@@ -970,6 +981,14 @@ impl Bools {
         let forced = self.forced_vars(known);
         self.given_with(b, forced.as_deref())
     }
+}
+
+#[derive(Default)]
+struct ForcedScratch {
+    branch_seen: Vec<u8>,
+    diff: Vec<i32>,
+    visited: Set<Bool>,
+    stack: Vec<Bool>,
 }
 
 /// The lane booleans of a [`Bools`] in the opposite variable order, the latest atom at
@@ -1560,6 +1579,7 @@ impl<'a> Lanes<'a> {
         let mut bdd_seen = std::mem::take(&mut self.bdd_seen);
         let b = &mut self.b;
         let mut forced_cache: Map<Bool, Option<Vec<u8>>> = Map::default();
+        let mut forced_scratch = ForcedScratch::default();
         let mut gcache: Map<(Bool, Bool), Option<Bool>> = Map::default();
         let guards = blocks
             .iter()
@@ -1579,7 +1599,9 @@ impl<'a> Lanes<'a> {
                             if b.implies_with(cn, e, &mut bdd_seen) {
                                 None
                             } else {
-                                let f = forced_cache.entry(cn).or_insert_with(|| b.forced_vars(cn));
+                                let f = forced_cache
+                                    .entry(cn)
+                                    .or_insert_with(|| b.forced_vars_into(cn, &mut forced_scratch));
                                 Some(b.given_with(e, f.as_deref()))
                             }
                         }),
@@ -1599,7 +1621,9 @@ impl<'a> Lanes<'a> {
                     let w = self.when[n].unwrap_or(Bool::FALSE);
                     let cn = cond[n];
                     let when = *when_cache.entry((w, cn)).or_insert_with(|| {
-                        let f = forced_cache.entry(cn).or_insert_with(|| b.forced_vars(cn));
+                        let f = forced_cache
+                            .entry(cn)
+                            .or_insert_with(|| b.forced_vars_into(cn, &mut forced_scratch));
                         b.given_with(w, f.as_deref())
                     });
                     LaneExit::Branch {
@@ -1713,7 +1737,9 @@ impl<'a> Lanes<'a> {
                 }
             }
             let cn = cond[site.block];
-            let f = forced_cache.entry(cn).or_insert_with(|| self.b.forced_vars(cn));
+            let f = forced_cache
+                .entry(cn)
+                .or_insert_with(|| self.b.forced_vars_into(cn, &mut forced_scratch));
             left.insert(site.block, self.b.given_with(gone, f.as_deref()));
         }
         if !sites.is_empty() && self.b.overflow {
@@ -2129,8 +2155,11 @@ impl<'a> Lanes<'a> {
                     }
                 }
                 // `s_bcnt1` of a mask every running lane sees alike (EXEC under a scalar
-                // condition, or EXEC itself): its SCC, "some lane is set", is each lane's own
-                // bit. A branch on it then reads no ballot.
+                // condition, or EXEC itself): its SCC, "some lane is set", is `m` (not `own`,
+                // which collapses `m == e` to `Bool::TRUE` and `m == e && u` to `u`, both wrong
+                // when `EXEC == 0` on all lanes). Where `cond[n]` forces `e`, `finish` still
+                // simplifies a branch's `when` to `own`, while `scc_some` and unforced
+                // wave-wide branches keep `e` so all-zero `EXEC` yields `false`.
                 if takes_mask
                     && name.starts_with("s_bcnt1_i32_b")
                     && let Some(scc) = inst.write(Reg::Scc)
@@ -2147,7 +2176,7 @@ impl<'a> Lanes<'a> {
                             |a| matches!(a, Atom::Uniform(_)),
                         )
                     {
-                        self.scc_lane.insert(scc, own);
+                        self.scc_lane.insert(scc, m);
                     }
                 }
             }
@@ -2606,6 +2635,59 @@ mod tests {
                 assert_eq!(got, want, "given({f:?}, {known:?})");
                 assert_eq!(b.given(f, known), want, "given wrapper({f:?}, {known:?})");
             }
+        }
+    }
+
+    fn is_negation(b: &Bools, x: Bool, y: Bool) -> bool {
+        match (x, y) {
+            (Bool::FALSE, Bool::TRUE) | (Bool::TRUE, Bool::FALSE) => true,
+            (Bool::FALSE, _) | (Bool::TRUE, _) | (_, Bool::FALSE) | (_, Bool::TRUE) => false,
+            _ => {
+                let (vx, lox, hix) = b.nodes[x.0 as usize];
+                let (vy, loy, hiy) = b.nodes[y.0 as usize];
+                vx == vy && is_negation(b, lox, loy) && is_negation(b, hix, hiy)
+            }
+        }
+    }
+
+    #[test]
+    fn bcnt1_of_exec_does_not_fold_scc_to_true() {
+        const VCC_LO: u32 = 106;
+        const EXEC_LO: u32 = 126;
+        let words = [
+            // v_cmp_eq_u32 vcc, 0, v0
+            0x7C00_0000 | 0xC2 << 17 | 128,
+            // s_and_saveexec_b32 s20, vcc_lo
+            0xBE80_0000 | 20 << 16 | 0x3C << 8 | VCC_LO,
+            // s_bcnt1_i32_b32 s22, exec_lo
+            0xBE80_0000 | 22 << 16 | 0x0F << 8 | EXEC_LO,
+            // s_cbranch_scc0 +1 (skips s_mov_b32 to s_endpgm)
+            0xBF80_0000 | 4 << 16 | 1,
+            // s_mov_b32 s23, 1
+            0xBE80_0000 | 23 << 16 | 0x03 << 8 | 129,
+            // s_endpgm
+            0xBF81_0000,
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, false, 8).expect("ir::build");
+        let st = structure(&p).expect("structure");
+        let exec_w = p.blocks[0].insts[1]
+            .write(Reg::S(EXEC))
+            .expect("s_and_saveexec writes EXEC");
+        let scc_w = p.blocks[0].insts[2]
+            .write(Reg::Scc)
+            .expect("s_bcnt1 writes SCC");
+        let exec_m = st.masks[&exec_w];
+        let scc_m = st.scc_some[&scc_w];
+        assert_ne!(scc_m, Bool::TRUE, "s_bcnt1(exec) must not fold SCC to true");
+        assert_eq!(scc_m, exec_m);
+        assert_eq!(st.wave_any[0], Some(false));
+        match st.exits[0] {
+            LaneExit::Branch { when, .. } => {
+                assert_ne!(when, Bool::FALSE, "s_cbranch_scc0 must not fold to false");
+                assert!(is_negation(&st.bools, when, exec_m));
+            }
+            other => panic!("expected branch exit, got {other:?}"),
         }
     }
 }

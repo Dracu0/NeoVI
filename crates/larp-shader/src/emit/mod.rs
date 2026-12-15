@@ -1390,24 +1390,36 @@ fn choose_form(
                 return again.map(|(shader, _)| shader);
             }
         }
-        let form0 = form(ir::without_early_outs(p));
-        if let Some((p, st, io, res)) = &form0 {
-            let again = emit_program(c, native, p, st, io, res, meta.idle_lds);
+        let mut fallback_p: Option<ir::Program> = None;
+        let mut form0 = None;
+        if let Some((p0, st0, io0, res0)) = form(ir::without_early_outs(p)) {
+            let again = emit_program(c, native, &p0, &st0, &io0, &res0, meta.idle_lds);
             if done(&again) {
                 return again.map(|(shader, _)| shader);
             }
+            if exact_only {
+                drop((st0, io0, res0));
+                fallback_p = Some(p0);
+            } else {
+                form0 = Some((p0, st0, io0, res0));
+            }
         }
-        let form1 = form(ir::without_skips(p, false));
-        if let Some((p, st, io, res)) = &form1 {
-            let again = emit_program(c, native, p, st, io, res, meta.idle_lds);
+        let mut form1 = None;
+        if let Some((p1, st1, io1, res1)) = form(ir::without_skips(p, false)) {
+            let again = emit_program(c, native, &p1, &st1, &io1, &res1, meta.idle_lds);
             if done(&again) {
                 return again.map(|(shader, _)| shader);
+            }
+            if exact_only {
+                drop((st1, io1, res1));
+                fallback_p = Some(p1);
+            } else {
+                form1 = Some((p1, st1, io1, res1));
             }
         }
         let forms = [form0, form1];
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
-        let mut deep_p = None;
         for exact in [true, false] {
             if !exact {
                 // Before anything approximate, the exact forms that cost group barriers.
@@ -1420,7 +1432,7 @@ fn choose_form(
                         return again.map(|(shader, _)| shader);
                     }
                     drop((dst, dio, dres));
-                    deep_p = Some(dp);
+                    fallback_p = Some(dp);
                 }
                 // A program named in [`by_hash`]: as the console runs it. The branches around
                 // its wave-wide values are taken by the whole console wave ([`widen`], on the
@@ -1488,7 +1500,7 @@ fn choose_form(
         // 32 lanes.
         let chosen_base = {
             let [form0, form1] = forms;
-            deep_p.or_else(|| form1.or(form0).map(|(p, _, _, _)| p))
+            fallback_p.or_else(|| form1.or(form0).map(|(p, _, _, _)| p))
         };
         let base = chosen_base.as_ref().unwrap_or(p);
         let again = widen(c, native, base, false, meta.idle_lds);

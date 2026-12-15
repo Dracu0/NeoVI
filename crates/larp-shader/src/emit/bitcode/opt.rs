@@ -1320,7 +1320,7 @@ impl Module {
         if words > 0 {
             // Strip wide bitsets so `blk_use`/`blk_def`/`blk_phi_def` stay
             // bounded while `live_in` is held once (and `live_out` never is).
-            const STRIP_WORDS: usize = 64;
+            const STRIP_WORDS: usize = 32;
             let s_cap = words.min(STRIP_WORDS);
             let mut blk_use = vec![0u64; nb * s_cap];
             let mut blk_def = vec![0u64; nb * s_cap];
@@ -1572,14 +1572,14 @@ impl Module {
             }
             let nb = self.blocks.len();
             let ni = self.insts.len();
-            let mut lca = vec![usize::MAX; ni];
+            let mut lca = vec![u32::MAX; ni];
             let mut add_use = |v: V, ub: usize| {
                 if let V::Inst(u) = v {
                     let cur = lca[u as usize];
-                    lca[u as usize] = if cur == usize::MAX {
-                        ub
+                    lca[u as usize] = if cur == u32::MAX {
+                        ub as u32
                     } else {
-                        tree.common(cur, ub)
+                        tree.common(cur as usize, ub) as u32
                     };
                 }
             };
@@ -1599,14 +1599,17 @@ impl Module {
                 }
             }
 
-            let mut sunk_to = vec![usize::MAX; ni];
+            let mut sunk_to = vec![u32::MAX; ni];
             let mut prefix: Vec<Vec<u32>> = vec![Vec::new(); nb];
             let mut any_sunk = false;
             for &b in &tree.order {
                 for &id in &self.blocks[b].body {
                     let dst = lca[id as usize];
-                    if dst == usize::MAX
-                        || dst == b
+                    if dst == u32::MAX {
+                        continue;
+                    }
+                    let dst = dst as usize;
+                    if dst == b
                         || !Self::dominates(&tree.idom, b, dst)
                         || !self.is_sinkable_pure(&effects, id)
                     {
@@ -1651,7 +1654,7 @@ impl Module {
                         1
                     };
                     if new_live <= max_new {
-                        sunk_to[id as usize] = dst;
+                        sunk_to[id as usize] = dst as u32;
                         prefix[dst].push(id);
                         any_sunk = true;
                     }
@@ -1664,7 +1667,7 @@ impl Module {
             for &b in &tree.order {
                 let mut new_body = std::mem::take(&mut prefix[b]);
                 for id in self.blocks[b].body.drain(..) {
-                    if sunk_to[id as usize] == usize::MAX {
+                    if sunk_to[id as usize] == u32::MAX {
                         new_body.push(id);
                     }
                 }
@@ -1992,7 +1995,7 @@ impl Module {
             return 0;
         }
         let tree = self.dominator_tree();
-        let mut keys: HashMap<Key, usize> = HashMap::new();
+        let mut keys: FxHashMap<Key, usize> = FxHashMap::default();
         let mut values: Vec<u32> = Vec::new();
         let mut numbers = vec![None::<usize>; self.insts.len()];
         let mut heap_handles = 0usize;
@@ -2980,18 +2983,19 @@ impl Module {
         let k_false = self.bool(false);
         let k_true = self.bool(true);
         let nb = self.blocks.len();
+        assert!(nb < u32::MAX as usize);
         let mut rpo_pos = vec![usize::MAX; nb];
         for (pos, &b) in tree.order.iter().enumerate() {
             rpo_pos[b] = pos;
         }
-        let mut def_block = vec![usize::MAX; self.insts.len()];
+        let mut def_block = vec![u32::MAX; self.insts.len()];
         let mut phi_always = vec![false; nb];
         for &b in &tree.order {
             for &p in &self.blocks[b].phis {
-                def_block[p as usize] = b;
+                def_block[p as usize] = b as u32;
             }
             for &id in &self.blocks[b].body {
-                def_block[id as usize] = b;
+                def_block[id as usize] = b as u32;
             }
             if tree.preds[b]
                 .iter()
@@ -3112,9 +3116,9 @@ impl Module {
                                 let dom_ok = match g {
                                     V::Inst(gi) => {
                                         let gb = def_block[gi as usize];
-                                        gb != usize::MAX
-                                            && gb != b
-                                            && Self::dominates(&tree.idom, gb, b)
+                                        gb != u32::MAX
+                                            && gb as usize != b
+                                            && Self::dominates(&tree.idom, gb as usize, b)
                                     }
                                     _ => true,
                                 };
@@ -7027,7 +7031,7 @@ impl Module {
             }
             b
         };
-        let mut keys = HashMap::new();
+        let mut keys: FxHashMap<Key, usize> = FxHashMap::default();
         let mut values = Vec::<DescriptorValue>::new();
         let mut in_loop_uses = Vec::<u32>::new();
         let mut numbers = vec![None::<usize>; self.insts.len()];
@@ -7953,13 +7957,36 @@ impl Module {
                     read.clear();
                     alt_read.clear();
                 }
+                if let Some(counts) = use_counts.as_mut() {
+                    for_each_operand(&self.insts[i as usize].op, |v| {
+                        if let V::Inst(id) = v
+                            && let Some(c) = counts.get_mut(id as usize)
+                        {
+                            *c += 1;
+                        }
+                    });
+                }
                 kept.push(i);
             }
             self.blocks[b].body = kept;
             if let Some(Term::CondBr(c, t, f)) = self.blocks[b].term {
-                let c = resolve(&repl, c);
-                let c = if has_bits { known_bit(&facts.bits, c) } else { c };
-                self.blocks[b].term = Some(Term::CondBr(c, t, f));
+                let new_c = resolve(&repl, c);
+                let new_c = if has_bits { known_bit(&facts.bits, new_c) } else { new_c };
+                if new_c != c {
+                    if let Some(counts) = use_counts.as_mut() {
+                        if let V::Inst(id) = c
+                            && let Some(cnt) = counts.get_mut(id as usize)
+                        {
+                            *cnt -= 1;
+                        }
+                        if let V::Inst(id) = new_c
+                            && let Some(cnt) = counts.get_mut(id as usize)
+                        {
+                            *cnt += 1;
+                        }
+                    }
+                    self.blocks[b].term = Some(Term::CondBr(new_c, t, f));
+                }
             }
             steps.push(Step::Leave(known_mark, alt_known_mark, dom_mark, alt_dom_mark, bits_mark, cmp_mark, or_mark));
             for &c in tree.children[b].iter().rev() {
@@ -10046,15 +10073,17 @@ impl Module {
         }
         let effects = self.effects();
         let i32_ty = self.int(32);
-        let mut def_block = vec![usize::MAX; self.insts.len()];
-        let mut def_pos = vec![usize::MAX; self.insts.len()];
+        assert!(self.blocks.len() < u32::MAX as usize);
+        let mut def_block = vec![u32::MAX; self.insts.len()];
+        let mut def_pos = vec![u32::MAX; self.insts.len()];
         for (b, blk) in self.blocks.iter().enumerate() {
+            assert!(blk.body.len() < u32::MAX as usize);
             for &p in &blk.phis {
-                def_block[p as usize] = b;
+                def_block[p as usize] = b as u32;
             }
             for (pos, &id) in blk.body.iter().enumerate() {
-                def_block[id as usize] = b;
-                def_pos[id as usize] = pos;
+                def_block[id as usize] = b as u32;
+                def_pos[id as usize] = pos as u32;
             }
         }
         let is_before = |v: V, b: usize, pos: usize| -> bool {
@@ -10062,7 +10091,7 @@ impl Module {
                 return true;
             };
             (id as usize) < def_block.len()
-                && (def_block[id as usize] != b || def_pos[id as usize] < pos)
+                && (def_block[id as usize] != b as u32 || def_pos[id as usize] < pos as u32)
         };
 
         #[derive(Clone)]
@@ -10551,6 +10580,7 @@ impl Module {
         let tree = self.dominator_tree();
         let loop_depth = self.loop_depths(&tree);
         let reached = |b: usize| b == 0 || tree.idom.get(b).is_some_and(|&d| d != usize::MAX);
+        assert!(self.blocks.len() < u32::MAX as usize);
         let mut any_changed = false;
         for round in 0..2 {
             let ni = self.insts.len();
@@ -10562,15 +10592,15 @@ impl Module {
                 &Op::Cast(Cast::Bitcast | Cast::ZExt, src) => round == 0 && input_call(m, src),
                 _ => false,
             };
-            let mut lca = vec![usize::MAX; ni];
+            let mut lca = vec![u32::MAX; ni];
             let mut pinned = vec![false; ni];
-            let add_use = |lca: &mut [usize], v: V, at: usize| {
+            let add_use = |lca: &mut [u32], v: V, at: usize| {
                 if let V::Inst(u) = v {
                     let cur = lca[u as usize];
-                    lca[u as usize] = if cur == usize::MAX {
-                        at
+                    lca[u as usize] = if cur == u32::MAX {
+                        at as u32
                     } else {
-                        tree.common(cur, at)
+                        tree.common(cur as usize, at) as u32
                     };
                 }
             };
@@ -10621,10 +10651,10 @@ impl Module {
             let mut round_changed = false;
             for &b in &tree.order {
                 for &id in &self.blocks[b].body {
-                    if pinned[id as usize] || lca[id as usize] == usize::MAX || !movable(self, id) {
+                    if pinned[id as usize] || lca[id as usize] == u32::MAX || !movable(self, id) {
                         continue;
                     }
-                    let mut dst = lca[id as usize];
+                    let mut dst = lca[id as usize] as usize;
                     while dst != b && loop_depth[dst] > loop_depth[b] {
                         dst = tree.idom[dst];
                     }
@@ -11463,16 +11493,17 @@ impl Module {
         let strict_fp = self.strict_fp_insts();
         let reached = self.reached();
         let mut uses = vec![0u32; self.insts.len()];
-        let mut def_block = vec![usize::MAX; self.insts.len()];
+        assert!(self.blocks.len() < u32::MAX as usize);
+        let mut def_block = vec![u32::MAX; self.insts.len()];
         for (b, blk) in self.blocks.iter().enumerate() {
             if !reached[b] {
                 continue;
             }
             for &p in &blk.phis {
-                def_block[p as usize] = b;
+                def_block[p as usize] = b as u32;
             }
             for &id in &blk.body {
-                def_block[id as usize] = b;
+                def_block[id as usize] = b as u32;
             }
             for &id in blk.phis.iter().chain(&blk.body) {
                 for_each_operand(&self.insts[id as usize].op, |v| {
@@ -11503,7 +11534,7 @@ impl Module {
                         let single_mul = |v: V| -> Option<(V, V)> {
                             let V::Inst(mi) = v else { return None };
                             if uses[mi as usize] != 1
-                                || def_block[mi as usize] != b
+                                || def_block[mi as usize] != b as u32
                                 || strict_fp[mi as usize]
                             {
                                 return None;
@@ -11525,7 +11556,7 @@ impl Module {
                         let single_mul = |v: V| -> Option<(V, V)> {
                             let V::Inst(mi) = v else { return None };
                             if uses[mi as usize] != 1
-                                || def_block[mi as usize] != b
+                                || def_block[mi as usize] != b as u32
                                 || strict_fp[mi as usize]
                             {
                                 return None;
@@ -11710,12 +11741,12 @@ impl Module {
         }
     }
 
-    fn operands_outside_loop(&self, def_block: &[usize], in_loop: &[bool], op: &Op) -> bool {
+    fn operands_outside_loop(&self, def_block: &[u32], in_loop: &[bool], op: &Op) -> bool {
         let mut ok = true;
         for_each_operand(op, |v| {
             if let V::Inst(d) = v {
                 let db = def_block[d as usize];
-                if db == usize::MAX || in_loop[db] {
+                if db == u32::MAX || in_loop[db as usize] {
                     ok = false;
                 }
             }
@@ -11745,13 +11776,14 @@ impl Module {
         if headers.is_empty() {
             return false;
         }
-        let mut def_block = vec![usize::MAX; self.insts.len()];
+        assert!(n < u32::MAX as usize);
+        let mut def_block = vec![u32::MAX; self.insts.len()];
         for (b, blk) in self.blocks.iter().enumerate() {
             for &p in &blk.phis {
-                def_block[p as usize] = b;
+                def_block[p as usize] = b as u32;
             }
             for &id in &blk.body {
-                def_block[id as usize] = b;
+                def_block[id as usize] = b as u32;
             }
         }
         let mut loops: Vec<(usize, usize, Vec<bool>, Vec<usize>)> = Vec::new();
@@ -11838,7 +11870,7 @@ impl Module {
                                 &self.insts[id as usize].op,
                             )
                         {
-                            def_block[id as usize] = preheader;
+                            def_block[id as usize] = preheader as u32;
                             hoisted.push(id);
                             round_changed = true;
                             any_changed = true;
@@ -12071,11 +12103,12 @@ impl Module {
         let nb = self.blocks.len();
         let mut uni = vec![false; ni];
         let tree = (!self.blocks.is_empty()).then(|| self.dominator_tree());
-        let mut def_block = vec![usize::MAX; ni];
+        assert!(nb < u32::MAX as usize);
+        let mut def_block = vec![u32::MAX; ni];
         let mut block_of = vec![usize::MAX; ni];
         for (b, blk) in self.blocks.iter().enumerate() {
             for &p in &blk.phis {
-                def_block[p as usize] = b;
+                def_block[p as usize] = b as u32;
             }
             for &i in blk.phis.iter().chain(&blk.body) {
                 block_of[i as usize] = b;
@@ -12170,7 +12203,11 @@ impl Module {
                             return false;
                         };
                         let b = def_block[id as usize];
-                        if b == usize::MAX || b == 0 || tree.idom[b] == usize::MAX {
+                        if b == u32::MAX || b == 0 {
+                            return false;
+                        }
+                        let b = b as usize;
+                        if tree.idom[b] == usize::MAX {
                             return false;
                         }
                         if !incoming
@@ -13947,10 +13984,11 @@ impl Module {
                 a
             };
 
-            let mut def_block = vec![usize::MAX; self.insts.len()];
+            assert!(n < u32::MAX as usize);
+            let mut def_block = vec![u32::MAX; self.insts.len()];
             for &b in &tree.order {
                 for &id in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
-                    def_block[id as usize] = b;
+                    def_block[id as usize] = b as u32;
                 }
             }
 
@@ -13998,7 +14036,7 @@ impl Module {
                 for_each_operand(&self.insts[rep as usize].op, |v| {
                     if let V::Inst(op) = v {
                         let db = def_block[op as usize];
-                        if db == usize::MAX || !Self::dominates(&tree.idom, db, lca) {
+                        if db == u32::MAX || !Self::dominates(&tree.idom, db as usize, lca) {
                             ready = false;
                         }
                     }
@@ -14269,7 +14307,7 @@ impl Module {
             (exit_reach, tin, tout)
         };
 
-        let mut ctrl_targets: Vec<Vec<usize>> = vec![Vec::new(); nb];
+        let mut ctrl_targets: Vec<Vec<u32>> = vec![Vec::new(); nb];
         let mut seen_gen = vec![0u32; nb];
         let mut stamp = 0u32;
         let mut q = Vec::new();
@@ -14322,7 +14360,7 @@ impl Module {
                     }
                 }
             }
-            ctrl_targets[b].extend_from_slice(&q);
+            ctrl_targets[b].extend(q.iter().map(|&x| x as u32));
         }
 
         let all_in: u128 = if ni == 128 { u128::MAX } else { (1u128 << ni) - 1 };
@@ -14483,6 +14521,7 @@ impl Module {
                     }
                     if cd != 0 {
                         for &target in &ctrl_targets[b] {
+                            let target = target as usize;
                             let next = block_ctrl[target] | cd;
                             if next != block_ctrl[target] {
                                 block_ctrl[target] = next;

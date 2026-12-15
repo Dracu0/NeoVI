@@ -1128,9 +1128,8 @@ fn across_lanes(inst: &Inst) -> bool {
             ["s_bcnt", "s_ff0", "s_ff1", "s_flbit", "s_quadmask", "s_wqm", "s_bitreplicate"].iter().any(|p| name.starts_with(p))
         }
         Fields::Image { .. } => {
-            let tokens: Vec<&str> = name.split('_').collect();
             (name.starts_with("image_sample") || name.starts_with("image_gather4"))
-                && !tokens.iter().any(|t| matches!(*t, "l" | "lz" | "d" | "cd"))
+                && !name.split('_').any(|t| matches!(t, "l" | "lz" | "d" | "cd"))
         }
         _ => false,
     }
