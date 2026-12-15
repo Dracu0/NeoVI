@@ -76,6 +76,26 @@ uint list_word(uint table, uint b) { return table_lists.Load(((table + b) >> 5u)
 // The bytes the raw view at slot e begins before the title's view.
 uint view_shift(uint e) { return view_shifts.Load(min(e, 2097151u) << 2u); }
 
+struct Raw {
+    uint slot;
+    uint shift;
+};
+
+Raw raw_view(uint e)
+{
+    Raw r;
+    bool placed = (e >> 31u) != 0u;
+    r.slot = min(placed ? HEAP_VIEW_SLOT : e, NULL_SLOT);
+    r.shift = placed ? (e << 4u) : view_shift(e);
+    return r;
+}
+
+uint raw_at(Raw r, uint off)
+{
+    uint a = off + r.shift;
+    return min(a < r.shift ? off : a, MAX_BYTE);
+}
+
 // n / d and n % d as the console divides (0x4c-0xbc): the reciprocal of d scaled, one step, the quotient and
 // two corrections.
 void divide(uint n, uint d, out uint q, out uint r)
@@ -114,11 +134,10 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
     divide(gid, width, y, x);
 
     // 0x2c, 0xc4, 0xd8-0xdc: table 1 +0x0, the floats at bytes 68 and 72.
-    uint se = list_word(table1, 0u);
-    uint ss = view_shift(se);
-    ByteAddressBuffer sv = ResourceDescriptorHeap[min(se, NULL_SLOT)];
-    float edge_x = asfloat(sv.Load(68u + ss));
-    float edge_y = asfloat(sv.Load(72u + ss));
+    Raw sr = raw_view(list_word(table1, 0u));
+    ByteAddressBuffer sv = ResourceDescriptorHeap[sr.slot];
+    float edge_x = asfloat(sv.Load(raw_at(sr, 68u)));
+    float edge_y = asfloat(sv.Load(raw_at(sr, 72u)));
 
     // 0xec-0x134: a thread inside both and below the count reads its word, element 2 s9 + gid of table 0
     // +0x780's typed buffer (descriptor 0x118); it alone is live.
@@ -151,16 +170,13 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
     // of element s6 of table 1 +0x40's buffer (stride 100).
     if (t == 0u && any_live != 0u)
     {
-        uint be = list_word(table1, 64u);
-        uint bs = view_shift(be);
-        RWByteAddressBuffer bv = ResourceDescriptorHeap[min(be, NULL_SLOT)];
+        Raw br = raw_view(list_word(table1, 64u));
+        RWByteAddressBuffer bv = ResourceDescriptorHeap[br.slot];
         uint first = group * 100u;
         [unroll]
         for (uint c = 0u; c < 25u; c += 1u)
         {
-            uint off = first + (c << 2u);
-            uint off_s = off + bs;
-            bv.Store(min(off_s < bs ? off : off_s, MAX_BYTE), totals[c]);
+            bv.Store(raw_at(br, first + (c << 2u)), totals[c]);
         }
     }
 }

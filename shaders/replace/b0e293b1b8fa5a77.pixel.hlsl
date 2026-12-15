@@ -71,6 +71,16 @@ Texture2DArray<float4> heap_tex2d_array(uint idx) {
     return r;
 }
 
+Texture2D<float4> table_tex2d(uint slot) {
+    Texture2D<float4> r = ResourceDescriptorHeap[min(slot, NULL_SLOT)];
+    return r;
+}
+
+Texture2DArray<float4> table_tex2d_array(uint slot) {
+    Texture2DArray<float4> r = ResourceDescriptorHeap[min(slot, NULL_SLOT)];
+    return r;
+}
+
 float sin_turns(float turns) {
     float r = turns - trunc(turns);
     float t = (r == 0.0f) ? r : (r - round(r));
@@ -183,7 +193,7 @@ PSOutput main(PSInput stage_input) {
 
         float2 s_uv = float2(mad(a172.x, pos_rel.x, a172.w), mad(a172.y, pos_rel.y, a188.x));
         float  s_z  = saturate(mad(a172.z, pos_rel.z, a188.y));
-        float  s_val = heap_tex2d(table_entry(tbl_A, 0x1440u)).Sample(s1, s_uv).x;
+        float  s_val = table_tex2d(table_entry(tbl_A, 0x1440u)).Sample(s1, s_uv).x;
 
         float lo_y = f16tof32(a468.y >> 16u);
         float hi_y = f16tof32(a468.y & 0xffffu);
@@ -201,7 +211,7 @@ PSOutput main(PSInput stage_input) {
 
         float2 s_uv  = float2(mad(a148, pos_rel.x, a160), mad(a152, pos_rel.y, a164.x));
         float  s_cmp = saturate(mad(a156, pos_rel.z, a164.y));
-        shadow_atten = heap_tex2d(table_entry(tbl_A, 0x1460u)).SampleCmpLevelZero(s0, s_uv, s_cmp);
+        shadow_atten = table_tex2d(table_entry(tbl_A, 0x1460u)).SampleCmpLevelZero(s0, s_uv, s_cmp);
     }
 
     // Load material/environment constants from rv_C_0.
@@ -274,7 +284,7 @@ PSOutput main(PSInput stage_input) {
             float2 duv_dx = float2(uv_x1.x - uv_x0.x, uv_x1.y - uv_x0.y);
             float2 duv_dy = float2(uv_x2.x - uv_x0.x, uv_x2.y - uv_x0.y);
 
-            float noise_r = heap_tex2d_array(table_entry(tbl_A, 0x13c0u)).SampleLevel(
+            float noise_r = table_tex2d_array(table_entry(tbl_A, 0x13c0u)).SampleLevel(
                 s66, float3(uv_tile * 0.019999999552965164f, 0.0f), 0.0f).x;
             float n8 = 8.0f * noise_r;
             float n_frac = frac(n8);
@@ -367,7 +377,7 @@ PSOutput main(PSInput stage_input) {
     float  b_60_0    = asfloat(raw_load1(rv_B_60, 0u));
 
     float2 wet_uv = (cam_rel.xy - cam_pos.xy) * asfloat(a_640_532.y) + 0.5f;
-    float  wet_tex = heap_tex2d(table_entry(tbl_A, 0xc40u)).SampleLevel(s66, wet_uv, 0.0f).x;
+    float  wet_tex = table_tex2d(table_entry(tbl_A, 0xc40u)).SampleLevel(s66, wet_uv, 0.0f).x;
     float  wet_lo  = f16tof32(a_640_548 & 0xffffu);
     float  wet_hi  = f16tof32(a_640_548 >> 16u);
     float  wet_clamped = max(min(wet_tex, wet_lo), min(max(wet_tex, wet_lo), wet_hi));

@@ -361,8 +361,8 @@ void main(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThreadID) {
                     float3 dir_n = vec_n * inv_dist_n;
 
                     float2 uv_vis = oct_encode_ea(dir_n.x, dir_n.y, dir_n.z);
-                    uint v_tx = uint(uv_vis.x * Nf);
-                    uint v_ty = uint(uv_vis.y * Nf);
+                    uint v_tx = min(uint(uv_vis.x * Nf), Nm1);
+                    uint v_ty = min(uint(uv_vis.y * Nf), Nm1);
                     float cur_vis = tex_depth.Load(int3(pad_bx + 1u + v_tx, pad_by + 1u + v_ty, 0)).x;
                     if (!(cur_vis > dist_n)) {
                         continue;
@@ -372,7 +372,7 @@ void main(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThreadID) {
                     uint n_ay = (n_meta >> 7u) & 1023u;
 
                     float3 vec_hit = hit_pos - n_pos;
-                    float3 dir_hit = vec_hit * rsqrt(dot(vec_hit, vec_hit));
+                    float3 dir_hit = vec_hit * rsqrt(max(dot(vec_hit, vec_hit), 1e-12f));
 
                     float2 uv_hit = oct_encode_ea(dir_hit.x, dir_hit.y, dir_hit.z);
                     uint n_tx = min(uint(uv_hit.x * Nf), Nm1);
@@ -382,7 +382,7 @@ void main(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThreadID) {
                     if (n_depth > 0.0f) {
                         float3 n_rad = tex_rad.Load(int3(n_ax * N + n_tx, n_ay * N + n_ty, 0)).xyz;
                         float3 est_vec = vec_n + n_depth * dir_hit;
-                        float3 est_dir = est_vec * rsqrt(dot(est_vec, est_vec));
+                        float3 est_dir = est_vec * rsqrt(max(dot(est_vec, est_vec), 1e-12f));
                         float cos_a = dot(est_dir, dir);
                         float w_ang = saturate((cos_a - cos_min) * inv_range);
                         float w_spatial = wxy * W_3D[abs(dz)] * w_ang;

@@ -54,6 +54,26 @@ uint list_word(uint table, uint b) { return table_lists.Load(((table + b) >> 5u)
 // The bytes the raw view at slot e begins before the title's view.
 uint view_shift(uint e) { return view_shifts.Load(min(e, 2097151u) << 2u); }
 
+struct Raw {
+    uint slot;
+    uint shift;
+};
+
+Raw raw_view(uint e)
+{
+    Raw r;
+    bool placed = (e >> 31u) != 0u;
+    r.slot = min(placed ? HEAP_VIEW_SLOT : e, NULL_SLOT);
+    r.shift = placed ? (e << 4u) : view_shift(e);
+    return r;
+}
+
+uint raw_at(Raw r, uint off)
+{
+    uint a = off + r.shift;
+    return min(a < r.shift ? off : a, MAX_BYTE);
+}
+
 // n / d and n % d as the console divides (0x50-0xc4): the reciprocal of d scaled, one step, the quotient and
 // two corrections.
 void divide(uint n, uint d, out uint q, out uint r)
@@ -107,11 +127,10 @@ void main(uint3 group_id : SV_GroupID, uint gt : SV_GroupIndex)
     divide(gid, width, y, x);                   // v1 = x, v2 = y
 
     // 0x80, 0xa4, 0xdc-0xf8: table 1 +0x0, the floats at bytes 68 and 72.
-    uint se = list_word(table1, 0u);
-    uint ss = view_shift(se);
-    ByteAddressBuffer sv = ResourceDescriptorHeap[min(se, NULL_SLOT)];
-    float edge_x = asfloat(sv.Load(68u + ss));
-    float edge_y = asfloat(sv.Load(72u + ss));
+    Raw sr = raw_view(list_word(table1, 0u));
+    ByteAddressBuffer sv = ResourceDescriptorHeap[sr.slot];
+    float edge_x = asfloat(sv.Load(raw_at(sr, 68u)));
+    float edge_y = asfloat(sv.Load(raw_at(sr, 72u)));
     bool in_x = edge_x > float(x << 4u);
     bool in_y = edge_y > float(y << 4u);
 
@@ -181,12 +200,9 @@ void main(uint3 group_id : SV_GroupID, uint gt : SV_GroupIndex)
             lds[at] = sum;
             sum += n;
         }
-        uint be = list_word(table1, 64u);
-        uint bs = view_shift(be);
-        RWByteAddressBuffer bv = ResourceDescriptorHeap[min(be, NULL_SLOT)];
-        uint off = group * 100u + (c << 2u);
-        uint off_s = off + bs;
-        lds[800u + c] = bv.Load(min(off_s < bs ? off : off_s, MAX_BYTE));
+        Raw br = raw_view(list_word(table1, 64u));
+        RWByteAddressBuffer bv = ResourceDescriptorHeap[br.slot];
+        lds[800u + c] = bv.Load(raw_at(br, group * 100u + (c << 2u)));
     }
     GroupMemoryBarrierWithGroupSync();          // 0x104c
 
@@ -195,16 +211,15 @@ void main(uint3 group_id : SV_GroupID, uint gt : SV_GroupIndex)
     // (y << 8) | x | (word << 16), in table 0 +0x780's typed buffer (the tile list).
     if (live)
     {
-        uint fe = list_word(table1, 32u);
-        uint fs = view_shift(fe);
-        RWByteAddressBuffer fv = ResourceDescriptorHeap[min(fe, NULL_SLOT)];
+        Raw fr = raw_view(list_word(table1, 32u));
+        RWByteAddressBuffer fv = ResourceDescriptorHeap[fr.slot];
         uint value = (y << 8u) | x | (word << 16u);
         [unroll]
         for (uint c = 0u; c < 25u; c += 1u)     // 0x10f8
         {
             if ((mask & (1u << c)) != 0u)
             {
-                uint first_c = fv.Load((c << 3u) + fs);
+                uint first_c = fv.Load(raw_at(fr, c << 3u));
                 uint in_wave = below[c] + (upper ? xch[lower_wave + c] : 0u);
                 uint at = first_c + lds[800u + c] + lds[w + (c << 5u)] + in_wave;
                 words[min(at, MAX_ELEMENT)] = value;

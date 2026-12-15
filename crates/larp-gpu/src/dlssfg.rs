@@ -2340,12 +2340,17 @@ static SL_EARLIER: Mutex<Option<View>> = Mutex::new(None);
 static SL_SIDE: Mutex<Option<Presenting>> = Mutex::new(None);
 static DISPLAY_SYNC_EPOCH: AtomicU64 = AtomicU64::new(0);
 static DISPLAY_REFRESH_HZ: AtomicU32 = AtomicU32::new(0);
+static DISPLAY_CHANGE_RELEASED: AtomicBool = AtomicBool::new(false);
 
 /// Records a settled monitor, bounds, or refresh-rate change so both
 /// Streamline DLSS-G and the layer's FSR frame pacer re-sync on the next
-/// present.
-pub(crate) fn notify_display_changed(refresh_hz: u32) {
+/// present. `dlssg_released` is `true` when the caller already released
+/// Streamline DLSS-G on this frame before calling `SetColorSpace1`.
+pub(crate) fn notify_display_changed(refresh_hz: u32, dlssg_released: bool) {
     DISPLAY_REFRESH_HZ.store(refresh_hz, Relaxed);
+    if dlssg_released {
+        DISPLAY_CHANGE_RELEASED.store(true, std::sync::atomic::Ordering::Release);
+    }
     DISPLAY_SYNC_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
@@ -2563,9 +2568,15 @@ fn streamline_frame(
     count: u32,
 ) -> bool {
     let _zone = larp_tracy::zone!("frame generation: Streamline's inputs");
+    static SL_DISPLAY_EPOCH: AtomicU64 = AtomicU64::new(0);
+    let sync_epoch = DISPLAY_SYNC_EPOCH.load(std::sync::atomic::Ordering::Acquire);
     let changed = count != SL_EACH.load(Relaxed);
     if changed {
         if count == 0 {
+            DISPLAY_CHANGE_RELEASED.store(false, Relaxed);
+            if SL_DISPLAY_EPOCH.swap(sync_epoch, Relaxed) != sync_epoch {
+                let _ = crate::streamline::dlssg_release_for_display_change();
+            }
             streamline_off();
             return false;
         }
@@ -2580,9 +2591,8 @@ fn streamline_frame(
             count + 1
         );
     }
-    static SL_DISPLAY_EPOCH: AtomicU64 = AtomicU64::new(0);
-    let sync_epoch = DISPLAY_SYNC_EPOCH.load(std::sync::atomic::Ordering::Acquire);
     if count == 0 {
+        DISPLAY_CHANGE_RELEASED.store(false, Relaxed);
         if SL_DISPLAY_EPOCH.swap(sync_epoch, Relaxed) != sync_epoch {
             let _ = crate::streamline::dlssg_release_for_display_change();
         }
@@ -2644,6 +2654,7 @@ fn streamline_frame(
             STUCK.store(0, Relaxed);
             TRIES.store(0, Relaxed);
             *held(&LAST_RETRY) = None;
+            DISPLAY_CHANGE_RELEASED.store(false, Relaxed);
             SL_PAUSE_FRAMES.fetch_update(Relaxed, Relaxed, |n| Some(n.saturating_add(1))).ok();
             if SL_WAS_ON.swap(false, Relaxed) {
                 tracing::info!("DLSS frame generation: paused during display/window transition");
@@ -2659,7 +2670,8 @@ fn streamline_frame(
             STUCK.store(0, Relaxed);
             TRIES.store(0, Relaxed);
             *held(&LAST_RETRY) = None;
-            if crate::streamline::dlssg_release_for_display_change() {
+            let released_earlier = DISPLAY_CHANGE_RELEASED.swap(false, std::sync::atomic::Ordering::AcqRel);
+            if released_earlier || crate::streamline::dlssg_release_for_display_change() {
                 SL_WAS_ON.store(false, Relaxed);
                 tracing::info!(
                     refresh_hz = DISPLAY_REFRESH_HZ.load(Relaxed),
@@ -2751,12 +2763,44 @@ fn streamline_frame(
         }
         return off(&mut earlier, side.as_mut(), &FAILED[Generator::Dlss.index()], if bad_size { "bad_extent" } else { "bad_scalar" });
     }
+    let rearm = |requested, grace| {
+        SL_PRESENTS.store(0, Relaxed);
+        SKIP_PREVIOUS.store(true, Relaxed);
+        let result = crate::streamline::dlssg_rearm(requested);
+        // Only allow estimated presentations after a successful off call.
+        REARM_GRACE.store(if result.is_some() { grace } else { 0 }, Relaxed);
+        result
+    };
+    if focus_regained {
+        *earlier = None;
+        STUCK.store(0, Relaxed);
+        TRIES.store(0, Relaxed);
+        *held(&LAST_RETRY) = None;
+        let Some(rearmed) = rearm(count, POST_REARM_GRACE) else {
+            // Focus recovery already cleared the previous view and tried Off.
+            // Do not send a second slDLSSGSetOptions on this frame (#227).
+            FAILED[Generator::Dlss.index()].fetch_add(1, Relaxed);
+            SL_WAS_ON.store(false, Relaxed);
+            tracing::warn!(
+                requested = count,
+                "DLSS frame generation: window focus regained; re-arm failed, will retry on the next eligible present"
+            );
+            return false;
+        };
+        if rearmed != count {
+            SL_EACH.store(rearmed, Relaxed);
+            GENERATED_EACH.store(rearmed, Relaxed);
+        }
+        SL_WAS_ON.store(false, Relaxed);
+        tracing::info!(
+            generated_each = rearmed,
+            "DLSS frame generation: window focus regained; DLSS-G re-enable scheduled"
+        );
+        return false;
+    }
     SL_PAUSE_FRAMES.store(0, Relaxed);
     trim_idle_copies(PRESENT_TICK.load(Relaxed), COPY_IDLE_FRAMES);
     SL_LAST_FRAME.store(frame, Relaxed);
-    if focus_regained {
-        *earlier = None;
-    }
     let [right, up, forward, position] = view.axes();
     let scale = |v: f32| if !v.is_finite() || v == 0.0 { 1.0 } else { v };
     let mut constants = crate::streamline::Constants::default();
@@ -3024,49 +3068,14 @@ fn streamline_frame(
     *held(&SL_WARPED) = warped_for_present;
     *held(&SL_UI) = ui_surface_for_present;
     let continuous = continuous_interval(&SKIP_PREVIOUS, reset);
-    let rearm = |requested, grace| {
-        SL_PRESENTS.store(0, Relaxed);
-        SKIP_PREVIOUS.store(true, Relaxed);
-        let result = crate::streamline::dlssg_rearm(requested);
-        // Only allow estimated presentations after a successful off call.
-        REARM_GRACE.store(if result.is_some() { grace } else { 0 }, Relaxed);
-        result
-    };
-    let (active_count, rearmed_this_frame) = if focus_regained {
-        let Some(rearmed) = rearm(count, POST_REARM_GRACE) else {
-            // Focus recovery already cleared the previous view and tried Off.
-            // Do not send a second slDLSSGSetOptions on this frame (#227).
-            FAILED[Generator::Dlss.index()].fetch_add(1, Relaxed);
-            SL_WAS_ON.store(false, Relaxed);
-            tracing::warn!(
-                requested = count,
-                "DLSS frame generation: window focus regained; re-arm failed, will retry on the next eligible present"
-            );
-            return false;
-        };
-        tracing::info!(
-            generated_each = rearmed,
-            "DLSS frame generation: window focus regained; DLSS-G re-enable scheduled"
-        );
-        (rearmed, true)
-    } else {
-        let Some(active) = crate::streamline::dlssg(true, count, ui_tagged, true) else {
-            return off(&mut earlier, side.as_mut(), &FAILED[Generator::Dlss.index()], "dlssg_on_failed");
-        };
-        (active, false)
+    let Some(active_count) = crate::streamline::dlssg(true, count, ui_tagged, true) else {
+        return off(&mut earlier, side.as_mut(), &FAILED[Generator::Dlss.index()], "dlssg_on_failed");
     };
     if active_count != count {
         SL_EACH.store(active_count, Relaxed);
         GENERATED_EACH.store(active_count, Relaxed);
     }
     let continuous = continuous && focused && !changed && active_count == count;
-    if rearmed_this_frame {
-        // Frame was turned Off to schedule re-enable next frame: keep camera
-        // history cleared and do not count synthetic generated frames.
-        SL_WAS_ON.store(false, Relaxed);
-        *earlier = None;
-        return false;
-    }
     SL_WAS_ON.store(true, Relaxed);
     *earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
@@ -3127,7 +3136,7 @@ fn streamline_frame(
     const SL_STUCK_AFTER: u32 = 90;
     const SL_STUCK_TRIES: u32 = 3;
     const SL_RETRY_COOLDOWN: Duration = Duration::from_secs(15);
-    if focus_regained || presented >= 2 {
+    if presented >= 2 {
         STUCK.store(0, Relaxed);
         TRIES.store(0, Relaxed);
         *held(&LAST_RETRY) = None;

@@ -599,14 +599,27 @@ pub(crate) fn console_float_mode() {
 struct Start {
     start: extern "system" fn(*mut c_void) -> u32,
     parameter: *mut c_void,
+    track_entry_exit: bool,
 }
 
 /// Where a title image's new thread starts: the console's floating point
-/// mode first, then the title's own start routine.
+/// mode first, then the title's own start routine, evicting any tracked
+/// thread-entry RVA when the thread exits.
 extern "system" fn title_start(start: *mut c_void) -> u32 {
     // SAFETY: made by `CreateThread` below with `Box::into_raw`, for this
     // thread alone.
-    let Start { start, parameter } = *unsafe { Box::from_raw(start.cast::<Start>()) };
+    let Start { start, parameter, track_entry_exit } = *unsafe { Box::from_raw(start.cast::<Start>()) };
+    struct EvictOnExit(bool);
+    impl Drop for EvictOnExit {
+        fn drop(&mut self) {
+            if self.0 {
+                // SAFETY: Win32 thread ID query.
+                let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+                evict_thread_entry(tid);
+            }
+        }
+    }
+    let _evict = EvictOnExit(track_entry_exit);
     console_float_mode();
     start(parameter)
 }
@@ -638,30 +651,85 @@ fn report() {
 /// `CREATE_SUSPENDED`.
 const CREATE_SUSPENDED: u32 = 4;
 
-/// Maps `CreateThread` handle -> real RAGE 9 thread entry RVA (when started
-/// via the title's trampoline at `title+0x2215ea0`) so `SetThreadPriority`
-/// can apply per-RVA priority tiering and hybrid audio placement.
-static THREAD_ENTRY_RVA: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
+/// Maps Windows thread ID -> real RAGE 9 thread entry RVA (when started
+/// via the known retail build's trampoline at `title+0x2215ea0`) so
+/// `SetThreadPriority` can apply per-RVA priority tiering and hybrid audio
+/// placement for both real handles and the `GetCurrentThread()` pseudo-handle.
+static THREAD_ENTRY_RVA: Mutex<Option<HashMap<u32, usize>>> = Mutex::new(None);
 
+const THREAD_TRAMPOLINE_RVA: usize = 0x221_5ea0;
 const TITLE_MIX_WORKER: usize = 0x221_c1f0;
 const SUBRENDER_WORKER: usize = 0x43c_4140;
 const RENDER_WRAPPER: usize = 0x23c_efb0;
 const RENDER_WORKER: usize = 0x23c_efe0;
 
-fn record_thread_entry(thread: *mut c_void, start: *const c_void, parameter: *mut c_void) -> Option<usize> {
-    if thread.is_null() || parameter.is_null() {
+/// Extracts the real RAGE 9 thread entry RVA from the known retail build's
+/// trampoline parameter block `[real_fn, real_arg, handle]` *before* the child
+/// thread is created. Returns `None` without dereferencing `parameter` unless
+/// `known_base` is set (known build BLAKE3 verified) and `start` matches
+/// `known_base + THREAD_TRAMPOLINE_RVA`.
+fn extract_thread_entry_rva_for(
+    known_base: Option<usize>,
+    start: *const c_void,
+    parameter: *mut c_void,
+) -> Option<usize> {
+    let base = known_base?;
+    if start.is_null() || parameter.is_null() {
         return None;
     }
-    let base = crate::runtime::main_image()?;
-    if (start as usize).wrapping_sub(base) != 0x221_5ea0 {
+    if (start as usize).wrapping_sub(base) != THREAD_TRAMPOLINE_RVA {
         return None;
     }
-    // SAFETY: title's thread-start wrapper block `[real_fn, real_arg, handle]`.
+    // SAFETY: gated on the verified known retail build (`KNOWN_BLAKE3`); the
+    // trampoline at `base + 0x221_5ea0` receives `[real_fn, real_arg, handle]`
+    // and we read it synchronously before spawning the child thread.
     let real_fn = unsafe { (parameter as *const usize).read_unaligned() };
-    let rva = real_fn.wrapping_sub(base);
+    Some(real_fn.wrapping_sub(base))
+}
+
+fn extract_thread_entry_rva(start: *const c_void, parameter: *mut c_void) -> Option<usize> {
+    let base = crate::runtime::main_image()?;
+    let known_base = crate::joinwake::known_build_base().filter(|&b| b == base);
+    extract_thread_entry_rva_for(known_base, start, parameter)
+}
+
+fn thread_id_of(thread: *mut c_void) -> Option<u32> {
+    if thread.is_null() {
+        return None;
+    }
+    // SAFETY: `GetThreadId` accepts real thread handles as well as the
+    // `GetCurrentThread()` pseudo-handle (`-2`) and returns 0 on error.
+    let tid = unsafe { windows_sys::Win32::System::Threading::GetThreadId(thread) };
+    (tid != 0).then_some(tid)
+}
+
+fn record_thread_entry(tid: u32, rva: usize) {
+    if tid == 0 {
+        return;
+    }
     let mut map = THREAD_ENTRY_RVA.lock().unwrap_or_else(|e| e.into_inner());
-    map.get_or_insert_with(HashMap::new).insert(thread as usize, rva);
-    Some(rva)
+    map.get_or_insert_with(HashMap::new).insert(tid, rva);
+}
+
+fn lookup_thread_entry(tid: u32) -> Option<usize> {
+    if tid == 0 {
+        return None;
+    }
+    THREAD_ENTRY_RVA
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(&tid).copied())
+}
+
+fn evict_thread_entry(tid: u32) {
+    if tid == 0 {
+        return;
+    }
+    let mut map = THREAD_ENTRY_RVA.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(m) = map.as_mut() {
+        m.remove(&tid);
+    }
 }
 
 /// Computes the effective Windows thread priority for a title `SetThreadPriority`
@@ -715,18 +783,24 @@ pub extern "system" fn CreateThread(
     id: *mut u32,
 ) -> *mut c_void {
     let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
-    let orig_start = start;
-    let orig_parameter = parameter;
-    let (start, parameter, wrapped) = if !start.is_null() && flush_denormals() {
+    // Extract the real entry RVA before creating the thread so the child
+    // cannot free or mutate `parameter` before we read it.
+    let entry_rva = extract_thread_entry_rva(start, parameter);
+    let (start, parameter, wrapped) = if !start.is_null() && (flush_denormals() || entry_rva.is_some()) {
         // SAFETY: the title passes a thread start routine with this signature.
         let routine = unsafe { std::mem::transmute::<*const c_void, extern "system" fn(*mut c_void) -> u32>(start) };
-        let wrapped = Box::into_raw(Box::new(Start { start: routine, parameter }));
+        let wrapped = Box::into_raw(Box::new(Start {
+            start: routine,
+            parameter,
+            track_entry_exit: entry_rva.is_some(),
+        }));
         (title_start as *const c_void, wrapped.cast::<c_void>(), Some(wrapped))
     } else {
         (start, parameter, None)
     };
     let bind_before_start = bound_to().is_some();
-    let host_flags = if bind_before_start { flags | CREATE_SUSPENDED } else { flags };
+    let suspend_for_setup = bind_before_start || entry_rva.is_some();
+    let host_flags = if suspend_for_setup { flags | CREATE_SUSPENDED } else { flags };
     let thread = create(attributes, stack, start, parameter, host_flags, id);
     if thread.is_null() {
         if let Some(wrapped) = wrapped {
@@ -734,12 +808,16 @@ pub extern "system" fn CreateThread(
             drop(unsafe { Box::from_raw(wrapped) });
         }
     } else {
-        let _ = record_thread_entry(thread, orig_start, orig_parameter);
+        if let Some(rva) = entry_rva
+            && let Some(tid) = thread_id_of(thread)
+        {
+            record_thread_entry(tid, rva);
+        }
         if bind_before_start {
             bind(thread, Side::Title);
-            if flags & CREATE_SUSPENDED == 0 {
-                host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
-            }
+        }
+        if suspend_for_setup && flags & CREATE_SUSPENDED == 0 {
+            host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
         }
     }
     thread
@@ -984,11 +1062,7 @@ fn record_at_priority<T>(
 /// mixer off LP-E cores on hybrid CPUs via `SetThreadSelectedCpuSets`.
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
     const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
-    let rva = THREAD_ENTRY_RVA
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .and_then(|m| m.get(&(thread as usize)).copied());
+    let rva = thread_id_of(thread).and_then(lookup_thread_entry);
     if rva == Some(TITLE_MIX_WORKER) && priority >= THREAD_PRIORITY_TIME_CRITICAL {
         larp_core::thread_policy::place_audio_thread(
             thread,
@@ -1352,5 +1426,79 @@ mod tests {
         // SysDependency job workers lower from +2 to 0 (NORMAL) by default, overridable via LARP_JOB_PRIO.
         assert_eq!(super::tier_priority(Some(super::TITLE_MIX_WORKER), 2, None, None, None), 0);
         assert_eq!(super::tier_priority(Some(super::TITLE_MIX_WORKER), 2, None, Some("1"), None), 1);
+    }
+
+    #[test]
+    fn extract_thread_entry_rva_gates_on_known_build_and_trampoline_rva() {
+        let base = 0x1_4000_0000usize;
+        let trampoline = (base + super::THREAD_TRAMPOLINE_RVA) as *const std::ffi::c_void;
+        let bogus_param = 0x1000usize as *mut std::ffi::c_void;
+
+        // Unknown build must never dereference `parameter`, even if `start` matches.
+        assert_eq!(super::extract_thread_entry_rva_for(None, trampoline, bogus_param), None);
+
+        // Wrong start RVA on known build must not dereference `parameter`.
+        let other_start = (base + 0x1234) as *const std::ffi::c_void;
+        assert_eq!(super::extract_thread_entry_rva_for(Some(base), other_start, bogus_param), None);
+
+        // Null parameter or null start returns None.
+        assert_eq!(super::extract_thread_entry_rva_for(Some(base), trampoline, std::ptr::null_mut()), None);
+        assert_eq!(super::extract_thread_entry_rva_for(Some(base), std::ptr::null(), bogus_param), None);
+
+        // Known build + matching trampoline extracts `[real_fn, ...]` synchronously.
+        let mut block = Box::new([base + super::TITLE_MIX_WORKER, 0xdead_beef, 0]);
+        let extracted = super::extract_thread_entry_rva_for(
+            Some(base),
+            trampoline,
+            block.as_mut_ptr().cast::<std::ffi::c_void>(),
+        );
+        // Freeing the block afterwards does not affect the already-extracted RVA.
+        drop(block);
+        assert_eq!(extracted, Some(super::TITLE_MIX_WORKER));
+    }
+
+    #[test]
+    fn thread_entry_rva_keyed_by_tid_supports_pseudo_handle_and_evicts_on_exit() {
+        use std::ffi::c_void;
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId};
+
+        assert_eq!(super::thread_id_of(std::ptr::null_mut()), None);
+
+        // Run on a dedicated thread so its TID is isolated from other parallel tests.
+        let handle = std::thread::spawn(|| {
+            // SAFETY: Win32 thread ID / pseudo-handle queries.
+            let tid = unsafe { GetCurrentThreadId() };
+            let pseudo = unsafe { GetCurrentThread() };
+            assert_eq!(super::thread_id_of(pseudo), Some(tid));
+
+            super::record_thread_entry(tid, super::SUBRENDER_WORKER);
+            assert_eq!(
+                super::thread_id_of(pseudo).and_then(super::lookup_thread_entry),
+                Some(super::SUBRENDER_WORKER)
+            );
+
+            extern "system" fn dummy_start(param: *mut c_void) -> u32 {
+                let expected = param as usize;
+                // Entry is still present while the thread body executes.
+                // SAFETY: Win32 pseudo-handle query.
+                let pseudo = unsafe { GetCurrentThread() };
+                assert_eq!(
+                    super::thread_id_of(pseudo).and_then(super::lookup_thread_entry),
+                    Some(expected)
+                );
+                7
+            }
+
+            let wrapped = Box::into_raw(Box::new(super::Start {
+                start: dummy_start,
+                parameter: super::SUBRENDER_WORKER as *mut c_void,
+                track_entry_exit: true,
+            }));
+            assert_eq!(super::title_start(wrapped.cast::<c_void>()), 7);
+
+            // Returning from `title_start` must evict the TID so a reused TID is never misclassified.
+            assert_eq!(super::lookup_thread_entry(tid), None);
+        });
+        handle.join().unwrap();
     }
 }

@@ -333,15 +333,9 @@ PSOutput main(PSInput stage_input) {
     float rough_lo   = mad(c_f0.y, saturate(mad(detail_n_packed.z, -2.0f, 1.0f)), tex4.y);
     float rough_base = saturate(mad(0.5f * saturate(mad(detail_n_packed.z, 2.0f, -1.0f)), c_f0.z, rough_lo));
 
-    float overlay_z;
-    if (0.5f > tex1.z) {
-        overlay_z = mad(2.0f * tex1.z, detail_n_packed.z, -tex1.z);
-    } else {
-        float two_one_minus_z = (1.0f - tex1.z) * 2.0f;
-        float inv_dn = 1.0f - detail_n_packed.z;
-        float top_base = mad(-2.0f * tex1.z, detail_n_packed.z, 1.0f);
-        overlay_z = mad(-two_one_minus_z, inv_dn, top_base);
-    }
+    float overlay_lo = mad(2.0f * tex1.z, detail_n_packed.z, -tex1.z);
+    float overlay_hi = mad(-(2.0f * (1.0f - tex1.z)), 1.0f - detail_n_packed.z, mad(-2.0f * tex1.z, detail_n_packed.z, 1.0f));
+    float overlay_z  = mad(overlay_hi, (tex1.z >= 0.5f) ? 1.0f : 0.0f, overlay_lo);
     float c100_overlay = c_100_z * overlay_z;
 
     float2 tex5_n = tex5 * 2.0f - 1.0f;

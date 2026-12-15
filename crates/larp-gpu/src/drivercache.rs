@@ -255,13 +255,13 @@ fn run(schedule: Schedule, mut adaptive: bool) {
         } else {
             0
         };
-        let mut skipped = 0;
+        let mut skipped = TakeOut::default();
         let earlier = done.len();
         if trim {
             for &view in &fresh {
                 let missed = take_out(view);
-                skipped += missed;
-                if missed == 0 {
+                skipped.add(missed);
+                if missed.total() == 0 {
                     done.push(view.clone());
                 }
             }
@@ -280,13 +280,14 @@ fn run(schedule: Schedule, mut adaptive: bool) {
                         break;
                     }
                     retried += 1;
-                    skipped += take_out(view);
+                    skipped.add(take_out(view));
                 }
                 if retried > 0 {
                     tracing::info!(
                         look = ?look,
                         retried,
-                        skipped,
+                        unmapped = skipped.unmapped,
+                        deferred_busy = skipped.deferred_busy,
                         after_commit_physical_mb = ?headroom(),
                         elapsed_ms = t0.elapsed().as_millis(),
                         "driver shader cache: re-trimmed views under physical RAM pressure"
@@ -308,7 +309,7 @@ fn run(schedule: Schedule, mut adaptive: bool) {
                     break;
                 }
                 retried += 1;
-                skipped += take_out(view);
+                skipped.add(take_out(view));
             }
             tracing::info!(
                 look, retried, before_commit_physical_mb = ?before_trim,
@@ -323,7 +324,11 @@ fn run(schedule: Schedule, mut adaptive: bool) {
         let Some(look) = look else {
             if !fresh.is_empty() {
                 tracing::info!(
-                    mapped_mb = mb(mapped), new_views = fresh.len(), skipped, elapsed_ms = t0.elapsed().as_millis(),
+                    mapped_mb = mb(mapped),
+                    new_views = fresh.len(),
+                    unmapped = skipped.unmapped,
+                    deferred_busy = skipped.deferred_busy,
+                    elapsed_ms = t0.elapsed().as_millis(),
                     "driver shader cache: checked new views after uncached pipeline creation"
                 );
             }
@@ -331,7 +336,8 @@ fn run(schedule: Schedule, mut adaptive: bool) {
         };
         tracing::info!(
             "driver shader cache (LARP_DRIVER_CACHE_TRIM), look {look} of {LOOKS}: {} views of {} MB mapped; new views {} \
-             {}; pieces skipped as the range was no longer that view {} (must be 0); {} ms",
+             {}; pieces skipped as the range was no longer that view {} (must be 0); pieces deferred while pipeline \
+             compilation was busy {}; {} ms",
             views.len(),
             mb(mapped),
             fresh.len(),
@@ -348,7 +354,8 @@ fn run(schedule: Schedule, mut adaptive: bool) {
                     mb(back),
                 )
             },
-            skipped,
+            skipped.unmapped,
+            skipped.deferred_busy,
             t0.elapsed().as_millis(),
         );
     };
@@ -693,26 +700,47 @@ fn wait_for_idle(mut is_busy: impl FnMut() -> bool, mut sleep: impl FnMut(Durati
     true
 }
 
+/// Piece counts not trimmed by [`take_out`], separating busy-compilation
+/// deferrals from actual address-space changes (`still_view` / `mapped_path`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TakeOut {
+    deferred_busy: u64,
+    unmapped: u64,
+}
+
+impl TakeOut {
+    fn total(self) -> u64 {
+        self.deferred_busy + self.unmapped
+    }
+
+    fn add(&mut self, other: Self) {
+        self.deferred_busy += other.deferred_busy;
+        self.unmapped += other.unmapped;
+    }
+}
+
 /// Takes `[base, base + len)` out of the working set, [`PIECE`] bytes at a
 /// time with 2 ms between, each piece only while the range is still that
-/// view and no pipeline compilation is active. Returns the pieces skipped.
-fn take_out(view: &CacheView) -> u64 {
+/// view and no pipeline compilation is active. Returns separate counts of
+/// pieces deferred due to active pipeline compilation vs skipped because the
+/// range was no longer that view.
+fn take_out(view: &CacheView) -> TakeOut {
     use windows_sys::Win32::System::Memory::VirtualUnlock;
     let mut at = view.base;
     let Some(end) = view.base.checked_add(view.len) else {
-        return view.len.div_ceil(PIECE) as u64;
+        return TakeOut { deferred_busy: 0, unmapped: view.len.div_ceil(PIECE) as u64 };
     };
-    let mut skipped = 0;
+    let mut out = TakeOut::default();
     while at < end {
         if !wait_for_idle(crate::pipeline::make::busy, std::thread::sleep) {
-            skipped += (end - at).div_ceil(PIECE) as u64;
+            out.deferred_busy += (end - at).div_ceil(PIECE) as u64;
             break;
         }
         let n = PIECE.min(end - at);
         if !still_view(view, at, at + n - 1)
             || mapped_path(at).as_deref() != Some(view.path.as_str())
         {
-            skipped += (end - at).div_ceil(PIECE) as u64;
+            out.unmapped += (end - at).div_ceil(PIECE) as u64;
             break;
         }
         // SAFETY: a view of the process's own, checked just above; on memory
@@ -722,7 +750,7 @@ fn take_out(view: &CacheView) -> u64 {
         at += n;
         std::thread::sleep(Duration::from_millis(2));
     }
-    skipped
+    out
 }
 
 #[cfg(test)]
@@ -986,7 +1014,7 @@ mod tests {
             len: PIECE + PAGE,
             path: String::new(),
         };
-        assert_eq!(take_out(&view), 2);
+        assert_eq!(take_out(&view), TakeOut { deferred_busy: 0, unmapped: 2 });
     }
 
     #[test]

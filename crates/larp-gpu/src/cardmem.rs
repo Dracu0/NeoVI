@@ -269,7 +269,7 @@ fn refresh_look(l: &mut Look) -> (Option<Figures>, bool) {
         let next = next_tight_budget(prev, f.budget);
         TIGHT_BUDGET.store(if next { TIGHT_YES } else { TIGHT_NORMAL }, Relaxed);
     }
-    let over = l.figures.is_some_and(|f| f.budget != 0 && (f.used > f.target() || over_placement_cap(f)));
+    let over = l.figures.is_some_and(texheap_over_budget);
     let entered_over = crate::texheap::set_over_budget(over);
     l.heaps = next_heaps;
     l.placed_look = next_look;
@@ -280,6 +280,13 @@ fn refresh_look(l: &mut Look) -> (Option<Figures>, bool) {
         add(LOOKS_OVER, 1);
     }
     (l.figures, entered_over)
+}
+
+/// Whether D3D12MA should immediately destroy empty texture-pool blocks.
+/// Gated strictly on `used > target` (not `placement_cap`) so 6–8 GB GPUs do
+/// not thrash-destroy and re-allocate empty pool blocks while still below target.
+fn texheap_over_budget(f: Figures) -> bool {
+    f.budget != 0 && f.used > f.target()
 }
 
 /// Sample after a large allocation without resetting this frame's placement accounting.
@@ -2335,5 +2342,25 @@ mod tests {
         // No baseline -> never carry.
         assert_eq!(carry_units_for_refresh(None, Some(5 * GIB), 0, 1024, 64 << 20), 0);
         assert_eq!(carry_units_for_refresh(Some(5 * GIB), None, 0, 1024, 64 << 20), 0);
+    }
+
+    #[test]
+    fn texheap_over_budget_waits_until_used_exceeds_target() {
+        let budget = 7 * GIB;
+        let cap = placement_cap(budget, true);
+        let f_zero = Figures { system: 0, budget: 0, used: 1 };
+        assert!(!texheap_over_budget(f_zero));
+
+        // Past placement_cap (with FG/upscaler headroom) but still below target:
+        // must NOT trigger D3D12MA immediate empty-block destruction.
+        let f_between = Figures { system: budget, budget, used: cap + (256 << 20) };
+        assert!(f_between.used > cap && f_between.used < f_between.target());
+        assert!(!texheap_over_budget(f_between));
+
+        let f_at = Figures { system: budget, budget, used: f_between.target() };
+        assert!(!texheap_over_budget(f_at));
+
+        let f_over = Figures { system: budget, budget, used: f_between.target() + 1 };
+        assert!(texheap_over_budget(f_over));
     }
 }

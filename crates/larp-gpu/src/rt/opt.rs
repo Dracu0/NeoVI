@@ -263,6 +263,9 @@ pub(super) fn prebuild_asked(info: &D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREB
     if !matches!(PENDING.with(|p| p.replace(Pending::Nothing)), Pending::Keep) {
         return;
     }
+    if info.ResultDataMaxSizeInBytes == 0 {
+        return;
+    }
     let misses = MEMO_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
     let evicted = KEY.with(|k| {
         MEMO.lock()
@@ -322,6 +325,17 @@ impl LeanDeduper {
 }
 
 // ---- NO_POSITIONS ----
+//
+// Limitation with `LARP_SHADER_REPLACE=0`:
+// When `LARP_OPT_RT_NO_POSITIONS=1` and `LARP_SHADER_REPLACE=0`, BLAS builds
+// skip copying triangle positions into the RT positions pool under the
+// assumption that no replacement shaders will sample it. Calling `pool_asked()`
+// late (after BLASes have already been built) flips `POOL_WANTED` to `true`
+// for *subsequent* BLAS builds only; it does NOT retroactively backfill
+// positions for already-built BLASes. Any consumer that needs the positions
+// pool while `LARP_SHADER_REPLACE=0` must either set
+// `LARP_OPT_RT_NO_POSITIONS=0` or call `pool_asked()` before the first BLAS
+// build.
 
 static POOL_WANTED: AtomicBool = AtomicBool::new(false);
 
@@ -338,12 +352,19 @@ pub(super) fn copied_triangles(triangles: u64) -> u64 {
     effective_copied_triangles(triangles, s.no_positions, s.replace_off, POOL_WANTED.load(Ordering::Relaxed))
 }
 
+/// Records that a consumer requested the RT positions pool.
+///
+/// Note: when `LARP_OPT_RT_NO_POSITIONS=1` and `LARP_SHADER_REPLACE=0`, a late
+/// call only re-enables BLAS position copies for future builds and cannot
+/// backfill BLASes that were already built while `POOL_WANTED` was `false`.
 pub(super) fn pool_asked() {
     let s = switches();
     if !(s.no_positions && s.replace_off) || POOL_WANTED.swap(true, Ordering::Relaxed) {
         return;
     }
-    tracing::warn!("RT positions pool requested while LARP_SHADER_REPLACE=0; re-enabling BLAS position copies");
+    tracing::warn!(
+        "RT positions pool requested while LARP_SHADER_REPLACE=0; re-enabling BLAS position copies for future builds only (already-built BLASes are not backfilled)"
+    );
 }
 
 // ---- ONE_READ ----
@@ -539,6 +560,17 @@ mod tests {
         let [answered, missed, _] = memo_counts();
         assert!(answered >= 1);
         assert!(missed >= 1);
+    }
+
+    #[test]
+    fn prebuild_memo_skips_zero_result_size() {
+        let g = [triangles(0x4000, 0x5000, 0x6000, 17, 51)];
+        let inputs = bottom(&g, 0x15);
+        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+        assert!(!prebuild_known(&inputs, &g, &mut info));
+        let zero_result = words_info([0, 4096, 1024]);
+        prebuild_asked(&zero_result);
+        assert!(!prebuild_known(&inputs, &g, &mut info));
     }
 
     #[test]

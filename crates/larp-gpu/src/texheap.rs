@@ -453,11 +453,9 @@ pub(crate) fn trim_empty() -> u64 {
 
 /// Refreshes card-memory figures (which syncs D3D12MA's over-budget flag under
 /// `cardmem::LOOK`) and releases empty retained texture-pool blocks whenever
-/// card usage exceeds target or `cardmem::placement_cap_now` (before shadow
-/// copies spill into shared system RAM).
+/// card usage exceeds `target` (`f.used > f.target()`).
 pub(crate) fn trim_empty_if_over_target() -> u64 {
-    let over = crate::cardmem::figures()
-        .is_some_and(|f| f.budget != 0 && (f.used > f.target() || crate::cardmem::over_placement_cap(f)));
+    let over = crate::cardmem::figures().is_some_and(|f| f.budget != 0 && f.used > f.target());
     if !over {
         return 0;
     }

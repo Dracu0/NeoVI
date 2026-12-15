@@ -20235,13 +20235,17 @@ fn sync_display_state(p: &mut Presenter) {
                 "display: monitor or refresh rate changed"
             );
             crate::hdr::invalidate_cache();
-            if crate::hdr::hdr_enabled()
+            let dlssg_released = if crate::hdr::hdr_enabled()
                 || crate::hdr::hdr_active()
                 || crate::hdr::scrgb_active()
             {
+                let released = crate::streamline::dlssg_release_for_display_change();
                 crate::hdr::apply_swap_chain(&p.swap_chain, p.format);
-            }
-            crate::dlssfg::notify_display_changed(current.refresh_hz);
+                released
+            } else {
+                false
+            };
+            crate::dlssfg::notify_display_changed(current.refresh_hz, dlssg_released);
         }
     }
 }

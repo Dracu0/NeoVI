@@ -11,7 +11,10 @@
 //! byte-for-byte before any hook is installed.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU32, AtomicU64, AtomicUsize,
+    Ordering::{Acquire, Relaxed, Release},
+};
 use std::time::{Duration, Instant};
 
 use larp_loader::callhook::{self, Regs};
@@ -112,6 +115,16 @@ static MODE: AtomicU32 = AtomicU32::new(0);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static POOLS_OK: AtomicBool = AtomicBool::new(false);
 static BASE: AtomicUsize = AtomicUsize::new(0);
+static KNOWN_BUILD_BASE: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns the mapped base address of the title image if [`install`] verified
+/// that its BLAKE3 hash matches [`KNOWN_BLAKE3`].
+pub(crate) fn known_build_base() -> Option<usize> {
+    match KNOWN_BUILD_BASE.load(Acquire) {
+        0 => None,
+        base => Some(base),
+    }
+}
 static MAIN_TID: AtomicU32 = AtomicU32::new(0);
 static MARK_MS: AtomicU64 = AtomicU64::new(12);
 static TICKS_PER_MS: AtomicU64 = AtomicU64::new(1);
@@ -421,12 +434,14 @@ unsafe fn verify_pools(base: usize) -> bool {
 /// # Safety
 /// `base` is the mapped title image and no title code runs yet.
 pub unsafe fn install(blake3_hex: &str, base: usize) {
+    let known_build = blake3_hex.eq_ignore_ascii_case(KNOWN_BLAKE3);
+    KNOWN_BUILD_BASE.store(if known_build { base } else { 0 }, Release);
     let mode = requested();
     if mode == Mode::Off {
         tracing::info!("join wake (LARP_JOIN_WAKE=0): disabled");
         return;
     }
-    if !blake3_hex.eq_ignore_ascii_case(KNOWN_BLAKE3) {
+    if !known_build {
         return;
     }
     // SAFETY: mapped image before title execution.
@@ -442,12 +457,15 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     TICKS_PER_MS.store(((tsc().wrapping_sub(t0) * 1000) / elapsed_us).max(1), Relaxed);
 
     // SAFETY: bytes verified above; no title threads running yet.
-    if let Err(e) = unsafe { callhook::hook_entry(base + WAIT_END, &WAIT_END_BYTES, ended) } {
-        tracing::warn!("join wake: failed to hook join end ({e}); nothing placed");
-        return;
-    }
+    // Hook `WAIT_RESET` first so a failure there leaves nothing patched.
     if let Err(e) = unsafe { callhook::hook_entry(base + WAIT_RESET, &WAIT_RESET_PROLOGUE, wait_entered) } {
         tracing::warn!("join wake: failed to hook TaskGraph_WaitAndReset ({e}); nothing placed");
+        return;
+    }
+    if let Err(e) = unsafe { callhook::hook_entry(base + WAIT_END, &WAIT_END_BYTES, ended) } {
+        tracing::warn!(
+            "join wake: failed to hook join end ({e}); join wake disabled (TaskGraph_WaitAndReset hook remains inactive)"
+        );
         return;
     }
     MODE.store(
@@ -507,6 +525,7 @@ mod tests {
         // SAFETY: unknown hash returns before touching `base`.
         unsafe { install("0000000000000000000000000000000000000000000000000000000000000000", 0) };
         assert!(!ACTIVE.load(Relaxed));
+        assert_eq!(known_build_base(), None);
     }
 
     #[test]

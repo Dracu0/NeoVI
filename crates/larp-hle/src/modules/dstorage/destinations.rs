@@ -15,7 +15,8 @@ pub(super) struct Destinations {
 impl Destinations {
     fn key((at, len): (usize, usize)) -> (usize, (usize, usize)) {
         let len = len.max(1);
-        (len.ilog2() as usize, (at, at.saturating_add(len)))
+        let class = (len.ilog2() as usize).min(31);
+        (class, (at, at.saturating_add(len)))
     }
 
     pub(super) fn add(&mut self, dest: Option<(usize, usize)>) {
@@ -46,8 +47,12 @@ impl Destinations {
         while active != 0 {
             let class = active.trailing_zeros() as usize;
             active &= active - 1;
-            let max_len = (1usize << (class + 1)) - 1;
-            let first = at.saturating_sub(max_len - 1);
+            let first = if class == 31 {
+                0
+            } else {
+                let max_len = (1usize << (class + 1)) - 1;
+                at.saturating_sub(max_len - 1)
+            };
             if self.ranges[class]
                 .range((first, 0)..(end, 0))
                 .rev()
@@ -150,6 +155,25 @@ mod tests {
     #[test]
     fn indexed_pager_queries_match_scanning_a_mixed_storage_batch() {
         replay(500, 2048, false);
+    }
+
+    #[test]
+    fn oversized_lengths_above_u32_max_do_not_panic_and_still_match() {
+        let mut idx = Destinations::default();
+        let over_u32 = (u32::MAX as usize).saturating_add(0x1000);
+        idx.add(Some((0x1000, over_u32)));
+        assert!(idx.meets(0x1000, 1));
+        assert!(idx.meets((u32::MAX as usize).saturating_add(0x1500), 1));
+        assert!(!idx.meets(0x1000usize.saturating_add(over_u32), 1));
+        idx.remove(Some((0x1000, over_u32)));
+        assert_eq!(idx.nonempty, 0);
+
+        idx.add(Some((0x100, usize::MAX)));
+        assert!(idx.meets(0x100, 1));
+        assert!(idx.meets(usize::MAX - 1, 1));
+        assert!(!idx.meets(0, 0x100));
+        idx.remove(Some((0x100, usize::MAX)));
+        assert_eq!(idx.nonempty, 0);
     }
 
     #[test]

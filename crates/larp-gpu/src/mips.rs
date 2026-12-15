@@ -2624,7 +2624,7 @@ impl Store {
         self.limit = kept_limit(f.target(), kept_cap());
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
-        let asked = trim_asked_bytes(f, crate::cardmem::placement_cap_now(f));
+        let asked = trim_asked_bytes(f, crate::cardmem::placement_cap_now(f), self.limit);
         if asked == 0 {
             return;
         }
@@ -2721,10 +2721,19 @@ impl Store {
 /// keep `used + reserve` under `target`, and also reclaim kept textures once
 /// `used` crosses `placement_cap` so shadow windows and staging buffers do not
 /// spill into shared system RAM while unused kept textures sit in VRAM.
-fn trim_asked_bytes(f: crate::cardmem::Figures, placement_cap: u64) -> u64 {
+///
+/// While `f.used <= f.target()`, cap the `over_placement` reclaim request at
+/// `kept_limit / 2` so `Store::trim` leaves half the kept-texture cache intact
+/// instead of draining it to 0 while chasing `heaps - taken` below `target`.
+fn trim_asked_bytes(f: crate::cardmem::Figures, placement_cap: u64, kept_limit: u64) -> u64 {
     let over_target = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
     let over_placement = if f.budget != 0 {
-        f.used.saturating_sub(placement_cap)
+        let raw = f.used.saturating_sub(placement_cap);
+        if f.used <= f.target() {
+            raw.min(kept_limit / 2)
+        } else {
+            raw
+        }
     } else {
         0
     };
@@ -4781,19 +4790,27 @@ mod kept_limit_tests {
         let budget = 7u64 << 30;
         let cap = (budget / 10 * 8) - (512 << 20); // 8 GB card with FG/RR (~5.1 GiB)
         let f_under = Figures { budget, system: budget, used: cap };
-        assert_eq!(trim_asked_bytes(f_under, cap), 0);
+        let limit = kept_limit(f_under.target(), None);
+        assert_eq!(trim_asked_bytes(f_under, cap, limit), 0);
 
-        // Above placement cap (5.7 GiB > 5.1 GiB) but still below target (~6.8 GiB):
-        // actively reclaim kept textures instead of letting shadow copies spill to shared RAM.
+        // Modestly past placement cap (64 MiB < limit / 2) and below target:
+        // asks for the exact placement overrun.
+        let f_small = Figures { budget, system: budget, used: cap + (64 << 20) };
+        assert_eq!(trim_asked_bytes(f_small, cap, limit), 64 << 20);
+
+        // Far past placement cap (600 MiB > limit / 2) while still below target:
+        // cap over_placement at limit / 2 so Store::trim does not drain the entire
+        // kept-texture cache to 0 chasing an unreachable free-space target.
         let used = cap + (600 << 20);
         let f_spill = Figures { budget, system: budget, used };
         assert!(used + f_spill.reserve() < f_spill.target());
-        assert_eq!(trim_asked_bytes(f_spill, cap), 600 << 20);
+        assert_eq!(trim_asked_bytes(f_spill, cap, limit), limit / 2);
 
-        // When over-target demand exceeds placement-cap overrun, take the larger demand.
+        // Once used exceeds target, over_placement is uncapped and the larger
+        // of over_target and over_placement is requested.
         let f_high = Figures { budget, system: budget, used: budget };
         assert_eq!(
-            trim_asked_bytes(f_high, cap),
+            trim_asked_bytes(f_high, cap, limit),
             (f_high.used + f_high.reserve() - f_high.target()).max(f_high.used - cap)
         );
     }

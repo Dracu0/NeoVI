@@ -68,6 +68,18 @@ fn scrgb_for_color_space(format: DXGI_FORMAT, cs: DXGI_COLOR_SPACE_TYPE, ok: boo
     ok && format == DXGI_FORMAT_R16G16B16A16_FLOAT && cs == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
 }
 
+fn target_color_space(format: DXGI_FORMAT, hdr_display: bool) -> DXGI_COLOR_SPACE_TYPE {
+    if hdr_display {
+        if format == DXGI_FORMAT_R10G10B10A2_UNORM {
+            return DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+        }
+        if format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+            return DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+        }
+    }
+    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+}
+
 /// Status string for the in-game F10 settings menu.
 pub fn status() -> String {
     if hdr_active() {
@@ -339,11 +351,16 @@ pub fn display_info() -> Option<[f32; 3]> {
     info
 }
 
-/// Configures the swap chain color space for HDR10 when HDR10 is active
-/// on the output containing `swap_chain` and the back buffer is 10-bit
-/// (`DXGI_FORMAT_R10G10B10A2_UNORM`).
+/// Configures the swap chain color space for HDR10 (`DXGI_FORMAT_R10G10B10A2_UNORM`)
+/// or linear scRGB (`DXGI_FORMAT_R16G16B16A16_FLOAT`) when HDR is active on the
+/// output containing `swap_chain`, falling back to SDR (`G22_NONE_P709`) otherwise.
 pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT) {
-    let info = if hdr_enabled() && format == DXGI_FORMAT_R10G10B10A2_UNORM {
+    let query_hdr = match format {
+        DXGI_FORMAT_R10G10B10A2_UNORM => hdr_enabled(),
+        DXGI_FORMAT_R16G16B16A16_FLOAT => hdr_enabled() || scrgb_active(),
+        _ => false,
+    };
+    let info = if query_hdr {
         match swap_chain_output_desc(swap_chain) {
             Some(d) => {
                 let info = info_from_desc(&d);
@@ -359,16 +376,13 @@ pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT
     } else {
         None
     };
-    let want_hdr = info.is_some();
-    let cs = if want_hdr {
-        DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
-    } else {
-        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
-    };
+    let cs = target_color_space(format, info.is_some());
+    let want_hdr = cs == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+    let want_scrgb = cs == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
     let ok = unsafe { swap_chain.SetColorSpace1(cs) }.is_ok();
     let now_hdr = want_hdr && ok;
     let now_scrgb = scrgb_for_color_space(format, cs, ok);
-    SCRGB_ACTIVE.store(now_scrgb, Ordering::Relaxed);
+    let was_scrgb = SCRGB_ACTIVE.swap(now_scrgb, Ordering::Relaxed);
     let was_hdr = HDR_ACTIVE.swap(now_hdr, Ordering::Relaxed);
     if now_hdr {
         if let (Some(info), Ok(sc4)) = (info, swap_chain.cast::<IDXGISwapChain4>()) {
@@ -397,9 +411,16 @@ pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT
         {
             tracing::debug!(error = %e, "swap chain: HDR10 metadata not cleared");
         }
-        if want_hdr {
+        if now_scrgb {
+            tracing::info!(
+                paper_white = paper_white(),
+                "swap chain: scRGB (DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) active"
+            );
+        } else if want_hdr {
             tracing::warn!("swap chain: SetColorSpace1(HDR10) failed; presenting SDR");
-        } else if was_hdr && ok {
+        } else if want_scrgb {
+            tracing::warn!("swap chain: SetColorSpace1(scRGB) failed; presenting SDR");
+        } else if (was_hdr || was_scrgb) && ok {
             tracing::info!("swap chain: reverted to SDR (DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)");
         }
     }
@@ -467,6 +488,32 @@ mod tests {
             DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
             true,
         ));
+    }
+
+    #[test]
+    fn target_color_space_preserves_scrgb_on_hdr_display() {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+
+        let scrgb = target_color_space(DXGI_FORMAT_R16G16B16A16_FLOAT, true);
+        assert_eq!(scrgb, DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709);
+        assert!(scrgb_for_color_space(DXGI_FORMAT_R16G16B16A16_FLOAT, scrgb, true));
+
+        let sdr_fp16 = target_color_space(DXGI_FORMAT_R16G16B16A16_FLOAT, false);
+        assert_eq!(sdr_fp16, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+        assert!(!scrgb_for_color_space(DXGI_FORMAT_R16G16B16A16_FLOAT, sdr_fp16, true));
+
+        assert_eq!(
+            target_color_space(DXGI_FORMAT_R10G10B10A2_UNORM, true),
+            DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+        );
+        assert_eq!(
+            target_color_space(DXGI_FORMAT_R10G10B10A2_UNORM, false),
+            DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+        );
+        assert_eq!(
+            target_color_space(DXGI_FORMAT_R8G8B8A8_UNORM, true),
+            DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+        );
     }
 
     #[test]
