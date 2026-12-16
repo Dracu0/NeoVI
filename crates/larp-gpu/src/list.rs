@@ -1533,7 +1533,7 @@ mod stand_in {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
-    use windows::core::{Interface, s};
+    use windows::core::s;
 
     use crate::host::HostList;
     use crate::object::This;
@@ -2551,15 +2551,8 @@ void main(uint3 id : SV_DispatchThreadID) {
         };
         let msaa_src = from_desc.SampleDesc.Count > 1;
         let clip_resolve = msaa_src && (src_ext.0, src_ext.1) != (width, height);
-        let list1 = if clip_resolve {
-            let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() else {
-                warn_unsupported("clipped MSAA resolve requires ID3D12GraphicsCommandList1", dst, src, mode);
-                return;
-            };
-            Some(list1)
-        } else {
-            None
-        };
+        let list1: Option<&ID3D12GraphicsCommandList1> =
+            clip_resolve.then(|| -> &ID3D12GraphicsCommandList1 { &list.list7 });
         let src_copy = crate::resource::host_copy_made(src);
         let dst_copy = crate::resource::host_copy_made(dst);
         let src_managed = src_copy.as_ref().is_some_and(|c| c.rest().is_none());
@@ -3668,7 +3661,6 @@ extern "system" fn resolve(
             D3D12_RESOLVE_MODE_AVERAGE, ID3D12GraphicsCommandList1,
         };
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
-        use windows::core::Interface;
         const RESOLVE_DEST: u32 = 0x1000;
         const RESOLVE_SOURCE: u32 = 0x2000;
         if crate::resource::stands_in(dst) != crate::resource::stands_in(src) {
@@ -3698,7 +3690,8 @@ extern "system" fn resolve(
             if dest == source {
                 list.list
                     .ResolveSubresource(to, dst_sub, from, src_sub, format);
-            } else if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
+            } else {
+                let list1: &ID3D12GraphicsCommandList1 = &list.list7;
                 // The console clips a larger source to the destination.
                 let rect = RECT {
                     left: 0,

@@ -815,16 +815,32 @@ fn backbuffer_target(
     }
 }
 
-fn backbuffer_budget_for(w: u32, h: u32, ui: Option<(u32, u32)>, separate_4k: bool) -> Option<u32> {
+fn backbuffer_budget_for(
+    w: u32,
+    h: u32,
+    ui: Option<(u32, u32)>,
+    mode: larp_hle::settings::UiPlaneMode,
+) -> Option<u32> {
     if w == 0 || h == 0 {
         return None;
     }
     let surface = |w: u32, h: u32| u64::from(w.div_ceil(128)) * u64::from(h.div_ceil(128)) * 0x10000;
-    let ui_plane = if ui.is_none() && (w, h) == (3840, 2160) && !separate_4k {
-        0
-    } else {
-        let (ui_w, ui_h) = ui.unwrap_or_else(|| larp_game::settings::ui_plane(w, h));
-        2 * surface(ui_w, ui_h)
+    let ui_plane = match mode {
+        larp_hle::settings::UiPlaneMode::Off => 0,
+        larp_hle::settings::UiPlaneMode::Force4k => {
+            let (ui_w, ui_h) = ui.unwrap_or_else(|| {
+                if larp_game::settings::title_lists(w, h) {
+                    (3840, 2160)
+                } else {
+                    larp_game::settings::ui_plane(w, h)
+                }
+            });
+            2 * surface(ui_w, ui_h)
+        }
+        larp_hle::settings::UiPlaneMode::Auto => {
+            let (ui_w, ui_h) = ui.unwrap_or_else(|| larp_game::settings::ui_plane(w, h));
+            2 * surface(ui_w, ui_h)
+        }
     };
     u32::try_from((ui_plane + 2 * surface(w, h)).next_multiple_of(0x20_0000)).ok()
 }
@@ -837,8 +853,8 @@ fn patch_backbuffer_budget(
     h: u32,
     ui: Option<(u32, u32)>,
 ) -> bool {
-    let separate_4k = larp_hle::settings::separate_ui_plane_4k();
-    let Some(size) = backbuffer_budget_for(w, h, ui, separate_4k) else { return false };
+    let mode = larp_hle::settings::ui_plane_mode();
+    let Some(size) = backbuffer_budget_for(w, h, ui, mode) else { return false };
     let mut patched = 0;
     for &(rva, opcode, stock) in sites {
         let code = |n: u32| {
@@ -3546,6 +3562,7 @@ mod range_allocator_tests {
 mod backbuffer_budget_tests {
     use super::{backbuffer_budget_for, backbuffer_target, budget_now};
     use crate::mods::UltrawideTarget;
+    use larp_hle::settings::UiPlaneMode;
 
     #[test]
     fn only_listed_sizes_are_budgeted_before_the_title_runs() {
@@ -3563,24 +3580,34 @@ mod backbuffer_budget_tests {
 
     #[test]
     fn budgets_match_the_title_at_every_listed_output() {
-        // Series X stock (two 4K buffers) with 1-plane opt-out, 2-plane 4K (four 4K buffers),
-        // and Series S stock (1080p + the UI plane's 4K set).
-        assert_eq!(backbuffer_budget_for(3840, 2160, None, false), Some(0x0400_0000));
-        assert_eq!(backbuffer_budget_for(3840, 2160, None, true), Some(0x0800_0000));
-        assert_eq!(backbuffer_budget_for(1920, 1080, None, true), Some(0x0520_0000));
-        assert_eq!(backbuffer_budget_for(2560, 1440, None, true), Some(0x05E0_0000));
-        assert_eq!(backbuffer_budget_for(1664, 936, None, true), Some(0x04E0_0000));
-        assert_eq!(backbuffer_budget_for(1280, 720, None, true), Some(0x0480_0000));
-        assert_eq!(backbuffer_budget_for(0, 0, None, true), None);
+        // Off disables the separate UI plane at all resolutions.
+        assert_eq!(backbuffer_budget_for(3840, 2160, None, UiPlaneMode::Off), Some(0x0400_0000));
+        assert_eq!(backbuffer_budget_for(2560, 1440, None, UiPlaneMode::Off), Some(0x01E0_0000));
+        assert_eq!(backbuffer_budget_for(1920, 1080, None, UiPlaneMode::Off), Some(0x0120_0000));
+        assert_eq!(backbuffer_budget_for(1664, 936, None, UiPlaneMode::Off), Some(0x00E0_0000));
+        assert_eq!(backbuffer_budget_for(1280, 720, None, UiPlaneMode::Off), Some(0x0080_0000));
+        // Auto keeps 4K UI above 1080p and matches output 1:1 at <= 1080p.
+        assert_eq!(backbuffer_budget_for(3840, 2160, None, UiPlaneMode::Auto), Some(0x0800_0000));
+        assert_eq!(backbuffer_budget_for(2560, 1440, None, UiPlaneMode::Auto), Some(0x05E0_0000));
+        assert_eq!(backbuffer_budget_for(1920, 1080, None, UiPlaneMode::Auto), Some(0x0220_0000));
+        assert_eq!(backbuffer_budget_for(1664, 936, None, UiPlaneMode::Auto), Some(0x01A0_0000));
+        assert_eq!(backbuffer_budget_for(1280, 720, None, UiPlaneMode::Auto), Some(0x0100_0000));
+        // Force4k keeps the legacy 4K UI plane even at <= 1080p.
+        assert_eq!(backbuffer_budget_for(3840, 2160, None, UiPlaneMode::Force4k), Some(0x0800_0000));
+        assert_eq!(backbuffer_budget_for(1920, 1080, None, UiPlaneMode::Force4k), Some(0x0520_0000));
+        assert_eq!(backbuffer_budget_for(2560, 1440, None, UiPlaneMode::Force4k), Some(0x05E0_0000));
+        assert_eq!(backbuffer_budget_for(1664, 936, None, UiPlaneMode::Force4k), Some(0x04E0_0000));
+        assert_eq!(backbuffer_budget_for(1280, 720, None, UiPlaneMode::Force4k), Some(0x0480_0000));
+        assert_eq!(backbuffer_budget_for(0, 0, None, UiPlaneMode::Auto), None);
     }
 
     #[test]
     fn budgets_at_16_10_hold_the_larger_ui_plane() {
         // The output's two buffers and the UI plane's two at 3840x2400, or
         // 3878x2424 (31x19 tiles) with the native-scale pause map adjustment.
-        assert_eq!(backbuffer_budget_for(2560, 1600, None, true), Some(0x0680_0000));
-        assert_eq!(backbuffer_budget_for(1920, 1200, None, true), Some(0x05A0_0000));
-        assert_eq!(backbuffer_budget_for(3840, 2400, None, true), Some(0x0920_0000));
+        assert_eq!(backbuffer_budget_for(2560, 1600, None, UiPlaneMode::Auto), Some(0x0680_0000));
+        assert_eq!(backbuffer_budget_for(1920, 1200, None, UiPlaneMode::Auto), Some(0x05A0_0000));
+        assert_eq!(backbuffer_budget_for(3840, 2400, None, UiPlaneMode::Auto), Some(0x0920_0000));
     }
 
     #[test]
@@ -3604,10 +3631,10 @@ mod backbuffer_budget_tests {
         ] {
             let ui = larp_ultrawide::ui_size((w, h));
             assert_eq!(ui, larp_game::settings::ui_plane(w, h));
-            assert_eq!(backbuffer_budget_for(w, h, Some(ui), true), Some(expected), "{w}x{h}");
+            assert_eq!(backbuffer_budget_for(w, h, Some(ui), UiPlaneMode::Auto), Some(expected), "{w}x{h}");
         }
-        assert_eq!(backbuffer_budget_for(3440, 1440, Some((6450, 2700)), true), Some(0x0B60_0000));
-        assert_eq!(backbuffer_budget_for(3840, 2160, Some((3840, 2160)), true), Some(0x0800_0000));
+        assert_eq!(backbuffer_budget_for(3440, 1440, Some((6450, 2700)), UiPlaneMode::Auto), Some(0x0B60_0000));
+        assert_eq!(backbuffer_budget_for(3840, 2160, Some((3840, 2160)), UiPlaneMode::Auto), Some(0x0800_0000));
     }
 
     #[test]

@@ -55,9 +55,9 @@ use crate::draw::{IndexView, VertexView};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
-/// Words after which a stream is handed to the translating threads (384:
-/// the best of 128, 384, 1024 and 4096 at a heavy spot).
-const CHUNK: usize = 384;
+/// Words after which a stream is handed to the translating threads (768 to
+/// halve `recording.inner`/`READY` mutex handoffs).
+const CHUNK: usize = 768;
 
 fn chunk() -> usize {
     CHUNK
@@ -67,18 +67,23 @@ fn chunk() -> usize {
 /// more share the last.
 const MOST_THREADS: usize = 32;
 
+fn defer_lists_enabled(asked: Option<&str>, cpus: usize) -> bool {
+    match asked {
+        Some("0" | "off" | "false" | "no") => false,
+        Some("") | None => cpus > 12,
+        Some(_) => true,
+    }
+}
+
 /// Whether list calls are only written down (`LARP_DEFER_LISTS=1`, with a
-/// host device).
+/// host device). Defaults to off on <=12T CPUs (direct recording) and on
+/// above 12T unless `LARP_DEFER_LISTS` is set explicitly.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let asked = std::env::var("LARP_DEFER_LISTS").ok().map(|v| v.trim().to_ascii_lowercase());
         let auto = asked.as_deref() == Some("auto");
-        // Use `LARP_DEFER_LISTS=0` or `off` to disable deferred recording.
-        let enabled = match asked.as_deref() {
-            Some("0" | "off" | "false" | "no") => false,
-            _ => true,
-        };
+        let enabled = defer_lists_enabled(asked.as_deref(), logical_cpus());
         if !enabled {
             return false;
         }
@@ -371,9 +376,9 @@ impl Front {
 static WORDS: Mutex<Pool> = Mutex::new(Pool::new());
 
 /// The most bytes of streams [`WORDS`] keeps: a stream is usually made with
-/// `chunk() + 256` words (5 KiB), so 1,024 of them are 5 MiB. Without a
+/// `chunk() + 256` words (8 KiB), so 1,024 of them are 8 MiB. Without a
 /// ceiling in bytes, 1,024 streams grown to `16 * CHUNK` words would be kept
-/// for good (48 MiB).
+/// for good (96 MiB).
 const POOL_BYTES: usize = 8 << 20;
 
 /// Streams kept to use again, at most 1,024 and [`POOL_BYTES`].
@@ -590,13 +595,15 @@ fn handoff(
     Some(next)
 }
 
-/// Translator priority policy (`LARP_THIN_PRIORITY`):
-/// - `Demand` (default / `demand` / `auto`): steady-state `NORMAL` (0) so idle or
-///   background list translation never preempts title job/recording threads on busy
-///   6C/8C CPUs (#2091), with instant priority inheritance to `ABOVE_NORMAL` (+1)
-///   only while translating a `required` recording for a blocked submission (or a
-///   recording a waiter is actively blocked on).
+/// Translator priority policy (`LARP_THIN_PRIORITY` / `LARP_DEFER_LISTS_PRIORITY`):
+/// - On `<= 12` logical CPUs: defaults to `AboveNormal` (+1) so `larp-list-*`
+///   consumers match `ABOVE_NORMAL` subrender producers and are never starved
+///   until `thin::submitted()` (fixing 15-101 ms `thin_wait_ms` priority inversion).
+/// - On `> 12` logical CPUs: defaults to `Demand` (steady-state `NORMAL` (0)
+///   with instant priority inheritance to `ABOVE_NORMAL` (+1) while translating
+///   a `required` recording or one a waiter is blocked on).
 /// - `Normal` (`0` / `normal` / `off`): strictly `NORMAL` (0) at all times.
+/// - `Demand` (`demand`): demand-driven boost even on `<= 12` logical CPUs.
 /// - `AboveNormal` (`1` / `on` / `above` / `always`): permanently `ABOVE_NORMAL` (+1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PriorityMode {
@@ -606,14 +613,25 @@ enum PriorityMode {
 }
 
 impl PriorityMode {
+    #[cfg(test)]
     fn parse(asked: Option<&str>) -> Self {
+        Self::parse_for_cpus(asked, 16)
+    }
+
+    fn parse_for_cpus(asked: Option<&str>, cpus: usize) -> Self {
+        let default = if cpus <= 12 {
+            Self::AboveNormal
+        } else {
+            Self::Demand
+        };
         match asked.map(str::trim) {
             Some("0" | "normal" | "off" | "NORMAL" | "OFF") => Self::Normal,
+            Some("demand" | "DEMAND") => Self::Demand,
             Some(
                 "1" | "on" | "true" | "above" | "above_normal" | "always" | "ON" | "TRUE" | "ABOVE" | "ABOVE_NORMAL"
                 | "ALWAYS",
             ) => Self::AboveNormal,
-            _ => Self::Demand,
+            _ => default,
         }
     }
 
@@ -633,9 +651,24 @@ impl PriorityMode {
     }
 }
 
+fn logical_cpus() -> usize {
+    // When pinned to fast/P-cores, size against the bound pool so hybrid CPUs
+    // (e.g. 6P+8E = 12 bound P-threads) do not oversubscribe their P-cores.
+    if fast_cores_enabled() {
+        crate::host::effective_frame_threads()
+    } else {
+        std::thread::available_parallelism().map_or(8, |n| n.get())
+    }
+}
+
 fn priority_mode() -> PriorityMode {
     static MODE: OnceLock<PriorityMode> = OnceLock::new();
-    *MODE.get_or_init(|| PriorityMode::parse(std::env::var("LARP_THIN_PRIORITY").ok().as_deref()))
+    *MODE.get_or_init(|| {
+        let asked = std::env::var("LARP_THIN_PRIORITY")
+            .or_else(|_| std::env::var("LARP_DEFER_LISTS_PRIORITY"))
+            .ok();
+        PriorityMode::parse_for_cpus(asked.as_deref(), logical_cpus())
+    })
 }
 
 #[inline]
@@ -977,9 +1010,15 @@ pub(crate) fn trim_idle() {
     };
     let dropped_words = held(&WORDS).trim_to(word_limit);
     drop(dropped_words);
-    for back in dropped {
-        // SAFETY: `back_list` made it with `Box::into_raw`; nobody uses it.
-        unsafe { drop(Box::from_raw(back as *mut List)) };
+    if !dropped.is_empty() {
+        let retired_backs: Vec<Box<List>> = dropped
+            .into_iter()
+            .map(|back| {
+                // SAFETY: `back_list` made it with `Box::into_raw`; nobody uses it.
+                unsafe { Box::from_raw(back as *mut List) }
+            })
+            .collect();
+        crate::host::retire(retired_backs);
     }
 }
 
@@ -1439,26 +1478,27 @@ fn fast_cores_enabled() -> bool {
     })
 }
 
+fn default_threads_for(cpus: usize) -> usize {
+    // On <= 12 logical CPUs (6C/12T), cap at 4 translators instead of 6 to
+    // avoid oversubscribing 6 physical cores alongside 5 subrender workers and
+    // title threads. On 16T+, half logical cores up to 8.
+    if cpus <= 12 {
+        (cpus / 2).clamp(2, 4)
+    } else {
+        (cpus / 2).clamp(2, 8)
+    }
+}
+
 fn threads() -> usize {
-    if let Ok(raw) = std::env::var("LARP_THIN_THREADS")
+    let asked = std::env::var("LARP_THIN_THREADS")
+        .or_else(|_| std::env::var("LARP_DEFER_LISTS_THREADS"));
+    if let Ok(raw) = asked
         && let Ok(n) = raw.trim().parse::<usize>()
         && n >= 1
     {
         return n.min(MOST_THREADS);
     }
-    // When pinned to fast/P-cores, size against the bound pool so hybrid CPUs
-    // (e.g. 6P+8E = 12 bound P-threads) do not oversubscribe their P-cores.
-    let cpus = if fast_cores_enabled() {
-        crate::host::effective_frame_threads()
-    } else {
-        std::thread::available_parallelism().map_or(8, |n| n.get())
-    };
-    // Empirical 6C/12T A/B benchmark (Ryzen 6C/12T city pure-CPU): 6 translators
-    // hit 43.00 median FPS (23.30 ms, cpu_med 6.00 ms) vs 40.80 FPS with 10
-    // (+2.20 FPS / +5.4%) because 10 translators oversubscribe 6 physical cores
-    // alongside the Xbox title threads. Half logical cores (6 on 12T, 8 on 16T+)
-    // keeps both title and translator threads off each other's cores.
-    (cpus / 2).clamp(2, 8)
+    default_threads_for(logical_cpus())
 }
 
 #[cfg(test)]
@@ -2650,6 +2690,17 @@ mod scheduler_tests {
             assert_eq!(priority_for(Some(asked)), 1);
             assert_eq!(PriorityMode::parse(Some(asked)), PriorityMode::AboveNormal);
         }
+        // <= 12 logical CPUs default to 4 translators and AboveNormal priority,
+        // while explicit overrides remain intact.
+        assert_eq!(default_threads_for(4), 2);
+        assert_eq!(default_threads_for(8), 4);
+        assert_eq!(default_threads_for(12), 4);
+        assert_eq!(default_threads_for(16), 8);
+        assert_eq!(PriorityMode::parse_for_cpus(None, 12), PriorityMode::AboveNormal);
+        assert_eq!(PriorityMode::parse_for_cpus(Some("auto"), 12), PriorityMode::AboveNormal);
+        assert_eq!(PriorityMode::parse_for_cpus(Some("demand"), 12), PriorityMode::Demand);
+        assert_eq!(PriorityMode::parse_for_cpus(Some("normal"), 12), PriorityMode::Normal);
+        assert_eq!(PriorityMode::parse_for_cpus(None, 16), PriorityMode::Demand);
     }
 
     #[test]
@@ -3175,7 +3226,7 @@ mod pool_tests {
         for _ in 0..2000 {
             pool.keep(&mut Vec::with_capacity(chunk() + 256));
         }
-        // The count, not the bytes, is what stops them (5 MiB < 8 MiB).
+        // The count, not the bytes, is what stops them (8 MiB <= 8 MiB).
         assert_eq!(pool.streams.len(), 1024);
         let mut extra = vec![42; CHUNK];
         pool.keep(&mut extra);
@@ -3582,5 +3633,20 @@ mod upload_tests {
         // so idle back-lists cannot hoard Bind/upload VRAM.
         assert!(super::BACKS_MOST <= 48);
         assert!(super::BACKS_MOST * 2 <= 96);
+    }
+
+    #[test]
+    fn defer_lists_default_follows_cpu_thread_count() {
+        assert!(!super::defer_lists_enabled(None, 8));
+        assert!(!super::defer_lists_enabled(None, 12));
+        assert!(!super::defer_lists_enabled(Some(""), 12));
+        assert!(super::defer_lists_enabled(None, 16));
+        assert!(super::defer_lists_enabled(Some(""), 16));
+        for on in ["1", "on", "true", "auto"] {
+            assert!(super::defer_lists_enabled(Some(on), 12));
+        }
+        for off in ["0", "off", "false", "no"] {
+            assert!(!super::defer_lists_enabled(Some(off), 32));
+        }
     }
 }

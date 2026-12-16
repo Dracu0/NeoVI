@@ -2621,7 +2621,12 @@ impl Store {
             self.trim_to_limit(frame);
             return;
         };
-        self.limit = kept_limit(f.target(), kept_cap());
+        let small_vram = crate::cardmem::is_small_vram();
+        self.limit = if small_vram && crate::cardmem::over_placement_cap(f) {
+            0
+        } else {
+            kept_limit_for(f.target(), kept_cap(), small_vram)
+        };
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = trim_asked_bytes(f, crate::cardmem::placement_cap_now(f), self.limit);
@@ -2741,15 +2746,24 @@ fn trim_asked_bytes(f: crate::cardmem::Figures, placement_cap: u64, kept_limit: 
 }
 
 /// An explicit launch limit takes precedence over the target-based ceiling.
-/// When `target < 6 GiB`, scale down to `(target / 48).clamp(64 MiB, 128 MiB)`.
-fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
+/// On `<= 6656 MiB` adapters, tighten to `16 MiB`;
+/// otherwise scale down to `(target / 48).clamp(64 MiB, 128 MiB)` when
+/// `target < 6 GiB` and `(target / 24).clamp(128 MiB, 512 MiB)` above.
+fn kept_limit_for(target: u64, cap: Option<u64>, small_vram: bool) -> u64 {
     cap.unwrap_or_else(|| {
-        if target < (6 << 30) {
+        if small_vram {
+            16 << 20
+        } else if target < (6 << 30) {
             (target / 48).clamp(64 << 20, 128 << 20)
         } else {
             (target / 24).clamp(128 << 20, 512 << 20)
         }
     })
+}
+
+#[cfg(test)]
+fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
+    kept_limit_for(target, cap, false)
 }
 
 /// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
@@ -2853,6 +2867,11 @@ const COMPACT_CALM_TEXTURES: usize = 12;
 /// (thousandths of its size).
 const COMPACT_HEAPS: usize = 64;
 const SPARSE_MILLI: u64 = 500;
+const SPARSE_MILLI_SMALL: u64 = 750;
+
+fn sparse_milli_for(small_vram: bool) -> u64 {
+    if small_vram { SPARSE_MILLI_SMALL } else { SPARSE_MILLI }
+}
 /// Relocations refused in a look before it ends (no room in fuller heaps).
 const COMPACT_MOST_REFUSED: u32 = 4;
 
@@ -2951,7 +2970,7 @@ fn sparse_heaps() -> Option<SparseHeaps> {
     };
     let figures = crate::cardmem::figures().map(|f| (f, crate::cardmem::compaction_threshold(f)));
     let card_over = compaction_pressure(figures, always)?;
-    let (ids, free) = crate::texheap::sparse(SPARSE_MILLI, COMPACT_HEAPS)?;
+    let (ids, free) = crate::texheap::sparse(sparse_milli_for(crate::cardmem::is_small_vram()), COMPACT_HEAPS)?;
     if ids.is_empty() || free == 0 {
         return None;
     }
@@ -4700,7 +4719,8 @@ mod row_tests {
 mod kept_limit_tests {
     use super::{
         AtomicU64, CompactionMode, Mips, Relaxed, RwLock, Store, compaction_mode,
-        compaction_pressure, kept_limit, tight, tight_upload, try_reserve_early, try_trim,
+        compaction_pressure, kept_limit, kept_limit_for, sparse_milli_for, tight, tight_upload, try_reserve_early,
+        try_trim,
     };
     use crate::cardmem::{Figures, compaction_threshold_for};
 
@@ -4782,6 +4802,13 @@ mod kept_limit_tests {
         assert_eq!(kept_limit(u64::MAX, None), 512 << 20);
         assert_eq!(kept_limit(7680 << 20, Some(0)), 0);
         assert_eq!(kept_limit(7680 << 20, Some(1024 << 20)), 1024 << 20);
+        // <= 6656 MiB adapters tighten the kept-texture ceiling to 16 MiB while honoring overrides.
+        assert_eq!(kept_limit_for(0, None, true), 16 << 20);
+        assert_eq!(kept_limit_for(4800 << 20, None, true), 16 << 20);
+        assert_eq!(kept_limit_for(6 << 30, None, true), 16 << 20);
+        assert_eq!(kept_limit_for(4800 << 20, Some(96 << 20), true), 96 << 20);
+        assert_eq!(sparse_milli_for(false), 500);
+        assert_eq!(sparse_milli_for(true), 750);
     }
 
     #[test]

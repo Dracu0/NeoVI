@@ -129,26 +129,62 @@ fn physical_pressure(sample: Option<(u64, u64)>, floor: Option<u64>) -> bool {
 }
 
 /// Cooldown between re-trims of already-trimmed DXCache views in `Automatic`
-/// mode so active shader compilation does not thrash on soft page faults.
+/// mode so active shader compilation does not thrash on soft page faults, and
+/// 16 GiB hosts with 0 MiB resident DXCache do not spin in a 20s `VirtualUnlock`
+/// loop while `physical_pressure` stays true.
 #[derive(Default)]
 struct RetrimGate {
     last: Option<Instant>,
+    backoff_step: usize,
+    unchanged_empty: bool,
 }
 
 impl RetrimGate {
     const COOLDOWN: Duration = Duration::from_secs(20);
+    const BACKOFF_STEPS: [Duration; 4] = [
+        Self::COOLDOWN,
+        Duration::from_secs(60),
+        Duration::from_secs(180),
+        Duration::from_secs(600),
+    ];
+    const MIN_FREED_BYTES: u64 = 32 << 20;
+
+    fn cooldown(&self) -> Duration {
+        Self::BACKOFF_STEPS[self.backoff_step.min(Self::BACKOFF_STEPS.len() - 1)]
+    }
+
+    fn skip_unchanged(&self) -> bool {
+        self.unchanged_empty
+    }
+
+    fn note_new_views(&mut self) {
+        self.backoff_step = 0;
+        self.unchanged_empty = false;
+    }
 
     fn ready(&self, now: Instant) -> bool {
         self.last
-            .is_none_or(|prev| now.saturating_duration_since(prev) >= Self::COOLDOWN)
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= self.cooldown())
     }
 
     fn try_start(&mut self, now: Instant, pressure: impl FnOnce() -> bool) -> bool {
-        if self.ready(now) && pressure() {
+        if !self.unchanged_empty && self.ready(now) && pressure() {
             self.last = Some(now);
             true
         } else {
             false
+        }
+    }
+
+    fn finish(&mut self, freed_bytes: u64, had_unmapped: bool) {
+        if freed_bytes >= Self::MIN_FREED_BYTES || had_unmapped {
+            self.backoff_step = 0;
+            self.unchanged_empty = false;
+        } else {
+            self.backoff_step = (self.backoff_step + 1).min(Self::BACKOFF_STEPS.len() - 1);
+            if freed_bytes == 0 {
+                self.unchanged_empty = true;
+            }
         }
     }
 }
@@ -219,13 +255,14 @@ struct CacheView {
 
 fn run(schedule: Schedule, mut adaptive: bool) {
     use windows::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_IDLE,
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
     };
-    // SAFETY: sets the priority of this background maintenance worker to IDLE
-    // so VirtualQuery / VirtualUnlock address-space walks never preempt title
-    // or D3D12 threads on 6C/12T CPUs.
+    // SAFETY: runs this background maintenance worker at BELOW_NORMAL (not IDLE)
+    // so VirtualQuery / VirtualUnlock address-space walks stay below title and
+    // D3D12 threads without causing Windows Working Set Push Lock / VAD Lock
+    // priority inversion stalls.
     unsafe {
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE);
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     }
     let mut done: Vec<CacheView> = Vec::new();
     let trim = schedule != Schedule::Report;
@@ -266,6 +303,9 @@ fn run(schedule: Schedule, mut adaptive: bool) {
                 }
             }
         }
+        if !fresh.is_empty() {
+            retrim.note_new_views();
+        }
         if automatic && earlier > 0 {
             let pressure = || {
                 physical_pressure(
@@ -274,21 +314,33 @@ fn run(schedule: Schedule, mut adaptive: bool) {
                 )
             };
             if retrim.try_start(Instant::now(), &pressure) {
+                let before_phys = crate::pipeline::avail_memory_headroom().map(|(_, p)| p);
                 let mut retried = 0;
+                let mut retrim_unmapped = 0u64;
                 for view in &done[..earlier] {
                     if !pressure() {
                         break;
                     }
                     retried += 1;
-                    skipped.add(take_out(view));
+                    let missed = take_out(view);
+                    retrim_unmapped += missed.unmapped;
+                    skipped.add(missed);
                 }
+                let after_headroom = crate::pipeline::avail_memory_headroom();
+                let freed_bytes = match (before_phys, after_headroom.map(|(_, p)| p)) {
+                    (Some(before), Some(after)) => after.saturating_sub(before),
+                    _ => 0,
+                };
+                retrim.finish(freed_bytes, retrim_unmapped > 0);
                 if retried > 0 {
                     tracing::info!(
                         look = ?look,
                         retried,
                         unmapped = skipped.unmapped,
                         deferred_busy = skipped.deferred_busy,
-                        after_commit_physical_mb = ?headroom(),
+                        freed_mb = freed_bytes >> 20,
+                        next_cooldown_s = retrim.cooldown().as_secs(),
+                        after_commit_physical_mb = ?after_headroom.map(|(c, p)| (c >> 20, p >> 20)),
                         elapsed_ms = t0.elapsed().as_millis(),
                         "driver shader cache: re-trimmed views under physical RAM pressure"
                     );
@@ -400,10 +452,11 @@ fn run(schedule: Schedule, mut adaptive: bool) {
     if proactive {
         if automatic {
             loop {
-                bursts.wait(Some(Instant::now() + RetrimGate::COOLDOWN), || {
+                bursts.wait(Some(Instant::now() + retrim.cooldown()), || {
                     inspect(None, false, &mut retrim)
                 });
-                if retrim.ready(Instant::now())
+                if !retrim.skip_unchanged()
+                    && retrim.ready(Instant::now())
                     && physical_pressure(
                         crate::pipeline::avail_memory_headroom(),
                         crate::pipeline::drawn_preload_floor(),
@@ -683,7 +736,7 @@ fn resident(base: usize, len: usize) -> u64 {
 /// compilation to finish before calling `VirtualUnlock` on NVIDIA DXCache
 /// mappings (avoids `NvMemMapStoragex` lock stalls).
 const BUSY_POLL: Duration = Duration::from_millis(50);
-const BUSY_MAX_WAIT: Duration = Duration::from_secs(5);
+const BUSY_MAX_WAIT: Duration = Duration::from_millis(500);
 
 /// Waits while pipeline workers are actively compiling before issuing
 /// `VirtualUnlock`. Returns `true` when idle, or `false` if compilation
@@ -1036,6 +1089,43 @@ mod tests {
         assert!(!gate.try_start(after, || false));
         assert!(gate.ready(after));
         assert!(gate.try_start(after, || true));
+    }
+
+    #[test]
+    fn automatic_retrim_gate_backs_off_on_low_gain_and_skips_unchanged_empty_views() {
+        let mut gate = RetrimGate::default();
+        let mut now = Instant::now();
+        assert_eq!(gate.cooldown(), Duration::from_secs(20));
+
+        // Sub-32 MiB non-zero gains exponentially back off: 20s -> 60s -> 180s -> 600s.
+        for expected in [60, 180, 600, 600] {
+            assert!(gate.try_start(now, || true));
+            gate.finish(4 << 20, false);
+            assert!(!gate.skip_unchanged());
+            assert_eq!(gate.cooldown(), Duration::from_secs(expected));
+            assert!(!gate.ready(now + Duration::from_secs(expected - 1)));
+            now += Duration::from_secs(expected);
+            assert!(gate.ready(now));
+        }
+
+        // >= 32 MiB freed or unmapped views reset the backoff to 20s.
+        assert!(gate.try_start(now, || true));
+        gate.finish(RetrimGate::MIN_FREED_BYTES, false);
+        assert_eq!(gate.cooldown(), Duration::from_secs(20));
+
+        // Zero bytes freed without unmapped views skips re-trimming until new views arrive.
+        now += Duration::from_secs(20);
+        assert!(gate.try_start(now, || true));
+        gate.finish(0, false);
+        assert!(gate.skip_unchanged());
+        assert_eq!(gate.cooldown(), Duration::from_secs(60));
+        now += Duration::from_secs(600);
+        assert!(!gate.try_start(now, || true));
+
+        gate.note_new_views();
+        assert!(!gate.skip_unchanged());
+        assert_eq!(gate.cooldown(), Duration::from_secs(20));
+        assert!(gate.try_start(now, || true));
     }
 
     #[test]

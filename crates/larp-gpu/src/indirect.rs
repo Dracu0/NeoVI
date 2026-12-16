@@ -986,6 +986,55 @@ pub(crate) fn bound_guarded(
     clamp_into_at(list, c, (&dst, at), budget, src, count, spec, 0).then_some((dst, at))
 }
 
+/// Whether `hash` is a screen-grid shader from [`OVER`] whose worst-case group
+/// count provably fits within [`PART`] (65,535) at the given active
+/// `(render_w, render_h)` and `(output_w, output_h)` dimensions.
+///
+/// - `FinalGather_{0,1}_1_1_0` (`2dc364df5d3278b8`, `940c2635dc1312f4`): at most
+///   `tiles(rw, rh) * 8` groups (`<= 65,280 <= 65,535` at `<= 1920x1080`).
+/// - 8x8-tile passes (`ProjDecal*`, `TemporalResolve*`, `Transmission`): at most
+///   `tiles(max(rw, ow), max(rh, oh)) * 4` groups (`<= 32,640 <= 65,535` at `<= 1920x1080`).
+/// - Content-dependent passes (`DenoiseShadowMaskLDSPacked`,
+///   `TraceShadowRays_Checkerboard`) are never exempt.
+pub(crate) fn fits_single_part(hash: &str, render: (u32, u32), output: (u32, u32)) -> bool {
+    let tiles_of = |w: u32, h: u32| w.div_ceil(16).saturating_mul(h.div_ceil(16));
+    match hash {
+        // FinalGather_0_1_1_0 / FinalGather_1_1_1_0: <= 8 groups per 16x16 render tile.
+        "2dc364df5d3278b8" | "940c2635dc1312f4" => {
+            let (rw, rh) = render;
+            rw > 0 && rh > 0 && rw <= 1920 && rh <= 1080 && tiles_of(rw, rh).saturating_mul(8) <= PART
+        }
+        // 4 groups per 16x16 tile (1 group per 8x8 tile; bounded against max(render, output)).
+        "1f1fbd86759b3da2"
+        | "34992f2b65a789a5"
+        | "71883e40620a567a"
+        | "b96880482a17f632"
+        | "c4183d3cbee28e8e"
+        | "cad2edef5ecea3ba"
+        | "e4a9f58e3acfcf7b" => {
+            let (w, h) = (render.0.max(output.0), render.1.max(output.1));
+            w > 0 && h > 0 && w <= 1920 && h <= 1080 && tiles_of(w, h).saturating_mul(4) <= PART
+        }
+        _ => false,
+    }
+}
+
+/// Whether `hash` can safely skip `parts` split clamping at the current active
+/// render/output grid (`<= 1920x1080` and `max_groups <= PART`). Always false
+/// when `LARP_FORCE_SPLIT=1` or when active dimensions are not yet known.
+pub(crate) fn skip_split_for_active_grid(hash: &str) -> bool {
+    static FORCE_SPLIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *FORCE_SPLIT.get_or_init(|| {
+        std::env::var("LARP_FORCE_SPLIT")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+    }) {
+        return false;
+    }
+    crate::dlss::dispatch_sizes()
+        .is_some_and(|[rw, rh, ow, oh]| fits_single_part(hash, (rw, rh), (ow, oh)))
+}
+
 /// Whether an indirect dispatch of program `hash` is executed as the title
 /// made it, and why: every program but those of [`OVER`].
 pub(crate) fn bounded(hash: &str) -> Option<Bound> {
@@ -1332,6 +1381,21 @@ mod tests {
         assert!(is_big_render(Some((2001, 2000))));
         assert!(is_big_render(Some((3440, 1440))));
         assert!(is_big_render(Some((3840, 2160))));
+
+        // FinalGather and 8x8-tile OVER passes provably fit in one PART (65,535) at <= 1920x1080.
+        for hash in ["2dc364df5d3278b8", "940c2635dc1312f4"] {
+            assert!(fits_single_part(hash, (1280, 720), (1920, 1080)), "{hash} 720p");
+            assert!(fits_single_part(hash, (1920, 1080), (1920, 1080)), "{hash} 1080p");
+            assert!(!fits_single_part(hash, (1920, 1200), (1920, 1200)), "{hash} 1200p");
+            assert!(!fits_single_part(hash, (2560, 1440), (2560, 1440)), "{hash} 1440p");
+            assert!(!fits_single_part(hash, (0, 0), (1920, 1080)), "{hash} zero");
+        }
+        assert!(fits_single_part("cad2edef5ecea3ba", (1280, 720), (1920, 1080)));
+        assert!(!fits_single_part("cad2edef5ecea3ba", (1280, 720), (2560, 1440)));
+        // Content-dependent OVER passes are never exempt from splitting.
+        for hash in ["0ea6fac38d096770", "559d9f0184e15fe3"] {
+            assert!(!fits_single_part(hash, (1280, 720), (1920, 1080)), "{hash}");
+        }
     }
 
     #[test]

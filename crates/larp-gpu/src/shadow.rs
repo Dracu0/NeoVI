@@ -288,11 +288,25 @@ const CARD_LEAST: u64 = 1 << 20;
 /// not a VRAM twin).
 const CARD_MOST: u64 = 1024 << 20;
 
+/// Raises the minimum carded buffer size to `4 MiB` on `<= 6.5 GiB` adapters
+/// so only the largest hot buffers keep VRAM twins.
+fn card_least_for(physical: u64) -> u64 {
+    if physical != 0 && physical <= (6656 << 20) {
+        4 << 20
+    } else {
+        CARD_LEAST
+    }
+}
+
+fn card_least() -> u64 {
+    card_least_for(host().map_or(0, |h| h.adapter_memory()))
+}
+
 /// Scales the `CARD_BYTES[0]` ceiling for the adapter's dedicated memory
-/// (`256 MiB` at `<= 6.5 GiB`, `512 MiB` at `<= 8.5 GiB`, `1024 MiB` otherwise).
+/// (`32 MiB` at `<= 6.5 GiB`, `512 MiB` at `<= 8.5 GiB`, `1024 MiB` otherwise).
 fn card_most_for(physical: u64) -> u64 {
     if physical != 0 && physical <= (6656 << 20) {
-        256 << 20
+        32 << 20
     } else if physical != 0 && physical <= (8704 << 20) {
         512 << 20
     } else {
@@ -360,7 +374,7 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
-    let (least, most) = (CARD_LEAST, card_most());
+    let (least, most) = (card_least(), card_most());
     if size < least || size >= 1 << 30 {
         return None;
     }
@@ -489,13 +503,23 @@ fn effective_window_mapped_cap(
     if let Some(f) = figures
         && f.budget > 0
     {
-        let share = if f.over_budget() {
+        let mut share = if f.over_budget() {
             f.budget / 8
         } else if under_pressure {
             (f.budget / 4).min(WINDOW_MAPPED_MOST / 2)
         } else {
             f.budget / 2
         };
+        if f.budget <= 6 << 30 {
+            let small_cap = if f.over_budget() {
+                0
+            } else if under_pressure {
+                32 << 20
+            } else {
+                64 << 20
+            };
+            share = share.min(small_cap);
+        }
         cap = cap.min(share);
     } else if under_pressure {
         cap = cap.min(WINDOW_MAPPED_MOST / 4);
@@ -522,7 +546,7 @@ fn window_mapped_cap() -> u64 {
 }
 
 /// Effective idle timeout for loose windows: falls back to `ram_idle_ms` when
-/// healthy, tightens to 1 s under RAM/VRAM pressure, and to 2 s while mapped
+/// healthy, tightens to 500 ms under RAM/VRAM pressure, and to 2 s while mapped
 /// windows exceed the dynamic cap so reclaimed windows drain promptly.
 fn effective_window_idle_ms(
     avail_phys: Option<u64>,
@@ -533,7 +557,7 @@ fn effective_window_idle_ms(
 ) -> u64 {
     let mut idle_ms = crate::host::ram_idle_ms(avail_phys);
     if low_ram || under_pressure {
-        idle_ms = idle_ms.min(1_000);
+        idle_ms = idle_ms.min(500);
     } else if mapped_bytes > mapped_cap {
         idle_ms = idle_ms.min(2_000);
     }
@@ -2600,6 +2624,16 @@ pub(crate) fn taken_copies() -> [u64; 2] {
 /// [`OWNED_LIVE`].
 static UPLOADED_LIVE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Maximum VRAM bytes held by [`Shadow::uploaded_copy`] buffers (`64 MiB` on
+/// `<= 6656 MiB` adapters, unbounded otherwise).
+fn uploaded_card_cap_for(small_vram: bool) -> u64 {
+    if small_vram { 64 << 20 } else { u64::MAX }
+}
+
+fn uploaded_card_cap() -> u64 {
+    uploaded_card_cap_for(crate::cardmem::is_small_vram())
+}
+
 /// For the buffer objects' lines: [`UPLOADED_LIVE`].
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn uploaded_copies() -> [u64; 2] {
@@ -2734,7 +2768,7 @@ pub(crate) fn window_use() -> [u64; 7] {
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
-    const IDLE_FRAMES: u64 = 4;
+    let idle_frames: u64 = if crate::heaps::low_ram() { 2 } else { 4 };
     let_go_idle_with(
         &LOOSE,
         &CARDED,
@@ -2764,11 +2798,11 @@ pub(crate) fn let_go_idle() {
         },
         |s, idle_ms| {
             // A window of memory the GPU owns holds its bytes alone: kept.
-            !s.owned && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+            !s.owned && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, idle_frames)
         },
         |s, idle_ms| {
             !s.owned
-                && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+                && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, idle_frames)
                 && crate::host::references(&s.buffer) == 1
                 // An off-grid descriptor can keep just an alias alive.
                 && s.lines.as_ref().is_none_or(|lines| {
@@ -3627,40 +3661,52 @@ impl Shadow {
     /// placed before (`crate::ownedslab`), so it is still zeroed.
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let pooled = if window { None } else { crate::poolheap::buffer_where(start as usize, size) }.and_then(|place| {
-            let buffer = match &place {
-                crate::poolheap::Where::Placed(heap, offset) => host()?
-                    .owned_title_buffer(size, Some((heap, *offset)))
-                    .filter(|buffer| crate::poolheap::hold(buffer, heap)),
-                crate::poolheap::Where::Tiled(heap, tiles) => host()?
-                    .owned_title_buffer_reserved(size)
-                    .filter(|buffer| crate::poolheap::map(buffer, heap, tiles)),
-            };
-            if buffer.is_none() {
-                crate::poolheap::refused();
-            }
-            buffer
-        });
-        // Else placed with other copies (`crate::ownedslab`), zeroed as a
-        // committed buffer is.
+        let taken = !window && crate::regions::in_taken(start as usize, len as usize);
+        let readback = taken
+            .then(|| crate::copyback::readbacks::of(start as usize, len as usize))
+            .flatten();
+        let readback_l0 = crate::cardmem::is_small_vram() && readback.is_some();
         let mut slab = None;
-        let pooled = pooled.or_else(|| {
-            let (heap, offset, placed) = crate::ownedslab::place(size)?;
-            let Some(buffer) = host()?.owned_title_buffer(size, Some((&heap, offset))) else {
-                crate::ownedslab::rewind(placed);
-                return None;
-            };
-            if !crate::poolheap::hold(&buffer, &heap) {
-                drop(buffer);
-                crate::ownedslab::rewind(placed);
-                return None;
+        let buffer = if readback_l0 {
+            host()?
+                .shared_buffer(crate::hostmem::Pool::Copies, size)
+                .map(|(buffer, _)| buffer)
+                .or_else(|| host()?.owned_title_buffer(size, None))?
+        } else {
+            let pooled = if window { None } else { crate::poolheap::buffer_where(start as usize, size) }.and_then(|place| {
+                let buffer = match &place {
+                    crate::poolheap::Where::Placed(heap, offset) => host()?
+                        .owned_title_buffer(size, Some((heap, *offset)))
+                        .filter(|buffer| crate::poolheap::hold(buffer, heap)),
+                    crate::poolheap::Where::Tiled(heap, tiles) => host()?
+                        .owned_title_buffer_reserved(size)
+                        .filter(|buffer| crate::poolheap::map(buffer, heap, tiles)),
+                };
+                if buffer.is_none() {
+                    crate::poolheap::refused();
+                }
+                buffer
+            });
+            // Else placed with other copies (`crate::ownedslab`), zeroed as a
+            // committed buffer is.
+            let pooled = pooled.or_else(|| {
+                let (heap, offset, placed) = crate::ownedslab::place(size)?;
+                let Some(buffer) = host()?.owned_title_buffer(size, Some((&heap, offset))) else {
+                    crate::ownedslab::rewind(placed);
+                    return None;
+                };
+                if !crate::poolheap::hold(&buffer, &heap) {
+                    drop(buffer);
+                    crate::ownedslab::rewind(placed);
+                    return None;
+                }
+                slab = Some(placed);
+                Some(buffer)
+            });
+            match pooled {
+                Some(buffer) => buffer,
+                None => host()?.owned_title_buffer(size, None)?,
             }
-            slab = Some(placed);
-            Some(buffer)
-        });
-        let buffer = match pooled {
-            Some(buffer) => buffer,
-            None => host()?.owned_title_buffer(size, None)?,
         };
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
         // SAFETY: a live buffer.
@@ -3670,7 +3716,7 @@ impl Shadow {
         shadow.window = window;
         shadow.owned = true;
         shadow.slab = slab;
-        shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
+        shadow.taken = taken;
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         if window {
@@ -3679,7 +3725,7 @@ impl Shadow {
         if shadow.taken {
             TAKEN_LIVE[0].fetch_add(1, Ordering::Relaxed);
             TAKEN_LIVE[1].fetch_add(size, Ordering::Relaxed);
-            shadow.readback = crate::copyback::readbacks::of(start as usize, len as usize);
+            shadow.readback = readback;
         }
         tracing::trace!(
             start = format_args!("{start:#x}"),
@@ -6682,7 +6728,16 @@ fn lookup(address: u64, len: u64, end: u64) -> Result<Option<Arc<Shadow>>, Uploa
                 // submission. Once it has left the class: its copy goes (the
                 // lists and views holding it keep it) and another is made as
                 // for any title buffer.
-                Some(object) if object.in_class() => Plan::Uploaded(object.clone()),
+                Some(object) if object.in_class() => {
+                    if !crate::cardmem::is_small_vram()
+                        || (UPLOADED_LIVE[1].load(Ordering::Relaxed).saturating_add(bytes) <= uploaded_card_cap()
+                            && crate::cardmem::may_place(bytes))
+                    {
+                        Plan::Uploaded(object.clone())
+                    } else {
+                        Plan::Mirrored
+                    }
+                }
                 _ if crate::regions::owned(key.0 as usize, bytes as usize) => Plan::Owned,
                 // The title's graphics heap, whatever the size: fed in the
                 // card's memory, another title buffer inside it sharing its
@@ -8692,20 +8747,25 @@ mod snapshot_pool_tests {
     fn window_mapped_cap_and_idle_ms_scale_with_pressure_and_ram() {
         const GIB: u64 = 1024 * 1024 * 1024;
         let big = Some(crate::cardmem::Figures { budget: 12 * GIB, system: 12 * GIB, used: 4 * GIB });
+        let mid = Some(crate::cardmem::Figures { budget: 8 * GIB, system: 8 * GIB, used: 2 * GIB });
         let small = Some(crate::cardmem::Figures { budget: 6 * GIB, system: 6 * GIB, used: 2 * GIB });
+        let small_over = Some(crate::cardmem::Figures { budget: 6 * GIB, system: 6 * GIB, used: 7 * GIB });
         let over = Some(crate::cardmem::Figures { budget: 8 * GIB, system: 8 * GIB, used: 9 * GIB });
         assert_eq!(effective_window_mapped_cap(false, false, big, Some(8 * GIB)), WINDOW_MAPPED_MOST);
-        assert_eq!(effective_window_mapped_cap(false, false, small, Some(8 * GIB)), 3 * GIB);
+        assert_eq!(effective_window_mapped_cap(false, false, mid, Some(8 * GIB)), 4 * GIB);
+        assert_eq!(effective_window_mapped_cap(false, true, mid, Some(8 * GIB)), 2 * GIB);
+        assert_eq!(effective_window_mapped_cap(false, false, small, Some(8 * GIB)), 64 << 20);
         assert_eq!(effective_window_mapped_cap(false, true, big, Some(8 * GIB)), WINDOW_MAPPED_MOST / 2);
-        assert_eq!(effective_window_mapped_cap(false, true, small, Some(8 * GIB)), 3 * GIB / 2);
+        assert_eq!(effective_window_mapped_cap(false, true, small, Some(8 * GIB)), 32 << 20);
+        assert_eq!(effective_window_mapped_cap(false, true, small_over, Some(8 * GIB)), 0);
         assert_eq!(effective_window_mapped_cap(false, true, over, Some(8 * GIB)), GIB);
         assert_eq!(effective_window_mapped_cap(true, false, big, Some(8 * GIB)), WINDOW_MAPPED_MOST / 4);
         assert_eq!(effective_window_mapped_cap(false, false, big, Some(3 * GIB)), WINDOW_MAPPED_MOST / 2);
         assert_eq!(effective_window_mapped_cap(false, false, big, Some(GIB)), WINDOW_MAPPED_MOST / 4);
 
         assert_eq!(effective_window_idle_ms(Some(8 * GIB), false, false, GIB, 4 * GIB), 10_000);
-        assert_eq!(effective_window_idle_ms(Some(8 * GIB), true, false, GIB, 4 * GIB), 1_000);
-        assert_eq!(effective_window_idle_ms(Some(8 * GIB), false, true, GIB, 4 * GIB), 1_000);
+        assert_eq!(effective_window_idle_ms(Some(8 * GIB), true, false, GIB, 4 * GIB), 500);
+        assert_eq!(effective_window_idle_ms(Some(8 * GIB), false, true, GIB, 4 * GIB), 500);
         assert_eq!(effective_window_idle_ms(Some(8 * GIB), false, false, 3 * GIB, 2 * GIB), 2_000);
     }
 
@@ -9033,7 +9093,7 @@ mod wide_pool_tests {
 
 #[cfg(test)]
 mod wide_chunk_tests {
-    use super::{Job, card_most_for, changed_runs, changed_runs_scalar, wide};
+    use super::{Job, card_least_for, card_most_for, changed_runs, changed_runs_scalar, uploaded_card_cap_for, wide};
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     use super::changed_runs_avx2;
     use std::sync::{Arc, Mutex};
@@ -9285,14 +9345,23 @@ mod wide_chunk_tests {
 
     #[test]
     fn card_most_scales_for_6gb_8gb_and_larger_cards() {
-        assert_eq!(card_most_for(6 << 30), 256 << 20);
-        assert_eq!(card_most_for(6656 << 20), 256 << 20);
+        assert_eq!(card_most_for(6 << 30), 32 << 20);
+        assert_eq!(card_most_for(6656 << 20), 32 << 20);
         assert_eq!(card_most_for((6656 << 20) + 1), 512 << 20);
         assert_eq!(card_most_for(8 << 30), 512 << 20);
         assert_eq!(card_most_for(8704 << 20), 512 << 20);
         assert_eq!(card_most_for((8704 << 20) + 1), 1024 << 20);
         assert_eq!(card_most_for(12 << 30), 1024 << 20);
         assert_eq!(card_most_for(0), 1024 << 20);
+
+        assert_eq!(card_least_for(6 << 30), 4 << 20);
+        assert_eq!(card_least_for(6656 << 20), 4 << 20);
+        assert_eq!(card_least_for((6656 << 20) + 1), 1 << 20);
+        assert_eq!(card_least_for(8 << 30), 1 << 20);
+        assert_eq!(card_least_for(0), 1 << 20);
+
+        assert_eq!(uploaded_card_cap_for(true), 64 << 20);
+        assert_eq!(uploaded_card_cap_for(false), u64::MAX);
     }
 
     #[test]

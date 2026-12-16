@@ -2044,23 +2044,57 @@ fn hosted(this: This, make: bool) -> Option<std::sync::Arc<HostTexture>> {
     Some(host)
 }
 
+const PLACED_EVICT_BATCH: usize = 256;
+const PLACED_EVICT_PRESSURE_BATCH: usize = 512;
+
+static PLACED_EVICT_CURSOR: std::sync::Mutex<Option<(u64, [u32; 14])>> =
+    std::sync::Mutex::new(None);
+
 /// Evicts backing VRAM (`HostTexture`) from idle, unreferenced placed texture
 /// shells in [`PLACED_TEXTURES`] while keeping every `Resource` shell alive
 /// forever so raw un-`AddRef`'d pointers (and `texture_at_cache` TLS entries)
 /// remain valid (`S3-01`). Cleared shells re-materialize lazily in [`hosted`].
 pub(crate) fn evict_idle_placed_textures() {
+    use std::ops::Bound;
     use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
-    let candidates: Vec<usize> = PLACED_TEXTURES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .values()
-        .copied()
-        .collect();
+    let under_pressure = crate::cardmem::under_pressure();
+    let batch = if under_pressure {
+        PLACED_EVICT_PRESSURE_BATCH
+    } else {
+        PLACED_EVICT_BATCH
+    };
+    let candidates: Vec<usize> = {
+        let mut cursor = PLACED_EVICT_CURSOR
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        if map.is_empty() {
+            *cursor = None;
+            Vec::new()
+        } else {
+            let mut iter = match *cursor {
+                Some(last) => map.range((Bound::Excluded(last), Bound::Unbounded)),
+                None => map.range(..),
+            };
+            let mut out = Vec::with_capacity(batch.min(map.len()));
+            let mut last_key = None;
+            for (&key, &ptr) in iter.by_ref().take(batch) {
+                out.push(ptr);
+                last_key = Some(key);
+            }
+            *cursor = if out.len() < batch || iter.next().is_none() {
+                None
+            } else {
+                last_key
+            };
+            out
+        }
+    };
     if candidates.is_empty() {
         return;
     }
     let now_frame = crate::frame::current();
-    let idle_threshold = if crate::cardmem::under_pressure() {
+    let idle_threshold = if under_pressure {
         PLACED_EVICT_IDLE_PRESSURE_FRAMES
     } else {
         PLACED_EVICT_IDLE_FRAMES
@@ -2083,6 +2117,17 @@ pub(crate) fn evict_idle_placed_textures() {
             r.host.host_written.load(Relaxed),
             r.host.locked.load(Relaxed),
         ) {
+            continue;
+        }
+        if !r
+            .host
+            .made
+            .placed
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|h| std::sync::Arc::strong_count(h) == 1)
+        {
             continue;
         }
         let Ok(_make_guard) = r.host.make_lock.try_lock() else {

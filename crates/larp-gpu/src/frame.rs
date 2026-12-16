@@ -238,17 +238,19 @@ fn parse_even_pacing_mode(value: Option<&str>) -> EvenPacingMode {
     }
 }
 
-fn even_pacing_for(mode: EvenPacingMode, fsr_generating: bool) -> bool {
+fn even_pacing_for(mode: EvenPacingMode, fsr_generating: bool, configured_fps: Option<u32>) -> bool {
     match mode {
         EvenPacingMode::Always => true,
         EvenPacingMode::Never => false,
-        EvenPacingMode::WithFsr => fsr_generating,
+        EvenPacingMode::WithFsr => {
+            fsr_generating || configured_fps.is_some_and(|f| f > 0 && f <= 40)
+        }
     }
 }
 
 /// Even pacing: frames begin at least one interval apart, never sooner to catch up (see
 /// [`wait`]). `LARP_EVEN_PACING=1`/`on`/`true` always, `0`/`off`/`false` never; unset,
-/// while AMD's FSR frame generation generates (recovered from NeoVI main / clancy 0e56937).
+/// while AMD's FSR frame generation generates or when configured FPS cap is <= 40.
 fn even_pacing() -> bool {
     static MODE: std::sync::OnceLock<EvenPacingMode> = std::sync::OnceLock::new();
     let mode = *MODE.get_or_init(|| {
@@ -265,18 +267,19 @@ fn even_pacing() -> bool {
                 if let Some(v) = raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     tracing::warn!(
                         value = v,
-                        "frame pacing: unrecognized LARP_EVEN_PACING value; defaulting to even while FSR frame generation generates (1 always, 0/off/false never)"
+                        "frame pacing: unrecognized LARP_EVEN_PACING value; defaulting to even while FSR frame generation generates or configured FPS <= 40 (1 always, 0/off/false never)"
                     );
                 } else {
                     tracing::info!(
-                        "frame pacing: even while AMD's frame generation generates (LARP_EVEN_PACING=1 always, 0/off/false never)"
+                        "frame pacing: even while AMD's frame generation generates or configured FPS <= 40 (LARP_EVEN_PACING=1 always, 0/off/false never)"
                     );
                 }
             }
         }
         mode
     });
-    even_pacing_for(mode, crate::dlssfg::fsr_generating())
+    let configured_fps = clock().configured_fps;
+    even_pacing_for(mode, crate::dlssfg::fsr_generating(), configured_fps)
 }
 
 fn even_wait_duration(last_begin: Option<Instant>, now: Instant, interval: Duration) -> Duration {
@@ -545,5 +548,18 @@ mod tests {
         clock.apply(None, Some(40), 304);
         assert_eq!(clock.effective_interval_us(16_667, 304), Duration::from_millis(25));
         assert_eq!(clock.effective_interval_us(16_667, 309), SIXTIETH);
+    }
+
+    #[test]
+    fn even_pacing_auto_enables_for_low_fps_caps_unless_disabled() {
+        assert!(even_pacing_for(EvenPacingMode::Always, false, None));
+        assert!(!even_pacing_for(EvenPacingMode::Never, true, Some(30)));
+        assert!(!even_pacing_for(EvenPacingMode::Never, false, Some(40)));
+        assert!(even_pacing_for(EvenPacingMode::WithFsr, true, Some(60)));
+        assert!(even_pacing_for(EvenPacingMode::WithFsr, false, Some(30)));
+        assert!(even_pacing_for(EvenPacingMode::WithFsr, false, Some(40)));
+        assert!(!even_pacing_for(EvenPacingMode::WithFsr, false, Some(60)));
+        assert!(!even_pacing_for(EvenPacingMode::WithFsr, false, Some(0)));
+        assert!(!even_pacing_for(EvenPacingMode::WithFsr, false, None));
     }
 }

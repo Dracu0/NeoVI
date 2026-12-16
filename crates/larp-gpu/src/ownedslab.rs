@@ -36,17 +36,26 @@ use windows::Win32::Graphics::Direct3D12::{
 
 /// The bytes of a heap.
 const HEAP: u64 = 16 << 20;
-/// The largest copy placed: one heap holds 16 of them at least.
+/// Smaller heap size on `<= 6656 MiB` VRAM cards (`cardmem::is_small_vram`)
+/// to cut stranded `Pool::Copies` slab slack.
+const SMALL_VRAM_HEAP: u64 = 8 << 20;
+/// The largest copy placed: one heap holds 16 of them at least (8 on small VRAM).
 const LARGEST: u64 = 1 << 20;
 /// A buffer's placement alignment.
 const ALIGN: u64 = 1 << 16;
 /// What the heaps kept may hold past twice the copies alive.
 const SLACK: u64 = 64 << 20;
-/// Tighter slack for small-VRAM cards (`cardmem::tight_budget`), avoiding
-/// pinning extra 16 MiB slab heaps when local VRAM is tight.
+/// Tighter slack for tight-budget / low-RAM situations, avoiding
+/// pinning extra 16 MiB slab heaps when memory is tight.
 const TIGHT_SLACK: u64 = 16 << 20;
+/// Tightest slack for small-VRAM cards (`cardmem::is_small_vram`).
+const SMALL_VRAM_SLACK: u64 = 8 << 20;
 /// Idle retention window for an empty active slab heap when memory is healthy.
 const SLAB_IDLE_MS: u64 = 15_000;
+
+fn heap_size_for(small_vram: bool) -> u64 {
+    if small_vram { SMALL_VRAM_HEAP } else { HEAP }
+}
 
 /// The bytes of copies placed and alive, and of the heaps that hold them
 /// (with the one placed in now).
@@ -65,11 +74,12 @@ static COUNTS: Counts = Counts {
 /// and the heap's turn as the one placed in are over.
 struct Book {
     counts: &'static Counts,
+    heap_bytes: u64,
 }
 
 impl Drop for Book {
     fn drop(&mut self) {
-        self.counts.kept.fetch_sub(HEAP, Relaxed);
+        self.counts.kept.fetch_sub(self.heap_bytes, Relaxed);
     }
 }
 
@@ -87,29 +97,41 @@ impl Drop for Placed {
     }
 }
 
-/// Where in a heap whose next free offset is `next` a buffer of `size`
-/// bytes goes (the offset, and the next free one after it); `None` if it
-/// does not fit.
-fn fit(next: u64, size: u64) -> Option<(u64, u64)> {
+/// Where in a heap of `heap_size` bytes whose next free offset is `next` a
+/// buffer of `size` bytes goes (the offset, and the next free one after it);
+/// `None` if it does not fit.
+fn fit_in(next: u64, size: u64, heap_size: u64) -> Option<(u64, u64)> {
     let at = next.checked_next_multiple_of(ALIGN)?;
     let end = at.checked_add(size.checked_next_multiple_of(ALIGN)?)?;
-    (end <= HEAP).then_some((at, end))
+    (end <= heap_size).then_some((at, end))
 }
 
-/// Whether one more heap may be made for a copy of `size` bytes, with
-/// `live` bytes of copies alive, `kept` bytes of heaps kept, and `slack`.
-fn may_grow_with_slack(live: u64, kept: u64, size: u64, slack: u64) -> bool {
-    kept.saturating_add(HEAP)
+#[cfg(test)]
+fn fit(next: u64, size: u64) -> Option<(u64, u64)> {
+    fit_in(next, size, HEAP)
+}
+
+/// Whether one more heap of `heap_size` bytes may be made for a copy of `size`
+/// bytes, with `live` bytes of copies alive, `kept` bytes of heaps kept, and
+/// `slack`.
+fn may_grow_with_slab(live: u64, kept: u64, size: u64, slack: u64, heap_size: u64) -> bool {
+    kept.saturating_add(heap_size)
         <= live
             .saturating_add(size)
             .saturating_mul(2)
             .saturating_add(slack)
 }
 
-/// The heap placed in now, and its next free offset.
+#[cfg(test)]
+fn may_grow_with_slack(live: u64, kept: u64, size: u64, slack: u64) -> bool {
+    may_grow_with_slab(live, kept, size, slack, HEAP)
+}
+
+/// The heap placed in now, its next free offset, and its capacity.
 struct Now<H> {
     heap: H,
     next: u64,
+    size: u64,
     book: Arc<Book>,
 }
 
@@ -165,7 +187,7 @@ impl<H> Slabs<H> {
 impl<H: Clone> Slabs<H> {
     #[cfg(test)]
     fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
-        self.place_with_gone(size, true, SLACK, make).placed
+        self.place_with_gone(size, true, SLACK, HEAP, make).placed
     }
 
     /// A heap and an offset in it, never placed before, for a buffer of
@@ -176,6 +198,7 @@ impl<H: Clone> Slabs<H> {
         size: u64,
         allow_grow: bool,
         slack: u64,
+        heap_size: u64,
         make: impl FnOnce() -> Option<H>,
     ) -> Placing<H> {
         let mut out = Placing { placed: None, gone: None };
@@ -185,7 +208,7 @@ impl<H: Clone> Slabs<H> {
         let bytes = size.next_multiple_of(ALIGN);
         let counts = self.counts;
         if let Some(n) = self.now.as_mut()
-            && let Some((at, end)) = fit(n.next, bytes)
+            && let Some((at, end)) = fit_in(n.next, bytes, n.size)
         {
             n.next = end;
             self.idle_since = None;
@@ -202,14 +225,14 @@ impl<H: Clone> Slabs<H> {
         // fails so smaller subsequent buffers still place instead of spilling
         // to committed allocations. Drop any replaced heap outside the lock.
         if !allow_grow
-            || !may_grow_with_slack(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes, slack)
+            || !may_grow_with_slab(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes, slack, heap_size)
         {
             return out;
         }
-        let Some((at, end)) = fit(0, bytes) else { return out };
+        let Some((at, end)) = fit_in(0, bytes, heap_size) else { return out };
         let Some(heap) = make() else { return out };
-        counts.kept.fetch_add(HEAP, Relaxed);
-        let book = Arc::new(Book { counts });
+        counts.kept.fetch_add(heap_size, Relaxed);
+        let book = Arc::new(Book { counts, heap_bytes: heap_size });
         counts.live.fetch_add(bytes, Relaxed);
         let placed = Placed {
             book: book.clone(),
@@ -222,6 +245,7 @@ impl<H: Clone> Slabs<H> {
             .replace(Now {
                 heap: heap.clone(),
                 next: end,
+                size: heap_size,
                 book,
             })
             .map(|n| n.heap);
@@ -240,8 +264,13 @@ static SHARED_COUNTS: Counts = Counts {
 static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &COUNTS, now: None, idle_since: None });
 static SHARED: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &SHARED_COUNTS, now: None, idle_since: None });
 
+fn allow_card_grow_for(tight: bool, figures: Option<crate::cardmem::Figures>, heap_size: u64) -> bool {
+    !(tight && figures.is_some_and(|f| f.budget != 0 && f.used.saturating_add(heap_size) > f.target()))
+}
+
+#[cfg(test)]
 fn allow_card_grow(tight: bool, figures: Option<crate::cardmem::Figures>) -> bool {
-    !(tight && figures.is_some_and(|f| f.budget != 0 && f.used.saturating_add(HEAP) > f.target()))
+    allow_card_grow_for(tight, figures, HEAP)
 }
 
 fn trim_slabs<H>(slabs: &Mutex<Slabs<H>>, pressure: bool, now: u64, idle_ms: u64) -> Option<H> {
@@ -309,12 +338,21 @@ pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
     if !enabled() {
         return None;
     }
+    let small_vram = crate::cardmem::is_small_vram();
+    let heap_size = heap_size_for(small_vram);
     let tight = crate::cardmem::tight_budget();
-    let allow_grow = allow_card_grow(tight, crate::cardmem::figures());
-    let slack = if tight { TIGHT_SLACK } else { SLACK };
-    place_owned(&SLABS, size, true, allow_grow, slack, || make(false))
+    let allow_grow = allow_card_grow_for(tight, crate::cardmem::figures(), heap_size);
+    let slack = if small_vram {
+        SMALL_VRAM_SLACK
+    } else if tight {
+        TIGHT_SLACK
+    } else {
+        SLACK
+    };
+    place_owned_with_size(&SLABS, size, true, allow_grow, slack, heap_size, || make(false, heap_size))
 }
 
+#[cfg(test)]
 fn place_owned<H: Clone>(
     slabs: &Mutex<Slabs<H>>,
     size: u64,
@@ -323,13 +361,25 @@ fn place_owned<H: Clone>(
     slack: u64,
     make: impl FnOnce() -> Option<H>,
 ) -> Option<(H, u64, Placed)> {
+    place_owned_with_size(slabs, size, enabled, allow_grow, slack, HEAP, make)
+}
+
+fn place_owned_with_size<H: Clone>(
+    slabs: &Mutex<Slabs<H>>,
+    size: u64,
+    enabled: bool,
+    allow_grow: bool,
+    slack: u64,
+    heap_size: u64,
+    make: impl FnOnce() -> Option<H>,
+) -> Option<(H, u64, Placed)> {
     if !enabled {
         return None;
     }
     let out = slabs
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .place_with_gone(size, allow_grow, slack, make);
+        .place_with_gone(size, allow_grow, slack, heap_size, make);
     drop(out.gone);
     out.placed
 }
@@ -345,7 +395,7 @@ pub(crate) fn shadow_buffer(size: u64, shared: bool) -> Option<(windows::Win32::
     let (heap, offset, placed) = if shared {
         let low_ram = crate::heaps::low_ram();
         let slack = if low_ram { TIGHT_SLACK } else { SLACK };
-        place_owned(&SHARED, size, true, !low_ram, slack, || make(true))?
+        place_owned_with_size(&SHARED, size, true, !low_ram, slack, HEAP, || make(true, HEAP))?
     } else {
         place(size)?
     };
@@ -378,11 +428,11 @@ fn properties(shared: bool) -> D3D12_HEAP_PROPERTIES {
     }
 }
 
-fn make(shared: bool) -> Option<ID3D12Heap> {
+fn make(shared: bool, heap_size: u64) -> Option<ID3D12Heap> {
     let host = crate::host::host()?;
     let counts = if shared { &SHARED_COUNTS } else { &COUNTS };
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
+        SizeInBytes: heap_size,
         Properties: properties(shared),
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
@@ -408,7 +458,7 @@ fn make(shared: bool) -> Option<ID3D12Heap> {
     tracing::debug!(
         shared,
         live_mb = counts.live.load(Relaxed) >> 20,
-        kept_mb = (counts.kept.load(Relaxed) + HEAP) >> 20,
+        kept_mb = (counts.kept.load(Relaxed) + heap_size) >> 20,
         "host copies: a heap made for buffer copies"
     );
     Some(heap)
@@ -513,6 +563,27 @@ mod tests {
         assert!(!std::ptr::eq(&COUNTS, &SHARED_COUNTS));
         assert!(shadow_buffer(0, true).is_none());
         assert!(shadow_buffer(LARGEST + 1, false).is_none());
+    }
+
+    #[test]
+    fn small_vram_uses_8_mib_heap_and_8_mib_slack() {
+        assert_eq!(heap_size_for(true), SMALL_VRAM_HEAP);
+        assert_eq!(heap_size_for(false), HEAP);
+        assert_eq!(SMALL_VRAM_HEAP, 8 << 20);
+        assert_eq!(SMALL_VRAM_SLACK, 8 << 20);
+        assert!(may_grow_with_slab(0, 0, ALIGN, SMALL_VRAM_SLACK, SMALL_VRAM_HEAP));
+        assert!(!may_grow_with_slab(0, SMALL_VRAM_HEAP, ALIGN, SMALL_VRAM_SLACK, SMALL_VRAM_HEAP));
+        let c = counts();
+        let slabs = Mutex::new(Slabs { counts: c, now: None, idle_since: None });
+        let a = place_owned_with_size(&slabs, ALIGN, true, true, SMALL_VRAM_SLACK, SMALL_VRAM_HEAP, || Some(1u32))
+            .unwrap();
+        assert_eq!((a.0, a.1), (1, 0));
+        assert_eq!(c.kept.load(Relaxed), SMALL_VRAM_HEAP);
+        assert_eq!(c.live.load(Relaxed), ALIGN);
+        drop(a);
+        slabs.lock().unwrap().now = None;
+        assert_eq!(c.kept.load(Relaxed), 0);
+        assert_eq!(c.live.load(Relaxed), 0);
     }
 
     #[test]

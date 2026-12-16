@@ -77,11 +77,12 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
 /// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
 const IDLE_US: u64 = 2_000_000;
-/// Shortened idle grace period under VRAM pressure (`crate::cardmem::under_pressure()`).
+/// Shortened idle grace period under VRAM pressure (`crate::cardmem::under_pressure()`)
+/// or on small-VRAM (`<= 6656 MiB`) adapters (`crate::cardmem::is_small_vram()`).
 const IDLE_PRESSURE_US: u64 = 250_000;
 
 fn idle_grace_us() -> u64 {
-    if crate::cardmem::under_pressure() {
+    if crate::cardmem::under_pressure() || crate::cardmem::is_small_vram() {
         IDLE_PRESSURE_US
     } else {
         IDLE_US

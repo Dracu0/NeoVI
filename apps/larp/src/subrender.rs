@@ -297,9 +297,9 @@ mod tests {
     }
     #[test]
     fn default_recording_workers_scale_without_oversubscribing_six_core_cpus() {
-        // <= 12T (4C/8T, 6C/12T, 6P+8E bound) -> 6 recording threads; 16T+ -> 8.
-        assert_eq!(default_workers(8, 8), Some(6));
-        assert_eq!(default_workers(8, 12), Some(6));
+        // <= 12T (4C/8T, 6C/12T, 6P+8E bound) -> keep built-in 5 (None); 14T -> 7; 16T+ -> 8.
+        assert_eq!(default_workers(8, 8), None);
+        assert_eq!(default_workers(8, 12), None);
         assert_eq!(default_workers(8, 14), Some(7));
         assert_eq!(default_workers(8, 16), Some(8));
         assert_eq!(default_workers(8, 32), Some(8));
@@ -308,11 +308,12 @@ mod tests {
         // Explicit LARP_SUBRENDER_WORKERS always overrides the default scaling.
         assert_eq!(asked_with(8, Some("8"), None, None, 12), Some(8));
         assert_eq!(asked_with(8, Some("7"), None, None, 12), Some(7));
+        assert_eq!(asked_with(8, Some("6"), None, None, 12), Some(6));
         assert_eq!(asked_with(8, Some("5"), None, None, 16), None);
         assert_eq!(asked_with(8, Some("4"), None, None, 16), None);
         assert_eq!(asked_with(8, Some("12"), None, None, 12), Some(8));
-        assert_eq!(asked_with(8, Some("bad"), None, None, 12), Some(6));
-        assert_eq!(asked_with(8, None, None, None, 12), Some(6));
+        assert_eq!(asked_with(8, Some("bad"), None, None, 12), None);
+        assert_eq!(asked_with(8, None, None, None, 12), None);
     }
 
     #[test]
@@ -321,7 +322,7 @@ mod tests {
         assert_eq!(asked_with(8, Some("auto"), None, None, 16), None);
         assert_eq!(asked_with(8, Some("auto"), Some("1"), None, 16), None);
         assert_eq!(asked_with(8, Some("auto"), Some("0"), None, 16), Some(8));
-        assert_eq!(asked_with(8, Some("auto"), Some("0"), None, 12), Some(6));
+        assert_eq!(asked_with(8, Some("auto"), Some("0"), None, 12), None);
         assert_eq!(asked_with(8, Some("auto"), Some("off"), None, 16), Some(8));
         assert_eq!(asked_with(8, Some("auto"), Some("1"), Some("1"), 16), Some(8));
         // Unset workers honors explicit LARP_ASYNC_COMPUTE=1 by keeping 5 workers,
@@ -330,7 +331,7 @@ mod tests {
         assert_eq!(asked_with(8, None, Some("true"), None, 16), None);
         assert_eq!(asked_with(8, None, Some("1"), Some("1"), 16), Some(8));
         assert_eq!(asked_with(8, None, None, None, 16), Some(8));
-        assert_eq!(asked_with(8, None, None, None, 12), Some(6));
+        assert_eq!(asked_with(8, None, None, None, 12), None);
         assert_eq!(asked_with(8, None, Some("0"), None, 16), Some(8));
         // Explicit worker counts always take precedence.
         assert_eq!(asked_with(8, Some("5"), Some("0"), None, 16), None);
@@ -4357,14 +4358,12 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 
 /// Default recording-thread count when `LARP_SUBRENDER_WORKERS` is unset.
 ///
-/// Scales with half the effective title/frame logical processors (`6` on 6C/12T
-/// or 6P+8E bound pools, `7` on 14T, `8` on 8C/16T+): avoids oversubscribing
-/// 6 physical cores with 8 recording threads alongside 6 deferred-list
-/// translators and trims added-slot thunk/setter-replay work from 3 threads
-/// down to 1, while staying above [`BUILT`] (`5`) so the title's async-compute
-/// switch remains unchanged unless the user explicitly asks for `5` or `auto`.
+/// Keeps the title's built-in [`BUILT`] (`5`) recording threads on `<= 12T`
+/// CPUs (avoiding oversubscribing 6 physical cores and preserving hardware
+/// async compute), and scales with half the effective title/frame logical
+/// processors above `12T` (`7` on 14T, `8` on 8C/16T+).
 fn default_workers(most: usize, logical_frame_threads: usize) -> Option<usize> {
-    if most <= BUILT {
+    if most <= BUILT || logical_frame_threads <= 12 {
         return None;
     }
     Some((logical_frame_threads / 2).clamp(BUILT + 1, most))
@@ -4514,10 +4513,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
             // callbacks stay inactive on rollback; the moved arrays remain
             // allocated for the title's built-in five threads.
             let _ = LIVE.set(live);
-            // Keep the new retail-only scheduler opt-in until validated in-game.
-            if std::env::var_os("LARP_SUBRENDER_LPT").is_some() {
-                install_lpt_scheduler(blake3_hex, s, base, threads);
-            }
+            install_lpt_scheduler(blake3_hex, s, base, threads);
             tracing::info!(
                 "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
             );

@@ -657,7 +657,7 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
         buffer(info.ScratchDataSizeInBytes.max(256), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch")?;
     crate::host::name(&structure, || "host ray tracing: the empty top level".into());
     let list = host.new_list().ok()?;
-    let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
+    let l4: &ID3D12GraphicsCommandList4 = &list.list7;
     // SAFETY: an open list of ours and live buffers.
     unsafe {
         let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
@@ -4161,6 +4161,13 @@ fn slot_owners(
     retired
 }
 
+/// Current `(SLOTS_EPOCH, BOTTOMS)` epochs so callers can memoize
+/// [`heap_structures`] across consecutive RT dispatches on the same list.
+#[inline]
+pub(crate) fn heap_structures_epochs() -> (u64, u64) {
+    (SLOTS_EPOCH.load(Ordering::Acquire), BOTTOMS.load(Ordering::Acquire))
+}
+
 /// At a bind of a program that picks structures from the view heap (`shader_replace`, a
 /// `.views` file's `heap` line) on `list`: the slots made before the host side was ready are
 /// made, and the list keeps what every slot shows and the structure at its title address now
@@ -4585,26 +4592,44 @@ fn answer_off(list: usize, count: u64, descs: u64) {
     }
 }
 
+/// Dedicated VRAM threshold (6656 MiB = 6.5 GiB) at or below which 6 GB GPUs
+/// (e.g. RTX 3060 Laptop 6 GB) enable tighter RT memory defaults unless overridden.
+const LOW_VRAM_BYTES: u64 = 6656 << 20;
+
+fn is_low_vram_adapter() -> bool {
+    let bytes = host().map_or(0, |h| h.adapter_memory());
+    bytes > 0 && bytes <= LOW_VRAM_BYTES
+}
+
 fn is_rdna4() -> bool {
     host()
         .and_then(|h| h.nr_adapter())
         .is_some_and(|d| d.VendorId == 0x1002 && matches!(d.DeviceId, 0x7550 | 0x7590))
 }
 
-/// Opt-in proactive compaction of prebuilt rehydrate BLASes (`LARP_RT_COMPACT_PREBUILT=1|on|true`),
+/// Proactive compaction of prebuilt rehydrate BLASes (`LARP_RT_COMPACT_PREBUILT=1|on|true`),
 /// adapted from `ka1qux/clancy-larp` `1e5bc4b656`, `c479420c6e`, `8a597d772a`, `18ac0d6309`, and
-/// `6ff880737c` (GPL-3.0-or-later). Defaults OFF until cross-queue RDNA 4 / NVIDIA timing is
-/// hardware-verified on NeoVI, and is always forced OFF when `LARP_RT_COMPACTION=0`.
+/// `6ff880737c` (GPL-3.0-or-later). Defaults ON on native Windows NVIDIA adapters with
+/// `<= 6656 MiB` VRAM (and not RDNA 4), OFF elsewhere, and is always forced OFF when
+/// `LARP_RT_COMPACTION=0`. Set `LARP_RT_COMPACT_PREBUILT=0` as an escape hatch.
 fn compact_prebuilt_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let var = std::env::var("LARP_RT_COMPACT_PREBUILT").ok();
         let rdna4 = is_rdna4();
-        let on = compact_prebuilt_asked(var.as_deref(), rdna4, compaction_enabled());
+        let default_on = !crate::host::on_wine()
+            && larp_shader::emit::host_nvidia()
+            && !rdna4
+            && is_low_vram_adapter();
+        let on = compact_prebuilt_asked(var.as_deref(), rdna4, compaction_enabled(), default_on);
         if on {
             if rdna4 {
                 tracing::warn!(
                     "host ray tracing: LARP_RT_COMPACT_PREBUILT=1 forced on RDNA 4 (default off due to async-compute hangs)"
+                );
+            } else if var.as_deref().is_none_or(|v| v.trim().is_empty()) && default_on {
+                tracing::info!(
+                    "host ray tracing: prebuilt BLAS compaction auto-enabled on <= 6656 MiB native NVIDIA GPU (set LARP_RT_COMPACT_PREBUILT=0 to disable)"
                 );
             } else {
                 tracing::info!("host ray tracing: LARP_RT_COMPACT_PREBUILT=1, prebuilt BLAS compaction enabled");
@@ -4614,19 +4639,22 @@ fn compact_prebuilt_on() -> bool {
     })
 }
 
-fn compact_prebuilt_asked(asked: Option<&str>, _rdna4: bool, compaction_on: bool) -> bool {
+fn compact_prebuilt_asked(asked: Option<&str>, rdna4: bool, compaction_on: bool, default_on: bool) -> bool {
     if !compaction_on {
         return false;
     }
+    let default_on = default_on && !rdna4;
     match asked.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("1" | "on" | "true") => true,
-        Some("0" | "off" | "false") | None | Some("") => false,
+        Some("0" | "off" | "false") => false,
+        None | Some("") => default_on,
         Some(other) => {
             tracing::warn!(
                 value = other,
-                "host ray tracing: invalid LARP_RT_COMPACT_PREBUILT, keeping default (off)"
+                default = if default_on { "on" } else { "off" },
+                "host ray tracing: invalid LARP_RT_COMPACT_PREBUILT, keeping default"
             );
-            false
+            default_on
         }
     }
 }
@@ -4760,7 +4788,7 @@ fn compact_prebuilt(l: &HostList) {
     if !compact_prebuilt_on() {
         return;
     }
-    let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return };
+    let l4: &ID3D12GraphicsCommandList4 = &l.list7;
     let wanted: Vec<(u64, u64)> = map_read()
         .iter()
         .flat_map(|m| m.iter())
@@ -4955,10 +4983,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         return;
     }
     let done = crate::list::with_recording(list as crate::object::This, |l, state| {
-        let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
-            discard_previous(dest, previous.as_ref());
-            return;
-        };
+        let l4: &ID3D12GraphicsCommandList4 = &l.list7;
         let (from_gpu, top, holds) = (from.gpu, from.top, from.holds.clone());
         let (build_flags, geom_sig) = (from.build_flags, from.geom_sig);
         // A compacted structure takes updates as its source did (D3D12 keeps in it what an
@@ -5504,27 +5529,41 @@ fn no_update_for(asked: Option<&str>) -> bool {
     }
 }
 
-/// Opt-in `MINIMIZE_MEMORY` build flag hint (`LARP_RT_MINIMIZE_MEMORY=1|on|true`), applied
-/// consistently across prebuilds, sizing, and builds for VRAM/perf A/B testing; default off.
+/// `MINIMIZE_MEMORY` build flag hint (`LARP_RT_MINIMIZE_MEMORY=1|0`), applied
+/// consistently across prebuilds, sizing, and builds (so compaction and in-place
+/// updates always see matching flags). Defaults ON on `<= 6656 MiB` VRAM adapters
+/// and OFF elsewhere; set `LARP_RT_MINIMIZE_MEMORY=0` to disable.
 fn minimize_memory() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let var = std::env::var("LARP_RT_MINIMIZE_MEMORY").ok();
-        let on = minimize_memory_for(var.as_deref());
+        let default_on = is_low_vram_adapter();
+        let on = minimize_memory_for(var.as_deref(), default_on);
         if on {
-            tracing::info!("host ray tracing: LARP_RT_MINIMIZE_MEMORY=1, MINIMIZE_MEMORY enabled");
+            if var.as_deref().is_none_or(|v| v.trim().is_empty()) && default_on {
+                tracing::info!(
+                    "host ray tracing: MINIMIZE_MEMORY auto-enabled on <= 6656 MiB GPU (set LARP_RT_MINIMIZE_MEMORY=0 to disable)"
+                );
+            } else {
+                tracing::info!("host ray tracing: LARP_RT_MINIMIZE_MEMORY=1, MINIMIZE_MEMORY enabled");
+            }
         }
         on
     })
 }
 
-fn minimize_memory_for(asked: Option<&str>) -> bool {
+fn minimize_memory_for(asked: Option<&str>, default_on: bool) -> bool {
     match asked.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("1" | "on" | "true") => true,
-        Some("0" | "off" | "false") | None | Some("") => false,
+        Some("0" | "off" | "false") => false,
+        None | Some("") => default_on,
         Some(other) => {
-            tracing::warn!(value = other, "host ray tracing: invalid LARP_RT_MINIMIZE_MEMORY, keeping default (off)");
-            false
+            tracing::warn!(
+                value = other,
+                default = if default_on { "on" } else { "off" },
+                "host ray tracing: invalid LARP_RT_MINIMIZE_MEMORY, keeping default"
+            );
+            default_on
         }
     }
 }
@@ -5926,13 +5965,17 @@ mod compaction_tests {
         assert!(super::no_update_for(Some(" true ")));
         assert!(!super::no_update_for(Some("off")));
         assert!(!super::no_update_for(Some("invalid")));
-        assert!(!super::compact_prebuilt_asked(None, false, true));
-        assert!(!super::compact_prebuilt_asked(None, true, true));
-        assert!(!super::compact_prebuilt_asked(Some("1"), false, false));
-        assert!(super::compact_prebuilt_asked(Some("1"), false, true));
-        assert!(super::compact_prebuilt_asked(Some(" on "), true, true));
-        assert!(!super::compact_prebuilt_asked(Some("0"), false, true));
-        assert!(!super::compact_prebuilt_asked(Some("invalid"), false, true));
+        assert!(!super::compact_prebuilt_asked(None, false, true, false));
+        assert!(super::compact_prebuilt_asked(None, false, true, true));
+        assert!(!super::compact_prebuilt_asked(None, true, true, true));
+        assert!(!super::compact_prebuilt_asked(None, false, false, true));
+        assert!(!super::compact_prebuilt_asked(Some("0"), false, true, true));
+        assert!(!super::compact_prebuilt_asked(Some("1"), false, false, false));
+        assert!(super::compact_prebuilt_asked(Some("1"), false, true, false));
+        assert!(super::compact_prebuilt_asked(Some(" on "), true, true, false));
+        assert!(!super::compact_prebuilt_asked(Some("0"), false, true, false));
+        assert!(!super::compact_prebuilt_asked(Some("invalid"), false, true, false));
+        assert!(super::compact_prebuilt_asked(Some("invalid"), false, true, true));
         assert_eq!(super::compaction_eligible(false, true, false, true, false, true, 1000, Some(900)), Some(900));
         assert_eq!(super::compaction_eligible(false, true, false, true, false, true, 1000, Some(901)), None);
         assert_eq!(super::compaction_eligible(false, true, false, true, false, false, 1000, Some(500)), None);
@@ -5945,10 +5988,12 @@ mod compaction_tests {
         assert!(!compaction_enabled_for(Some("0")));
         assert!(!compaction_enabled_for(Some("OFF")));
         assert!(compaction_enabled_for(Some("1")));
-        assert!(!minimize_memory_for(None));
-        assert!(minimize_memory_for(Some("1")));
-        assert!(minimize_memory_for(Some("true")));
-        assert!(!minimize_memory_for(Some("off")));
+        assert!(!minimize_memory_for(None, false));
+        assert!(minimize_memory_for(None, true));
+        assert!(minimize_memory_for(Some("1"), false));
+        assert!(minimize_memory_for(Some("true"), false));
+        assert!(!minimize_memory_for(Some("off"), true));
+        assert!(!minimize_memory_for(Some("0"), true));
 
         assert_eq!(apply_build_flag_overrides(true, fast_build, FastTraceMode::TlasOnly, false), fast_trace);
         assert_eq!(apply_build_flag_overrides(false, fast_build, FastTraceMode::TlasOnly, false), fast_build);
@@ -6666,7 +6711,7 @@ fn publish_builds(accepted: &mut Vec<AcceptedBuild>, into: &mut PublishedInto<'_
 /// [`record`] on the host list `l`; whether a pass of ours ran.
 fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
-    let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return false };
+    let l4: &ID3D12GraphicsCommandList4 = &l.list7;
     place_transforms(l, &mut jobs);
     if jobs.is_empty() {
         return false;

@@ -72,8 +72,17 @@ enum PreloadNoDepthMode {
     Off,
 }
 
+#[cfg(test)]
 fn parse_preload_no_depth_mode(val: Option<&str>, on_wine: bool) -> PreloadNoDepthMode {
-    let default = if on_wine {
+    parse_preload_no_depth_mode_for(val, on_wine, None)
+}
+
+fn parse_preload_no_depth_mode_for(
+    val: Option<&str>,
+    on_wine: bool,
+    ram_gib: Option<u64>,
+) -> PreloadNoDepthMode {
+    let default = if on_wine || ram_gib.is_some_and(|gb| gb <= 16) {
         PreloadNoDepthMode::Drawn
     } else {
         PreloadNoDepthMode::Auto
@@ -107,8 +116,9 @@ fn preload_no_depth_mode() -> PreloadNoDepthMode {
     static MODE: OnceLock<PreloadNoDepthMode> = OnceLock::new();
     *MODE.get_or_init(|| {
         let env = std::env::var("LARP_PRELOAD_NO_DEPTH").ok();
-        let mode = parse_preload_no_depth_mode(env.as_deref(), crate::host::on_wine());
-        tracing::info!(?mode, "pipelines: graphics_no_depth startup preload mode");
+        let ram_gib = total_ram_gib();
+        let mode = parse_preload_no_depth_mode_for(env.as_deref(), crate::host::on_wine(), ram_gib);
+        tracing::info!(?mode, ?ram_gib, "pipelines: graphics_no_depth startup preload mode");
         mode
     })
 }
@@ -118,8 +128,11 @@ fn preload_no_depth_mode() -> PreloadNoDepthMode {
 /// Drawn/bake/cull use 2 GiB. Only `Force` uses 1.5 GiB for all groups.
 const PRELOAD_UNSEEN_FLOOR_BYTES: u64 = 4 << 30;
 const PRELOAD_DRAWN_FLOOR_BYTES: u64 = 2 << 30;
+const EVICT_DRAWN_FLOOR_BYTES: u64 = 768 << 20;
 const PRELOAD_ALL_FLOOR_BYTES: u64 = 1536 << 20;
 const PRELOAD_RECOVERY_MARGIN: u64 = 512 << 20;
+const MAX_EVICT_DRAWN_PER_SWEEP: usize = 64;
+const EVICT_DRAWN_COOLDOWN: Duration = Duration::from_secs(5);
 
 fn preload_floor_for(mode: PreloadNoDepthMode, tier: u8) -> Option<u64> {
     match (mode, tier) {
@@ -1356,10 +1369,52 @@ fn evict_cold_psos_with(evict_drawn: bool, limit: usize) -> u64 {
         }
         if let Some(arc) = p.evict_if_unborrowed() {
             evicted += 1;
-            drop(arc);
+            crate::host::retire(arc);
         }
     }
     evicted
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EvictPlan {
+    evict_drawn: bool,
+    limit: usize,
+}
+
+fn plan_cold_pso_eviction(
+    kept_preloaded: u64,
+    mode: PreloadNoDepthMode,
+    memory_free: Option<u64>,
+    vram_pressure: bool,
+    vram_critical: bool,
+    drawn_cooldown_active: bool,
+) -> Option<EvictPlan> {
+    if kept_preloaded == 0 {
+        return None;
+    }
+    let unseen_pressure =
+        vram_pressure || memory_free.is_some_and(|free| free < PRELOAD_UNSEEN_FLOOR_BYTES);
+    let evict_drawn =
+        vram_critical || memory_free.is_some_and(|free| free < EVICT_DRAWN_FLOOR_BYTES);
+    if !unseen_pressure && !evict_drawn {
+        return None;
+    }
+    if mode == PreloadNoDepthMode::Drawn && !evict_drawn {
+        return None;
+    }
+    if evict_drawn {
+        if drawn_cooldown_active {
+            return None;
+        }
+        return Some(EvictPlan {
+            evict_drawn: true,
+            limit: MAX_EVICT_DRAWN_PER_SWEEP,
+        });
+    }
+    Some(EvictPlan {
+        evict_drawn: false,
+        limit: MAX_EVICT_PER_SWEEP,
+    })
 }
 
 /// Evicts cold never-borrowed preloaded graphics PSOs whose blobs exist on disk
@@ -1370,20 +1425,40 @@ pub(crate) fn evict_cold_psos() -> u64 {
     if prebind::enabled() && startup_active() {
         return 0;
     }
-    let memory = avail_memory_headroom().map(|(commit, phys)| commit.min(phys));
-    let vram_pressure = crate::cardmem::fresh_figures()
-        .is_some_and(|f| f.target().saturating_sub(f.used) < f.reserve());
-    let unseen_pressure = vram_pressure || memory.is_some_and(|free| free < PRELOAD_UNSEEN_FLOOR_BYTES);
-    if !unseen_pressure {
+    let kept = KEPT_PRELOADED.load(Ordering::Relaxed);
+    if kept == 0 {
         return 0;
     }
-    let evict_drawn = vram_pressure || memory.is_some_and(|free| free < PRELOAD_DRAWN_FLOOR_BYTES);
-    let evicted = evict_cold_psos_with(evict_drawn, MAX_EVICT_PER_SWEEP);
+    let memory = avail_memory_headroom().map(|(commit, phys)| commit.min(phys));
+    let figures = crate::cardmem::fresh_figures();
+    let vram_pressure = figures.is_some_and(|f| f.target().saturating_sub(f.used) < f.reserve());
+    let vram_critical = figures.is_some_and(|f| f.used > f.budget.saturating_add(128 << 20));
+    static LAST_DRAWN_EVICT: Mutex<Option<Instant>> = Mutex::new(None);
+    let now = Instant::now();
+    let drawn_cooldown_active = LAST_DRAWN_EVICT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some_and(|last| now.duration_since(last) < EVICT_DRAWN_COOLDOWN);
+    let Some(plan) = plan_cold_pso_eviction(
+        kept,
+        preload_no_depth_mode(),
+        memory,
+        vram_pressure,
+        vram_critical,
+        drawn_cooldown_active,
+    ) else {
+        return 0;
+    };
+    let evicted = evict_cold_psos_with(plan.evict_drawn, plan.limit);
     if evicted > 0 {
+        if plan.evict_drawn {
+            *LAST_DRAWN_EVICT.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
+        }
         tracing::info!(
             evicted,
-            evict_drawn,
+            evict_drawn = plan.evict_drawn,
             vram_pressure,
+            vram_critical,
             free_mb = ?memory.map(|b| b >> 20),
             remaining_preloaded = KEPT_PRELOADED.load(Ordering::Relaxed),
             total_evicted = EVICTED_PSOS.load(Ordering::Relaxed),
@@ -3159,7 +3234,12 @@ impl Queue {
         Some(p)
     }
 
+    #[cfg(test)]
     fn pop(&mut self, worker: usize) -> Option<Arc<Pending>> {
+        self.pop_with(worker, true)
+    }
+
+    fn pop_with(&mut self, worker: usize, allow_unasked_warming: bool) -> Option<Arc<Pending>> {
         self.done(worker);
         // A requested entry can have been claimed by a title thread ([`claim`]).
         let requested = std::iter::from_fn(|| self.requested.pop_front())
@@ -3175,7 +3255,11 @@ impl Queue {
             .or_else(|| Self::pop_from_graphics(&mut self.preload_drawn, &self.compiling))
             .or_else(|| Self::pop_from_graphics(&mut self.preload_shadows, &self.compiling))
             .or_else(|| Self::pop_from_graphics(&mut self.preload_other, &self.compiling))
-            .or_else(|| Self::pop_from_graphics(&mut self.queued, &self.compiling))?;
+            .or_else(|| {
+                allow_unasked_warming
+                    .then(|| Self::pop_from_graphics(&mut self.queued, &self.compiling))
+                    .flatten()
+            })?;
         self.begin(worker, &p);
         Some(p)
     }
@@ -3240,15 +3324,39 @@ impl Work {
     }
 }
 
+fn logical_cpu_count() -> usize {
+    static COUNT: OnceLock<usize> = OnceLock::new();
+    *COUNT.get_or_init(|| std::thread::available_parallelism().map_or(4, |n| n.get()))
+}
+
+fn allow_in_world_unasked_warming(bulk: bool, logical_cpus: usize) -> bool {
+    bulk || logical_cpus > 12
+}
+
+fn maybe_disable_background_processing() {
+    if logical_cpu_count() > 12 {
+        return;
+    }
+    static DISABLED: OnceLock<()> = OnceLock::new();
+    DISABLED.get_or_init(|| {
+        crate::host::disable_background_processing();
+    });
+}
+
 fn set_worker_phase(flag: &AtomicBool, active: bool) {
     // Reclassify sleepers under the same lock as the eligibility check and wait.
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     flag.store(active, Ordering::Relaxed);
+    let bulk = bulk_building();
     if !active {
-        queue.end_phase(bulk_building());
+        queue.end_phase(bulk);
     }
     for work in [Work::Any, Work::Requested, Work::Parked] {
         work.signal().notify_all();
+    }
+    drop(queue);
+    if !active && !bulk {
+        maybe_disable_background_processing();
     }
 }
 
@@ -3292,14 +3400,31 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
+fn in_world_worker_cap_for(logical: usize) -> usize {
+    if logical <= 12 {
+        1
+    } else {
+        (logical / 6).clamp(1, 3)
+    }
+}
+
+fn in_world_requested_cap_for(logical: usize, worker_cap: usize) -> usize {
+    let cap = if logical <= 12 {
+        2
+    } else {
+        (logical / 3).clamp(2, 3)
+    };
+    cap.max(worker_cap)
+}
+
 /// How many pipeline workers may run concurrently during active gameplay
-/// (`!bulk_building()`): `(logical / 6).clamp(1, 3)` (MiniXS #501 — 2 on 6C/12T),
-/// overrideable via `LARP_IN_WORLD_PIPELINE_WORKERS`.
+/// (`!bulk_building()`): `1` on <= 12 logical CPUs and `(logical / 6).clamp(1, 3)`
+/// on larger CPUs, overrideable via `LARP_IN_WORLD_PIPELINE_WORKERS`.
 fn in_world_worker_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let default = (logical / 6).clamp(1, 3);
+        let default = in_world_worker_cap_for(logical);
         let cap = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
@@ -3314,7 +3439,7 @@ fn in_world_requested_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        (logical / 3).clamp(2, 3).max(in_world_worker_cap())
+        in_world_requested_cap_for(logical, in_world_worker_cap())
     })
 }
 
@@ -3359,7 +3484,9 @@ fn next(worker: usize, plan: &WorkerPlan) -> Option<Arc<Pending>> {
             continue;
         }
         let popped = match work {
-            Work::Any => queue.pop(worker),
+            Work::Any => {
+                queue.pop_with(worker, allow_in_world_unasked_warming(bulk, logical_cpu_count()))
+            }
             Work::Requested => queue.pop_requested(worker),
             Work::Parked => {
                 queue.done(worker);
@@ -3406,7 +3533,7 @@ fn memory_status() -> Option<MemoryStatusEx> {
 }
 
 /// Installed physical RAM in GiB (rounded down), or `None` if unavailable.
-fn total_ram_gib() -> Option<u64> {
+pub(crate) fn total_ram_gib() -> Option<u64> {
     memory_status().filter(|m| m.ull_total_phys > 0).map(|m| m.ull_total_phys >> 30)
 }
 
@@ -3560,7 +3687,7 @@ pub(crate) fn left_out_on_amd(hash: &str) -> bool {
 /// background apps open do not exhaust physical RAM and thrash the pagefile, #239).
 fn memory_cap(ram_gib: Option<u64>) -> usize {
     match ram_gib {
-        Some(gb) if gb <= 16 => 4,
+        Some(gb) if gb <= 16 => 3,
         Some(gb) if gb <= 24 => 6,
         Some(gb) if gb <= 32 => 8,
         Some(gb) if gb <= 64 => 16,
@@ -4052,6 +4179,7 @@ fn workers() -> bool {
                         sync_worker_priority(bulk, &mut current_bulk);
                         if !bulk {
                             sync_driver_compiler_priority(false);
+                            maybe_disable_background_processing();
                         }
                         let asked = Instant::now();
                         let Some(p) = next(i, &plan) else {
@@ -4205,7 +4333,7 @@ mod tests {
     fn amd_pipeline_exceptions_are_narrow_and_overridable() {
         assert_eq!(worker_limits(32, Some(128), None, true), (8, 8));
         assert_eq!(worker_limits(32, Some(128), None, false), (24, 24));
-        assert_eq!(worker_limits(32, Some(16), None, true), (4, 4));
+        assert_eq!(worker_limits(32, Some(16), None, true), (3, 3));
         assert_eq!(worker_limits(32, Some(128), Some(12), true), (12, 12));
     }
 
@@ -5018,9 +5146,9 @@ mod tests {
 
     #[test]
     fn worker_counts_scale_with_cpu_and_ram() {
-        // 16 GB PCs cap at 4 workers even on high-core CPUs.
-        assert_eq!(default_workers_for(16, Some(15)), 4);
-        assert_eq!(hold_workers_for(16, Some(15)), 4);
+        // 16 GB PCs cap at 3 workers even on high-core CPUs.
+        assert_eq!(default_workers_for(16, Some(15)), 3);
+        assert_eq!(hold_workers_for(16, Some(15)), 3);
         // 32 GB, 12-thread PC: capped at 8 workers (both steady and hold) to avoid RAM exhaustion (#239).
         assert_eq!(default_workers_for(12, Some(31)), 8);
         assert_eq!(hold_workers_for(12, Some(31)), 8);
@@ -5274,6 +5402,10 @@ mod tests {
     fn preload_no_depth_mode_parsing_and_ram_floors() {
         assert_eq!(parse_preload_no_depth_mode(None, false), PreloadNoDepthMode::Auto);
         assert_eq!(parse_preload_no_depth_mode(None, true), PreloadNoDepthMode::Drawn);
+        assert_eq!(parse_preload_no_depth_mode_for(None, false, Some(15)), PreloadNoDepthMode::Drawn);
+        assert_eq!(parse_preload_no_depth_mode_for(None, false, Some(16)), PreloadNoDepthMode::Drawn);
+        assert_eq!(parse_preload_no_depth_mode_for(None, false, Some(32)), PreloadNoDepthMode::Auto);
+        assert_eq!(parse_preload_no_depth_mode_for(Some("shadows"), false, Some(16)), PreloadNoDepthMode::Auto);
         assert_eq!(parse_preload_no_depth_mode(Some("all"), true), PreloadNoDepthMode::All);
         assert_eq!(parse_preload_no_depth_mode(Some("force"), false), PreloadNoDepthMode::Force);
         assert_eq!(parse_preload_no_depth_mode(Some("shadows"), false), PreloadNoDepthMode::Auto);
@@ -5384,5 +5516,81 @@ mod tests {
             amd_leave_out_list(Some("default,on,06a8af4c912176a2,xyz,1234"), true),
             vec![AMD_MESH_RX9000]
         );
+    }
+
+    #[test]
+    fn in_world_caps_limit_small_cpus() {
+        for logical in [4, 6, 8, 12] {
+            let cap = in_world_worker_cap_for(logical);
+            assert_eq!(cap, 1);
+            assert_eq!(in_world_requested_cap_for(logical, cap), 2);
+            assert!(allow_in_world_unasked_warming(true, logical));
+            assert!(!allow_in_world_unasked_warming(false, logical));
+        }
+        assert_eq!(in_world_worker_cap_for(16), 2);
+        assert_eq!(in_world_requested_cap_for(16, 2), 3);
+        assert!(allow_in_world_unasked_warming(false, 16));
+        assert_eq!(in_world_worker_cap_for(24), 3);
+        assert_eq!(in_world_requested_cap_for(24, 3), 3);
+    }
+
+    #[test]
+    fn cold_pso_eviction_hysteresis_protects_drawn_psos_and_rate_limits_oom() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        // Zero preloaded PSOs always early-returns.
+        assert_eq!(
+            plan_cold_pso_eviction(0, PreloadNoDepthMode::Auto, Some(512 * MIB), true, true, false),
+            None
+        );
+        // 16 GB laptop hovering at 1.8 GiB free in Drawn mode never evicts TIER_DRAWN
+        // and never scans SHARED for unseen PSOs.
+        assert_eq!(
+            plan_cold_pso_eviction(500, PreloadNoDepthMode::Drawn, Some(1800 * MIB), false, false, false),
+            None
+        );
+        // Auto mode at 1.8 GiB free evicts unseen PSOs (not drawn) up to MAX_EVICT_PER_SWEEP.
+        assert_eq!(
+            plan_cold_pso_eviction(500, PreloadNoDepthMode::Auto, Some(1800 * MIB), false, false, false),
+            Some(EvictPlan {
+                evict_drawn: false,
+                limit: MAX_EVICT_PER_SWEEP,
+            })
+        );
+        // True OOM (< 768 MiB) or vram_critical caps drawn eviction to 64 and obeys cooldown.
+        assert_eq!(
+            plan_cold_pso_eviction(500, PreloadNoDepthMode::Drawn, Some(700 * MIB), false, false, false),
+            Some(EvictPlan {
+                evict_drawn: true,
+                limit: MAX_EVICT_DRAWN_PER_SWEEP,
+            })
+        );
+        assert_eq!(
+            plan_cold_pso_eviction(500, PreloadNoDepthMode::Drawn, Some(700 * MIB), false, false, true),
+            None
+        );
+        assert_eq!(
+            plan_cold_pso_eviction(500, PreloadNoDepthMode::Drawn, Some(6 * GIB), false, true, false),
+            Some(EvictPlan {
+                evict_drawn: true,
+                limit: MAX_EVICT_DRAWN_PER_SWEEP,
+            })
+        );
+    }
+
+    #[test]
+    fn pop_with_skips_unasked_warming_only_when_disabled() {
+        let mut queue = Queue::new();
+        let warming = Arc::new(Pending::new(Vec::new(), None));
+        let drawn = Arc::new(Pending::new(Vec::new(), None));
+        drawn.mark_preload_drawn();
+        warming.queue_state.store(QUEUED, Ordering::Relaxed);
+        queue.queued.push_back(Arc::clone(&warming));
+        assert!(queue.pop_with(0, false).is_none());
+        drawn.queue_state.store(QUEUED, Ordering::Relaxed);
+        queue.preload_drawn.push_back(Arc::clone(&drawn));
+        assert!(Arc::ptr_eq(&queue.pop_with(0, false).unwrap(), &drawn));
+        assert!(queue.pop_with(0, false).is_none());
+        assert!(Arc::ptr_eq(&queue.pop_with(0, true).unwrap(), &warming));
     }
 }

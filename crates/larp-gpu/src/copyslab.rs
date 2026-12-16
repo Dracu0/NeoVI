@@ -62,13 +62,29 @@ pub(crate) fn on() -> bool {
     })
 }
 
+fn default_bound_mb(ram_gib: Option<u64>) -> u64 {
+    if ram_gib.is_some_and(|gb| gb <= 16) {
+        64
+    } else {
+        256
+    }
+}
+
+fn prewarm_classes(ram_gib: Option<u64>) -> usize {
+    if ram_gib.is_some_and(|gb| gb <= 16) {
+        4
+    } else {
+        CLASSES
+    }
+}
+
 fn bound() -> u64 {
     static B: OnceLock<u64> = OnceLock::new();
     *B.get_or_init(|| {
         std::env::var("LARP_COPY_SLABS_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(256)
+            .unwrap_or_else(|| default_bound_mb(crate::pipeline::make::total_ram_gib()))
             .clamp(16, 4096)
             << 20
     })
@@ -234,7 +250,8 @@ fn worker() {
         }
         std::thread::sleep(Duration::from_millis(10));
     };
-    for i in 0..CLASSES {
+    let prewarm = prewarm_classes(crate::pipeline::make::total_ram_gib());
+    for i in 0..prewarm {
         make_heap(s, i);
     }
     tracing::debug!(
@@ -277,7 +294,7 @@ fn worker() {
                 let c = s.classes[i].lock().unwrap_or_else(|e| e.into_inner());
                 (c.free.len() + c.dirty.len()) as u64
             };
-            if stock < pieces_per_heap(i) / 4 + 1 {
+            if stock < pieces_per_heap(i) / 4 + 1 && !crate::heaps::low_ram() {
                 make_heap(s, i);
             }
         }
@@ -463,6 +480,20 @@ mod tests {
         assert_eq!(class_bytes(14), 960 << 10);
         assert!(pieces_per_heap(0) >= 64);
         assert!(pieces_per_heap(14) >= 4);
+    }
+
+    #[test]
+    fn default_slab_cap_and_prewarm_scale_on_16_gib_or_less() {
+        assert_eq!(default_bound_mb(Some(8)), 64);
+        assert_eq!(default_bound_mb(Some(15)), 64);
+        assert_eq!(default_bound_mb(Some(16)), 64);
+        assert_eq!(default_bound_mb(Some(32)), 256);
+        assert_eq!(default_bound_mb(None), 256);
+
+        assert_eq!(prewarm_classes(Some(8)), 4);
+        assert_eq!(prewarm_classes(Some(16)), 4);
+        assert_eq!(prewarm_classes(Some(32)), CLASSES);
+        assert_eq!(prewarm_classes(None), CLASSES);
     }
 
     #[test]

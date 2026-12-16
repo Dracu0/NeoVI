@@ -276,7 +276,9 @@ pub(crate) fn trim_idle() {
         live
     };
     let dropped = trim_homes(&homes, caps, &FREE_COUNT);
-    drop(dropped);
+    if !dropped.is_empty() {
+        crate::host::retire(dropped);
+    }
 }
 
 /// The free allocators kept per kind (direct, copy, compute): fewer while

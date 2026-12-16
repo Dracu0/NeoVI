@@ -255,7 +255,7 @@ fn staging_override() -> Option<u64> {
 fn staging_floor(ram_gib: Option<u64>) -> u64 {
     match ram_gib {
         Some(gb) if gb >= 20 => 128 << 20,
-        Some(gb) if gb >= 14 => 64 << 20,
+        Some(gb) if gb >= 18 => 64 << 20,
         Some(_) => STAGING,
         None => 64 << 20,
     }
@@ -615,6 +615,7 @@ struct Submission {
 struct Job {
     lane: u64,
     seq: u64,
+    class: usize,
     burst: bool,
     request: QueuedRequest,
     /// Its destination ([`Command::Read`]), taken when it has run.
@@ -692,6 +693,11 @@ fn streaming_workers(base: usize, parallelism: usize, ecores: usize) -> usize {
     } else {
         base
     }
+}
+
+fn burst_threshold_for(started: usize, parallelism: usize, ecores: usize) -> usize {
+    let min_threshold = if ecores == 0 && parallelism <= 12 { 16 } else { 4 };
+    (started * 2).max(min_threshold)
 }
 
 /// Low-priority overflow workers on smaller non-hybrid CPUs (<=12 threads,
@@ -791,7 +797,8 @@ fn scheduler() -> Option<&'static Scheduler> {
         {
             let mut lanes = scheduler.lock();
             lanes.primary_workers = started;
-            lanes.burst_threshold = (burst_started > 0).then_some((started * 2).max(4));
+            lanes.burst_threshold =
+                (burst_started > 0).then_some(burst_threshold_for(started, parallelism, ecores));
         }
         tracing::info!(
             workers = started,
@@ -845,11 +852,28 @@ fn depth_now() -> (usize, usize) {
 }
 
 // Overflow workers have already passed burst_needed(). Let them compete
-// at normal priority. Limit matching frame-thread priority to two primaries
-// on >16T hosts so <=8C/16T CPUs do not let I/O decompression preempt
-// Host::submit, thin translators, or audio. An explicit priority keeps the
-// existing fixed policy, including translator matching.
-fn active_priority(base: i32, burst: bool, adaptive: bool, boost: bool, allow_above_normal: bool) -> i32 {
+// at normal priority on >12T or hybrid CPUs, but on <=12T non-hybrid CPUs
+// keep burst workers and non-high-priority (class < 2) primary work at
+// BELOW_NORMAL (-1) so streaming decompression yields to SysDependency (0)
+// and Render/Subrender (+1). Limit matching frame-thread priority to two
+// primaries on >16T hosts so <=8C/16T CPUs do not let I/O decompression
+// preempt Host::submit, thin translators, or audio. An explicit priority
+// keeps the existing fixed policy, including translator matching.
+fn active_priority(
+    base: i32,
+    burst: bool,
+    adaptive: bool,
+    boost: bool,
+    allow_above_normal: bool,
+    small_non_hybrid: bool,
+    class: usize,
+) -> i32 {
+    if small_non_hybrid && adaptive {
+        if burst || class < 2 {
+            return THREAD_PRIORITY_BELOW_NORMAL;
+        }
+        return base;
+    }
     if adaptive && boost {
         base.max(if !burst && allow_above_normal {
             THREAD_PRIORITY_ABOVE_NORMAL
@@ -889,8 +913,11 @@ fn work(scheduler: &'static Scheduler, burst: bool, leading: bool) {
     } else {
         primary
     };
-    let adaptive = auto && (burst || leading);
-    let allow_above_normal = std::thread::available_parallelism().map_or(4, |n| n.get()) > 16;
+    let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let ecores = crate::modules::placement::background_ecores_count();
+    let small_non_hybrid = ecores == 0 && parallelism <= 12;
+    let adaptive = auto && (burst || leading || small_non_hybrid);
+    let allow_above_normal = parallelism > 16;
     let mut current = base;
     let _ = set_worker_priority(base, burst);
     let mut lanes = scheduler.lock();
@@ -921,7 +948,15 @@ fn work(scheduler: &'static Scheduler, burst: bool, leading: bool) {
             }
         };
         drop(lanes);
-        let priority = active_priority(base, burst, adaptive, job.boost, allow_above_normal);
+        let priority = active_priority(
+            base,
+            burst,
+            adaptive,
+            job.boost,
+            allow_above_normal,
+            small_non_hybrid,
+            job.class,
+        );
         if priority != current && set_worker_priority(priority, burst) {
             current = priority;
         }
@@ -1074,6 +1109,7 @@ impl Lanes {
         Some(Job {
             lane: id,
             seq,
+            class,
             burst,
             request,
             into,
@@ -2463,8 +2499,9 @@ mod queue_tests {
     #[test]
     fn staging_floor_respects_ram_and_bounds_uncharged_plain_buffers() {
         assert_eq!(staging_floor(None), 64 << 20);
-        assert_eq!(staging_floor(Some(13)), STAGING);
-        assert_eq!(staging_floor(Some(14)), 64 << 20);
+        assert_eq!(staging_floor(Some(16)), STAGING);
+        assert_eq!(staging_floor(Some(17)), STAGING);
+        assert_eq!(staging_floor(Some(18)), 64 << 20);
         assert_eq!(staging_floor(Some(19)), 64 << 20);
         assert_eq!(staging_floor(Some(20)), 128 << 20);
         let limit = scratch::RETAIN_CAP as u32;
@@ -2511,21 +2548,32 @@ mod queue_tests {
         }
         let first = lanes.start().unwrap();
         assert!(first.boost);
-        assert_eq!(active_priority(0, false, true, first.boost, true), 1);
-        assert_eq!(active_priority(0, false, true, first.boost, false), 0);
-        assert_eq!(active_priority(0, false, false, first.boost, true), 0);
-        assert_eq!(active_priority(2, false, false, first.boost, true), 2);
+        assert_eq!(active_priority(0, false, true, first.boost, true, false, first.class), 1);
+        assert_eq!(active_priority(0, false, true, first.boost, false, false, first.class), 0);
+        assert_eq!(active_priority(0, false, false, first.boost, true, false, first.class), 0);
+        assert_eq!(active_priority(2, false, false, first.boost, true, false, first.class), 2);
         let helper = lanes.start_for(true, &Condvar::new()).unwrap();
-        assert_eq!(active_priority(-1, true, true, helper.boost, true), 0);
-        assert_eq!(active_priority(-1, true, true, helper.boost, false), 0);
-        assert_eq!(active_priority(-1, true, false, helper.boost, true), -1);
+        assert_eq!(active_priority(-1, true, true, helper.boost, true, false, helper.class), 0);
+        assert_eq!(active_priority(-1, true, true, helper.boost, false, false, helper.class), 0);
+        assert_eq!(active_priority(-1, true, false, helper.boost, true, false, helper.class), -1);
+        // <=12T non-hybrid CPUs: burst never boosts above -1, primary runs class < 2 at -1
+        // and class >= 2 at base (0), while explicit (!adaptive) still keeps base.
+        assert_eq!(active_priority(-1, true, true, helper.boost, false, true, 3), -1);
+        assert_eq!(active_priority(0, false, true, first.boost, false, true, 0), -1);
+        assert_eq!(active_priority(0, false, true, first.boost, false, true, 1), -1);
+        assert_eq!(active_priority(0, false, true, first.boost, false, true, 2), 0);
+        assert_eq!(active_priority(0, false, true, first.boost, false, true, 3), 0);
+        assert_eq!(active_priority(2, false, false, first.boost, false, true, 1), 2);
+        assert_eq!(burst_threshold_for(2, 12, 0), 16);
+        assert_eq!(burst_threshold_for(2, 12, 4), 4);
+        assert_eq!(burst_threshold_for(2, 16, 0), 4);
         lanes.finish(&helper, Ok(()));
         lanes.finish(&first, Ok(()));
         let front = lanes.lanes.get_mut(&1).unwrap().reads.front_mut().unwrap();
         front.2.at -= Duration::from_millis(5);
         assert!(lanes.start().unwrap().boost);
-        assert_eq!(active_priority(-1, true, true, false, true), -1);
-        assert_eq!(active_priority(0, false, true, false, true), 0);
+        assert_eq!(active_priority(-1, true, true, false, true, false, 1), -1);
+        assert_eq!(active_priority(0, false, true, false, true, false, 1), 0);
     }
 
     #[test]

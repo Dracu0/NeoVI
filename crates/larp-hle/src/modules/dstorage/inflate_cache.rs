@@ -108,7 +108,8 @@ fn budget_mb(ram: Option<u64>) -> usize {
     match ram {
         Some(48..) => 768,
         Some(24..) => 512,
-        Some(15..) => 192,
+        Some(17..) => 192,
+        Some(15..=16) => 32,
         _ => 0,
     }
 }
@@ -756,6 +757,11 @@ pub(super) mod tests {
         cache.insert(key(3), Arc::new(vec![0; 9]), 8);
         assert!(cache.get(&key(1)).is_some());
         assert_eq!(budget_mb(Some(8)), 0);
+        assert_eq!(budget_mb(Some(15)), 32);
+        assert_eq!(budget_mb(Some(16)), 32);
+        assert_eq!(budget_mb(Some(17)), 192);
+        assert_eq!(budget_mb(Some(24)), 512);
+        assert_eq!(budget_mb(Some(48)), 768);
     }
 
     #[test]

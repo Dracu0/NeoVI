@@ -374,7 +374,7 @@ fn inc_promoted_more(idx: usize, n: u64) {
 
 /// The slots a bundle's run of consecutive dynamic slots is cut from, taken
 /// from the heap this many at once (a bundle longer than that: its own).
-const BUNDLE_SLOTS_AT_ONCE: u32 = 64;
+const BUNDLE_SLOTS_AT_ONCE: u32 = 256;
 
 #[inline]
 fn inc_promoted_srv(idx: usize) {
@@ -543,6 +543,13 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
 #[derive(Default)]
 pub(crate) struct State {
     pipeline: usize,
+    /// Cached pipeline probes for `self.pipeline` populated in `set_pipeline()`
+    /// and invalidated in `clear()`/`reset()`, avoiding repeated per-draw
+    /// `is_dof_noop`, `is_skipped`, and `peek_host_pipeline` lookups.
+    cached_pipeline_ptr: usize,
+    cached_host_pipeline: usize,
+    cached_dof_noop: bool,
+    cached_skipped: bool,
     /// View heap, sampler heap.
     heaps: [usize; 2],
     graphics: Vec<Root>,
@@ -771,6 +778,8 @@ pub(crate) struct State {
     /// (`LARP_PROMOTED_STAGE_CACHE`, default OFF; UP-070 / vodka 24c529afd3,
     /// GPL-3.0-or-later).
     promoted_stage_cache: PromotedStageCache,
+    /// Memoized `(HostList::id, rt::SLOTS_EPOCH, rt::BOTTOMS)` for `rt::heap_structures()`.
+    rt_heap_structures: Option<(u64, u64, u64)>,
 }
 
 const BUNDLE_KEY_INLINE: usize = 8;
@@ -4155,6 +4164,10 @@ impl State {
         use crate::host::Reuse;
         let State {
             pipeline,
+            cached_pipeline_ptr,
+            cached_host_pipeline,
+            cached_dof_noop,
+            cached_skipped,
             heaps,
             graphics,
             compute,
@@ -4243,11 +4256,16 @@ impl State {
             bundle_slots,
             bundle_scratch,
             promoted_stage_cache,
+            rt_heap_structures,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
         }
         *pipeline = 0;
+        *cached_pipeline_ptr = 0;
+        *cached_host_pipeline = 0;
+        *cached_dof_noop = false;
+        *cached_skipped = false;
         *heaps = [0; 2];
         graphics.reuse();
         compute.reuse();
@@ -4345,6 +4363,7 @@ impl State {
         *bundle_slots = SingleSlots::default();
         bundle_scratch.reuse();
         promoted_stage_cache.invalidate();
+        *rt_heap_structures = None;
     }
 
     /// Flushes buffered COM holds into `list`'s deferred holds under one lock
@@ -4469,7 +4488,20 @@ impl State {
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
-        self.pipeline = pipeline as usize;
+        let ptr = pipeline as usize;
+        self.pipeline = ptr;
+        if ptr == 0 {
+            self.cached_pipeline_ptr = 0;
+            self.cached_host_pipeline = 0;
+            self.cached_dof_noop = false;
+            self.cached_skipped = false;
+        } else if ptr != self.cached_pipeline_ptr {
+            self.cached_pipeline_ptr = ptr;
+            self.cached_dof_noop = crate::pipeline::is_dof_noop(pipeline);
+            self.cached_skipped = crate::pipeline::is_skipped(pipeline);
+            self.cached_host_pipeline = crate::pipeline::peek_host_pipeline(pipeline)
+                .map_or(0, |p| std::ptr::from_ref(p) as usize);
+        }
         // A pipeline set puts its own sample mask back on the four pixels of
         // the quad.
         #[cfg(feature = "diagnostics")]
@@ -4478,6 +4510,81 @@ impl State {
         }
         self.quad_mask = None;
         self.quad_classed = None;
+    }
+
+    #[inline]
+    fn ensure_pipeline_cached(&mut self) {
+        let ptr = self.pipeline;
+        if ptr == 0 {
+            self.cached_pipeline_ptr = 0;
+            self.cached_host_pipeline = 0;
+            self.cached_dof_noop = false;
+            self.cached_skipped = false;
+        } else if self.cached_pipeline_ptr != ptr {
+            let p = ptr as This;
+            self.cached_pipeline_ptr = ptr;
+            self.cached_dof_noop = crate::pipeline::is_dof_noop(p);
+            self.cached_skipped = crate::pipeline::is_skipped(p);
+            self.cached_host_pipeline = crate::pipeline::peek_host_pipeline(p)
+                .map_or(0, |hp| std::ptr::from_ref(hp) as usize);
+        }
+    }
+
+    #[inline]
+    fn is_dof_noop(&mut self) -> bool {
+        self.ensure_pipeline_cached();
+        self.cached_dof_noop
+    }
+
+    #[inline]
+    fn is_skipped(&mut self) -> bool {
+        self.ensure_pipeline_cached();
+        self.cached_skipped
+    }
+
+    #[inline]
+    fn peek_host_pipeline<'p>(&mut self) -> Option<&'p HostPipeline> {
+        self.ensure_pipeline_cached();
+        if self.cached_host_pipeline != 0 {
+            // SAFETY: `HostPipeline` is owned by the live title pipeline `self.pipeline`
+            // and never moves once initialized.
+            return Some(unsafe { &*(self.cached_host_pipeline as *const HostPipeline) });
+        }
+        if self.pipeline == 0 {
+            return None;
+        }
+        let hp = crate::pipeline::peek_host_pipeline(self.pipeline as This)?;
+        self.cached_host_pipeline = std::ptr::from_ref(hp) as usize;
+        Some(hp)
+    }
+
+    #[inline]
+    fn peek_host_pipeline_ref<'p>(&self) -> Option<&'p HostPipeline> {
+        if self.pipeline == 0 {
+            return None;
+        }
+        if self.cached_pipeline_ptr == self.pipeline && self.cached_host_pipeline != 0 {
+            // SAFETY: `HostPipeline` is owned by the live title pipeline `self.pipeline`
+            // and never moves once initialized.
+            return Some(unsafe { &*(self.cached_host_pipeline as *const HostPipeline) });
+        }
+        crate::pipeline::peek_host_pipeline(self.pipeline as This)
+    }
+
+    #[inline]
+    fn resolve_host_pipeline<'p>(&mut self) -> Option<&'p HostPipeline> {
+        self.ensure_pipeline_cached();
+        if self.cached_host_pipeline != 0 {
+            // SAFETY: `HostPipeline` is owned by the live title pipeline `self.pipeline`
+            // and never moves once initialized.
+            return Some(unsafe { &*(self.cached_host_pipeline as *const HostPipeline) });
+        }
+        if self.pipeline == 0 {
+            return None;
+        }
+        let hp = crate::pipeline::host_pipeline(self.pipeline as This)?;
+        self.cached_host_pipeline = std::ptr::from_ref(hp) as usize;
+        Some(hp)
     }
 
     /// The title's quad sample mask (slot 142, vt+0x470): sixteen bits of
@@ -4536,7 +4643,7 @@ impl State {
         if self.quad_mask.is_none() {
             return false;
         }
-        let Some(p) = crate::pipeline::peek_host_pipeline(self.pipeline as This) else {
+        let Some(p) = self.peek_host_pipeline() else {
             return false;
         };
         self.masked_out_with(p)
@@ -5149,11 +5256,11 @@ impl State {
 
     /// Requests the bound pipeline once, before deciding which inputs a
     /// direct draw or mesh dispatch needs. Its lifetime is the title pipeline's.
-    fn direct_pipeline<'p>(pipeline: This, mesh: bool) -> Option<&'p HostPipeline> {
-        if crate::pipeline::is_skipped(pipeline) {
+    fn direct_pipeline<'p>(&mut self, mesh: bool) -> Option<&'p HostPipeline> {
+        if self.is_skipped() {
             return None;
         }
-        let Some(p) = crate::pipeline::host_pipeline(pipeline) else {
+        let Some(p) = self.resolve_host_pipeline() else {
             #[cfg(feature = "diagnostics")]
             my_counter_shard().failed(PrepPath::Direct, PrepFailure::Pipeline);
             return None;
@@ -5169,7 +5276,7 @@ impl State {
 
     /// Brings the host list up to date for a non-indexed draw or mesh dispatch.
     fn prepare_for(&mut self, list: &HostList, mesh: bool, with_inputs: bool) -> bool {
-        let Some(p) = Self::direct_pipeline(self.pipeline as This, mesh) else {
+        let Some(p) = self.direct_pipeline(mesh) else {
             return false;
         };
         self.prepare_with(
@@ -5490,7 +5597,9 @@ impl State {
                 set_pipeline();
             }
             self.host_pipeline = p.pso.as_raw() as usize;
-            if self.noted_pipelines.insert(self.host_pipeline) {
+            if (cfg!(feature = "diagnostics") || crate::host::dred_on())
+                && self.noted_pipelines.insert(self.host_pipeline)
+            {
                 list.used_pipeline(&p.name);
             }
             // The title may release the pipeline before it submits the list.
@@ -5544,8 +5653,16 @@ impl State {
             }
             // Structures it picks from the view heap: kept for the list, or the dispatch is
             // dropped before the host side is ready.
-            if stage.heap_structures && !crate::rt::heap_structures(list, &stage.shader.hash) {
-                return false;
+            if stage.heap_structures {
+                let list_id = list.id();
+                let epochs = crate::rt::heap_structures_epochs();
+                if self.rt_heap_structures != Some((list_id, epochs.0, epochs.1)) {
+                    if !crate::rt::heap_structures(list, &stage.shader.hash) {
+                        return false;
+                    }
+                    let after = crate::rt::heap_structures_epochs();
+                    self.rt_heap_structures = Some((list_id, after.0, after.1));
+                }
             }
             // A program that reads title memory by address and traces no host structure walks
             // the console's structures, which nothing builds: the dispatch is dropped
@@ -6691,7 +6808,7 @@ impl State {
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
         self.rect_indirect_cache = None;
-        if crate::pipeline::is_skipped(self.pipeline as This) {
+        if self.is_skipped() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
@@ -6709,7 +6826,7 @@ impl State {
             );
             return;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = self.resolve_host_pipeline() else {
             once!(
                 pipeline = format_args!("{:#x}", self.pipeline),
                 "dispatch: dropped, no host pipeline"
@@ -7576,7 +7693,7 @@ impl State {
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
-        if self.masked_out() || crate::pipeline::is_dof_noop(self.pipeline as This) {
+        if self.masked_out() || self.is_dof_noop() {
             return;
         }
         // More than 65,535 groups in a dimension is undefined on the host
@@ -10513,7 +10630,7 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
-        if self.masked_out() || crate::pipeline::is_dof_noop(self.pipeline as This) {
+        if self.masked_out() || self.is_dof_noop() {
             return;
         }
         #[cfg(feature = "diagnostics")]
@@ -10586,7 +10703,7 @@ impl State {
         if !list.queries().open() {
             return;
         }
-        crate::query::drawn(list, ran, || match crate::pipeline::peek_host_pipeline(self.pipeline as This) {
+        crate::query::drawn(list, ran, || match self.peek_host_pipeline_ref() {
             Some(p) if ran => format!(
                 "{}; {} colour targets, depth target {}",
                 if p.state.is_empty() { "no state" } else { &p.state },
@@ -10599,7 +10716,7 @@ impl State {
 
     /// How the bound pipeline completes `RECTANGLES` (`HostPipeline::rects`).
     fn rect_mode(&self) -> crate::pipeline::host::RectMode {
-        crate::pipeline::peek_host_pipeline(self.pipeline as This)
+        self.peek_host_pipeline_ref()
             .map_or(crate::pipeline::host::RectMode::None, |p| p.rects)
     }
 
@@ -10734,13 +10851,13 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
-        if self.masked_out() || crate::pipeline::is_dof_noop(self.pipeline as This) {
+        if self.masked_out() || self.is_dof_noop() {
             return;
         }
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
         let draw = resolve_indexed(self.topology, || {
-            Self::direct_pipeline(self.pipeline as This, false).map(|p| (p, p.rects))
+            self.direct_pipeline(false).map(|p| (p, p.rects))
         });
         let prepared = match draw {
             IndexedDraw::Unavailable => None,
@@ -10829,7 +10946,7 @@ impl State {
         records: crate::indirect::Records,
     ) -> bool {
         // Skip before the argument clamp can mutate the indirect buffer.
-        if crate::pipeline::is_skipped(self.pipeline as This) {
+        if self.is_skipped() {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
@@ -10843,7 +10960,7 @@ impl State {
         const MESH: u32 = 10;
         // (done: nothing of it exists)
         if kind != DISPATCH
-            && (self.masked_out() || crate::pipeline::is_dof_noop(self.pipeline as This))
+            && (self.masked_out() || self.is_dof_noop())
         {
             return true;
         }
@@ -10856,7 +10973,7 @@ impl State {
             my_counter_shard().failed(PrepPath::Indirect, PrepFailure::Setup);
             why(what);
         };
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = self.resolve_host_pipeline() else {
             #[cfg(feature = "diagnostics")]
             {
                 my_counter_shard().failed(PrepPath::Indirect, PrepFailure::Pipeline);
@@ -10939,7 +11056,12 @@ impl State {
         let hash = based.and(p.stages.first()).map(|stage| stage.shader.hash.as_str());
         let water_split = water.is_some_and(|r| r.needs_split);
         let exempt = hash
-            .and_then(crate::indirect::bounded)
+            .and_then(|h| {
+                crate::indirect::bounded(h).or_else(|| {
+                    crate::indirect::skip_split_for_active_grid(h)
+                        .then_some(crate::indirect::Bound::Screen)
+                })
+            })
             .filter(|_| !water_split)
             .filter(|&b| b != crate::indirect::Bound::Unread || !crate::indirect::big_render());
         let parts = based

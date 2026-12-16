@@ -207,7 +207,7 @@ fn prune(
 }
 
 /// Reclaims completed asynchronous paging entries and trims excess idle paging
-/// fences, dropping COM objects strictly outside the paging lock.
+/// fences, routing COM drops through `crate::host::retire` outside the paging lock.
 pub(crate) fn prune_idle() {
     let mut retired = Vec::new();
     let mut excess_fences = Vec::new();
@@ -223,8 +223,12 @@ pub(crate) fn prune_idle() {
             p.pending.shrink_to_fit();
         }
     }
-    drop(retired);
-    drop(excess_fences);
+    for resource in retired {
+        crate::host::retire(resource);
+    }
+    if !excess_fences.is_empty() {
+        crate::host::retire(excess_fences);
+    }
 }
 
 /// Submit a host command list batch behind pending texture paging work.

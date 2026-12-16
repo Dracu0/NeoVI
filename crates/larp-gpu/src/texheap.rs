@@ -108,17 +108,36 @@ fn narrow_search() -> bool {
     crate::perf_flags::env_bool(&ON, "LARP_TEXHEAP_FAST_SEARCH", "placed textures' heap search narrowed")
 }
 
-/// Whether D3D12MA custom pools ramp block sizes from 1/8 up to the configured cap
-/// (`LARP_TEX_BLOCK_RAMP=1`, opt-in; default off until hardware A/B validation).
-fn block_ramp() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = larp_core::switch::on("LARP_TEX_BLOCK_RAMP");
-        if on {
-            tracing::info!("placed textures: block size ramp-up enabled (LARP_TEX_BLOCK_RAMP)");
+fn block_ramp_for(value: Option<&std::ffi::OsStr>, small_vram: bool) -> bool {
+    match value.and_then(|v| v.to_str()).map(str::trim) {
+        Some(v)
+            if v == "0"
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("no") =>
+        {
+            false
         }
-        on
-    })
+        Some(v) if !v.is_empty() => true,
+        _ => small_vram,
+    }
+}
+
+/// Whether D3D12MA custom pools ramp block sizes from 1/8 up to the configured cap.
+/// Defaults on for `<= 6656 MiB` adapters (`cardmem::is_small_vram()`), off otherwise;
+/// `LARP_TEX_BLOCK_RAMP=1|0|on|off|true|false` always overrides.
+fn block_ramp_with(small_vram: bool) -> bool {
+    let on = block_ramp_for(std::env::var_os("LARP_TEX_BLOCK_RAMP").as_deref(), small_vram);
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        if on {
+            tracing::info!(
+                small_vram,
+                "placed textures: block size ramp-up enabled (LARP_TEX_BLOCK_RAMP)"
+            );
+        }
+    });
+    on
 }
 
 fn allocator_flags_for(info_cache: bool, narrow: bool, ramp: bool, residency_tiers: bool) -> u32 {
@@ -128,14 +147,13 @@ fn allocator_flags_for(info_cache: bool, narrow: bool, ramp: bool, residency_tie
         | u32::from(residency_tiers) * RESIDENCY_TIERS
 }
 
-#[cfg(test)]
-fn allocator_flags() -> u32 {
-    allocator_flags_for(info_cache(), narrow_search(), block_ramp(), false)
-}
-
-fn allocator_flags_for_device(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> u32 {
+fn allocator_flags_for_device(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    dedicated: u64,
+) -> u32 {
     let tiers = crate::residency::tiers_enabled() && crate::residency::enabled_for_device(device);
-    allocator_flags_for(info_cache(), narrow_search(), block_ramp(), tiers)
+    let small_vram = (dedicated != 0 && dedicated <= SMALL_VRAM_THRESHOLD) || crate::cardmem::is_small_vram();
+    allocator_flags_for(info_cache(), narrow_search(), block_ramp_with(small_vram), tiers)
 }
 
 // Larger blocks amortize driver heap creation, but each size pool can
@@ -144,14 +162,23 @@ fn allocator_flags_for_device(device: &windows::Win32::Graphics::Direct3D12::ID3
 // below 10 GiB while streaming (#871), even with ample room at startup.
 const BLOCK: u64 = 64 << 20;
 const BLOCK_COMPACT: u64 = 32 << 20;
+const BLOCK_SMALL_VRAM: u64 = 16 << 20;
 const BLOCK_STREAMING: u64 = 128 << 20;
+const SMALL_VRAM_THRESHOLD: u64 = 6656 << 20;
 
-fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::Figures>) -> u64 {
+fn select_block_size_for(
+    override_mb: Option<&str>,
+    figures: Option<crate::cardmem::Figures>,
+    dedicated: u64,
+) -> u64 {
     if let Some(raw) = override_mb
         && let Ok(mb) = raw.trim().parse::<u64>()
         && (8..=256).contains(&mb)
     {
         return mb << 20;
+    }
+    if dedicated != 0 && dedicated <= SMALL_VRAM_THRESHOLD {
+        return BLOCK_SMALL_VRAM;
     }
     match figures {
         Some(f) if f.budget < 10 << 30 || f.target().saturating_sub(f.used) < 4 << 30 => {
@@ -160,6 +187,11 @@ fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::
         Some(f) if f.budget > 12 << 30 => BLOCK_STREAMING,
         _ => BLOCK,
     }
+}
+
+#[cfg(test)]
+fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::Figures>) -> u64 {
+    select_block_size_for(override_mb, figures, 0)
 }
 
 /// The heap size of the pools now: the allocator's base block
@@ -190,7 +222,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     // Query budget before entering initialization to avoid any re-entrancy
     // through `cardmem::look() -> texheap::bytes()`.
     let override_mb = std::env::var("LARP_TEX_BLOCK_MB").ok();
-    let block = select_block_size(override_mb.as_deref(), crate::cardmem::figures());
+    let block = select_block_size_for(override_mb.as_deref(), crate::cardmem::figures(), host.adapter_memory());
     let _guard = ALLOCATOR_INIT.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(a) = ALLOCATOR.get() {
         return Some(a);
@@ -206,7 +238,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                 host.device.as_raw(),
                 adapter.as_raw(),
                 block,
-                allocator_flags_for_device(&host.device),
+                allocator_flags_for_device(&host.device, host.adapter_memory()),
                 &mut allocator,
             )
             .ok()?;
@@ -403,12 +435,19 @@ pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option
 /// thins textures then.
 /// (LarpCity PR #5691: heap compaction.)
 pub(crate) fn compaction_wanted(heaps: u64, taken: u64, block: u64, card_over: bool) -> bool {
+    compaction_wanted_for(heaps, taken, block, card_over, block != 0 && block <= BLOCK_SMALL_VRAM)
+}
+
+fn compaction_wanted_for(heaps: u64, taken: u64, block: u64, card_over: bool, small_vram: bool) -> bool {
     let free = heaps.saturating_sub(taken);
-    block != 0 && free >= block * COMPACT_SLACK_BLOCKS && (card_over || free * 4 >= heaps)
+    let slack = if small_vram { COMPACT_SLACK_BLOCKS_SMALL } else { COMPACT_SLACK_BLOCKS };
+    block != 0 && free >= block * slack && (card_over || free * 4 >= heaps)
 }
 
 /// [`compaction_wanted`]'s free space, in heaps. (LarpCity PR #5691.)
 const COMPACT_SLACK_BLOCKS: u64 = 3;
+/// Tighter compaction slack on `<= 6656 MiB` adapters (`cardmem::is_small_vram`).
+const COMPACT_SLACK_BLOCKS_SMALL: u64 = 2;
 
 /// Same pass, including allocated bytes for compaction.
 pub(crate) fn block_usage() -> Option<[u64; 4]> {
@@ -453,9 +492,14 @@ pub(crate) fn trim_empty() -> u64 {
 
 /// Refreshes card-memory figures (which syncs D3D12MA's over-budget flag under
 /// `cardmem::LOOK`) and releases empty retained texture-pool blocks whenever
-/// card usage exceeds `target` (`f.used > f.target()`).
+/// card usage exceeds `target` (`f.used > f.target()`), or past `placement_cap`
+/// on `<= 6656 MiB` adapters (`cardmem::is_small_vram`).
 pub(crate) fn trim_empty_if_over_target() -> u64 {
-    let over = crate::cardmem::figures().is_some_and(|f| f.budget != 0 && f.used > f.target());
+    let small_vram = crate::cardmem::is_small_vram();
+    let over = crate::cardmem::figures().is_some_and(|f| {
+        (f.budget != 0 && f.used > f.target())
+            || (small_vram && crate::cardmem::over_placement_cap(f))
+    });
     if !over {
         return 0;
     }
@@ -534,9 +578,12 @@ mod tests {
         let (heaps, taken) = (31 * B, 31 * B - (182 << 20));
         assert!(!super::compaction_wanted(heaps, taken, B, false));
         assert!(super::compaction_wanted(heaps, taken, B, true));
-        // The allocator's own slack is never moved for.
+        // The allocator's own slack is never moved for on >= 8 GB cards.
         assert!(!super::compaction_wanted(40 * B, 38 * B, B, true));
         assert!(!super::compaction_wanted(10 * B, 0, 0, true));
+        // On <= 6656 MiB adapters, slack lowers from 3 blocks to 2 blocks.
+        assert!(super::compaction_wanted_for(40 * B, 38 * B, B, true, true));
+        assert!(!super::compaction_wanted_for(40 * B, 39 * B, B, true, true));
     }
 
     unsafe extern "C" {
@@ -569,7 +616,8 @@ mod tests {
             }
             let device = device.expect("device");
             let mut heaps = std::ptr::null_mut();
-            larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), BLOCK_COMPACT, allocator_flags(), &mut heaps).ok().expect("allocator");
+            let flags = allocator_flags_for(info_cache(), narrow_search(), false, false);
+            larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), BLOCK_COMPACT, flags, &mut heaps).ok().expect("allocator");
             let desc = D3D12_RESOURCE_DESC {
                 Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
                 Width: 64,
@@ -659,6 +707,29 @@ mod tests {
         assert_eq!(select_block_size(Some("auto"), None), BLOCK);
         assert_eq!(select_block_size(Some("7"), small), BLOCK_COMPACT);
         assert_eq!(select_block_size(Some("257"), roomy), BLOCK_STREAMING);
+        // <= 6656 MiB adapters cap D3D12MA pool block size at 16 MiB; >= 8 GB stays unaffected.
+        assert_eq!(select_block_size_for(None, small, 6 << 30), BLOCK_SMALL_VRAM);
+        assert_eq!(select_block_size_for(None, small, SMALL_VRAM_THRESHOLD), BLOCK_SMALL_VRAM);
+        assert_eq!(select_block_size_for(None, small, SMALL_VRAM_THRESHOLD + 1), BLOCK_COMPACT);
+        assert_eq!(select_block_size_for(None, small, 8 << 30), BLOCK_COMPACT);
+        assert_eq!(select_block_size_for(Some("32"), small, 6 << 30), BLOCK_COMPACT);
+    }
+
+    #[test]
+    fn block_ramp_defaults_on_for_small_vram_and_honors_overrides() {
+        use std::ffi::OsStr;
+        assert!(block_ramp_for(None, true));
+        assert!(!block_ramp_for(None, false));
+        assert!(block_ramp_for(Some(OsStr::new("")), true));
+        assert!(!block_ramp_for(Some(OsStr::new("  ")), false));
+        for off in ["0", "off", "OFF", "false", "no", " 0 "] {
+            assert!(!block_ramp_for(Some(OsStr::new(off)), true), "{off:?}");
+            assert!(!block_ramp_for(Some(OsStr::new(off)), false), "{off:?}");
+        }
+        for on in ["1", "on", "ON", "true", "yes", " 1 "] {
+            assert!(block_ramp_for(Some(OsStr::new(on)), true), "{on:?}");
+            assert!(block_ramp_for(Some(OsStr::new(on)), false), "{on:?}");
+        }
     }
 
     #[test]
@@ -695,7 +766,8 @@ mod tests {
             }
             let device = device.expect("device");
             let mut heaps = std::ptr::null_mut();
-            larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), BLOCK_COMPACT, allocator_flags(), &mut heaps)
+            let flags = allocator_flags_for(info_cache(), narrow_search(), false, false);
+            larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), BLOCK_COMPACT, flags, &mut heaps)
                 .ok()
                 .expect("allocator");
             let rt_desc = |w: u64, h: u32| D3D12_RESOURCE_DESC {

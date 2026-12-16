@@ -198,13 +198,20 @@ pub fn title_lists(width: u32, height: u32) -> bool {
 }
 
 /// The largest the title's UI plane (its second set of back buffers) gets
-/// for a `width` x `height` output, for the back-buffer budget: 3840x2160
-/// for the sizes it lists; for any other, the size `larp-ultrawide` lays
-/// the UI out at with default HUD scale, including the pause map adjustment
-/// at native scale. On Series S the patches set the plane's target to this
-/// size while `larp_hle` keeps `uiResolution` at 3840x2160.
+/// for a `width` x `height` output, for the back-buffer budget: for the sizes
+/// it lists, `(width, height)` at `<= 1920x1080` and `3840x2160` above 1080p;
+/// for any other, the size `larp-ultrawide` lays the UI out at with default
+/// HUD scale, including the pause map adjustment at native scale. On Series S
+/// the patches set the plane's target to this size while `larp_hle` keeps
+/// `uiResolution` at 3840x2160.
 pub fn ui_plane(width: u32, height: u32) -> (u32, u32) {
-    if width == 0 || height == 0 || title_lists(width, height) {
+    if width == 0 || height == 0 {
+        return (3840, 2160);
+    }
+    if title_lists(width, height) {
+        if width <= 1920 && height <= 1080 {
+            return (width, height);
+        }
         return (3840, 2160);
     }
     let (w, h) = (f64::from(width), f64::from(height));
@@ -957,7 +964,11 @@ mod tests {
         assert_eq!(ui_plane(1920, 1200), (3840, 2400));
         assert_eq!(ui_plane(3840, 2400), (3878, 2424));
         assert_eq!(ui_plane(5120, 2160), (5171, 2182));
-        assert_eq!(ui_plane(1920, 1080), (3840, 2160));
+        assert_eq!(ui_plane(3840, 2160), (3840, 2160));
+        assert_eq!(ui_plane(2560, 1440), (3840, 2160));
+        assert_eq!(ui_plane(1920, 1080), (1920, 1080));
+        assert_eq!(ui_plane(1664, 936), (1664, 936));
+        assert_eq!(ui_plane(1280, 720), (1280, 720));
         assert_eq!(output_choice(" 2560x1600 "), Some((2560, 1600)));
         assert!(!title_lists(2560, 1600));
         assert_eq!(output_choice("3441x1440"), None);

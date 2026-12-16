@@ -817,8 +817,12 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// 3. `nvidia_wine` (discrete NVIDIA under Wine/Proton): a third of the lesser
 ///    of dedicated memory and process budget, capped at [`NVIDIA_WINE_MOST`]
 ///    (`3000 << 20`, avoiding `intermapRegisterDmaMapping` failures).
-/// 4. Discrete adapter under 10 GiB: `min(budget, dedicated).saturating_sub(4 GiB).max(2400 MiB)`,
+/// 4. Discrete adapter <= 6656 MiB (~6.5 GiB): `min(1600 MiB, 3/4 * min(budget, dedicated))`.
+/// 5. Discrete adapter under 10 GiB (> 6656 MiB): `min(budget, dedicated).saturating_sub(4 GiB).max(2400 MiB)`,
 ///    capped at `3/4 * min(budget, dedicated)`.
+const SMALL_VRAM_THRESHOLD: u64 = 6656 << 20;
+const SMALL_VRAM_CATEGORY_TARGET: u64 = 1600 << 20;
+
 fn auto_category_target(
     asked: u64,
     process_budget: u64,
@@ -843,6 +847,9 @@ fn auto_category_target(
     }
     if physical >= (10 << 30) {
         return 0;
+    }
+    if physical <= SMALL_VRAM_THRESHOLD {
+        return SMALL_VRAM_CATEGORY_TARGET.min((cap / 4) * 3) & !0xFFFF;
     }
     cap.saturating_sub(4 << 30)
         .max(2400 << 20)
@@ -879,8 +886,16 @@ const CATEGORY_FLOOR: u64 = 64 << 20;
 /// that call's arguments, and no hand-out comes before it. A budget is a
 /// multiple of 64 KiB. A target at or above the native pool changes nothing.
 fn lower_categories() {
-    let asked = ASKED.load(Relaxed) & !0xFFFF;
-    let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
+    let mut asked = ASKED.load(Relaxed) & !0xFFFF;
+    let mut source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
+    if asked == 0
+        && let Ok(raw) = std::env::var("LARP_STREAM_BUDGET")
+        && let Ok(mb) = raw.trim().parse::<u64>()
+        && mb > 0
+    {
+        asked = (mb.min(1 << 20) << 20) & !0xFFFF;
+        source = "LARP_STREAM_BUDGET";
+    }
     let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
     let (process, system) = crate::cardmem::figures().map_or((0, 0), |f| (f.budget, f.system));
     let uma = crate::cardmem::is_uma();
@@ -2907,9 +2922,12 @@ mod tests {
         assert_eq!(auto_category_target(0, 4 << 30, 9 << 30, 512 * MIB, true, false), 3 << 30);
         assert_eq!(auto_category_target(0, 4 << 30, 16 << 30, 0, true, false), ((16 << 30) / 3) & !0xFFFF);
         assert_eq!(auto_category_target(0, 0, 0, 512 * MIB, true, false), 0);
-        // 3. Discrete 6 GiB and 8 GiB: (cap - 4 GiB).max(2400 MiB).min(3/4 * cap).
-        assert_eq!(auto_category_target(0, 5226 * MIB, 5226 * MIB, 6 << 30, false, false), 2400 * MIB);
-        assert_eq!(auto_category_target(0, 6 << 30, 6 << 30, 6 << 30, false, false), 2400 * MIB);
+        // 3. Discrete <= 6656 MiB uses 1600 MiB target (capped at 3/4 * cap);
+        //    8 GiB keeps (cap - 4 GiB).max(2400 MiB).min(3/4 * cap).
+        assert_eq!(auto_category_target(0, 5226 * MIB, 5226 * MIB, 6 << 30, false, false), 1600 * MIB);
+        assert_eq!(auto_category_target(0, 6 << 30, 6 << 30, 6 << 30, false, false), 1600 * MIB);
+        assert_eq!(auto_category_target(0, 6656 * MIB, 6656 * MIB, 6656 * MIB, false, false), 1600 * MIB);
+        assert_eq!(auto_category_target(0, 6657 * MIB, 6657 * MIB, 6657 * MIB, false, false), 2561 * MIB);
         assert_eq!(auto_category_target(0, 7200 * MIB, 7200 * MIB, 8 << 30, false, false), 3104 * MIB);
         assert_eq!(auto_category_target(0, 8 << 30, 8 << 30, 8 << 30, false, false), 4 << 30);
         assert_eq!(auto_category_target(0, 2 << 30, 2 << 30, 4 << 30, false, false), (2 << 30) / 4 * 3);

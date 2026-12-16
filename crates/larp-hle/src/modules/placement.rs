@@ -744,30 +744,32 @@ fn tier_priority(
     cap: Option<i32>,
 ) -> i32 {
     const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
+    if priority >= THREAD_PRIORITY_TIME_CRITICAL {
+        let default = if cap.is_some_and(|max_p| max_p <= 1) {
+            2
+        } else {
+            priority
+        };
+        return audio_override
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .unwrap_or(default);
+    }
     let tiered = match rva {
         // Subrender recording workers (0 -> +2 HIGHEST)
         Some(SUBRENDER_WORKER) if priority < 2 => 2,
         // Render thread (+1 -> +2 HIGHEST); `0x23cefb0` tail-calls `0x23cefe0`.
         Some(RENDER_WRAPPER | RENDER_WORKER) if priority < 2 => 2,
-        // Title audio mixer: ALWAYS preserve TIME_CRITICAL (>= 15) unless the
-        // user explicitly sets `LARP_AUDIO_PRIO`.
-        Some(TITLE_MIX_WORKER) if priority >= THREAD_PRIORITY_TIME_CRITICAL => audio_override
-            .and_then(|s| s.trim().parse::<i32>().ok())
-            .unwrap_or(priority),
-        // SysDependency job workers (+2 -> 0 NORMAL by default, overridable via
-        // `LARP_JOB_PRIO`) so job workers stay below Render & Subrender.
+        // SysDependency job workers (+2 -> 0 NORMAL on all CPUs, overridable
+        // via `LARP_JOB_PRIO`) so `joinwake` job bursts do not preempt
+        // Render/Subrender while avoiding BELOW_NORMAL starvation stalls.
         Some(TITLE_MIX_WORKER) if priority == 2 => job_override
             .and_then(|s| s.trim().parse::<i32>().ok())
             .unwrap_or(0),
         _ => priority,
     };
-    if priority >= THREAD_PRIORITY_TIME_CRITICAL {
-        tiered
-    } else {
-        match cap {
-            Some(max_p) if tiered > max_p => max_p,
-            _ => tiered,
-        }
+    match cap {
+        Some(max_p) if tiered > max_p => max_p,
+        _ => tiered,
     }
 }
 
@@ -1062,7 +1064,8 @@ fn record_at_priority<T>(
 /// mixer off LP-E cores on hybrid CPUs via `SetThreadSelectedCpuSets`.
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
     const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
-    let rva = thread_id_of(thread).and_then(lookup_thread_entry);
+    let tid = thread_id_of(thread);
+    let rva = tid.and_then(lookup_thread_entry);
     if rva == Some(TITLE_MIX_WORKER) && priority >= THREAD_PRIORITY_TIME_CRITICAL {
         larp_core::thread_policy::place_audio_thread(
             thread,
@@ -1079,7 +1082,25 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
         job_override.as_deref(),
         title_priority_max(),
     );
-    if let Some(rva) = rva
+    if priority >= THREAD_PRIORITY_TIME_CRITICAL && adjusted < priority {
+        static LOGGED_TC_CAPS: Mutex<Option<std::collections::HashSet<(u32, Option<usize>)>>> =
+            Mutex::new(None);
+        let key = (tid.unwrap_or(0), rva);
+        let first = LOGGED_TC_CAPS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(std::collections::HashSet::new)
+            .insert(key);
+        if first {
+            tracing::info!(
+                tid = key.0,
+                rva = ?rva.map(|v| format!("title+{v:#x}")),
+                from = priority,
+                to = adjusted,
+                "TIME_CRITICAL thread priority capped for PC scheduling"
+            );
+        }
+    } else if let Some(rva) = rva
         && adjusted != priority
     {
         tracing::info!(
@@ -1411,11 +1432,14 @@ mod tests {
 
     #[test]
     fn rva_priority_tiering_preserves_time_critical_audio_and_tiers_workers() {
-        // Audio mixer keeps TIME_CRITICAL (15) by default even with a non-realtime cap.
-        assert_eq!(super::tier_priority(Some(super::TITLE_MIX_WORKER), 15, None, None, Some(1)), 15);
-        assert_eq!(super::tier_priority(None, 15, None, None, Some(1)), 15);
-        // Explicit LARP_AUDIO_PRIO still overrides the mixer when requested.
-        assert_eq!(super::tier_priority(Some(super::TITLE_MIX_WORKER), 15, Some("2"), None, Some(1)), 2);
+        // TIME_CRITICAL (>= 15) stays 15 on >12T (uncapped), caps to HIGHEST (+2) on
+        // <=12T (cap <= 1) for both known and unnamed threads, and honors LARP_AUDIO_PRIO.
+        assert_eq!(super::tier_priority(Some(super::TITLE_MIX_WORKER), 15, None, None, None), 15);
+        assert_eq!(super::tier_priority(None, 15, None, None, None), 15);
+        assert_eq!(super::tier_priority(Some(super::TITLE_MIX_WORKER), 15, None, None, Some(1)), 2);
+        assert_eq!(super::tier_priority(None, 15, None, None, Some(1)), 2);
+        assert_eq!(super::tier_priority(Some(super::TITLE_MIX_WORKER), 15, Some("15"), None, Some(1)), 15);
+        assert_eq!(super::tier_priority(None, 15, Some("2"), None, None), 2);
 
         // Render and Subrender boost to HIGHEST (+2) when uncapped, or respect the <=12T cap (+1).
         assert_eq!(super::tier_priority(Some(super::SUBRENDER_WORKER), 0, None, None, None), 2);
@@ -1423,8 +1447,11 @@ mod tests {
         assert_eq!(super::tier_priority(Some(super::RENDER_WORKER), 1, None, None, None), 2);
         assert_eq!(super::tier_priority(Some(super::SUBRENDER_WORKER), 0, None, None, Some(1)), 1);
 
-        // SysDependency job workers lower from +2 to 0 (NORMAL) by default, overridable via LARP_JOB_PRIO.
+        // SysDependency job workers lower from +2 to 0 (NORMAL) on all CPUs,
+        // still overridable via LARP_JOB_PRIO.
         assert_eq!(super::tier_priority(Some(super::TITLE_MIX_WORKER), 2, None, None, None), 0);
+        assert_eq!(super::tier_priority(Some(super::TITLE_MIX_WORKER), 2, None, None, Some(1)), 0);
+        assert_eq!(super::tier_priority(Some(super::TITLE_MIX_WORKER), 2, None, Some("-1"), Some(1)), -1);
         assert_eq!(super::tier_priority(Some(super::TITLE_MIX_WORKER), 2, None, Some("1"), None), 1);
     }
 

@@ -135,9 +135,22 @@ const OWN: u64 = LARGE / 2;
 /// buffer holds. Override for benchmarking with `LARP_SPARSE_CHUNK_KB`
 /// (power of 2, `64..=262144`).
 const DEFAULT_CHUNK: u64 = 4 << 20;
+/// Compact sparse geometry chunk size on `<= 6656 MiB` (~6.5 GiB) adapters
+/// to reduce stranded card heap memory without affecting `>= 8 GB` cards.
+const SMALL_VRAM_CHUNK: u64 = 2 << 20;
+const SMALL_VRAM_THRESHOLD: u64 = 6656 << 20;
 const MIN_CHUNK_KB: u64 = 64;
 const MAX_CHUNK_KB: u64 = LARGE >> 10;
 const _: () = assert!(LARGE % DEFAULT_CHUNK == 0 && DEFAULT_CHUNK % UNIT == 0);
+const _: () = assert!(LARGE % SMALL_VRAM_CHUNK == 0 && SMALL_VRAM_CHUNK % UNIT == 0);
+
+fn default_chunk_for(dedicated: u64) -> u64 {
+    if dedicated != 0 && dedicated <= SMALL_VRAM_THRESHOLD {
+        SMALL_VRAM_CHUNK
+    } else {
+        DEFAULT_CHUNK
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ChunkGeometry {
@@ -175,29 +188,55 @@ fn parse_sparse_chunk_kb(raw: Option<&str>) -> Option<u64> {
 
 fn chunk_geometry() -> ChunkGeometry {
     static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let bytes = *BYTES.get_or_init(|| match std::env::var("LARP_SPARSE_CHUNK_KB") {
-        Err(_) => DEFAULT_CHUNK,
-        Ok(raw) => match parse_sparse_chunk_kb(Some(&raw)) {
-            Some(bytes) => {
-                if bytes != DEFAULT_CHUNK {
-                    tracing::info!(
-                        chunk_kib = bytes >> 10,
-                        "pieces: sparse chunk size overridden (LARP_SPARSE_CHUNK_KB)"
-                    );
-                }
-                bytes
-            }
-            None => {
-                tracing::warn!(
-                    value = %raw,
-                    min_kib = MIN_CHUNK_KB,
-                    max_kib = MAX_CHUNK_KB,
-                    default_kib = DEFAULT_CHUNK >> 10,
-                    "pieces: ignoring invalid LARP_SPARSE_CHUNK_KB (expected power of 2 in range)"
+    if let Some(&bytes) = BYTES.get() {
+        return ChunkGeometry::from_bytes(bytes);
+    }
+    let env_val = std::env::var("LARP_SPARSE_CHUNK_KB").ok();
+    let Some(host) = crate::host::host() else {
+        let bytes = env_val
+            .as_deref()
+            .and_then(|raw| parse_sparse_chunk_kb(Some(raw)))
+            .unwrap_or(DEFAULT_CHUNK);
+        return ChunkGeometry::from_bytes(bytes);
+    };
+    let default_bytes = default_chunk_for(host.adapter_memory());
+    let bytes = *BYTES.get_or_init(|| match env_val {
+        None => {
+            if default_bytes != DEFAULT_CHUNK {
+                tracing::info!(
+                    chunk_kib = default_bytes >> 10,
+                    "pieces: using compact sparse geometry chunk size for <= 6.5 GiB adapter"
                 );
-                DEFAULT_CHUNK
             }
-        },
+            default_bytes
+        }
+        Some(raw) => {
+            if raw.trim().is_empty() {
+                default_bytes
+            } else {
+                match parse_sparse_chunk_kb(Some(&raw)) {
+                    Some(bytes) => {
+                        if bytes != default_bytes {
+                            tracing::info!(
+                                chunk_kib = bytes >> 10,
+                                "pieces: sparse chunk size overridden (LARP_SPARSE_CHUNK_KB)"
+                            );
+                        }
+                        bytes
+                    }
+                    None => {
+                        tracing::warn!(
+                            value = %raw,
+                            min_kib = MIN_CHUNK_KB,
+                            max_kib = MAX_CHUNK_KB,
+                            default_kib = default_bytes >> 10,
+                            "pieces: ignoring invalid LARP_SPARSE_CHUNK_KB (expected power of 2 in range)"
+                        );
+                        default_bytes
+                    }
+                }
+            }
+        }
     });
     ChunkGeometry::from_bytes(bytes)
 }
@@ -2261,6 +2300,11 @@ mod tests {
 
     #[test]
     fn sparse_chunk_kb_override_and_multiword_mapped_spans() {
+        assert_eq!(default_chunk_for(0), DEFAULT_CHUNK);
+        assert_eq!(default_chunk_for(6 << 30), SMALL_VRAM_CHUNK);
+        assert_eq!(default_chunk_for(SMALL_VRAM_THRESHOLD), SMALL_VRAM_CHUNK);
+        assert_eq!(default_chunk_for(SMALL_VRAM_THRESHOLD + 1), DEFAULT_CHUNK);
+        assert_eq!(default_chunk_for(8 << 30), DEFAULT_CHUNK);
         assert_eq!(parse_sparse_chunk_kb(None), None);
         assert_eq!(parse_sparse_chunk_kb(Some("")), Some(DEFAULT_CHUNK));
         assert_eq!(parse_sparse_chunk_kb(Some("64")), Some(64 << 10));

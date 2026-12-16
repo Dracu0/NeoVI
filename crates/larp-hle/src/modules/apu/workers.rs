@@ -27,7 +27,10 @@ pub(crate) enum Pool {
 impl Pool {
     fn count(self, logical: usize) -> usize {
         match self {
-            Self::Apu => (logical / 4).clamp(1, 4),
+            Self::Apu => {
+                let max = if logical <= 12 { 2 } else { 4 };
+                (logical / 4).clamp(1, max)
+            }
             Self::Dsp => (logical / 8).clamp(1, 2),
         }
     }
@@ -125,14 +128,24 @@ impl<J: Send + 'static> Workers<J> {
     }
 }
 
+fn worker_priority_for(effective_threads: usize) -> i32 {
+    use windows_sys::Win32::System::Threading::{
+        THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST,
+    };
+    if effective_threads <= 12 {
+        THREAD_PRIORITY_ABOVE_NORMAL
+    } else {
+        THREAD_PRIORITY_HIGHEST
+    }
+}
+
 fn spawn<J, F>(name: &'static str, count: usize, init: impl Fn(usize) -> F) -> Queues<J>
 where
     J: Send + 'static,
     F: FnMut(J) + Send + 'static,
 {
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
-    };
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+    let priority = worker_priority_for(crate::modules::placement::effective_frame_threads());
     (0..count)
         .map(|i| {
             let (tx, rx) = channel();
@@ -142,8 +155,7 @@ where
                 .spawn(move || {
                     crate::modules::placement::console_float_mode();
                     // SAFETY: this thread's own pseudo handle.
-                    let raised =
-                        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+                    let raised = unsafe { SetThreadPriority(GetCurrentThread(), priority) };
                     if raised == 0 && Config::get().timing {
                         tracing::warn!(
                             pool = name,
@@ -268,7 +280,7 @@ mod tests {
             (1, (1, 1)),
             (7, (1, 1)),
             (8, (2, 1)),
-            (12, (3, 1)),
+            (12, (2, 1)),
             (15, (3, 1)),
             (16, (4, 2)),
             (64, (4, 2)),
@@ -280,6 +292,8 @@ mod tests {
         for invalid in ["", "0", "-1", "bad"] {
             assert_eq!(sizes(16, Some(invalid)), (4, 2));
         }
+        assert_eq!(worker_priority_for(12), 1);
+        assert_eq!(worker_priority_for(16), 2);
     }
 
     #[test]

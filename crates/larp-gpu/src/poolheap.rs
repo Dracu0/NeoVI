@@ -185,6 +185,9 @@ fn budget_dropped(recorded: Option<u64>, current: Option<u64>) -> bool {
 struct State {
     /// By address.
     members: BTreeMap<usize, Member>,
+    /// By object pointer: `(address, placement)` so address reuse across
+    /// frame resets never clobbers an older object's placement before `gone`.
+    by_object: crate::host::FastMap<usize, (usize, u64)>,
     layouts: Vec<Layout>,
     /// Reservations (with their placement) whose heap creation failed.
     refused: Vec<Refused>,
@@ -276,30 +279,54 @@ pub(crate) fn member(object: usize, address: usize, end: usize, desc: D3D12_RESO
         return;
     }
     let placement = crate::regions::pool_placements();
-    state().get_or_insert_with(State::default).members.insert(address, Member { object, placement, end, desc, casts });
+    let mut g = state();
+    let s = g.get_or_insert_with(State::default);
+    s.members.insert(address, Member { object, placement, end, desc, casts });
+    s.by_object.insert(object, (address, placement));
 }
 
 /// `object` at `address` ended.
 pub(crate) fn gone(object: usize, address: usize) {
     let mut g = state();
     let Some(s) = g.as_mut() else { return };
-    let Some(member) = s.members.get(&address).filter(|m| m.object == object) else { return };
-    let placement = member.placement;
-    s.members.remove(&address);
-    let matches = |l: &Layout| l.placement == placement && l.places.contains_key(&address);
+    let (addr, placement) = if let Some((addr, placement)) = s.by_object.remove(&object) {
+        if s.members.get(&addr).is_some_and(|m| m.object == object) {
+            s.members.remove(&addr);
+        }
+        (addr, placement)
+    } else if let Some(member) = s.members.get(&address).filter(|m| m.object == object) {
+        let placement = member.placement;
+        s.members.remove(&address);
+        (address, placement)
+    } else {
+        return;
+    };
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !s.layouts.iter().any(matches) || !*ON.get_or_init(|| crate::enabled_by_default("LARP_ALIAS_LET_GO")) {
+    if !*ON.get_or_init(|| crate::enabled_by_default("LARP_ALIAS_LET_GO")) {
+        return;
+    }
+    let matches = |l: &Layout| l.placement == placement && l.places.contains_key(&addr);
+    let in_layout = s.layouts.iter().any(matches);
+    let superseded = !in_layout && placement < crate::regions::pool_placements();
+    if !in_layout && !superseded {
         return;
     }
     // Resource::drop calls us just before descriptor::forget invalidates
     // the object's views. Never take the view table lock under STATE.
     drop(g);
     let keys = crate::descriptor::pool_view_keys(object);
-    if !keys.is_empty()
-        && let Some(s) = state().as_mut()
-        && let Some(layout) = s.layouts.iter_mut().find(|l| matches(l))
-    {
+    if keys.is_empty() {
+        return;
+    }
+    let mut g = state();
+    let Some(s) = g.as_mut() else { return };
+    if let Some(layout) = s.layouts.iter_mut().find(|l| matches(l)) {
         layout.released.extend(keys);
+    } else if placement < crate::regions::pool_placements() {
+        let frame = crate::frame::current();
+        s.reset.keys.extend(keys);
+        s.reset.after = s.reset.after.max(frame.saturating_add(3));
+        RESET_AFTER.store(s.reset.after, Release);
     }
 }
 
@@ -416,6 +443,9 @@ pub(crate) fn sweep() {
         }
         if s.not_needed.is_empty() && s.not_needed.capacity() > 16 {
             s.not_needed.shrink_to_fit();
+        }
+        if s.by_object.is_empty() && s.by_object.capacity() > 64 {
+            s.by_object.shrink_to_fit();
         }
         for layout in &mut s.layouts {
             if layout.released.len() > 1 {

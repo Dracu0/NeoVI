@@ -1140,30 +1140,77 @@ fn listed_within(w: u32, h: u32) -> (u32, u32) {
         .unwrap_or((1280, 720))
 }
 
-/// Whether to keep the title's separate UI plane enabled at 3840x2160 (`LARP_UI_PLANE`,
-/// on by default; set `0`/`off`/`false`/`no` to fall back to the stock 4K 1-plane path).
-/// Keeping the title's UI plane separate at 4K keeps HUD, minimap, menus, and subtitles
-/// off the scene back buffer for frame generation, Frame Warp, and neural rendering.
-pub fn separate_ui_plane_4k() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| parse_ui_plane_env(std::env::var("LARP_UI_PLANE").ok().as_deref()))
+/// Separate UI plane sizing mode (`LARP_UI_PLANE`):
+/// - `Off` (`0`/`off`/`false`/`no`): disable the separate UI plane at all output resolutions.
+/// - `Auto` (default / unset / `1`/`on`/`auto`/`match`): keep the separate UI plane on for
+///   frame generation, Frame Warp, and neural rendering, sized 1:1 to `(w, h)` on listed
+///   `<= 1920x1080` outputs and `3840x2160` above 1080p (or for ultrawide remapping).
+/// - `Force4k` (`4k`): force the legacy `3840x2160` separate UI plane at all resolutions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiPlaneMode {
+    Off,
+    Auto,
+    Force4k,
 }
 
-fn parse_ui_plane_env(value: Option<&str>) -> bool {
-    !value.is_some_and(|v| {
-        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-    })
+/// Returns the active separate UI plane mode from `LARP_UI_PLANE`.
+pub fn ui_plane_mode() -> UiPlaneMode {
+    static MODE: std::sync::OnceLock<UiPlaneMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| parse_ui_plane_mode(std::env::var("LARP_UI_PLANE").ok().as_deref()))
+}
+
+fn parse_ui_plane_mode(value: Option<&str>) -> UiPlaneMode {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => UiPlaneMode::Off,
+        Some("4k") => UiPlaneMode::Force4k,
+        _ => UiPlaneMode::Auto,
+    }
+}
+
+/// Returns the `uiResolution` to write into the title's settings block for output
+/// `(w, h)` under `mode`, or `None` when the separate UI plane is disabled or the
+/// output size is invalid.
+///
+/// For unlisted (ultrawide / 16:10) outputs, keeps `3840x2160` when enabled so
+/// `larp-ultrawide` maps its UI from the expected 4K reference size.
+pub fn ui_plane_size_for_mode(w: u32, h: u32, mode: UiPlaneMode) -> Option<(u32, u32)> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    match mode {
+        UiPlaneMode::Off => None,
+        UiPlaneMode::Force4k => Some((3840, 2160)),
+        UiPlaneMode::Auto => {
+            if larp_game::settings::title_lists(w, h) && w <= 1920 && h <= 1080 {
+                Some((w, h))
+            } else {
+                Some((3840, 2160))
+            }
+        }
+    }
+}
+
+/// Returns the active `uiResolution` for output `(w, h)`, or `None` when the
+/// separate UI plane is disabled.
+pub fn ui_plane_size_for(w: u32, h: u32) -> Option<(u32, u32)> {
+    ui_plane_size_for_mode(w, h, ui_plane_mode())
+}
+
+/// Legacy compatibility helper: returns `true` when the separate UI plane is enabled.
+pub fn separate_ui_plane_4k() -> bool {
+    ui_plane_mode() != UiPlaneMode::Off
 }
 
 /// Retail b99f876b: the UI plane (the video settings' `uiOverlay` +0x638 and
 /// `uiResolution` +0x63C, +0x640). With it on, the title makes a second set
 /// of back buffers at that size, draws its interface into it and hands both
 /// planes over (`larp_gpu` planes stretches each over the window). Enabled for
-/// every output (including 4K unless `LARP_UI_PLANE=0`), matching the
-/// back-buffer budget sized by `apps/larp` hooks' `backbuffer_budget`, also for
-/// sizes the title does not list (16:10): `larp-ultrawide` reads this layer's
-/// detour of the settings apply as a fork that forces 3840x2160 here, and
-/// maps its UI from that size. The size is the run's, from its first apply:
+/// every output unless `LARP_UI_PLANE=0`, sized 1:1 at `<= 1920x1080` listed
+/// outputs and `3840x2160` above 1080p (or when `LARP_UI_PLANE=4k`), matching
+/// the back-buffer budget sized by `apps/larp` hooks' `backbuffer_budget`, also
+/// for sizes the title does not list (16:10): `larp-ultrawide` reads this
+/// layer's detour of the settings apply as a fork that forces 3840x2160 here,
+/// and maps its UI from that size. The size is the run's, from its first apply:
 /// the title makes its back buffers once.
 ///
 /// # Safety
@@ -1180,27 +1227,30 @@ unsafe fn ui_layout(block: *mut u8, first: bool) {
     unsafe {
         settle_output(block, (width_at, height_at), first, &mut guard, any_size);
         let run = &guard.size;
+        let mode = ui_plane_mode();
         if first {
             println!(
-                "ui layout      output {}x{}; the title's UI plane as it came: on {}, {}x{} (separate 4K UI: {})",
+                "ui layout      output {}x{}; the title's UI plane as it came: on {}, {}x{} (mode: {:?})",
                 run.0,
                 run.1,
                 read(block, 0x638, Kind::Bool),
                 read(block, 0x63C, Kind::U32),
                 read(block, 0x640, Kind::U32),
-                separate_ui_plane_4k()
+                mode
             );
             if let Some(f) = ON_OUTPUT.get() {
                 f(run.0, run.1);
             }
         }
-        match *run {
-            (0, _) | (_, 0) => {}
-            (3840, 2160) if !separate_ui_plane_4k() => write(block, 0x638, Kind::Bool, 0.0),
-            _ => {
+        if run.0 == 0 || run.1 == 0 {
+            return;
+        }
+        match ui_plane_size_for_mode(run.0, run.1, mode) {
+            None => write(block, 0x638, Kind::Bool, 0.0),
+            Some((ui_w, ui_h)) => {
                 write(block, 0x638, Kind::Bool, 1.0);
-                write(block, 0x63C, Kind::U32, 3840.0);
-                write(block, 0x640, Kind::U32, 2160.0);
+                write(block, 0x63C, Kind::U32, f64::from(ui_w));
+                write(block, 0x640, Kind::U32, f64::from(ui_h));
             }
         }
     }
@@ -1687,15 +1737,38 @@ mod tests {
     }
 
     #[test]
-    fn separate_4k_ui_plane_is_on_by_default_with_opt_out() {
-        assert!(parse_ui_plane_env(None));
-        assert!(parse_ui_plane_env(Some("")));
-        assert!(parse_ui_plane_env(Some("1")));
-        assert!(parse_ui_plane_env(Some("on")));
-        assert!(!parse_ui_plane_env(Some("0")));
-        assert!(!parse_ui_plane_env(Some("off")));
-        assert!(!parse_ui_plane_env(Some("FALSE")));
-        assert!(!parse_ui_plane_env(Some(" no ")));
+    fn ui_plane_mode_and_sizing_match_resolution_and_env() {
+        assert_eq!(parse_ui_plane_mode(None), UiPlaneMode::Auto);
+        assert_eq!(parse_ui_plane_mode(Some("")), UiPlaneMode::Auto);
+        assert_eq!(parse_ui_plane_mode(Some("1")), UiPlaneMode::Auto);
+        assert_eq!(parse_ui_plane_mode(Some("on")), UiPlaneMode::Auto);
+        assert_eq!(parse_ui_plane_mode(Some("auto")), UiPlaneMode::Auto);
+        assert_eq!(parse_ui_plane_mode(Some("match")), UiPlaneMode::Auto);
+        assert_eq!(parse_ui_plane_mode(Some("4k")), UiPlaneMode::Force4k);
+        assert_eq!(parse_ui_plane_mode(Some(" 4K ")), UiPlaneMode::Force4k);
+        assert_eq!(parse_ui_plane_mode(Some("0")), UiPlaneMode::Off);
+        assert_eq!(parse_ui_plane_mode(Some("off")), UiPlaneMode::Off);
+        assert_eq!(parse_ui_plane_mode(Some("FALSE")), UiPlaneMode::Off);
+        assert_eq!(parse_ui_plane_mode(Some(" no ")), UiPlaneMode::Off);
+
+        // Off disables the separate UI plane at all resolutions.
+        for (w, h) in [(3840, 2160), (2560, 1440), (1920, 1080), (1664, 936), (1280, 720), (2560, 1600)] {
+            assert_eq!(ui_plane_size_for_mode(w, h, UiPlaneMode::Off), None, "{w}x{h}");
+        }
+        assert_eq!(ui_plane_size_for_mode(0, 0, UiPlaneMode::Auto), None);
+
+        // Auto sizes listed <= 1080p outputs 1:1 and keeps 4K above 1080p or for ultrawide.
+        assert_eq!(ui_plane_size_for_mode(1920, 1080, UiPlaneMode::Auto), Some((1920, 1080)));
+        assert_eq!(ui_plane_size_for_mode(1664, 936, UiPlaneMode::Auto), Some((1664, 936)));
+        assert_eq!(ui_plane_size_for_mode(1280, 720, UiPlaneMode::Auto), Some((1280, 720)));
+        assert_eq!(ui_plane_size_for_mode(2560, 1440, UiPlaneMode::Auto), Some((3840, 2160)));
+        assert_eq!(ui_plane_size_for_mode(3840, 2160, UiPlaneMode::Auto), Some((3840, 2160)));
+        assert_eq!(ui_plane_size_for_mode(1680, 1050, UiPlaneMode::Auto), Some((3840, 2160)));
+
+        // Force4k keeps the legacy 3840x2160 UI plane even at <= 1080p.
+        assert_eq!(ui_plane_size_for_mode(1920, 1080, UiPlaneMode::Force4k), Some((3840, 2160)));
+        assert_eq!(ui_plane_size_for_mode(1280, 720, UiPlaneMode::Force4k), Some((3840, 2160)));
+        assert_eq!(ui_plane_size_for_mode(3840, 2160, UiPlaneMode::Force4k), Some((3840, 2160)));
     }
 
     #[test]

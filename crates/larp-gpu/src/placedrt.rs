@@ -22,8 +22,13 @@ use std::time::Instant;
 use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, HANDLE};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
-    DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R10G10B10A2_UNORM,
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_D24_UNORM_S8_UINT,
+    DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R8_UNORM,
+    DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+    DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16_FLOAT,
+    DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16G16_UNORM,
+    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32G32_FLOAT,
+    DXGI_FORMAT_R32G32B32A32_FLOAT,
 };
 use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
 use windows::core::Interface;
@@ -66,30 +71,65 @@ pub(crate) fn enabled() -> bool {
                 wine,
                 nvidia,
                 switch,
-                "committed render targets (2D, one sample, R8G8B8A8_UNORM, _SRGB, B8G8R8A8_UNORM, \
-                 R10G10B10A2_UNORM) placed in a heap of their own instead \
-                 (LARP_COMMITTED_RT_PLACED_TEST, #3285)"
+                "committed render targets and depth/stencil textures (2D, one sample) placed in a \
+                 heap of their own instead (LARP_COMMITTED_RT_PLACED_TEST, #3285)"
             );
         });
     }
     on
 }
 
-/// The formats measured in `#3285`.
-const FORMATS: [DXGI_FORMAT; 4] = [
+/// Concrete (non-typeless) 2D render-target formats safe for dedicated-heap
+/// placement with discard + `ClearRenderTargetView(&[0.0; 4])` (all-zero IEEE
+/// float / UNORM bit patterns match committed zero-init).
+const FORMATS: [DXGI_FORMAT; 15] = [
     DXGI_FORMAT_R8G8B8A8_UNORM,
     DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
     DXGI_FORMAT_B8G8R8A8_UNORM,
     DXGI_FORMAT_R10G10B10A2_UNORM,
+    DXGI_FORMAT_R16G16B16A16_FLOAT,
+    DXGI_FORMAT_R11G11B10_FLOAT,
+    DXGI_FORMAT_R16G16_FLOAT,
+    DXGI_FORMAT_R16_FLOAT,
+    DXGI_FORMAT_R32_FLOAT,
+    DXGI_FORMAT_R32G32_FLOAT,
+    DXGI_FORMAT_R32G32B32A32_FLOAT,
+    DXGI_FORMAT_R16G16_UNORM,
+    DXGI_FORMAT_R16_UNORM,
+    DXGI_FORMAT_R8_UNORM,
+    DXGI_FORMAT_R8G8_UNORM,
 ];
 
+/// Concrete (non-typeless) 2D depth/stencil formats safe for dedicated-heap
+/// placement with discard + `ClearDepthStencilView(..., 0.0, 0, None)`.
+const DS_FORMATS: [DXGI_FORMAT; 4] = [
+    DXGI_FORMAT_D32_FLOAT,
+    DXGI_FORMAT_D24_UNORM_S8_UINT,
+    DXGI_FORMAT_D16_UNORM,
+    DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+];
+
+fn has_stencil(format: DXGI_FORMAT) -> bool {
+    matches!(
+        format,
+        DXGI_FORMAT_D24_UNORM_S8_UINT | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+    )
+}
+
 /// Whether a texture of host description `d` is placed ([`make`]) instead
-/// of committed: 2D, one sample, a render target, in one of [`FORMATS`].
+/// of committed: 2D, one sample, exclusively a render target in [`FORMATS`]
+/// or a depth/stencil texture in [`DS_FORMATS`].
 pub(crate) fn eligible(d: &D3D12_RESOURCE_DESC) -> bool {
-    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-        && d.SampleDesc.Count == 1
-        && d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 != 0
-        && FORMATS.contains(&d.Format)
+    if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.SampleDesc.Count != 1 {
+        return false;
+    }
+    let is_rt = d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 != 0;
+    let is_ds = d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0;
+    match (is_rt, is_ds) {
+        (true, false) => FORMATS.contains(&d.Format),
+        (false, true) => DS_FORMATS.contains(&d.Format),
+        _ => false,
+    }
 }
 
 /// The size and alignment of the heap of a texture of allocation size and
@@ -277,7 +317,8 @@ fn place(
 const RTV_SLOTS: u32 = 16;
 
 /// What initialises placed textures: a direct queue, list and fence of its
-/// own, and a CPU heap of render target views. Used under [`INIT`]'s lock.
+/// own, and CPU heaps of render target and depth/stencil views. Used under
+/// [`INIT`]'s lock.
 struct Init {
     queue: ID3D12CommandQueue,
     allocator: ID3D12CommandAllocator,
@@ -286,6 +327,8 @@ struct Init {
     value: u64,
     rtv: ID3D12DescriptorHeap,
     step: usize,
+    dsv: ID3D12DescriptorHeap,
+    dsv_step: usize,
     /// Something failed (recording, closing, sending or waiting): nothing is
     /// recorded again, and every later texture is made committed (fail
     /// closed).
@@ -304,6 +347,7 @@ impl Init {
     fn new(device: &ID3D12Device) -> windows::core::Result<Init> {
         let direct = D3D12_COMMAND_LIST_TYPE_DIRECT;
         let rtv = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+        let dsv = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
         // SAFETY: plain creations on a live device.
         let mut init = unsafe {
             let queue_desc = D3D12_COMMAND_QUEUE_DESC {
@@ -319,6 +363,11 @@ impl Init {
                 NumDescriptors: RTV_SLOTS,
                 ..Default::default()
             };
+            let dsv_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: dsv,
+                NumDescriptors: RTV_SLOTS,
+                ..Default::default()
+            };
             Init {
                 queue: device.CreateCommandQueue(&queue_desc)?,
                 allocator,
@@ -327,6 +376,8 @@ impl Init {
                 value: 0,
                 rtv: device.CreateDescriptorHeap(&rtv_desc)?,
                 step: device.GetDescriptorHandleIncrementSize(rtv) as usize,
+                dsv: device.CreateDescriptorHeap(&dsv_desc)?,
+                dsv_step: device.GetDescriptorHandleIncrementSize(dsv) as usize,
                 broken: false,
                 in_flight: false,
             }
@@ -433,36 +484,71 @@ impl Init {
         if mips > RTV_SLOTS {
             return Err(E_INVALIDARG.into());
         }
-        // SAFETY: a plain query of our heap.
-        let start = unsafe { self.rtv.GetCPUDescriptorHandleForHeapStart() }.ptr;
-        let step = self.step;
+        let is_ds = d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0;
+        let (start, step) = if is_ds {
+            // SAFETY: a plain query of our DSV heap.
+            (unsafe { self.dsv.GetCPUDescriptorHandleForHeapStart() }.ptr, self.dsv_step)
+        } else {
+            // SAFETY: a plain query of our RTV heap.
+            (unsafe { self.rtv.GetCPUDescriptorHandleForHeapStart() }.ptr, self.step)
+        };
         let slot = |m: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: start + m as usize * step,
         };
-        for m in 0..mips {
-            let view = D3D12_RENDER_TARGET_VIEW_DESC {
-                Format: d.Format,
-                ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2DARRAY,
-                Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
-                    Texture2DArray: D3D12_TEX2D_ARRAY_RTV {
-                        MipSlice: m,
-                        ArraySize: u32::from(d.DepthOrArraySize),
-                        ..Default::default()
+        if is_ds {
+            for m in 0..mips {
+                let view = D3D12_DEPTH_STENCIL_VIEW_DESC {
+                    Format: d.Format,
+                    ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2DARRAY,
+                    Flags: D3D12_DSV_FLAG_NONE,
+                    Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 {
+                        Texture2DArray: D3D12_TEX2D_ARRAY_DSV {
+                            MipSlice: m,
+                            ArraySize: u32::from(d.DepthOrArraySize),
+                            ..Default::default()
+                        },
                     },
-                },
-            };
-            // SAFETY: a view of one mip level (all slices) of a live texture
-            // in its own format, in a slot of our heap.
-            unsafe { device.CreateRenderTargetView(texture, Some(&view), slot(m)) };
+                };
+                // SAFETY: a view of one mip level (all slices) of a live depth/stencil
+                // texture in its own format, in a slot of our DSV heap.
+                unsafe { device.CreateDepthStencilView(texture, Some(&view), slot(m)) };
+            }
+        } else {
+            for m in 0..mips {
+                let view = D3D12_RENDER_TARGET_VIEW_DESC {
+                    Format: d.Format,
+                    ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2DARRAY,
+                    Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                        Texture2DArray: D3D12_TEX2D_ARRAY_RTV {
+                            MipSlice: m,
+                            ArraySize: u32::from(d.DepthOrArraySize),
+                            ..Default::default()
+                        },
+                    },
+                };
+                // SAFETY: a view of one mip level (all slices) of a live texture
+                // in its own format, in a slot of our heap.
+                unsafe { device.CreateRenderTargetView(texture, Some(&view), slot(m)) };
+            }
         }
-        let target = D3D12_BARRIER_LAYOUT_RENDER_TARGET;
-        let (none, rt) = (
-            (D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_ACCESS_NO_ACCESS),
+        let none = (D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_ACCESS_NO_ACCESS);
+        let (target, active) = if is_ds {
             (
-                D3D12_BARRIER_SYNC_RENDER_TARGET,
-                D3D12_BARRIER_ACCESS_RENDER_TARGET,
-            ),
-        );
+                D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
+                (
+                    D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+                    D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+                ),
+            )
+        } else {
+            (
+                D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+                (
+                    D3D12_BARRIER_SYNC_RENDER_TARGET,
+                    D3D12_BARRIER_ACCESS_RENDER_TARGET,
+                ),
+            )
+        };
         let barrier = |before: (_, _, _), after: (_, _, _), flags| D3D12_TEXTURE_BARRIER {
             SyncBefore: before.0,
             SyncAfter: after.0,
@@ -483,11 +569,11 @@ impl Init {
         let barriers = [
             barrier(
                 (none.0, none.1, D3D12_BARRIER_LAYOUT_UNDEFINED),
-                (rt.0, rt.1, target),
+                (active.0, active.1, target),
                 D3D12_TEXTURE_BARRIER_FLAG_DISCARD,
             ),
             barrier(
-                (rt.0, rt.1, target),
+                (active.0, active.1, target),
                 (none.0, none.1, D3D12_BARRIER_LAYOUT(layout as i32)),
                 Default::default(),
             ),
@@ -499,12 +585,23 @@ impl Init {
                 pTextureBarriers: b,
             },
         };
+        let clear_flags = if has_stencil(d.Format) {
+            D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL
+        } else {
+            D3D12_CLEAR_FLAG_DEPTH
+        };
         let done = self.submit(|list| {
             // SAFETY: barriers of a live texture, views in our heap.
             unsafe {
                 list.Barrier(&[group(&barriers[0])]);
-                for m in 0..mips {
-                    list.ClearRenderTargetView(slot(m), &[0.0; 4], None);
+                if is_ds {
+                    for m in 0..mips {
+                        list.ClearDepthStencilView(slot(m), clear_flags, 0.0, 0, None);
+                    }
+                } else {
+                    for m in 0..mips {
+                        list.ClearRenderTargetView(slot(m), &[0.0; 4], None);
+                    }
                 }
                 if layout != target.0 as u32 {
                     list.Barrier(&[group(&barriers[1])]);
@@ -584,9 +681,8 @@ mod tests {
 
     use super::*;
     use windows::Win32::Graphics::Dxgi::Common::{
-        DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8G8B8A8_TYPELESS,
-        DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT,
-        DXGI_SAMPLE_DESC,
+        DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_R8G8B8A8_TYPELESS,
+        DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_FORMAT_R32_TYPELESS, DXGI_SAMPLE_DESC,
     };
 
     fn target(
@@ -651,15 +747,37 @@ mod tests {
         }
         for format in [
             DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
-            DXGI_FORMAT_R16G16B16A16_FLOAT,
             DXGI_FORMAT_R8G8B8A8_TYPELESS,
-            DXGI_FORMAT_R11G11B10_FLOAT,
-            DXGI_FORMAT_R32_FLOAT,
+            DXGI_FORMAT_R16G16B16A16_TYPELESS,
+            DXGI_FORMAT_R32_TYPELESS,
         ] {
             assert!(!eligible(&target(format, rt, 3840, 2160)), "{format:?}");
         }
         let depth = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
-        assert!(!eligible(&target(DXGI_FORMAT_D32_FLOAT, depth, 3840, 2160)));
+        for format in DS_FORMATS {
+            assert!(eligible(&target(format, depth, 3840, 2160)), "{format:?}");
+            assert!(
+                eligible(&target(format, depth | deny_srv, 3840, 2160)),
+                "{format:?} with DENY_SHADER_RESOURCE"
+            );
+            assert!(
+                !eligible(&target(format, rt | depth, 3840, 2160)),
+                "{format:?} with both RT and DS flags"
+            );
+            assert!(
+                !eligible(&target(format, rt, 3840, 2160)),
+                "{format:?} with RT flag"
+            );
+            let mut ms = target(format, depth, 3840, 2160);
+            ms.SampleDesc.Count = 4;
+            assert!(!eligible(&ms), "{format:?} multisample");
+        }
+        assert!(!eligible(&target(DXGI_FORMAT_R8G8B8A8_UNORM, depth, 3840, 2160)));
+        assert!(!eligible(&target(DXGI_FORMAT_R8G8B8A8_UNORM, rt | depth, 3840, 2160)));
+        assert!(!has_stencil(DXGI_FORMAT_D32_FLOAT));
+        assert!(!has_stencil(DXGI_FORMAT_D16_UNORM));
+        assert!(has_stencil(DXGI_FORMAT_D24_UNORM_S8_UINT));
+        assert!(has_stencil(DXGI_FORMAT_D32_FLOAT_S8X24_UINT));
     }
 
     #[test]

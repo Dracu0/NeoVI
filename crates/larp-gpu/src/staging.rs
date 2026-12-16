@@ -25,11 +25,48 @@ use crate::host::host;
 const ARENA: u64 = 32 << 20;
 /// A [`Staging`] upload over this gets a buffer of its own.
 const ARENA_PIECE_MOST: u64 = 16 << 20;
+/// Dedicated-VRAM threshold (`6656 MiB` / ~6.5 GiB) below which upload arenas
+/// stay in system `UPLOAD` memory (and halve in size on `<= 16 GiB` host RAM).
+const SMALL_VRAM_THRESHOLD: u64 = 6656 << 20;
+const LOW_SYSTEM_RAM_THRESHOLD: u64 = 16 << 30;
 /// Maximum number of idle spare arenas retained per ring after each sweep (#1403).
 const MAX_IDLE_ARENAS: usize = 2;
 /// Default idle retention window for spare upload arenas (15 s, avoiding
 /// churn during brief pauses; `LARP_STAGING_IDLE_MS` overrides).
 pub(crate) const IDLE_MS: u64 = 15_000;
+
+fn allow_card_mapped(card_mapped: bool, dedicated_vram: u64) -> bool {
+    card_mapped && !(dedicated_vram != 0 && dedicated_vram <= SMALL_VRAM_THRESHOLD)
+}
+
+fn effective_arena_sizing(arena_bytes: u64, own_limit: u64, dedicated_vram: u64, total_ram: u64) -> (u64, u64) {
+    let small_vram = dedicated_vram != 0 && dedicated_vram <= SMALL_VRAM_THRESHOLD;
+    let low_ram = total_ram != 0 && total_ram <= LOW_SYSTEM_RAM_THRESHOLD;
+    if small_vram && low_ram {
+        let half = (arena_bytes / 2).max(1);
+        (half, own_limit.min(half / 2).max(1))
+    } else {
+        (arena_bytes, own_limit)
+    }
+}
+
+#[cfg(windows)]
+fn total_physical_ram() -> u64 {
+    static TOTAL: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *TOTAL.get_or_init(|| {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        // SAFETY: plain data filled in by `GlobalMemoryStatusEx`.
+        let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        // SAFETY: sized `MEMORYSTATUSEX` output pointer.
+        if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 { m.ullTotalPhys } else { 0 }
+    })
+}
+
+#[cfg(not(windows))]
+fn total_physical_ram() -> u64 {
+    0
+}
 
 fn pressure_active() -> bool {
     crate::cardmem::under_pressure() || crate::heaps::low_ram()
@@ -428,6 +465,12 @@ impl<B: Clone> RingCore<B> {
         released
     }
 
+    fn apply_sizing(&mut self, arena_bytes: u64, own_limit: u64) {
+        debug_assert!(self.arenas.is_empty());
+        self.arena_bytes = arena_bytes;
+        self.own_limit = own_limit;
+    }
+
     fn stats(&self) -> (u64, u64, u64) {
         (self.made_arenas, self.reused_arenas, self.made_own)
     }
@@ -530,6 +573,7 @@ impl From<Cut<ID3D12Resource>> for Piece {
 /// A lock-guarded user's arenas (`shadow`, `heapfeed`).
 pub(crate) struct Staging {
     core: RingCore<ID3D12Resource>,
+    sized: bool,
     name: &'static str,
     made: fn(bool, u64),
 }
@@ -542,22 +586,36 @@ impl Staging {
     /// No arenas yet. `name`: what its arenas are called on the host;
     /// `made`: told of each upload buffer made (whether an arena, bytes).
     pub(crate) const fn new(name: &'static str, made: fn(bool, u64)) -> Staging {
-        Staging { core: RingCore::new(ARENA, ARENA_PIECE_MOST, 16), name, made }
+        Staging { core: RingCore::new(ARENA, ARENA_PIECE_MOST, 16), sized: false, name, made }
+    }
+
+    fn ensure_sizing(&mut self) {
+        if self.sized || !self.core.arenas.is_empty() {
+            return;
+        }
+        let Some(h) = host() else { return };
+        let (arena_bytes, own_limit) =
+            effective_arena_sizing(self.core.arena_bytes, self.core.own_limit, h.adapter_memory(), total_physical_ram());
+        self.core.apply_sizing(arena_bytes, own_limit);
+        self.sized = true;
     }
 
     /// Cuts `len` bytes from an arena, or requests an allocation ([`Want`])
     /// to be made with the user's lock released and installed via
     /// [`Staging::cut_with`].
     pub(crate) fn cut(&mut self, len: u64) -> Result<Piece, Want> {
+        self.ensure_sizing();
+        let arena_bytes = self.core.arena_bytes;
         self.core
             .cut(len, crate::host::finished, upload_tails_enabled(), false)
             .map(Piece::from)
-            .map_err(|kind| Want { kind, name: self.name, made: self.made })
+            .map_err(|kind| Want { kind, arena_bytes, name: self.name, made: self.made })
     }
 
     /// Cuts `len` bytes from `made` allocated outside the user's lock,
     /// returning any redundant arena as `Some(Made)` for unlocked drop.
     pub(crate) fn cut_with(&mut self, len: u64, made: Made) -> Result<(Piece, Option<Made>), Made> {
+        self.ensure_sizing();
         self.core
             .cut_with(len, made.0, crate::host::finished, false, upload_tails_enabled(), false)
             .map(|(cut, spare)| (Piece::from(cut), spare.map(Made)))
@@ -600,6 +658,7 @@ impl Staging {
 /// Upload memory a [`Staging::cut`] wants made.
 pub(crate) struct Want {
     kind: WantKind,
+    arena_bytes: u64,
     name: &'static str,
     made: fn(bool, u64),
 }
@@ -609,7 +668,7 @@ impl Want {
     fn bytes(&self) -> u64 {
         match self.kind {
             WantKind::Own(len) => len,
-            WantKind::Arena(_) => ARENA,
+            WantKind::Arena(_) => self.arena_bytes,
         }
     }
 
@@ -626,14 +685,14 @@ impl Want {
         if let WantKind::Arena(len) = self.kind
             && crate::shadow::first_upload_tests::refuse_close_arena()
         {
-            return make_d3d12_upload(WantKind::Own(len), ARENA, true, self.name, self.made).map(Made);
+            return make_d3d12_upload(WantKind::Own(len), self.arena_bytes, true, self.name, self.made).map(Made);
         }
         self.make()
     }
 
     /// Makes it on the host with no lock held.
     pub(crate) fn make(self) -> Option<Made> {
-        make_d3d12_upload(self.kind, ARENA, true, self.name, self.made).map(Made)
+        make_d3d12_upload(self.kind, self.arena_bytes, true, self.name, self.made).map(Made)
     }
 }
 
@@ -644,6 +703,7 @@ pub(crate) struct Made(MadeKind<ID3D12Resource>);
 /// outlive the ring lock until submitted or dropped.
 pub(crate) struct PinnedStaging {
     core: RingCore<ID3D12Resource>,
+    sized: bool,
     card_mapped: bool,
     name: &'static str,
     made: fn(bool, u64),
@@ -668,6 +728,7 @@ impl PinnedStaging {
     ) -> Self {
         Self {
             core: RingCore::new(arena_bytes, own_limit, align),
+            sized: false,
             card_mapped,
             name,
             made,
@@ -675,9 +736,21 @@ impl PinnedStaging {
         }
     }
 
+    fn ensure_sizing(&mut self) {
+        if self.sized || !self.core.arenas.is_empty() {
+            return;
+        }
+        let Some(h) = host() else { return };
+        let (arena_bytes, own_limit) =
+            effective_arena_sizing(self.core.arena_bytes, self.core.own_limit, h.adapter_memory(), total_physical_ram());
+        self.core.apply_sizing(arena_bytes, own_limit);
+        self.sized = true;
+    }
+
     /// Cuts `len` bytes from the current or a reusable arena, returning a
     /// pinned [`PinnedCut`] or an allocation request [`PinnedWant`].
     pub(crate) fn cut(&mut self, len: u64, finished: u64) -> Result<PinnedCut, PinnedWant> {
+        self.ensure_sizing();
         let before = self.core.stats();
         let res = self.core.cut(len, || finished, false, true);
         if let Some(stats) = self.stats {
@@ -700,6 +773,7 @@ impl PinnedStaging {
         made: PinnedMade,
         finished: u64,
     ) -> Result<(PinnedCut, Option<PinnedMade>), PinnedMade> {
+        self.ensure_sizing();
         let before = self.core.stats();
         let res = self.core.cut_with(len, made.0, || finished, false, false, true);
         if let Some(stats) = self.stats {
@@ -865,8 +939,17 @@ fn make_d3d12_upload(
     made: fn(bool, u64),
 ) -> Option<MadeKind<ID3D12Resource>> {
     let host = host()?;
+    let use_card_mapped = allow_card_mapped(card_mapped, host.adapter_memory());
+    if card_mapped && !use_card_mapped {
+        static SAID_SMALL_VRAM: std::sync::Once = std::sync::Once::new();
+        SAID_SMALL_VRAM.call_once(|| {
+            tracing::info!(
+                "staging: <= 6.5 GiB adapter; placing upload arenas in system UPLOAD heap instead of card-mapped VRAM (said once)"
+            );
+        });
+    }
     let alloc = |bytes: u64| -> Option<(ID3D12Resource, *mut u8)> {
-        if card_mapped {
+        if use_card_mapped {
             let ((buffer, data), placement) = allocate_staging(
                 || crate::cardmem::reserve_place(bytes),
                 crate::cardmem::release_place,
@@ -1136,19 +1219,35 @@ mod tests {
     fn staging_cut_requests_32mib_arenas_and_16mib_piece_threshold() {
         assert_eq!(ARENA, 32 << 20);
         assert_eq!(ARENA_PIECE_MOST, 16 << 20);
+        let dedicated = host().map_or(0, |h| h.adapter_memory());
+        let (expected_arena, expected_piece) =
+            effective_arena_sizing(ARENA, ARENA_PIECE_MOST, dedicated, total_physical_ram());
         let mut staging = Staging::new("test upload", |_, _| {});
 
-        let Err(arena_edge) = staging.cut(ARENA_PIECE_MOST) else {
-            panic!("empty staging must request an arena at ARENA_PIECE_MOST");
+        let Err(arena_edge) = staging.cut(expected_piece) else {
+            panic!("empty staging must request an arena at expected_piece");
         };
         assert!(!arena_edge.is_own());
-        assert_eq!(arena_edge.bytes(), ARENA);
+        assert_eq!(arena_edge.bytes(), expected_arena);
 
-        let Err(own_edge) = staging.cut(ARENA_PIECE_MOST + 1) else {
-            panic!("staging must request its own buffer above ARENA_PIECE_MOST");
+        let Err(own_edge) = staging.cut(expected_piece + 1) else {
+            panic!("staging must request its own buffer above expected_piece");
         };
         assert!(own_edge.is_own());
-        assert_eq!(own_edge.bytes(), ARENA_PIECE_MOST + 1);
+        assert_eq!(own_edge.bytes(), expected_piece + 1);
+
+        // <= 6656 MiB adapters route upload arenas to system UPLOAD heap and halve on <= 16 GiB RAM.
+        assert!(!allow_card_mapped(true, 6 << 30));
+        assert!(!allow_card_mapped(true, SMALL_VRAM_THRESHOLD));
+        assert!(allow_card_mapped(true, SMALL_VRAM_THRESHOLD + 1));
+        assert!(allow_card_mapped(true, 8 << 30));
+        assert!(allow_card_mapped(true, 0));
+        assert!(!allow_card_mapped(false, 8 << 30));
+
+        assert_eq!(effective_arena_sizing(ARENA, ARENA_PIECE_MOST, 6 << 30, 16 << 30), (16 << 20, 8 << 20));
+        assert_eq!(effective_arena_sizing(ARENA, ARENA_PIECE_MOST, 6 << 30, 32 << 30), (ARENA, ARENA_PIECE_MOST));
+        assert_eq!(effective_arena_sizing(ARENA, ARENA_PIECE_MOST, 8 << 30, 16 << 30), (ARENA, ARENA_PIECE_MOST));
+        assert_eq!(effective_arena_sizing(ARENA, 8 << 20, 6 << 30, 16 << 30), (16 << 20, 8 << 20));
     }
 
     #[test]

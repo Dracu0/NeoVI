@@ -145,24 +145,50 @@ impl Figures {
     }
 
     /// Adapted from Testgithub-cpu's VODKA #1377. Keep the nearest band
-    /// whole within the margin. Past the budget, allow both near-band
-    /// drops as in VGLALALA's vodka-rdna 9cd83d07, even without refusals.
-    fn pressure_floor(&self) -> u32 {
+    /// whole within the margin on `>= 8 GB` cards. On `<= 6656 MiB` adapters
+    /// (`small_vram`), proactively thin far/mid mip bands below `target`
+    /// (`budget - 640 MiB` -> 2, `budget - 480 MiB` -> 3, keeping near band 3
+    /// untouched) and step to `MOST_PRESSURE` (4) past `target`. Past the
+    /// budget, allow both near-band drops as in VGLALALA's vodka-rdna 9cd83d07,
+    /// even without refusals.
+    fn pressure_floor_for(&self, small_vram: bool) -> u32 {
         if self.over_budget() {
             MOST_PRESSURE
-        } else if self.budget != 0 && self.used > self.target() {
+        } else if self.budget == 0 {
+            0
+        } else if small_vram {
+            if self.used > self.target() {
+                MOST_PRESSURE
+            } else if self.used > self.budget.saturating_sub(480 << 20) {
+                3
+            } else if self.used > self.budget.saturating_sub(640 << 20) {
+                CARD_OVER_MOST
+            } else {
+                0
+            }
+        } else if self.used > self.target() {
             CARD_OVER_MOST
         } else {
             0
         }
     }
 
+    fn pressure_floor(&self) -> u32 {
+        self.pressure_floor_for(self.budget != 0 && self.budget <= (6 << 30))
+    }
+
     /// The free space the streamed textures' heaps are held at while the
     /// use is near the target (`crate::mips` `Store::trim`): what the
     /// textures of the next frames take with no heap made. A sixteenth of
-    /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`].
+    /// the budget, between [`RESERVE_LEAST`] (or [`RESERVE_LEAST_SMALL`]
+    /// when `budget < 6 GiB`) and [`RESERVE_MOST`].
     pub(crate) fn reserve(&self) -> u64 {
-        (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+        let least = if self.budget != 0 && self.budget < (6 << 30) {
+            RESERVE_LEAST_SMALL
+        } else {
+            RESERVE_LEAST
+        };
+        (self.budget / 16).clamp(least, RESERVE_MOST)
     }
 }
 
@@ -174,6 +200,7 @@ impl Figures {
 const MARGIN_LEAST: u64 = 160 << 20;
 /// The bounds of [`Figures::reserve`].
 const RESERVE_LEAST: u64 = 256 << 20;
+const RESERVE_LEAST_SMALL: u64 = 128 << 20;
 const RESERVE_MOST: u64 = 1 << 30;
 
 /// How long figures are held when no frame begins (a load).
@@ -220,16 +247,38 @@ fn look_state() -> (Option<Figures>, u64, u64) {
     seen
 }
 
+fn card_pool_trim_keep(over_budget: bool, small_vram: bool) -> usize {
+    if over_budget {
+        0
+    } else if small_vram {
+        1
+    } else {
+        2
+    }
+}
+
 /// A line for the player when the system's budget falls
 /// (`LARP_BUDGET_ADVISOR`), from figures [`refresh_look`] just took, plus an
 /// immediate empty-block trim on the transition over target. Called after
 /// [`LOOK`] is let go: neither log I/O nor `ID3D12Heap::Release` holds `LOOK`.
 fn advise(fresh: Option<Figures>, entered_over: bool) {
+    let small_vram = is_small_vram();
     if entered_over {
         crate::texheap::trim_empty();
-        crate::card_pool::trim(2);
+        let keep = card_pool_trim_keep(fresh.is_some_and(|f| f.over_budget()), small_vram);
+        crate::card_pool::trim(keep);
     }
     if let Some(f) = fresh {
+        if small_vram && over_placement_cap(f) {
+            static LAST_TRIM_MS: AtomicU64 = AtomicU64::new(0);
+            let now = crate::host::now_ms();
+            let last = LAST_TRIM_MS.load(Relaxed);
+            if now.saturating_sub(last) >= 1_000
+                && LAST_TRIM_MS.compare_exchange(last, now, Relaxed, Relaxed).is_ok()
+            {
+                crate::card_pool::trim(0);
+            }
+        }
         advisor::looked(f.system, f.used);
         reserve_video_memory_with_figures(f.system, f.target());
     }
@@ -810,10 +859,11 @@ pub(crate) fn reserve_grow(bytes: u64) -> Option<PlaceReservation> {
 /// With no figures, returns a zero-unit reservation so placement may proceed.
 pub(crate) fn reserve_place(bytes: u64) -> Option<PlaceReservation> {
     let upscaler = upscaler_on();
+    let small_vram = is_small_vram();
     reserve_against_cap_with(
         &PLACED_SINCE,
         snapshot_with_texheap,
-        |f| placement_cap(f.budget, upscaler),
+        |f| placement_cap_for(f.budget, upscaler, small_vram),
         bytes,
     )
 }
@@ -996,6 +1046,7 @@ pub(crate) fn may_place(bytes: u64) -> bool {
     reserve_place(bytes).is_some()
 }
 
+#[cfg(test)]
 fn placement_room_since(f: Figures, placed: u64, upscaler: bool) -> u64 {
     placement_cap(f.budget, upscaler).saturating_sub(f.used.saturating_add(placed))
 }
@@ -1008,14 +1059,32 @@ fn placement_room_since(f: Figures, placed: u64, upscaler: bool) -> u64 {
 /// a frame held, and the runtimes' own share is not reported.
 const UPSCALER_ROOM: u64 = 512 << 20;
 
+/// Adapter dedicated-VRAM threshold (`6656 MiB` / ~6.5 GiB) below which
+/// 6 GB-class VRAM optimizations activate while leaving `>= 8 GB` cards untouched.
+pub(crate) const SMALL_VRAM_THRESHOLD: u64 = 6656 << 20;
+
+/// Whether the active adapter has `<= 6656 MiB` of dedicated VRAM
+/// (`0` / unknown returns `false`).
+pub(crate) fn is_small_vram() -> bool {
+    crate::host::host()
+        .map(|h| h.adapter_memory())
+        .is_some_and(|dedicated| dedicated != 0 && dedicated <= SMALL_VRAM_THRESHOLD)
+}
+
 /// The use the copies placed on the card may bring the card's to: four
-/// fifths of the budget, less [`UPSCALER_ROOM`] on a card under
-/// [`SHARE_UNDER`] with Ray Reconstruction or frame generation on. A copy
-/// past it is placed in the PC's memory, which costs reads over the bus;
-/// past the budget the system pages and the device is removed.
-fn placement_cap(budget: u64, upscaler: bool) -> u64 {
-    let cap = budget / 10 * 8;
+/// fifths of the budget (65% on `<= 6656 MiB` adapters), less
+/// [`UPSCALER_ROOM`] on a card under [`SHARE_UNDER`] with Ray Reconstruction
+/// or frame generation on. A copy past it is placed in the PC's memory,
+/// which costs reads over the bus; past the budget the system pages and the
+/// device is removed.
+fn placement_cap_for(budget: u64, upscaler: bool, small_vram: bool) -> u64 {
+    let cap = if small_vram { budget / 100 * 65 } else { budget / 10 * 8 };
     if upscaler && budget < SHARE_UNDER { cap.saturating_sub(UPSCALER_ROOM) } else { cap }
+}
+
+#[cfg(test)]
+fn placement_cap(budget: u64, upscaler: bool) -> u64 {
+    placement_cap_for(budget, upscaler, false)
 }
 
 /// Whether Ray Reconstruction or frame generation (DLSS FG, FSR FG, or XeSS FG)
@@ -1033,9 +1102,9 @@ const fn upscaler_active(rr_ready: bool, dlss_or_fsr_fg: bool, xefg_presents: bo
     rr_ready || dlss_or_fsr_fg || xefg_presents
 }
 
-/// Current copy placement cap (`placement_cap`) for `f` given active upscaler/FG state.
+/// Current copy placement cap (`placement_cap_for`) for `f` given active upscaler/FG state.
 pub(crate) fn placement_cap_now(f: Figures) -> u64 {
-    placement_cap(f.budget, upscaler_on())
+    placement_cap_for(f.budget, upscaler_on(), is_small_vram())
 }
 
 /// Whether card usage is past [`placement_cap_now`] (where shadow windows and
@@ -1049,11 +1118,15 @@ pub(crate) fn over_placement_cap(f: Figures) -> bool {
 /// A copy can still spill earlier because [`may_place`] also counts the
 /// request and placements since the sample. Adapted from Arkenoz's VODKA #1008.
 pub(crate) fn compaction_threshold(f: Figures) -> u64 {
-    compaction_threshold_for(f, upscaler_on())
+    compaction_threshold_for_vram(f, upscaler_on(), is_small_vram())
 }
 
 pub(crate) fn compaction_threshold_for(f: Figures, upscaler: bool) -> u64 {
-    f.target().saturating_sub(256 << 20).min(placement_cap(f.budget, upscaler))
+    compaction_threshold_for_vram(f, upscaler, false)
+}
+
+fn compaction_threshold_for_vram(f: Figures, upscaler: bool, small_vram: bool) -> u64 {
+    f.target().saturating_sub(256 << 20).min(placement_cap_for(f.budget, upscaler, small_vram))
 }
 
 fn placement_room() -> u64 {
@@ -1062,7 +1135,7 @@ fn placement_room() -> u64 {
         return 0;
     };
     let placed = placed_bytes_for_look(&PLACED_SINCE, expected_look);
-    placement_room_since(f, grown.saturating_add(placed), upscaler_on())
+    placement_cap_now(f).saturating_sub(f.used.saturating_add(grown.saturating_add(placed)))
 }
 
 /// Cached DXGI / D3D12 architecture facts for the active GPU adapter.
@@ -1957,10 +2030,30 @@ mod tests {
                 (budget, 2),
                 (budget + 1, 4),
             ] {
-                assert_eq!(Figures { used, ..f }.pressure_floor(), floor);
+                assert_eq!(Figures { used, ..f }.pressure_floor_for(false), floor);
             }
         }
-        assert_eq!(Figures { budget: 0, system: 0, used: GIB }.pressure_floor(), 0);
+        assert_eq!(Figures { budget: 0, system: 0, used: GIB }.pressure_floor_for(false), 0);
+        assert_eq!(Figures { budget: 0, system: 0, used: GIB }.pressure_floor_for(true), 0);
+
+        // On <= 6656 MiB adapters, proactively thin far/mid bands below target
+        // (keeping near band 3 untouched until target is exceeded).
+        let budget = 5226 << 20;
+        let f = Figures { budget, system: budget, used: 0 };
+        let tier2 = budget - (640 << 20);
+        let tier3 = budget - (480 << 20);
+        for (used, floor) in [
+            (0, 0),
+            (tier2, 0),
+            (tier2 + 1, 2),
+            (tier3, 2),
+            (tier3 + 1, 3),
+            (f.target(), 3),
+            (f.target() + 1, 4),
+            (budget + 1, 4),
+        ] {
+            assert_eq!(Figures { used, ..f }.pressure_floor_for(true), floor, "used={} MiB", used >> 20);
+        }
     }
 
     #[test]
@@ -1968,14 +2061,14 @@ mod tests {
         // #1905: both the moving DXGI budget and a lower launch cap.
         for (budget, used) in [(6629_u64, 6813_u64), (5800, 6377)] {
             let f = Figures { budget: budget << 20, system: 6629 << 20, used: used << 20 };
-            let over = Sample { card_floor: f.pressure_floor(), ..CALM };
+            let over = Sample { card_floor: f.pressure_floor_for(false), ..CALM };
             let mut p = Pressure::default();
             for level in 1..=4 {
                 assert!(run(&mut p, over, RAISE_FRAMES - 1).is_empty());
                 assert_eq!(p.step(over), Some(level));
             }
             assert!(run(&mut p, over, 10_000).is_empty());
-            let margin = Sample { card_floor: Figures { used: f.budget, ..f }.pressure_floor(), ..CALM };
+            let margin = Sample { card_floor: Figures { used: f.budget, ..f }.pressure_floor_for(false), ..CALM };
             assert_eq!(run(&mut p, margin, LOWER_FRAMES * 3), [3, 2]);
             assert_eq!(run(&mut p, CALM, LOWER_FRAMES * 2), [1, 0]);
         }
@@ -2031,6 +2124,21 @@ mod tests {
         let budget_8g = 8 << 30;
         assert_eq!(placement_cap(budget_8g, true), (budget_8g / 10 * 8) - UPSCALER_ROOM);
         assert_eq!(placement_cap(budget_8g, false), budget_8g / 10 * 8);
+
+        let budget_6g = 5226 << 20;
+        assert_eq!(placement_cap_for(budget_6g, false, true), budget_6g / 100 * 65);
+        assert_eq!(placement_cap_for(budget_6g, true, true), (budget_6g / 100 * 65) - UPSCALER_ROOM);
+        assert_eq!(placement_cap_for(budget_6g, false, false), budget_6g / 10 * 8);
+
+        assert_eq!(Figures { budget: 1 << 30, system: 6 << 30, used: 0 }.reserve(), 128 << 20);
+        assert_eq!(Figures { budget: 3 << 30, system: 6 << 30, used: 0 }.reserve(), 192 << 20);
+        assert_eq!(Figures { budget: 6 << 30, system: 8 << 30, used: 0 }.reserve(), 384 << 20);
+        assert_eq!(Figures { budget: 0, system: 0, used: 0 }.reserve(), 256 << 20);
+
+        assert_eq!(card_pool_trim_keep(true, false), 0);
+        assert_eq!(card_pool_trim_keep(true, true), 0);
+        assert_eq!(card_pool_trim_keep(false, true), 1);
+        assert_eq!(card_pool_trim_keep(false, false), 2);
     }
 
     #[test]

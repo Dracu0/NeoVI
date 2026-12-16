@@ -488,14 +488,23 @@ pub(crate) fn bracketed_legacy_state(
 }
 
 /// Adapted from @frizzynero's Whiskey v0.1.2. Runtime recording only.
-/// Enable with LARP_SCOPED_BARRIERS=1. The pipeline manifest treats this as runtime-only.
+/// Enabled by default (set `LARP_SCOPED_BARRIERS=0` to disable). The pipeline
+/// manifest treats this as runtime-only.
 pub(crate) fn scoped_barriers() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("LARP_SCOPED_BARRIERS")
-            .or_else(|| std::env::var_os("VODKA_SCOPED_BARRIERS"))
-            .is_some_and(|v| v == "1")
+        let var = std::env::var_os("LARP_SCOPED_BARRIERS")
+            .or_else(|| std::env::var_os("VODKA_SCOPED_BARRIERS"));
+        scoped_barriers_asked(var.as_deref())
     })
+}
+
+fn scoped_barriers_asked(asked: Option<&std::ffi::OsStr>) -> bool {
+    match asked.and_then(|v| v.to_str()).map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => false,
+        Some("1" | "on" | "true" | "yes") | None | Some("") => true,
+        Some(_) => true,
+    }
 }
 
 /// Append only the required layout transitions. In particular, layouts()
@@ -1308,11 +1317,13 @@ impl Read {
         // D3D12 Debug Layer error 1417: widen SYNC_NONE with ACCESS_NO_ACCESS to
         // SYNC_ALL on multi-list ExecuteCommandLists scopes, while keeping
         // SyncBefore = SYNC_NONE on LAYOUT_UNDEFINED or depth_unordered (error 1334).
-        if before.2 == SYNC_NONE && before.1 == ACCESS_NO_ACCESS && !depth_unordered && before.0 != LAYOUT_UNDEFINED {
-            before.2 = SYNC_ALL;
-        }
-        if after.2 == SYNC_NONE && after.1 == ACCESS_NO_ACCESS && after.0 != LAYOUT_UNDEFINED {
-            after.2 = SYNC_ALL;
+        if crate::host::debug_layer_active() {
+            if before.2 == SYNC_NONE && before.1 == ACCESS_NO_ACCESS && !depth_unordered && before.0 != LAYOUT_UNDEFINED {
+                before.2 = SYNC_ALL;
+            }
+            if after.2 == SYNC_NONE && after.1 == ACCESS_NO_ACCESS && after.0 != LAYOUT_UNDEFINED {
+                after.2 = SYNC_ALL;
+            }
         }
         #[cfg(feature = "diagnostics")]
         if r.sub[1] != 0 || r.sub[0] != ALL_SUBRESOURCES {
@@ -2266,10 +2277,10 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         #[cfg(feature = "diagnostics")]
         stated(list, read);
         let mut invalidates_twin = false;
-        for (at, texture, says) in read.statements() {
-            list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
+        list.stated_batch(read.statements().map(|(at, texture, says)| {
             invalidates_twin |= texture.discards_contents();
-        }
+            (&read.copies[at], texture.sub, texture.layout[1], says)
+        }));
         if invalidates_twin {
             list.invalidate_twin_contents();
         }
@@ -4311,6 +4322,18 @@ mod copy_source_layout_tests {
         assert!(!sync_covers(before, back.sync[1]));
         assert!(!can_prepend_upload(&[back], true));
         assert!(can_prepend_upload(&[back], false));
+    }
+
+    #[test]
+    fn scoped_barriers_defaults_on_with_zero_escape_hatch() {
+        use std::ffi::OsStr;
+        assert!(scoped_barriers_asked(None));
+        assert!(scoped_barriers_asked(Some(OsStr::new(""))));
+        assert!(scoped_barriers_asked(Some(OsStr::new("1"))));
+        assert!(scoped_barriers_asked(Some(OsStr::new("true"))));
+        assert!(!scoped_barriers_asked(Some(OsStr::new("0"))));
+        assert!(!scoped_barriers_asked(Some(OsStr::new("off"))));
+        assert!(!scoped_barriers_asked(Some(OsStr::new("false"))));
     }
 
     #[test]

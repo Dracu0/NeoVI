@@ -488,25 +488,44 @@ fn tuning() -> &'static Tuning {
     })
 }
 
-/// Requests time-critical priority and MMCSS Pro Audio for the calling thread.
+/// Requests time-critical priority and MMCSS Pro Audio for the calling thread
+/// on >12T CPUs, or HIGHEST (+2) without MMCSS on <=12T CPUs so XMA decoding
+/// stays above Render/Subrender (+1) without starving them at TIME_CRITICAL.
 fn raise_for_audio() {
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+        THREAD_PRIORITY_TIME_CRITICAL,
     };
 
+    let small_cpu = crate::modules::placement::effective_frame_threads() <= 12;
+    let target = if small_cpu {
+        THREAD_PRIORITY_HIGHEST
+    } else {
+        THREAD_PRIORITY_TIME_CRITICAL
+    };
     // SAFETY: the pseudo-handle refers to the calling thread.
-    let critical = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) != 0 };
-    let mmcss = crate::host::function("avrt.dll", "AvSetMmThreadCharacteristicsW").is_some_and(|address| {
-        type SetCharacteristics = unsafe extern "system" fn(*const u16, *mut u32) -> *mut c_void;
-        // SAFETY: the resolved System32 export has this signature. The class
-        // name is NUL-terminated and the registration lasts for this thread.
-        unsafe {
-            let set: SetCharacteristics = std::mem::transmute(address);
-            let mut index = 0;
-            !set(windows_sys::w!("Pro Audio"), &mut index).is_null()
-        }
-    });
-    tracing::info!(critical, mmcss, "XMA decoder thread priority");
+    let raised = unsafe { SetThreadPriority(GetCurrentThread(), target) != 0 };
+    let mmcss = !small_cpu
+        && crate::host::function("avrt.dll", "AvSetMmThreadCharacteristicsW").is_some_and(
+            |address| {
+                type SetCharacteristics =
+                    unsafe extern "system" fn(*const u16, *mut u32) -> *mut c_void;
+                // SAFETY: the resolved System32 export has this signature. The class
+                // name is NUL-terminated and the registration lasts for this thread.
+                unsafe {
+                    let set: SetCharacteristics = std::mem::transmute(address);
+                    let mut index = 0;
+                    !set(windows_sys::w!("Pro Audio"), &mut index).is_null()
+                }
+            },
+        );
+    tracing::info!(
+        priority = target,
+        raised,
+        mmcss,
+        small_cpu,
+        "XMA decoder thread priority"
+    );
 }
 
 type VoiceBuffers = (VecDeque<i16>, Vec<i16>, Vec<u8>);
@@ -1455,7 +1474,7 @@ fn wake_decoder_slot(index: u32) {
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
                         // Even an enable between the scan and park leaves a
                         // token: the bit is published before the owner's unpark.
-                        let rest_ms = if active == 0 { 20 } else { 2 };
+                        let rest_ms = if active == 0 { 20 } else { 8 };
                         std::thread::park_timeout(Duration::from_millis(rest_ms));
                         #[cfg(feature = "diagnostics")]
                         if active > 0 {

@@ -489,11 +489,17 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_E`: CNN preset (faster and lower VRAM on
+/// Ampere and <= 6656 MiB GPUs).
+const PRESET_E: u32 = 5;
 /// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: the transformer model's default
-/// for DLAA, Quality and Balanced (and default on Turing/Ampere).
+/// for DLAA, Quality and Balanced (and default on Turing).
 const PRESET_K: u32 = 11;
 /// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: transformer preset for Ada/Blackwell.
 const PRESET_M: u32 = 13;
+/// Dedicated VRAM threshold (6656 MiB = 6.5 GiB) at or below which DLSS defaults
+/// to Preset E (CNN) to save ~80-150 MB VRAM and ~1.5-3.0 ms/frame.
+const LOW_VRAM_BYTES: u64 = 6656 << 20;
 
 /// `NVSDK_NGX_SUCCEED`.
 pub(crate) fn succeeded(result: u32) -> bool {
@@ -846,8 +852,20 @@ fn push_unique_dir(dirs: &mut Vec<String>, candidate: &str) {
     }
 }
 
-/// Default DLSS preset for an adapter description: keeps Preset K on RTX 20/30
-/// (Turing/Ampere) and unrecognized GPUs, and selects Preset M on Ada/Blackwell.
+/// Default DLSS preset for an adapter description and dedicated VRAM size:
+/// selects Preset E (CNN) on Ampere (RTX 30xx / RTX Axxxx) or any adapter with
+/// `<= 6656 MiB` VRAM, Preset M on Ada/Blackwell (`> 6656 MiB`), and Preset K
+/// on Turing (`> 6656 MiB`) and unrecognized GPUs.
+fn default_preset_for_adapter(name: &str, vram_bytes: u64) -> u32 {
+    if vram_bytes > 0 && vram_bytes <= LOW_VRAM_BYTES {
+        return PRESET_E;
+    }
+    default_preset_for_gpu(name)
+}
+
+/// Default DLSS preset for an adapter description (when VRAM exceeds 6656 MiB):
+/// selects Preset E (CNN) on Ampere (RTX 30xx / RTX Axxxx), Preset M on
+/// Ada/Blackwell, and Preset K on Turing and unrecognized GPUs.
 fn default_preset_for_gpu(name: &str) -> u32 {
     let upper = name.to_ascii_uppercase();
     let words: Vec<&str> = upper.trim_end_matches('\0').split_ascii_whitespace().collect();
@@ -865,19 +883,27 @@ fn default_preset_for_gpu(name: &str) -> u32 {
             .unwrap_or(model);
         return match digits.as_bytes() {
             [b'4' | b'5', b'0', b'1'..=b'9', b'0'..=b'9'] => PRESET_M,
+            [b'3', b'0', b'1'..=b'9', b'0'..=b'9']
+            | [b'A', b'1'..=b'9', b'0'..=b'9', b'0'..=b'9', b'0'..=b'9'] => PRESET_E,
             _ => PRESET_K,
         };
     }
     PRESET_K
 }
 
-/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else the
-/// GPU architecture default (K on RTX 20/30, M on Ada/Blackwell).
+/// The preset asked (`LARP_DLSS_PRESET`: a letter, number, or `"default"`/`"auto"`),
+/// else the GPU architecture/VRAM default (E on Ampere or <= 6656 MiB, K on Turing,
+/// M on Ada/Blackwell).
 /// Read once, at NGX's start: a value it does not know is said once.
 fn preset() -> u32 {
     let default = crate::host::host()
         .and_then(|h| h.nr_adapter())
-        .map_or(PRESET_K, |d| default_preset_for_gpu(&String::from_utf16_lossy(&d.Description)));
+        .map_or(PRESET_K, |d| {
+            default_preset_for_adapter(
+                &String::from_utf16_lossy(&d.Description),
+                d.DedicatedVideoMemory as u64,
+            )
+        });
     let value = std::env::var("LARP_DLSS_PRESET").ok();
     parse_preset_with_default(value.as_deref(), default).unwrap_or_else(|v| {
         tracing::warn!(
@@ -891,7 +917,7 @@ fn preset() -> u32 {
 
 /// `LARP_DLSS_PRESET`'s value as NGX's preset number: `A`..`O` are 1..15,
 /// and a number is taken as it is if NGX has it (0, its default, to 15).
-/// Unset or blank is K; anything else is the trimmed value, refused.
+/// Unset, blank, `"default"`, or `"auto"` uses `default`; anything else is refused.
 #[cfg_attr(not(test), allow(dead_code))]
 fn parse_preset(value: Option<&str>) -> Result<u32, &str> {
     parse_preset_with_default(value, PRESET_K)
@@ -899,7 +925,7 @@ fn parse_preset(value: Option<&str>) -> Result<u32, &str> {
 
 fn parse_preset_with_default(value: Option<&str>, default: u32) -> Result<u32, &str> {
     let v = value.unwrap_or("").trim();
-    if v.is_empty() {
+    if v.is_empty() || v.eq_ignore_ascii_case("default") || v.eq_ignore_ascii_case("auto") {
         return Ok(default);
     }
     match v.parse::<u32>() {
@@ -3606,14 +3632,29 @@ mod tests {
     }
 
     #[test]
-    fn default_preset_keeps_k_on_turing_ampere_and_allows_m_on_ada_blackwell() {
+    fn default_preset_selects_e_on_ampere_or_low_vram_k_on_turing_and_m_on_ada_blackwell() {
+        let gib8 = 8u64 << 30;
+        let gib6 = 6u64 << 30;
         for name in [
             "NVIDIA GeForce RTX 2070 SUPER",
-            "GeForce RTX 3080 Ti",
-            "NVIDIA RTX A4500",
             "Unknown GPU",
         ] {
-            assert_eq!(super::default_preset_for_gpu(name), super::PRESET_K, "{name}");
+            assert_eq!(super::default_preset_for_adapter(name, gib8), super::PRESET_K, "{name}");
+        }
+        for name in [
+            "NVIDIA GeForce RTX 3060 Laptop GPU",
+            "GeForce RTX 3080 Ti",
+            "NVIDIA RTX A4500",
+        ] {
+            assert_eq!(super::default_preset_for_adapter(name, gib8), super::PRESET_E, "{name}");
+        }
+        // Any GPU at or below 6656 MiB VRAM defaults to Preset E (CNN).
+        for name in [
+            "NVIDIA GeForce RTX 2060",
+            "NVIDIA GeForce RTX 3060 Laptop GPU",
+            "NVIDIA GeForce RTX 4050 Laptop GPU",
+        ] {
+            assert_eq!(super::default_preset_for_adapter(name, gib6), super::PRESET_E, "{name}");
         }
         for name in [
             "NVIDIA GeForce RTX 4090",
@@ -3621,8 +3662,14 @@ mod tests {
             "NVIDIA RTX 4000 Ada Generation",
             "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
         ] {
-            assert_eq!(super::default_preset_for_gpu(name), super::PRESET_M, "{name}");
+            assert_eq!(super::default_preset_for_adapter(name, gib8), super::PRESET_M, "{name}");
         }
+        assert_eq!(super::parse_preset_with_default(None, super::PRESET_E), Ok(super::PRESET_E));
+        assert_eq!(super::parse_preset_with_default(Some("default"), super::PRESET_E), Ok(super::PRESET_E));
+        assert_eq!(super::parse_preset_with_default(Some("auto"), super::PRESET_E), Ok(super::PRESET_E));
+        assert_eq!(super::parse_preset_with_default(Some("K"), super::PRESET_E), Ok(super::PRESET_K));
+        assert_eq!(super::parse_preset_with_default(Some("J"), super::PRESET_E), Ok(10));
+        assert_eq!(super::parse_preset_with_default(Some("F"), super::PRESET_E), Ok(6));
         assert_eq!(super::parse_preset_with_default(None, super::PRESET_M), Ok(super::PRESET_M));
         assert_eq!(super::parse_preset_with_default(Some("K"), super::PRESET_M), Ok(super::PRESET_K));
         assert_eq!(super::parse_preset_with_default(Some("M"), super::PRESET_K), Ok(super::PRESET_M));
