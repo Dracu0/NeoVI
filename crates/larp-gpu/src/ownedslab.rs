@@ -286,7 +286,9 @@ pub(crate) fn trim_idle() {
     let card_pressure = low_ram || crate::cardmem::under_pressure();
     let gone_card = trim_slabs(&SLABS, card_pressure, now, SLAB_IDLE_MS);
     let gone_shared = trim_slabs(&SHARED, low_ram, now, SLAB_IDLE_MS);
-    drop((gone_card, gone_shared));
+    if gone_card.is_some() || gone_shared.is_some() {
+        crate::renderopt::reap_any((gone_card, gone_shared));
+    }
 }
 
 /// Rewinds the active slab cursor after a failed buffer creation, hold, or map
