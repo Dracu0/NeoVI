@@ -3161,10 +3161,8 @@ impl Module {
                         if self.fast_fp
                             && !strict_fp[i as usize]
                             && !is_fneg
-                            && matches!(
-                                self.types[inst.ty.0 as usize],
-                                TypeDef::Float | TypeDef::Half
-                            )
+                            // f32 only: native half ops stay IEEE-exact.
+                            && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
                             && matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv)
                         {
                             w.record(2, &[rel(*a), rel(*b), op.code(), 0x1f]);
