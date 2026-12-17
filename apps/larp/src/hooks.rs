@@ -2815,6 +2815,29 @@ pub fn settings(blake3_hex: &str, base: usize) {
     larp_hle::settings::hooked(m, live);
 }
 
+/// Holds the title's world LOD scale at the value asked by `lod_scale` (or
+/// `draw_scale`), countering the title's LOD start-up reset to 1.0 (+0x1df504d)
+/// and subsystem init zeroing (+0x5c7c855). Runs inside `asking()` every frame
+/// when `frame_settings_mgr_needs_update` is hooked, else on a 500 ms timer.
+pub fn lod_scale(blake3_hex: &str, base: usize) {
+    let Some(r) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.lod_scale.as_ref()) else {
+        tracing::warn!("hook: none for this build (lod scale hold): the title's LOD start-up wins after it runs");
+        return;
+    };
+    larp_hle::settings::lod_scale_at(base + r.scale);
+    if larp_hle::settings::live() {
+        return;
+    }
+    tracing::info!("settings: the update's condition is not watched: object detail distance held by a thread");
+    let started = std::thread::Builder::new().name("larp-lod".to_owned()).spawn(|| loop {
+        larp_hle::settings::lod_scale_once();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    });
+    if let Err(error) = started {
+        tracing::warn!("settings: object detail distance is not held, its thread did not start: {error}");
+    }
+}
+
 /// Leaves out the darker vignette when aiming or moving fast in the image at `base` when the
 /// `aim_vignette` option asks (`larp_game::hooks::AimVignette`), if it is a build we have it
 /// for: the `jne rel8` ahead of each of the exposure spot meter's two blocks becomes a
