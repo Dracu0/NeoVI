@@ -461,7 +461,9 @@ pub(crate) fn sweep() {
             }
         }
     }
-    drop(dead);
+    if !dead.is_empty() {
+        crate::renderopt::reap_boxed(Box::new(dead));
+    }
 }
 
 fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
