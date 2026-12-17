@@ -3285,6 +3285,7 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
             own = stats.2,
             "texture events: released idle upload arenas"
         );
+        crate::renderopt::reap_any(released);
     }
 }
 
