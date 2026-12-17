@@ -325,7 +325,9 @@ pub(crate) fn trim_idle() {
             }
             dropped
         };
-        drop(dropped);
+        if !dropped.is_empty() {
+            crate::renderopt::reap_any(dropped);
+        }
     }
 }
 
