@@ -248,14 +248,24 @@ pub(crate) struct Reaped {
 // SAFETY: D3D12 resources are free-threaded. The worker drops these references.
 unsafe impl Send for Reaped {}
 
+/// Any fence-complete / idle GPU object (command lists, allocators, scratch
+/// buffers, query chunks) whose COM teardown should run on `larp-reaper`
+/// rather than blocking `submit: sweep` or `relay: land flights`.
+struct ReapedAny(Box<dyn std::any::Any>);
+// SAFETY: Same contract as `host::Retired` — D3D12 COM objects are
+// free-threaded and safe to Release() on the reaper thread once idle/complete.
+unsafe impl Send for ReapedAny {}
+
 struct Backlog {
     pending: VecDeque<Reaped>,
+    pending_any: VecDeque<ReapedAny>,
     objects: usize,
     bytes: u64,
 }
 
 static BACKLOG: Mutex<Backlog> = Mutex::new(Backlog {
     pending: VecDeque::new(),
+    pending_any: VecDeque::new(),
     objects: 0,
     bytes: 0,
 });
@@ -417,24 +427,31 @@ fn reaper() {
     use windows::Win32::System::Threading::{
         GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
     };
+    crate::host::background_thread(true);
     // SAFETY: sets the priority of this worker only.
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     }
     let mut slice = Vec::with_capacity(SLICE);
+    let mut slice_any = Vec::with_capacity(SLICE);
     loop {
         {
             let mut backlog = lock(&BACKLOG);
-            while backlog.pending.is_empty() {
+            while backlog.pending.is_empty() && backlog.pending_any.is_empty() {
                 backlog = WAKE.wait(backlog).unwrap_or_else(|e| e.into_inner());
             }
             let count = backlog.pending.len().min(SLICE);
             slice.extend(backlog.pending.drain(..count));
+            let count_any = backlog.pending_any.len().min(SLICE);
+            slice_any.extend(backlog.pending_any.drain(..count_any));
         }
-        let count = slice.len();
+        let count = slice.len() + slice_any.len();
         let bytes: u64 = slice.iter().map(|r: &Reaped| r.bytes).sum();
         for item in slice.drain(..) {
             drop(item.resource);
+        }
+        for item in slice_any.drain(..) {
+            drop(item.0);
         }
         {
             let mut backlog = lock(&BACKLOG);
@@ -445,14 +462,9 @@ fn reaper() {
     }
 }
 
-/// Drop fence-complete resources on the worker whenever its backlog has
-/// room. A full backlog or unavailable worker falls back to dropping here.
-pub(crate) fn reap(items: Vec<Reaped>) {
-    if items.is_empty() {
-        return;
-    }
+fn ensure_reaper_started() -> bool {
     static STARTED: OnceLock<bool> = OnceLock::new();
-    if !*STARTED.get_or_init(|| {
+    *STARTED.get_or_init(|| {
         std::thread::Builder::new()
             .name("larp-reaper".into())
             .spawn(reaper)
@@ -460,7 +472,16 @@ pub(crate) fn reap(items: Vec<Reaped>) {
                 |e| tracing::warn!(error = %e, "could not start the D3D12 resource reaper"),
             )
             .is_ok()
-    }) {
+    })
+}
+
+/// Drop fence-complete resources on the worker whenever its backlog has
+/// room. A full backlog or unavailable worker falls back to dropping here.
+pub(crate) fn reap(items: Vec<Reaped>) {
+    if items.is_empty() {
+        return;
+    }
+    if !ensure_reaper_started() {
         return;
     }
     let mut overflow = Vec::new();
@@ -474,12 +495,34 @@ pub(crate) fn reap(items: Vec<Reaped>) {
         backlog.bytes += item.bytes;
         backlog.pending.push_back(item);
     }
-    let wake = !backlog.pending.is_empty();
+    let wake = !backlog.pending.is_empty() || !backlog.pending_any.is_empty();
     drop(backlog);
     if wake {
         WAKE.notify_one();
     }
     drop(overflow);
+}
+
+/// Drop any fence-complete or idle GPU object off the submission/relay thread.
+pub(crate) fn reap_any<T: 'static>(item: T) {
+    reap_boxed(Box::new(item));
+}
+
+pub(crate) fn reap_boxed(item: Box<dyn std::any::Any>) {
+    if !release_held() || !ensure_reaper_started() {
+        drop(item);
+        return;
+    }
+    let mut backlog = lock(&BACKLOG);
+    if backlog.objects >= MOST_OBJECTS {
+        drop(backlog);
+        drop(item);
+        return;
+    }
+    backlog.objects += 1;
+    backlog.pending_any.push_back(ReapedAny(item));
+    drop(backlog);
+    WAKE.notify_one();
 }
 
 #[cfg(test)]
