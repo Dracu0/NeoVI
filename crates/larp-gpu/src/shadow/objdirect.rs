@@ -152,9 +152,12 @@ impl Write<'_> {
             // mapped and readable for the run (safecopy.rs); reading directly
             // avoids both a heap allocation and non-temporal cache eviction.
             let title = unsafe { std::slice::from_raw_parts(self.object.start as *const u8, len) };
+            // Fingerprint before copying (see `shadow::owned_upload_held`): a
+            // print newer than the bytes written would skip a stale page later.
+            let prints = title.chunks(super::SENT_PAGE).map(super::fingerprint).collect();
             into.copy_from_slice(title);
             crate::bufobj::sent(self.object, self.why, title);
-            *sent = Some(title.chunks(super::SENT_PAGE).map(super::fingerprint).collect());
+            *sent = Some(prints);
         } else {
             let mut last = vec![0u8; len];
             if !crate::host::read_title(self.object.start as *const u8, &mut last) {
