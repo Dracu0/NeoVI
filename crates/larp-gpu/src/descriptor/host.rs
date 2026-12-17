@@ -1477,6 +1477,39 @@ impl DynamicSlots {
         self.take_kept_clearing(start, end, base, kept_bits, kept, false)
     }
 
+    /// Collects dynamic slot indices within `start..end` that are allocated
+    /// and have a kept resource bit set, clearing their `kept_bits` atomically
+    /// while `next` is held so the caller can drain per-slot mutexes outside
+    /// the allocator lock (Revive d64150f / `KEPT_APART`).
+    fn claim_kept_indices(
+        &self,
+        start: usize,
+        end: usize,
+        base: usize,
+        kept_bits: &[std::sync::atomic::AtomicU64],
+    ) -> Vec<usize> {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        let mut indices = Vec::new();
+        let mut pos = start;
+        while pos < end {
+            let w = pos / 64;
+            let lo = pos % 64;
+            let hi = (end - w * 64).min(64);
+            let mask = word_mask(lo, hi) & self.words[w];
+            let word = &kept_bits[w];
+            if word.load(Acquire) & mask != 0 {
+                let mut set = word.fetch_and(!mask, AcqRel) & mask;
+                while set != 0 {
+                    let bit = set.trailing_zeros() as usize;
+                    set &= set - 1;
+                    indices.push(base + w * 64 + bit);
+                }
+            }
+            pos = w * 64 + hi;
+        }
+        indices
+    }
+
     fn take_kept_clearing<T>(
         &self,
         start: usize,
@@ -1989,23 +2022,34 @@ impl HostHeap {
         if start >= end {
             return;
         }
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        // Keep extraction and recycling under the same allocator lock so
-        // the next owner can install its resource as soon as it takes the slot.
-        let old = guard.take_kept_clearing(
-            start,
-            end,
-            self.dynamic_base as usize,
-            &self.kept_dynamic,
-            &self.kept,
-            true,
-        );
-        let given = guard.clear_range_count(start, end);
-        if given > 0 {
-            self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
-            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+        // Two short holds on `self.next` (Revive d64150f / `KEPT_APART`):
+        // 1) Claim occupied kept-slot indices while the slots remain marked
+        //    allocated so no other taker can reuse them yet.
+        // 2) Drain per-slot mutexes with `self.next` unlocked so translator
+        //    threads asking for dynamic descriptor runs do not stall behind it.
+        // 3) Reacquire `self.next` briefly to free the bit range.
+        let claimed = {
+            let guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            guard.claim_kept_indices(start, end, self.dynamic_base as usize, &self.kept_dynamic)
+        };
+        let mut old = Vec::with_capacity(claimed.len());
+        for index in claimed {
+            if let Some((slot, raw)) = self.kept.get_entry(index) {
+                let mut k = slot.lock().unwrap_or_else(|e| e.into_inner());
+                raw.store(0, std::sync::atomic::Ordering::Release);
+                if let Some(resource) = k.take() {
+                    old.push(resource);
+                }
+            }
         }
-        drop(guard);
+        {
+            let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            let given = guard.clear_range_count(start, end);
+            if given > 0 {
+                self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
+                self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         for resource in old {
             crate::host::retire(resource);
         }
