@@ -443,7 +443,9 @@ pub(crate) fn trim_idle(finished: u64) {
         let mut buffers = rb.buffers.lock().unwrap_or_else(|e| e.into_inner());
         trim_finished(&mut buffers, finished, keep, &mut dropped);
     }
-    drop(dropped);
+    if !dropped.is_empty() {
+        crate::renderopt::reap_any(dropped);
+    }
 }
 
 #[cfg(test)]
