@@ -72,6 +72,7 @@ pub(super) fn submit(frame: u64) {
             let lowered = std::sync::Once::new();
             Ahead::start("larp-mip-compaction", 1, move |()| {
                 lowered.call_once(|| {
+                    crate::host::background_thread(true);
                     // SAFETY: lowers only this background compaction worker's
                     // priority so relocation never preempts title or list threads.
                     unsafe {
