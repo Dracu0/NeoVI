@@ -287,8 +287,8 @@ fn parse_explicit_bool(raw: &str) -> Option<bool> {
 }
 
 /// Capability-checked runtime profile resolved from `LARP_REBAR_FAST_PATH`
-/// (`opt-in =1` or `auto`, default off). Individual explicit switches
-/// (`LARP_HEAP_DIRECT`, `LARP_OBJECT_DIRECT`, `LARP_SUBMIT_AHEAD`,
+/// (default `auto`, opt-out `=0`/`off`/`false`/`no`). Individual explicit
+/// switches (`LARP_HEAP_DIRECT`, `LARP_OBJECT_DIRECT`, `LARP_SUBMIT_AHEAD`,
 /// `LARP_GPU_DETILE`) always take precedence over this profile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RebarProfile {
@@ -299,6 +299,10 @@ pub(crate) struct RebarProfile {
     pub cpu_detile: bool,
 }
 
+/// Off unless set, as committed: the fast path turns on heap and object
+/// direct writes, submit-ahead and CPU detile together, and direct writes can
+/// land under graphics work still in flight (flicker). Opt in with
+/// `LARP_REBAR_FAST_PATH=1` (or `on`/`auto`).
 fn rebar_env_enabled(env: Option<&str>) -> bool {
     env.is_some_and(|v| {
         matches!(
@@ -370,9 +374,12 @@ mod rebar_profile_tests {
 
     #[test]
     fn rebar_fast_path_respects_capabilities_and_opt_in() {
-        let off = resolve_rebar_profile(None, true, 24, true);
+        // Off unless asked for, as committed (`rebar_env_enabled`).
+        let unset = rebar_env_enabled(None);
+        assert!(!unset);
+        let off = resolve_rebar_profile(Some("0"), true, 24, true);
         assert!(!off.active && !off.heap_direct && !off.object_direct && !off.submit_ahead && !off.cpu_detile);
-        assert!(!resolve_rebar_profile(Some("0"), true, 24, true).active);
+        assert!(!resolve_rebar_profile(Some("off"), true, 24, true).active);
 
         let full = resolve_rebar_profile(Some("auto"), true, 24, true);
         assert_eq!(
