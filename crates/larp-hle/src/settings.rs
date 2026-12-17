@@ -27,7 +27,7 @@ mod menu;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, ScreenEffect, Setting, Target, When, size, size_of};
@@ -160,6 +160,12 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// A change waits for the manager's update: the one thing the update's
 /// hook reads while none does.
 static QUEUED: AtomicBool = AtomicBool::new(false);
+static LIVE: AtomicBool = AtomicBool::new(false);
+/// World LOD scale asked by `lod_scale` / `draw_scale`, as f32 bits (`0` = none).
+static LOD_WANT: AtomicU32 = AtomicU32::new(0);
+/// Address in the title image of the world LOD scale f32 global (`+0x0A15_E200`).
+static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
+static LOD_SAID: AtomicU8 = AtomicU8::new(0);
 
 // Whole degrees, with zero reserved for the game's own camera. The camera
 // reads this on its hot path, including during an uncommitted F10 preview.
@@ -693,6 +699,7 @@ pub fn screen_effect_kept(effect: ScreenEffect) -> bool {
 /// The title's settings manager is hooked: its apply always, its update's
 /// condition if `live` (else every change waits for the next start).
 pub fn hooked(manager: &'static SettingsManager, live: bool) {
+    LIVE.store(live, Ordering::Relaxed);
     if let Some(s) = state().as_mut() {
         s.manager = Some(manager);
         s.live = live;
@@ -701,6 +708,61 @@ pub fn hooked(manager: &'static SettingsManager, live: bool) {
     if live {
         let _ = count::TABLE.set(manager);
         larp_gpu::on_report(count::report);
+    }
+}
+
+pub fn live() -> bool {
+    LIVE.load(Ordering::Relaxed)
+}
+
+pub fn lod_scale_at(at: usize) {
+    LOD_SCALE_AT.store(at, Ordering::Relaxed);
+}
+
+fn lod_want(want: Option<f64>) {
+    LOD_WANT.store(want.map_or(0, |v| (v as f32).to_bits()), Ordering::Relaxed);
+}
+
+fn effective_lod_scale(opts: &[Opt]) -> Option<f64> {
+    let lod = opts.iter().find(|o| o.def.key == "lod_scale")?;
+    if let Some(v) = lod.written() {
+        return Some(v);
+    }
+    let scale = draw_scale_value(opts)?;
+    let base = lod.title?;
+    (base > 0.0).then(|| (base * scale).clamp(0.15, 4.0))
+}
+
+fn lod_hold(want: u32, at: usize) -> Option<u32> {
+    if want == 0 || at == 0 {
+        return None;
+    }
+    // SAFETY: the global in the title image at `at` (table RVA + base): an f32
+    // written with the same width and alignment as the title's own stores.
+    let was = unsafe { (at as *const u32).read_volatile() };
+    if was == want {
+        return None;
+    }
+    // SAFETY: as above.
+    unsafe { (at as *mut u32).write_volatile(want) };
+    Some(was)
+}
+
+/// Restores the configured world LOD scale if the title's LOD start-up
+/// (+0x1df504d) or subsystem init (+0x5c7c855) clobbered it.
+pub fn lod_scale_once() {
+    let want = LOD_WANT.load(Ordering::Relaxed);
+    let at = LOD_SCALE_AT.load(Ordering::Relaxed);
+    if let Some(was) = lod_hold(want, at) {
+        let n = LOD_SAID.load(Ordering::Relaxed);
+        if n < 16 {
+            LOD_SAID.store(n + 1, Ordering::Relaxed);
+            tracing::info!(
+                was = f32::from_bits(was),
+                held = f32::from_bits(want),
+                "settings: world LOD scale restored after title overwrite"
+            );
+        }
     }
 }
 
@@ -1027,6 +1089,7 @@ pub unsafe fn applying(block: *mut u8) {
             ours.push(format!("draw_scale {}%", (scale * 100.0).round() as u32));
         }
     }
+    lod_want(effective_lod_scale(&s.opts));
     // SAFETY: the caller's block, writable.
     unsafe { ui_layout(block, first) };
     if first {
@@ -1289,6 +1352,7 @@ pub unsafe fn updating(manager: usize) {
 pub unsafe fn asking(manager: usize) {
     #[cfg(feature = "diagnostics")]
     count::asked();
+    lod_scale_once();
     if !QUEUED.load(Ordering::Acquire) {
         return;
     }
@@ -1348,8 +1412,10 @@ pub unsafe fn asking(manager: usize) {
         // SAFETY: our copy, BLOCK_SIZE bytes.
         unsafe { apply_draw_scale(block, &s.opts, scale) };
     }
+    lod_want(effective_lod_scale(&s.opts));
     QUEUED.store(false, Ordering::Release);
     drop(guard);
+    lod_scale_once();
     // Clearing the cap also clears the clock override when the title has
     // supplied no value to write back to its settings block.
     if let Some((configured, title)) = live_frame_rate {
