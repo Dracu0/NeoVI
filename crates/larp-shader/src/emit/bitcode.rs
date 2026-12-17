@@ -406,6 +406,9 @@ pub(crate) struct Module {
     ty_i8: Option<Ty>,
     ty_i32: Option<Ty>,
     ty_f32: Option<Ty>,
+    /// Whether the module declares SM 6.2 native 16-bit types (`i8:8-i16:16-f16:16`
+    /// data layout; ported from `larpcity/larp#3656` / `Revive 91cf2aa`).
+    pub(crate) native_low_precision: bool,
     consts: Vec<(Ty, Const)>,
     const_ids: FxHashMap<(Ty, Const), u32>,
     globals: Vec<Global>,
@@ -2934,7 +2937,11 @@ impl Module {
         w.record_bytes(
             3,
             &[],
-            b"e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64",
+            if self.native_low_precision {
+                b"e-m:e-p:32:32-i1:32-i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-n8:16:32:64"
+            } else {
+                b"e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64"
+            },
         );
         let first_const = (self.globals.len() + self.funcs.len()) as u64;
         for g in &self.globals {
@@ -3148,11 +3155,16 @@ impl Module {
                         // entire `SV_Position` / `SV_Depth*` / clip / cull backward cone,
                         // `isSpecialFloat` / `ord` / `uno` inputs, and `fsub -0.0, x`
                         // sign-bit negations strictly IEEE-exact.
-                        let is_fneg = *op == Bin::Sub && self.f32_value(*a) == Some(0.0);
+                        let is_fneg = *op == Bin::Sub
+                            && (self.f32_value(*a) == Some(0.0)
+                                || self.half_bits(*a).is_some_and(|bits| bits & 0x7FFF == 0));
                         if self.fast_fp
                             && !strict_fp[i as usize]
                             && !is_fneg
-                            && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                            && matches!(
+                                self.types[inst.ty.0 as usize],
+                                TypeDef::Float | TypeDef::Half
+                            )
                             && matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv)
                         {
                             w.record(2, &[rel(*a), rel(*b), op.code(), 0x1f]);
