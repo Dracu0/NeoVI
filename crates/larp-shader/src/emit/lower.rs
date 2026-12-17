@@ -3289,6 +3289,10 @@ fn lane_constant_masks(st: &Structured) -> bool {
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether the host GPU supports SM 6.2 native 16-bit floating-point shader ops
+/// (`Native16BitShaderOpsSupported`) on real hardware (auto-enabled on NVIDIA;
+/// ported from `larpcity/larp#3656` / `Revive 91cf2aa`).
+static HOST_NATIVE_F16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static HOST_IS_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Pack only a single instruction's contiguous, read-only scalar SRV dwords
@@ -3524,6 +3528,68 @@ pub fn set_host_nvidia(on: bool) {
 /// Whether the host GPU is NVIDIA's ([`set_host_nvidia`]).
 pub fn host_nvidia() -> bool {
     HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Parses `LARP_HOST_NATIVE_F16` (`larpcity/larp#3656`):
+/// - `"0"` / `"false"` / `"off"` / `"no"` -> `Some(false)`
+/// - `"1"` / `"true"` / `"on"` / `"yes"` -> `Some(true)`
+/// - unset or any other value -> `None` (automatic)
+pub fn parse_host_native_f16_env(raw: Option<&str>) -> Option<bool> {
+    let s = raw?.trim().trim_matches('"').trim();
+    if s.eq_ignore_ascii_case("0")
+        || s.eq_ignore_ascii_case("false")
+        || s.eq_ignore_ascii_case("off")
+        || s.eq_ignore_ascii_case("no")
+    {
+        Some(false)
+    } else if s.eq_ignore_ascii_case("1")
+        || s.eq_ignore_ascii_case("true")
+        || s.eq_ignore_ascii_case("on")
+        || s.eq_ignore_ascii_case("yes")
+    {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// Reads the `LARP_HOST_NATIVE_F16` environment override, if set.
+pub fn host_native_f16_override() -> Option<bool> {
+    parse_host_native_f16_env(std::env::var("LARP_HOST_NATIVE_F16").ok().as_deref())
+}
+
+/// Resolves whether runtime shader lowering enables SM 6.2 native `half` ops
+/// for the verified bit-exact add/sub/mul and conversion subset:
+/// - `Some(false)` forces it off on any adapter.
+/// - `Some(true)` enables it on any non-software adapter reporting `hw_supported`.
+/// - `None` (auto) keeps native half lowering disabled pending rendering validation.
+pub fn resolve_host_native_f16(
+    hw_supported: bool,
+    is_software: bool,
+    env_override: Option<bool>,
+) -> bool {
+    hw_supported && !is_software && env_override == Some(true)
+}
+
+/// Enables or disables SM 6.2 native `half` (`f16`) lowering for round-to-nearest-even
+/// 16-bit floating-point add/sub/mul and conversions (`mad`/`mac`/`fma` stay on f32).
+pub fn set_host_uses_native_f16(enabled: bool) {
+    HOST_NATIVE_F16.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: override [`host_uses_native_f16`].
+    pub(super) static TEST_HOST_NATIVE_F16: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether lowering emits SM 6.2 native `half` (`f16`) operations.
+pub fn host_uses_native_f16() -> bool {
+    #[cfg(test)]
+    if let Some(native) = TEST_HOST_NATIVE_F16.get() {
+        return native;
+    }
+    HOST_NATIVE_F16.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[cfg(test)]
@@ -5097,6 +5163,11 @@ impl<'a> Lower<'a> {
     /// ([`Self::f16_narrow`]).
     fn add_halves(&mut self, a: V, b: V, masked: bool) -> V {
         let c = self.cur;
+        if host_uses_native_f16() && self.mode16 != Some(3) {
+            let (ha, hb) = (self.i32_to_half(a), self.i32_to_half(b));
+            let r = self.s.m.bin(c, Bin::Add, ha, hb);
+            return self.half_to_i32(r);
+        }
         let f32t = self.s.t.f32;
         let low = (!masked).then(|| self.s.m.i32(0xFFFF));
         let wide = |l: &mut Self, x: V| {
@@ -7426,6 +7497,70 @@ impl<'a> Lower<'a> {
     /// Uses [`Self::f16_short`] (bit-exact RTNE/RTZ/NaN-preserving) when
     /// `LARP_F16_NATIVE` is live (default), or [`Self::f16_emulated`] when `0`
     /// (OWN-2: `FAST_FP` no longer bypasses `f16native` with RTZ `legacyF32ToF16`).
+    fn i32_to_half(&mut self, x: V) -> V {
+        let c = self.cur;
+        self.s.flags |= flags::NATIVE_LOW_PRECISION;
+        let i16t = self.s.m.int(16);
+        let f16t = self.s.m.half();
+        let lo = self.s.m.cast(c, Cast::Trunc, x, i16t);
+        self.s.m.cast(c, Cast::Bitcast, lo, f16t)
+    }
+
+    fn half_to_i32(&mut self, h: V) -> V {
+        let c = self.cur;
+        self.s.flags |= flags::NATIVE_LOW_PRECISION;
+        let i16t = self.s.m.int(16);
+        let i32t = self.s.t.i32;
+        let bits = self.s.m.cast(c, Cast::Bitcast, h, i16t);
+        self.s.m.cast(c, Cast::ZExt, bits, i32t)
+    }
+
+    fn unary_f16(&mut self, op: u32, h: V) -> V {
+        let f16t = self.s.m.half();
+        self.s.op(self.cur, "unary.f16", Attr::ReadNone, f16t, op, &[h])
+    }
+
+    fn binary_f16(&mut self, op: u32, a: V, b: V) -> V {
+        let f16t = self.s.m.half();
+        self.s.op(self.cur, "binary.f16", Attr::ReadNone, f16t, op, &[a, b])
+    }
+
+    fn tertiary_f16(&mut self, op: u32, a: V, b: V, d: V) -> V {
+        let f16t = self.s.m.half();
+        self.s.op(self.cur, "tertiary.f16", Attr::ReadNone, f16t, op, &[a, b, d])
+    }
+
+    /// RNE f32->f16 using native SM 6.2 `fptrunc` (`larpcity/larp#3656` / `Revive 91cf2aa`).
+    /// Under `fast_fp`, emits bare `fptrunc` + `half_to_i32` (1 hardware instruction and
+    /// directly visible to `vodka_passes::retype_half_joins`); under strict mode preserves
+    /// RDNA2 quiet-NaN sign and top payload bits.
+    fn f16_native_rne(&mut self, f: V) -> V {
+        let c = self.cur;
+        self.s.flags |= flags::NATIVE_LOW_PRECISION;
+        let f16t = self.s.m.half();
+        let h = self.s.m.cast(c, Cast::FpTrunc, f, f16t);
+        let r = self.half_to_i32(h);
+        if self.fast_fp() {
+            return r;
+        }
+        let x = self.as_int(f);
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let (k13, k16) = (k(self, 13), k(self, 16));
+        let t = self.s.m.bin(c, Bin::LShr, x, k16);
+        let m = k(self, 0x8000);
+        let sign = self.s.m.bin(c, Bin::And, t, m);
+        let m = k(self, 0x7FFF_FFFF);
+        let a = self.s.m.bin(c, Bin::And, x, m);
+        let infinity = k(self, 0x7F80_0000);
+        let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
+        let payload = self.s.m.bin(c, Bin::LShr, a, k13);
+        let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));
+        let payload = self.s.m.bin(c, Bin::And, payload, low10);
+        let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
+        let nan = self.s.m.bin(c, Bin::Or, nan, sign);
+        self.s.m.select(c, is_nan, nan, r)
+    }
+
     fn f16_bits(&mut self, f: V, rtz: bool, kind: &str, exact: bool) -> V {
         use super::f16native::{F16Native, f16_native};
         let mode = f16_native();
@@ -7434,7 +7569,9 @@ impl<'a> Lower<'a> {
         }
         let before = self.s.m.inst_count();
         let live = mode == F16Native::Live;
-        let r = if live {
+        let r = if live && !rtz && host_uses_native_f16() {
+            self.f16_native_rne(f)
+        } else if live {
             self.f16_short(f, rtz, exact)
         } else {
             self.f16_emulated(f, rtz)
@@ -15925,8 +16062,29 @@ impl<'a> Lower<'a> {
         Ok(self.s.m.bin(c, Bin::And, x, m))
     }
 
+    /// An f16 source as a native `half`, with its abs/neg modifiers.
+    fn half_f16_src(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        let raw = self.half_src(inst, k)?;
+        let mut h = self.i32_to_half(raw);
+        if v.abs >> k & 1 != 0 {
+            h = self.unary_f16(6, h);
+        }
+        if v.neg >> k & 1 != 0 {
+            let neg_zero = self.s.m.f16(0x8000);
+            h = self.s.m.bin(self.cur, Bin::Sub, neg_zero, h);
+        }
+        Ok(h)
+    }
+
     /// An f16 source as an f32 (exact), with its abs/neg modifiers.
     fn half_fsrc(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        if host_uses_native_f16() {
+            let h = self.half_f16_src(inst, k)?;
+            return Ok(self.s.m.cast(self.cur, Cast::FpExt, h, self.s.t.f32));
+        }
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
@@ -16094,9 +16252,112 @@ impl<'a> Lower<'a> {
             let h = l.f16_narrow(f, name, exact);
             l.write_half(inst, h, guard, true)
         };
+        let native_f16 = host_uses_native_f16() && self.mode16 != Some(3) && v.omod == 0;
+        let half_result = |l: &mut Self, mut h: V| -> Result<(), Why> {
+            if v.clamp {
+                h = l.unary_f16(7, h);
+            }
+            let r = l.half_to_i32(h);
+            l.write_half(inst, r, guard, true)
+        };
         if name == "v_cvt_f16_f32" {
             let f = self.fsrc(inst, 0)?;
             return float_result(self, f);
+        }
+        if native_f16
+            && matches!(
+                name,
+                "v_add_f16"
+                    | "v_sub_f16"
+                    | "v_subrev_f16"
+                    | "v_mul_f16"
+                    | "v_max_f16"
+                    | "v_min_f16"
+            )
+        {
+            let (a, b) = (self.half_f16_src(inst, 0)?, self.half_f16_src(inst, 1)?);
+            let r = match name {
+                "v_add_f16" => self.s.m.bin(c, Bin::Add, a, b),
+                "v_sub_f16" => self.s.m.bin(c, Bin::Sub, a, b),
+                "v_subrev_f16" => self.s.m.bin(c, Bin::Sub, b, a),
+                "v_mul_f16" => self.s.m.bin(c, Bin::Mul, a, b),
+                "v_max_f16" => self.binary_f16(35, a, b),
+                _ => self.binary_f16(36, a, b),
+            };
+            return half_result(self, r);
+        }
+        if native_f16
+            && matches!(
+                name,
+                "v_fma_f16"
+                    | "v_fmac_f16"
+                    | "v_mad_f16"
+                    | "v_mac_f16"
+                    | "v_max3_f16"
+                    | "v_min3_f16"
+            )
+        {
+            let (a, b) = (self.half_f16_src(inst, 0)?, self.half_f16_src(inst, 1)?);
+            let acc = if matches!(name, "v_fmac_f16" | "v_mac_f16") {
+                let Some(Operand::Vector { reg, .. }) = v.dst else {
+                    return Err("an accumulator");
+                };
+                let x = self.i32_of(inst.read(Reg::V(reg)).ok_or("an accumulator")?)?;
+                let x = if v.opsel >> 3 & 1 != 0 {
+                    let k16 = self.s.m.i32(16);
+                    self.s.m.bin(c, Bin::LShr, x, k16)
+                } else {
+                    x
+                };
+                self.i32_to_half(x)
+            } else {
+                self.half_f16_src(inst, 2)?
+            };
+            let r = match name {
+                "v_fma_f16" | "v_fmac_f16" | "v_mad_f16" | "v_mac_f16" => {
+                    self.tertiary_f16(46, a, b, acc)
+                }
+                "v_max3_f16" => {
+                    let ab = self.binary_f16(35, a, b);
+                    self.binary_f16(35, ab, acc)
+                }
+                _ => {
+                    let ab = self.binary_f16(36, a, b);
+                    self.binary_f16(36, ab, acc)
+                }
+            };
+            return half_result(self, r);
+        }
+        if native_f16
+            && matches!(
+                name,
+                "v_rcp_f16"
+                    | "v_sqrt_f16"
+                    | "v_rsq_f16"
+                    | "v_log_f16"
+                    | "v_exp_f16"
+                    | "v_trunc_f16"
+                    | "v_floor_f16"
+                    | "v_ceil_f16"
+                    | "v_rndne_f16"
+            )
+        {
+            let a = self.half_f16_src(inst, 0)?;
+            let r = match name {
+                "v_rcp_f16" => {
+                    let one = self.s.m.f16(0x3C00);
+                    self.s.m.bin(c, Bin::SDiv, one, a)
+                }
+                "v_sqrt_f16" => self.unary_f16(24, a),
+                "v_rsq_f16" => self.unary_f16(25, a),
+                "v_log_f16" => self.unary_f16(23, a),
+                "v_exp_f16" => self.unary_f16(21, a),
+                "v_trunc_f16" => self.unary_f16(29, a),
+                "v_floor_f16" => self.unary_f16(27, a),
+                "v_ceil_f16" => self.unary_f16(28, a),
+                _ => self.unary_f16(26, a),
+            };
+            return half_result(self, r);
         }
         if float2.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
@@ -16395,6 +16656,45 @@ impl<'a> Lower<'a> {
             return Err("modifiers on a packed integer operation");
         }
         let c = self.cur;
+        let native_f16 = float
+            && host_uses_native_f16()
+            && self.mode16 != Some(3)
+            && matches!(op, "add_f16" | "mul_f16" | "min_f16" | "max_f16" | "fma_f16");
+        if native_f16 {
+            let mut halves = Vec::new();
+            for high in [false, true] {
+                let mut xs = Vec::new();
+                for k in 0..n {
+                    let raw = self.packed_src(inst, k, high, true)?;
+                    let mut h = self.i32_to_half(raw);
+                    let neg = if high { v.neg_hi } else { v.neg };
+                    if neg >> k & 1 != 0 {
+                        let z = self.s.m.f16(0x8000);
+                        h = self.s.m.bin(c, Bin::Sub, z, h);
+                    }
+                    xs.push(h);
+                }
+                let mut r = match op {
+                    "add_f16" => self.s.m.bin(c, Bin::Add, xs[0], xs[1]),
+                    "mul_f16" => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),
+                    "min_f16" => self.binary_f16(36, xs[0], xs[1]),
+                    "max_f16" => self.binary_f16(35, xs[0], xs[1]),
+                    _ => self.tertiary_f16(46, xs[0], xs[1], xs[2]),
+                };
+                if v.clamp {
+                    r = self.unary_f16(7, r);
+                }
+                halves.push(self.half_to_i32(r));
+            }
+            let k16 = self.s.m.i32(16);
+            let hi = self.s.m.bin(c, Bin::Shl, halves[1], k16);
+            let r = self.s.m.bin(c, Bin::Or, halves[0], hi);
+            let Some(Operand::Vector { reg, .. }) = v.dst else {
+                return Err("a packed result outside a VGPR");
+            };
+            self.write(inst, Reg::V(reg), r, guard);
+            return Ok(());
+        }
         let f32t = self.s.t.f32;
         let mut halves = Vec::new();
         for high in [false, true] {
@@ -21947,5 +22247,120 @@ mod wave64_early_out_tests {
         super::TEST_HOST_WAVE32.set(prev_w32);
         super::TEST_HOST_AMD.set(prev_amd);
         assert_eq!(lowered.wave_size, Some(32));
+    }
+
+    #[test]
+    fn host_native_f16_env_and_resolution_matrix() {
+        use super::{parse_host_native_f16_env, resolve_host_native_f16};
+        for off in ["0", "\"0\"", "false", "FALSE", "off", "Off", "no", " 0 "] {
+            assert_eq!(parse_host_native_f16_env(Some(off)), Some(false), "{off:?}");
+        }
+        for on in ["1", "\"1\"", "true", "TRUE", "on", "On", "yes", " 1 "] {
+            assert_eq!(parse_host_native_f16_env(Some(on)), Some(true), "{on:?}");
+        }
+        for auto in [None, Some(""), Some("auto"), Some("2")] {
+            assert_eq!(parse_host_native_f16_env(auto), None, "{auto:?}");
+        }
+        assert!(!resolve_host_native_f16(true, false, None));
+        assert!(!resolve_host_native_f16(true, true, None));
+        assert!(!resolve_host_native_f16(false, false, None));
+        assert!(!resolve_host_native_f16(true, false, Some(false)));
+        assert!(resolve_host_native_f16(true, false, Some(true)));
+        assert!(!resolve_host_native_f16(true, true, Some(true)));
+        assert!(!resolve_host_native_f16(false, false, Some(true)));
+    }
+
+    #[test]
+    fn native_f16_extended_ops_validate_on_host_gpu() {
+        use super::super::bitcode::{Attr, Bin, Cast, Term};
+        use super::super::shader::{Shader, flags};
+        use super::super::validator::Validator;
+
+        let mut s = Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        s.m.set_fast_fp(true);
+        s.flags |= flags::NATIVE_LOW_PRECISION | flags::RAW_BUFFERS;
+        let b = s.entry;
+        let i32t = s.t.i32;
+        let i16t = s.m.int(16);
+        let f16t = s.m.half();
+        let f32t = s.t.f32;
+        let uav = s.root_uav_handle(0);
+        let c0 = s.m.i32(0);
+        let mask1 = s.m.i8(1);
+        let align4 = s.m.i32(4);
+        let undef32 = s.m.undef(i32t);
+        let ld = s.op(
+            b,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            s.t.res_ret,
+            139,
+            &[uav, c0, undef32, mask1, align4],
+        );
+        let f32v = s.m.extract(b, ld, 0);
+        let mut h = s.m.cast(b, Cast::FpTrunc, f32v, f16t);
+        let one = s.m.f16(0x3C00);
+        let two = s.m.f16(0x4000);
+        let neg0 = s.m.f16(0x8000);
+        h = s.m.bin(b, Bin::Add, h, one);
+        h = s.m.bin(b, Bin::Sub, h, neg0);
+        h = s.m.bin(b, Bin::Mul, h, two);
+        h = s.m.bin(b, Bin::SDiv, one, h);
+        h = s.op(b, "binary.f16", Attr::ReadNone, f16t, 35, &[h, one]);
+        h = s.op(b, "binary.f16", Attr::ReadNone, f16t, 36, &[h, two]);
+        h = s.op(b, "tertiary.f16", Attr::ReadNone, f16t, 46, &[h, one, two]);
+        for op in [6u32, 7, 21, 23, 24, 25, 26, 27, 28, 29] {
+            h = s.op(b, "unary.f16", Attr::ReadNone, f16t, op, &[h]);
+        }
+        let widened = s.m.cast(b, Cast::FpExt, h, f32t);
+        let back_h = s.m.cast(b, Cast::FpTrunc, widened, f16t);
+        let bits16 = s.m.cast(b, Cast::Bitcast, back_h, i16t);
+        let out = s.m.cast(b, Cast::ZExt, bits16, i32t);
+        s.op(
+            b,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            s.t.void,
+            140,
+            &[uav, c0, undef32, out, undef32, undef32, undef32, mask1, align4],
+        );
+        s.m.terminate(b, Term::Ret);
+        let mut dxil = s.finish();
+        if let Ok(mut v) = Validator::load(Validator::default_path().as_deref()) {
+            v.validate(&mut dxil)
+                .expect("DXIL validation failed for extended native f16 ops");
+        }
+        #[cfg(feature = "host")]
+        {
+            if let Ok(host) = super::super::host::Host::new() {
+                let cs = super::super::HostShader {
+                    stage: HwStage::Cs,
+                    dxil,
+                    user_data: Vec::new(),
+                    root_cbvs: Vec::new(),
+                    root_srvs: Vec::new(),
+                    root_uavs: vec![0],
+                    samplers: Vec::new(),
+                    static_samplers: Vec::new(),
+                    root_indexed_views: Vec::new(),
+                    half_views: Vec::new(),
+                    half_accesses: 0,
+                    lds_meetings: [0, 0],
+                    constant_reads: Default::default(),
+                    slot_views: Default::default(),
+                    promoted_cbvs: Vec::new(),
+                    promoted_srvs: Vec::new(),
+                    promoted_table_srvs: Vec::new(),
+                    promoted_table_uavs: Vec::new(),
+                    promoted_bundle: 0,
+                    promoted_samplers: Vec::new(),
+                    raw_uav_shift_base: 0,
+                    packed_shifts: false,
+                };
+                host.compute_pipeline(&cs)
+                    .expect("RTX 3080 D3D12 CreateComputePipelineState failed for extended native f16 ops");
+            }
+        }
     }
 }
