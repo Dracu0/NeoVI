@@ -1294,7 +1294,9 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
         Err(_) => return,
     };
     let buffers = retired.buffers.len();
-    drop(retired);
+    if buffers != 0 {
+        crate::renderopt::reap_boxed(Box::new(retired));
+    }
     if !released.is_empty() {
         tracing::debug!(
             arenas = released.len(),
@@ -1303,6 +1305,7 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
             own = stats.2,
             "pieces: released idle upload arenas"
         );
+        crate::renderopt::reap_any(released);
     }
     if buffers != 0 {
         tracing::debug!(buffers, "pieces: released empty piece buffers");
