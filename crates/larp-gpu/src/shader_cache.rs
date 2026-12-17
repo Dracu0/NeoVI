@@ -310,6 +310,8 @@ pub(crate) fn hash_host_switches(hash: &mut blake3::Hasher) {
     hash.update(&[u8::from(larp_shader::emit::ps_keep_waterfall_enabled()), 0]);
     hash.update(b"committed_guard=");
     hash.update(&[u8::from(larp_shader::emit::committed_guard()), 0]);
+    hash.update(b"native_f16=");
+    hash.update(&[u8::from(larp_shader::emit::host_uses_native_f16()), 0]);
 }
 
 // Shared by the translation cache and the warm pipeline manifest.
