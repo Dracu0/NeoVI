@@ -2407,6 +2407,25 @@ const OWN_SHIFT: u32 = 29;
 const OWED: u32 = 1 << 28;
 /// In an entry of [`Built::entries`]: where its [`Lasts`] is (two bits).
 const LASTS_SHIFT: u32 = 26;
+/// In an entry of [`Built::entries`], with [`OWED`]: not resolved yet because
+/// the stage that built the table does not read it; resolved on first read
+/// (Revive d64150f / `LARP_UNBUILT`).
+const UNBUILT: u32 = 1 << 25;
+
+/// Whether a view table build leaves entries unread by the current stage
+/// unbuilt until their first read (`LARP_UNBUILT`, default ON; opt-out `=0`/`off`/`false`).
+fn unbuilt_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_UNBUILT")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        tracing::info!(
+            on,
+            "view tables: entries unread by the building stage are resolved on first read (LARP_UNBUILT)"
+        );
+        on
+    })
+}
 
 /// How long the work of making an entry's memory readable stands in its
 /// list ([`Built`], [`Seen`]): until the list's bits of the view's kind are
@@ -9631,7 +9650,8 @@ impl State {
                 // The entry of the list before, if its word was found from
                 // this very record; and whether its word names bytes by
                 // their place (the slots of those are in the entries' order).
-                let before = (from_before && built.records[i] == record && record != [0; 4]).then(|| built.before[i]);
+                let before = (from_before && built.records[i] == record && record != [0; 4] && built.before[i] & UNBUILT == 0)
+                    .then(|| built.before[i]);
                 let was_bytes = from_before && built.before_bytes.get(next_bytes) == Some(&k);
                 next_bytes += usize::from(was_bytes);
                 // Carried: a staged view's slot or the null slot, bytes'
@@ -9669,7 +9689,17 @@ impl State {
                     Some(crate::descriptor::DecodedRecord::Staged(record)) => Some(record),
                     _ => None,
                 };
-                let entry = match bytes_word_from_record(list, host, &mut self.fed_held, staged) {
+                let found_bytes = bytes_word_from_record(list, host, &mut self.fed_held, staged);
+                if found_bytes.is_none() && kept.is_none() && !reads.has(k) && unbuilt_on() {
+                    built.at[k as usize] = i as u16 + 1;
+                    if layout != 0 {
+                        built.records[i] = record;
+                    }
+                    built.entries[i] = e & !(7 << OWN_SHIFT | 3 << LASTS_SHIFT) | OWED | UNBUILT;
+                    built.note_owed(k, true, Lasts::Buffers, &mut lasts_mask);
+                    continue;
+                }
+                let entry = match found_bytes {
                     Some(word) => {
                         built.bytes.push(k);
                         // A rebuilt bytes entry may have a different 32-byte
@@ -9727,6 +9757,12 @@ impl State {
                         built.owing[k as usize / 64] |= 1 << (k % 64);
                         built.owed += 1;
                     }
+                    continue;
+                }
+                if *e & UNBUILT != 0 {
+                    lasts_mask |= 1u8 << (Lasts::of(*e) as u8);
+                    built.owing[k as usize / 64] |= 1 << (k % 64);
+                    built.owed += 1;
                     continue;
                 }
                 let word = &mut built.words[k as usize];
@@ -9789,7 +9825,18 @@ impl State {
             let e = built.entries[i];
             worked += 1;
             let decoded = crate::descriptor::record_from_words(bind_record(captured, table, in_heap, i, k));
-            if Own::of(e) == Own::Deferred {
+            if e & UNBUILT != 0 {
+                let entry = state.list_entry(list, title(k), host, heap_key, staged_here, entry_kind(e), true, None, decoded)?;
+                let old_word = std::mem::replace(&mut built.words[k as usize], entry.word);
+                changed |= entry.word != old_word;
+                let new_e = walked(e, &entry);
+                built.entries[i] = new_e;
+                built.lasts_mask |= 1u8 << (entry.lasts as u8);
+                if new_e & OWED == 0 {
+                    built.owed -= 1;
+                    built.owing[k as usize / 64] &= !(1 << (k % 64));
+                }
+            } else if Own::of(e) == Own::Deferred {
                 // This entry still needs its descriptor. Reuse the other
                 // entries even if no single slots remain for a full rebuild.
                 let entry = state.list_entry(list, title(k), host, heap_key, staged_here, entry_kind(e), true, None, decoded)?;
@@ -11519,7 +11566,7 @@ fn bytes_word_from_record(
 /// word is ([`Own`]), whether its work is owed again ([`OWED`]) and how long
 /// the work done stands ([`Lasts`]).
 fn walked(entry: u32, found: &Entry) -> u32 {
-    entry & !(7 << OWN_SHIFT | OWED | 3 << LASTS_SHIFT)
+    entry & !(7 << OWN_SHIFT | OWED | 3 << LASTS_SHIFT | UNBUILT)
         | (found.own as u32) << OWN_SHIFT
         | if found.owed { OWED } else { 0 }
         | (found.lasts as u32) << LASTS_SHIFT
@@ -12539,13 +12586,14 @@ mod tests {
     #[test]
     fn compact_entry_preserves_every_walk_flag_and_layout_bit() {
         assert_eq!(size_of::<Option<Entry>>(), 8);
-        let layout = (1 << LASTS_SHIFT) - 1;
+        let layout = ((1 << LASTS_SHIFT) - 1) & !UNBUILT;
         for own in [Own::None, Own::View, Own::Refused, Own::Place, Own::Deferred] {
             for lasts in [Lasts::Buffers, Lasts::Opening, Lasts::List, Lasts::Textures] {
                 for owed in [false, true] {
                     let entry = Entry { word: u32::MAX, owed, lasts, own };
                     let bits = walked(u32::MAX, &entry);
                     assert_eq!(bits & layout, layout);
+                    assert_eq!(bits & UNBUILT, 0);
                     assert_eq!(bits & OWED != 0, owed);
                     assert_eq!(Lasts::of(bits), lasts);
                     assert!(Own::of(bits) == own);
