@@ -282,6 +282,8 @@ pub(crate) struct Usage {
     pub rovs: bool,
     /// A 64-bit integer, as a result or an operand.
     pub int64: bool,
+    /// A native 16-bit value (`half` or `i16`), as a result or an operand.
+    pub native_low_precision: bool,
     /// A typed load of several components from a UAV.
     pub typed_uav_loads: bool,
     /// A handle from the view heap.
@@ -4230,8 +4232,22 @@ impl Module {
             {
                 Some(self.f32(bits as u32))
             }
+            Const::Int(bits)
+                if self.types[to.0 as usize] == TypeDef::Half
+                    && self.int_bits(from) == Some(16) =>
+            {
+                let b16 = bits as u16;
+                // Keep signaling NaNs intact rather than canonicalizing via Const::Half.
+                if (b16 & 0x7e00) == 0x7c00 && (b16 & 0x01ff) != 0 {
+                    return None;
+                }
+                Some(self.f16(b16))
+            }
             Const::Float(bits) if self.int_bits(to) == Some(32) => {
                 Some(self.int_const(to, i64::from(bits as i32)))
+            }
+            Const::Half(bits) if self.int_bits(to) == Some(16) => {
+                Some(self.int_const(to, i64::from(bits as i16)))
             }
             _ => None,
         }
@@ -5980,6 +5996,47 @@ impl Module {
                         self.insts[i as usize].op = Op::Bin(Bin::And, x, low);
                         *changed = true;
                         return None;
+                    }
+                }
+                // Extracting the upper half of a packed pair `lo | (hi << sh)` where `lo` fits
+                // in `sh` bits gives `hi` directly when `hi` already fits in `bits - sh` bits
+                // (ported from `larpcity/larp#3656` / `Revive 91cf2aa`).
+                if op == Bin::LShr
+                    && let Some(sh) = kb.filter(|&n| n > 0 && n < u64::from(bits))
+                    && let Some(&Op::Bin(Bin::Or, x, y)) = self.op_of(a)
+                {
+                    let sh32 = sh as u32;
+                    let fits_below = |v: V, width: u32| -> bool {
+                        let limit = mask(width);
+                        if let Some((_, k)) = self.int_k(v) {
+                            return k <= limit;
+                        }
+                        match self.op_of(v) {
+                            Some(Op::Cast(Cast::ZExt, inner)) => {
+                                self.int_bits(self.type_of(*inner)).is_some_and(|w| w <= width)
+                            }
+                            Some(Op::Bin(Bin::And, lhs, rhs)) => {
+                                self.int_k(*lhs).is_some_and(|(_, k)| k <= limit)
+                                    || self.int_k(*rhs).is_some_and(|(_, k)| k <= limit)
+                            }
+                            _ => false,
+                        }
+                    };
+                    let check_pair = |lo: V, hi: V| -> Option<V> {
+                        if !fits_below(lo, sh32) {
+                            return None;
+                        }
+                        let &Op::Bin(Bin::Shl, val, s) = self.op_of(hi)? else {
+                            return None;
+                        };
+                        if self.int_k(s) == Some((bits, sh)) && fits_below(val, bits - sh32) {
+                            Some(val)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(val) = check_pair(x, y).or_else(|| check_pair(y, x)) {
+                        return Some(val);
                     }
                 }
                 if op == Bin::Add
@@ -14716,6 +14773,7 @@ impl Module {
         let mut u = Usage::default();
         let reached = self.reached();
         let wide = |ty: Ty| self.types[ty.0 as usize] == TypeDef::Int(64);
+        let low16 = |ty: Ty| matches!(self.types[ty.0 as usize], TypeDef::Half | TypeDef::Int(16));
         let mut call_kind = Vec::with_capacity(self.funcs.len());
         let mut annotate_id = None;
         for (idx, f) in self.funcs.iter().enumerate() {
@@ -14777,7 +14835,12 @@ impl Module {
             for &i in blk.phis.iter().chain(&blk.body) {
                 let inst = &self.insts[i as usize];
                 u.int64 |= wide(inst.ty);
-                for_each_operand(&inst.op, |v| u.int64 |= wide(self.type_of(v)));
+                u.native_low_precision |= low16(inst.ty);
+                for_each_operand(&inst.op, |v| {
+                    let vt = self.type_of(v);
+                    u.int64 |= wide(vt);
+                    u.native_low_precision |= low16(vt);
+                });
                 let Op::Call(f, args) = &inst.op else {
                     continue;
                 };
