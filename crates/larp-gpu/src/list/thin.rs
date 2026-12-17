@@ -618,12 +618,8 @@ impl PriorityMode {
         Self::parse_for_cpus(asked, 16)
     }
 
-    fn parse_for_cpus(asked: Option<&str>, cpus: usize) -> Self {
-        let default = if cpus <= 12 {
-            Self::AboveNormal
-        } else {
-            Self::Demand
-        };
+    fn parse_for_cpus(asked: Option<&str>, _cpus: usize) -> Self {
+        let default = Self::AboveNormal;
         match asked.map(str::trim) {
             Some("0" | "normal" | "off" | "NORMAL" | "OFF") => Self::Normal,
             Some("demand" | "DEMAND") => Self::Demand,
@@ -723,7 +719,8 @@ fn duplicate_current_thread_handle() -> usize {
 fn set_thread_priority_os(handle: usize, is_self: bool, above_normal: bool) -> bool {
     use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST,
+        THREAD_PRIORITY_NORMAL,
     };
     let target: HANDLE = if handle != 0 {
         handle as HANDLE
@@ -733,7 +730,12 @@ fn set_thread_priority_os(handle: usize, is_self: bool, above_normal: bool) -> b
     } else {
         return false;
     };
-    let level = if above_normal { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
+    let boosted = if crate::perf_flags::record_priority() {
+        THREAD_PRIORITY_HIGHEST
+    } else {
+        THREAD_PRIORITY_ABOVE_NORMAL
+    };
+    let level = if above_normal { boosted } else { THREAD_PRIORITY_NORMAL };
     // SAFETY: `target` is either this thread's pseudo-handle or a live worker handle.
     unsafe { SetThreadPriority(target, level) != 0 }
 }
@@ -775,14 +777,20 @@ fn submitter_boost_from(old: i32, target: i32, error_return: i32) -> Option<i32>
 fn boost_submitter_os() -> Option<i32> {
     use windows_sys::Win32::System::Threading::{
         GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+        THREAD_PRIORITY_HIGHEST,
     };
     // `THREAD_PRIORITY_ERROR_RETURN` is `i32::MAX` (`0x7FFF_FFFF`).
     const ERROR_RETURN: i32 = i32::MAX;
+    let target = if crate::perf_flags::record_priority() {
+        THREAD_PRIORITY_HIGHEST
+    } else {
+        THREAD_PRIORITY_ABOVE_NORMAL
+    };
     // SAFETY: pseudo-handle used synchronously on the calling thread.
     unsafe {
         let cur = GetCurrentThread();
-        let prev = submitter_boost_from(GetThreadPriority(cur), THREAD_PRIORITY_ABOVE_NORMAL, ERROR_RETURN)?;
-        (SetThreadPriority(cur, THREAD_PRIORITY_ABOVE_NORMAL) != 0).then_some(prev)
+        let prev = submitter_boost_from(GetThreadPriority(cur), target, ERROR_RETURN)?;
+        (SetThreadPriority(cur, target) != 0).then_some(prev)
     }
 }
 
@@ -1481,9 +1489,12 @@ fn fast_cores_enabled() -> bool {
 fn default_threads_for(cpus: usize) -> usize {
     // On <= 12 logical CPUs (6C/12T), cap at 4 translators instead of 6 to
     // avoid oversubscribing 6 physical cores alongside 5 subrender workers and
-    // title threads. On 16T+, half logical cores up to 8.
+    // title threads. On 16-23T, half logical cores up to 8; on 24T+ (12-16C+),
+    // scale up to 12 translators to absorb 10k-12k draw bursts without thin_wait spikes.
     if cpus <= 12 {
         (cpus / 2).clamp(2, 4)
+    } else if cpus >= 24 {
+        (cpus / 2).clamp(2, 12)
     } else {
         (cpus / 2).clamp(2, 8)
     }
@@ -2678,10 +2689,12 @@ mod scheduler_tests {
 
     #[test]
     fn translator_priority_preserves_the_existing_normal_overrides() {
-        for asked in [None, Some("fast"), Some("Normal"), Some(""), Some("demand"), Some("auto")] {
+        for asked in [None, Some("fast"), Some("Normal"), Some(""), Some("auto")] {
             assert_eq!(priority_for(asked), 1);
-            assert_eq!(PriorityMode::parse(asked), PriorityMode::Demand);
+            assert_eq!(PriorityMode::parse(asked), PriorityMode::AboveNormal);
         }
+        assert_eq!(priority_for(Some("demand")), 1);
+        assert_eq!(PriorityMode::parse(Some("demand")), PriorityMode::Demand);
         for asked in ["normal", "NORMAL", " normal ", "0", "off", "OFF"] {
             assert_eq!(priority_for(Some(asked)), 0);
             assert_eq!(PriorityMode::parse(Some(asked)), PriorityMode::Normal);
@@ -2696,11 +2709,12 @@ mod scheduler_tests {
         assert_eq!(default_threads_for(8), 4);
         assert_eq!(default_threads_for(12), 4);
         assert_eq!(default_threads_for(16), 8);
+        assert_eq!(default_threads_for(32), 12);
         assert_eq!(PriorityMode::parse_for_cpus(None, 12), PriorityMode::AboveNormal);
         assert_eq!(PriorityMode::parse_for_cpus(Some("auto"), 12), PriorityMode::AboveNormal);
         assert_eq!(PriorityMode::parse_for_cpus(Some("demand"), 12), PriorityMode::Demand);
         assert_eq!(PriorityMode::parse_for_cpus(Some("normal"), 12), PriorityMode::Normal);
-        assert_eq!(PriorityMode::parse_for_cpus(None, 16), PriorityMode::Demand);
+        assert_eq!(PriorityMode::parse_for_cpus(None, 16), PriorityMode::AboveNormal);
     }
 
     #[test]
