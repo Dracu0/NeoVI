@@ -73,6 +73,19 @@ pub(crate) fn upload_heap_retain() -> bool {
     env_bool(&ON, "LARP_UPLOAD_HEAP_RETAIN", "bounded upload heap reserve")
 }
 
+/// The title's threads that record command lists run at least at `HIGHEST`,
+/// matching its job threads so background jobs never preempt frame recording
+/// (`LARP_RECORD_PRIORITY`, default on). Never lowers a priority.
+#[inline]
+pub(crate) fn record_priority() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_RECORD_PRIORITY",
+        "the title's recording threads run as high as its job threads",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;
