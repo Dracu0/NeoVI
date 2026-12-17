@@ -392,13 +392,15 @@ fn parameters(layout: &Layout, mip: u32, row_pitch: u32) -> Option<[u32; 24]> {
     Some(params)
 }
 
-// Enable batching with LARP_BATCH_DETILE=1. The pipeline manifest treats this as runtime-only.
+// Enabled by default (`LARP_BATCH_DETILE=0|off|false` disables). The pipeline manifest treats this as runtime-only.
 fn batch_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("LARP_BATCH_DETILE")
-            .or_else(|| std::env::var_os("VODKA_BATCH_DETILE"))
-            .is_some_and(|v| v == "1")
+        let var = std::env::var_os("LARP_BATCH_DETILE")
+            .or_else(|| std::env::var_os("VODKA_BATCH_DETILE"));
+        !var.as_deref()
+            .and_then(|v| v.to_str())
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
     })
 }
 
