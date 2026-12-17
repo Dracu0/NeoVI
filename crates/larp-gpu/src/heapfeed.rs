@@ -922,8 +922,8 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
     }
     SPARE.with_borrow_mut(|v| shrink_empty_vec(v, if target_zero { 0 } else { BATCH_VEC_KEEP }));
     let released = dropped.len();
-    drop(dropped);
     if released != 0 {
+        crate::renderopt::reap_any(dropped);
         tracing::debug!(arenas = released, "fed graphics heap: released idle upload arenas");
     }
 }
