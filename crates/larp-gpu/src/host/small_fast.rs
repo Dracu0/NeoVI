@@ -186,17 +186,33 @@ impl Host {
                             });
                         }
                     } else {
-                        self.copies_behind_queues();
-                        self.record_copies(number, CopyClass::Object, |open| {
-                            for s in &up {
-                                let class = if s.copy.uploaded() {
-                                    CopyClass::Object
-                                } else {
-                                    CopyClass::Taken
-                                };
-                                open.copy(class, &s.copy.buffer, s.at, &s.upload, s.offset, s.len);
-                            }
-                        });
+                        // Writes at nonzero offsets can overlap in any shape.
+                        // Keep only each byte's last write, so the copies that
+                        // are recorded never overlap within one list.
+                        let spans = super::copy_spans(
+                            up.iter().map(|s| (s.copy.buffer.as_raw() as usize, s.at, s.len)),
+                        );
+                        if !spans.is_empty() {
+                            self.copies_behind_queues();
+                            self.record_copies(number, CopyClass::Object, |open| {
+                                for span in &spans {
+                                    let s = &up[span.copy];
+                                    let class = if s.copy.uploaded() {
+                                        CopyClass::Object
+                                    } else {
+                                        CopyClass::Taken
+                                    };
+                                    open.copy(
+                                        class,
+                                        &s.copy.buffer,
+                                        span.from,
+                                        &s.upload,
+                                        s.offset + (span.from - s.at),
+                                        span.to - span.from,
+                                    );
+                                }
+                            });
+                        }
                     }
                 }
                 retire_uploads(number, &mut up);
