@@ -3572,7 +3572,9 @@ pub fn resolve_host_native_f16(
 }
 
 /// Enables or disables SM 6.2 native `half` (`f16`) lowering for round-to-nearest-even
-/// 16-bit floating-point add/sub/mul and conversions (`mad`/`mac`/`fma` stay on f32).
+/// 16-bit floating-point add/sub/mul, min/max (and `max3`/`min3`), trunc/floor/ceil/rndne,
+/// packed add/mul/min/max and conversions. `mad`/`mac`/`fma` (scalar and packed) and the
+/// transcendentals (`rcp`/`sqrt`/`rsq`/`log`/`exp`) stay on f32.
 pub fn set_host_uses_native_f16(enabled: bool) {
     HOST_NATIVE_F16.store(enabled, std::sync::atomic::Ordering::Relaxed);
 }
@@ -16286,57 +16288,21 @@ impl<'a> Lower<'a> {
             };
             return half_result(self, r);
         }
-        if native_f16
-            && matches!(
-                name,
-                "v_fma_f16"
-                    | "v_fmac_f16"
-                    | "v_mad_f16"
-                    | "v_mac_f16"
-                    | "v_max3_f16"
-                    | "v_min3_f16"
-            )
-        {
+        // Multiply-adds stay on f32 ([`set_host_uses_native_f16`]): DXIL `FMad` on
+        // half may round the product to f16 first; the f32 path keeps it exact.
+        if native_f16 && matches!(name, "v_max3_f16" | "v_min3_f16") {
             let (a, b) = (self.half_f16_src(inst, 0)?, self.half_f16_src(inst, 1)?);
-            let acc = if matches!(name, "v_fmac_f16" | "v_mac_f16") {
-                let Some(Operand::Vector { reg, .. }) = v.dst else {
-                    return Err("an accumulator");
-                };
-                let x = self.i32_of(inst.read(Reg::V(reg)).ok_or("an accumulator")?)?;
-                let x = if v.opsel >> 3 & 1 != 0 {
-                    let k16 = self.s.m.i32(16);
-                    self.s.m.bin(c, Bin::LShr, x, k16)
-                } else {
-                    x
-                };
-                self.i32_to_half(x)
-            } else {
-                self.half_f16_src(inst, 2)?
-            };
-            let r = match name {
-                "v_fma_f16" | "v_fmac_f16" | "v_mad_f16" | "v_mac_f16" => {
-                    self.tertiary_f16(46, a, b, acc)
-                }
-                "v_max3_f16" => {
-                    let ab = self.binary_f16(35, a, b);
-                    self.binary_f16(35, ab, acc)
-                }
-                _ => {
-                    let ab = self.binary_f16(36, a, b);
-                    self.binary_f16(36, ab, acc)
-                }
-            };
+            let acc = self.half_f16_src(inst, 2)?;
+            let op = if name == "v_max3_f16" { 35 } else { 36 };
+            let ab = self.binary_f16(op, a, b);
+            let r = self.binary_f16(op, ab, acc);
             return half_result(self, r);
         }
+        // Transcendentals stay on f32: the host's f16 approximations differ.
         if native_f16
             && matches!(
                 name,
-                "v_rcp_f16"
-                    | "v_sqrt_f16"
-                    | "v_rsq_f16"
-                    | "v_log_f16"
-                    | "v_exp_f16"
-                    | "v_trunc_f16"
+                "v_trunc_f16"
                     | "v_floor_f16"
                     | "v_ceil_f16"
                     | "v_rndne_f16"
@@ -16344,14 +16310,6 @@ impl<'a> Lower<'a> {
         {
             let a = self.half_f16_src(inst, 0)?;
             let r = match name {
-                "v_rcp_f16" => {
-                    let one = self.s.m.f16(0x3C00);
-                    self.s.m.bin(c, Bin::SDiv, one, a)
-                }
-                "v_sqrt_f16" => self.unary_f16(24, a),
-                "v_rsq_f16" => self.unary_f16(25, a),
-                "v_log_f16" => self.unary_f16(23, a),
-                "v_exp_f16" => self.unary_f16(21, a),
                 "v_trunc_f16" => self.unary_f16(29, a),
                 "v_floor_f16" => self.unary_f16(27, a),
                 "v_ceil_f16" => self.unary_f16(28, a),
@@ -16659,7 +16617,7 @@ impl<'a> Lower<'a> {
         let native_f16 = float
             && host_uses_native_f16()
             && self.mode16 != Some(3)
-            && matches!(op, "add_f16" | "mul_f16" | "min_f16" | "max_f16" | "fma_f16");
+            && matches!(op, "add_f16" | "mul_f16" | "min_f16" | "max_f16");
         if native_f16 {
             let mut halves = Vec::new();
             for high in [false, true] {
