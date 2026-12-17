@@ -2747,16 +2747,20 @@ fn trim_asked_bytes(f: crate::cardmem::Figures, placement_cap: u64, kept_limit: 
 
 /// An explicit launch limit takes precedence over the target-based ceiling.
 /// On `<= 6656 MiB` adapters, tighten to `16 MiB`;
-/// otherwise scale down to `(target / 48).clamp(64 MiB, 128 MiB)` when
-/// `target < 6 GiB` and `(target / 24).clamp(128 MiB, 512 MiB)` above.
+/// otherwise scale to `(target / 48).clamp(64 MiB, 128 MiB)` when `target < 6 GiB`,
+/// `(target / 24).clamp(128 MiB, 512 MiB)` for `6..9 GiB`, and
+/// `(target / 8).clamp(512 MiB, 1536 MiB)` on high-VRAM GPUs (`>= 9 GiB`) to
+/// retain streamed textures across camera pans while still trimming under pressure.
 fn kept_limit_for(target: u64, cap: Option<u64>, small_vram: bool) -> u64 {
     cap.unwrap_or_else(|| {
         if small_vram {
             16 << 20
         } else if target < (6 << 30) {
             (target / 48).clamp(64 << 20, 128 << 20)
-        } else {
+        } else if target < (9 << 30) {
             (target / 24).clamp(128 << 20, 512 << 20)
+        } else {
+            (target / 8).clamp(512 << 20, 1536 << 20)
         }
     })
 }
@@ -4799,7 +4803,8 @@ mod kept_limit_tests {
         assert_eq!(kept_limit(4800 << 20, None), 100 << 20);
         assert_eq!(kept_limit(6 << 30, None), 256 << 20);
         assert_eq!(kept_limit(7680 << 20, None), 320 << 20);
-        assert_eq!(kept_limit(u64::MAX, None), 512 << 20);
+        assert_eq!(kept_limit(10 << 30, None), 1280 << 20);
+        assert_eq!(kept_limit(u64::MAX, None), 1536 << 20);
         assert_eq!(kept_limit(7680 << 20, Some(0)), 0);
         assert_eq!(kept_limit(7680 << 20, Some(1024 << 20)), 1024 << 20);
         // <= 6656 MiB adapters tighten the kept-texture ceiling to 16 MiB while honoring overrides.
