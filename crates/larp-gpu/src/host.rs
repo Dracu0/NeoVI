@@ -1462,17 +1462,27 @@ fn bury(finished: u64) {
 /// Wrapped textures invalidate on Drop. Check any raw target separately
 /// before its COM pointer can be reused, including in a sweep.
 fn drop_retired(objects: impl IntoIterator<Item = Retired>) {
-    let resources = objects.into_iter().filter_map(|object| {
-        let resource = *object.0.downcast::<ID3D12Resource>().ok()?;
-        let desc = retired_desc(&resource);
-        Some((resource, desc))
-    });
-    retire_raw(
-        resources,
-        &TARGET_VIEW_EPOCH,
-        crate::renderopt::Reaped::new,
-        crate::renderopt::release_held().then_some(crate::renderopt::reap),
-    );
+    let mut resources = Vec::new();
+    for object in objects {
+        match object.0.downcast::<ID3D12Resource>() {
+            Ok(resource) => {
+                let resource = *resource;
+                let desc = retired_desc(&resource);
+                resources.push((resource, desc));
+            }
+            Err(other) => {
+                crate::renderopt::reap_boxed(other);
+            }
+        }
+    }
+    if !resources.is_empty() {
+        retire_raw(
+            resources,
+            &TARGET_VIEW_EPOCH,
+            crate::renderopt::Reaped::new,
+            crate::renderopt::release_held().then_some(crate::renderopt::reap),
+        );
+    }
 }
 
 /// Invalidate every raw target before handoff, even if the worker
@@ -2246,13 +2256,20 @@ pub(crate) fn offline_host() -> Result<&'static Host, &'static str> {
 
 /// The host GPU, created on first use. Optional hooks can probe this.
 pub(crate) fn host() -> Option<&'static Host> {
-    host_for(HostUse::Gameplay).ok()
+    let host = host_for(HostUse::Gameplay).ok()?;
+    disable_background_processing_on(host);
+    Some(host)
 }
 
 /// Best-effort one-time opt-out of D3D12 driver background compilation/recompilation
 /// work so background shader threads do not contend with frame recording.
-#[allow(dead_code)]
 pub(crate) fn disable_background_processing() {
+    if let Some(host) = host() {
+        disable_background_processing_on(host);
+    }
+}
+
+fn disable_background_processing_on(host: &Host) {
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
         D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
@@ -2260,9 +2277,6 @@ pub(crate) fn disable_background_processing() {
     };
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        let Some(host) = host() else {
-            return;
-        };
         match host.device.cast::<ID3D12Device6>() {
             Ok(dev6) => {
                 // SAFETY: live ID3D12Device6; no completion event or measurement query.
@@ -2724,10 +2738,34 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
         let amd = desc.VendorId == 0x1002;
         let intel = desc.VendorId == 0x8086;
         let rdna2 = amd && larp_shader::emit::rdna2_device(desc.DeviceId);
+        let is_software = desc.VendorId == 0x1414 || (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0;
+        let mut o4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+        let hw_native_f16 = device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS4,
+                (&raw mut o4).cast(),
+                size_of_val(&o4) as u32,
+            )
+            .is_ok()
+            && o4.Native16BitShaderOpsSupported.as_bool();
+        let native_f16_override = larp_shader::emit::host_native_f16_override();
+        let native_f16 = larp_shader::emit::resolve_host_native_f16(
+            hw_native_f16,
+            is_software,
+            native_f16_override,
+        );
         // Set these before any worker, heap probe, or translation cache key
         // is made (vodka-rdna 830c64b, 48f5910). The console DXGI shim
         // always reports AMD and is not the host's adapter.
         larp_shader::emit::set_host_nvidia(nvidia);
+        larp_shader::emit::set_host_uses_native_f16(native_f16);
+        tracing::info!(
+            native_f16,
+            hw_native_f16,
+            nvidia,
+            override_env = ?native_f16_override,
+            "host device: native SM 6.2 16-bit shader ops (LARP_HOST_NATIVE_F16=0|1 overrides; default off)"
+        );
         larp_shader::emit::set_host_amd(amd);
         larp_shader::emit::set_host_intel(intel);
         larp_shader::emit::set_host_wine(on_wine());
@@ -4808,7 +4846,9 @@ fn trim_spare_pools() {
             }
             dropped
         };
-        drop(dropped);
+        if !dropped.is_empty() {
+            crate::renderopt::reap_any(dropped);
+        }
     }
     let card_cap = spare_trim_cap(
         CARD_CONST_SPARE_MOST,
@@ -4828,7 +4868,9 @@ fn trim_spare_pools() {
             }
             dropped
         };
-        drop(dropped);
+        if !dropped.is_empty() {
+            crate::renderopt::reap_any(dropped);
+        }
     }
     let indirect_cap = spare_trim_cap(
         INDIRECT_ARGS_SPARE_MOST,
@@ -4848,7 +4890,9 @@ fn trim_spare_pools() {
             }
             dropped
         };
-        drop(dropped);
+        if !dropped.is_empty() {
+            crate::renderopt::reap_any(dropped);
+        }
     }
     trim_budget_slabs(level, over_target, low_ram);
     HeapScatter::trim_idle();
@@ -5170,8 +5214,12 @@ fn trim_card_work() {
                 Some((dropped_fetch, dropped_preludes))
             })
             .unwrap_or_default();
-        drop(dropped_fetch);
-        drop(dropped_preludes);
+        if let Some(fetch) = dropped_fetch {
+            crate::renderopt::reap_any(fetch);
+        }
+        if !dropped_preludes.is_empty() {
+            crate::renderopt::reap_any(dropped_preludes);
+        }
     }
     let relay_used = RELAY_FETCH_USED.swap(false, Ordering::Relaxed);
     let relay_limit = if !relay_used || low_ram {
@@ -6579,15 +6627,22 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(us
 }
 
 /// The most host lists in the air before the submitting thread waits for
-/// fewer (128 stopped the submitting thread twice a frame for 92-103 ms in
-/// all while the card stood idle 64-113 ms a frame, in three runs;
-/// 32 settled the flights three times a
-/// frame in one run and 64 still 1.3-1.7 times in another, with 12,919 tables
-/// asked and none refused; watch "tables asked, N refused"): their dynamic
-/// descriptor slots, upload
-/// memory and scratch chunks are held until then, and a frame's lists held
-/// all at once ran the slots out before.
-const LATE_MOST: usize = 256;
+/// fewer. Defaults to 512 on >6 GB VRAM GPUs (256 on <=6 GB VRAM GPUs) and
+/// can be overridden via `LARP_LATE_MOST` (clamped to 64..=2048). Raising
+/// this from 256 to 512 on high-VRAM systems prevents heavy 10k-draw frames
+/// from stalling the submit thread on `WHY_MOST` while dynamic descriptor
+/// slots (`SINGLES = 131,072`) have ~10x headroom.
+fn late_most() -> usize {
+    static MOST: OnceLock<usize> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        if let Ok(raw) = std::env::var("LARP_LATE_MOST")
+            && let Ok(n) = raw.trim().parse::<usize>()
+        {
+            return n.clamp(64, 2048);
+        }
+        if crate::cardmem::is_small_vram() { 256 } else { 512 }
+    })
+}
 
 /// Per host copy, the ranges a submission's shaders may write, as declared
 /// (address, end).
@@ -7350,18 +7405,46 @@ impl ReadSettle {
 const SWEEP_SETTLE_MS: u64 = 5000;
 
 /// What the flights in the air may write ([`Line`]'s `written` and
-/// `by_copy`) as they were last changed, written under the line's lock
-/// ([`in_air_changed`]): the recording threads ask at every constant view,
-/// and do not wait for the line or for each other.
-#[allow(clippy::type_complexity)]
-static IN_AIR: std::sync::RwLock<(Vec<(usize, usize)>, Vec<(usize, usize, usize)>)> =
-    std::sync::RwLock::new((Vec::new(), Vec::new()));
+/// `by_copy`) as they were last changed, published via [`in_air_changed`].
+/// Recording threads cache the latest `Arc<InAirSnap>` per thread keyed by
+/// `IN_AIR_EPOCH` so reads avoid contending on the `RwLock` atomic counter
+/// while `in_air_changed` swaps the snapshot pointer under `LINE`.
+#[derive(Default)]
+struct InAirSnap {
+    written: Vec<(usize, usize)>,
+    by_copy: Vec<(usize, usize, usize)>,
+}
+
+static IN_AIR: OnceLock<std::sync::RwLock<std::sync::Arc<InAirSnap>>> = OnceLock::new();
+static IN_AIR_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn in_air_lock() -> &'static std::sync::RwLock<std::sync::Arc<InAirSnap>> {
+    IN_AIR.get_or_init(|| std::sync::RwLock::new(std::sync::Arc::new(InAirSnap::default())))
+}
+
+#[inline]
+fn with_in_air<R>(f: impl FnOnce(&InAirSnap) -> R) -> R {
+    thread_local! {
+        static LOCAL: std::cell::RefCell<(u64, Option<std::sync::Arc<InAirSnap>>)> =
+            const { std::cell::RefCell::new((u64::MAX, None)) };
+    }
+    let epoch = IN_AIR_EPOCH.load(Ordering::Acquire);
+    LOCAL.with(|cell| {
+        let mut local = cell.borrow_mut();
+        if local.0 != epoch || local.1.is_none() {
+            let snap = std::sync::Arc::clone(&*in_air_lock().read().unwrap_or_else(|e| e.into_inner()));
+            local.0 = IN_AIR_EPOCH.load(Ordering::Acquire);
+            local.1 = Some(snap);
+        }
+        f(local.1.as_deref().unwrap())
+    })
+}
 
 /// Lock-free seqlock bounding box over `IN_AIR` (`[min, max)` covering every
 /// range in `written` and `by_copy`; `min >= max` when empty). Recording
 /// threads test disjointness with pure read-only loads instead of contending
 /// on `IN_AIR`'s `RwLock` atomic counter across cores; concurrent updates fall
-/// back cleanly to `IN_AIR.read()`.
+/// back cleanly to `with_in_air()`.
 static IN_AIR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static IN_AIR_MIN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
 static IN_AIR_MAX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -7385,7 +7468,6 @@ fn in_air_disjoint(from: usize, to: usize) -> bool {
 
 /// The line's `written` and `by_copy` are these now.
 fn in_air_changed(written: &[(usize, usize)], by_copy: &[(usize, usize, usize)]) {
-    let mut now = IN_AIR.write().unwrap_or_else(|e| e.into_inner());
     let mut min = usize::MAX;
     let mut max = 0usize;
     for &(a, b) in written {
@@ -7400,16 +7482,25 @@ fn in_air_changed(written: &[(usize, usize)], by_copy: &[(usize, usize, usize)])
             max = max.max(b);
         }
     }
-    let seq = IN_AIR_SEQ.load(Ordering::Relaxed);
-    IN_AIR_SEQ.store(seq.wrapping_add(1), Ordering::Relaxed);
-    std::sync::atomic::fence(Ordering::Release);
-    now.0.clear();
-    now.0.extend_from_slice(written);
-    now.1.clear();
-    now.1.extend_from_slice(by_copy);
-    IN_AIR_MIN.store(min, Ordering::Relaxed);
-    IN_AIR_MAX.store(max, Ordering::Relaxed);
-    IN_AIR_SEQ.store(seq.wrapping_add(2), Ordering::Release);
+    // Build the immutable snapshot outside `IN_AIR.write()` so the write lock
+    // only performs a single pointer swap and never stalls recording threads.
+    let next = std::sync::Arc::new(InAirSnap {
+        written: written.to_vec(),
+        by_copy: by_copy.to_vec(),
+    });
+    let old = {
+        let mut now = in_air_lock().write().unwrap_or_else(|e| e.into_inner());
+        let seq = IN_AIR_SEQ.load(Ordering::Relaxed);
+        IN_AIR_SEQ.store(seq.wrapping_add(1), Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
+        let old = std::mem::replace(&mut *now, next);
+        IN_AIR_MIN.store(min, Ordering::Relaxed);
+        IN_AIR_MAX.store(max, Ordering::Relaxed);
+        IN_AIR_EPOCH.fetch_add(1, Ordering::Release);
+        IN_AIR_SEQ.store(seq.wrapping_add(2), Ordering::Release);
+        old
+    };
+    drop(old);
 }
 
 /// Whether title memory `[from, to)` lies in what flights in the air may
@@ -7418,7 +7509,7 @@ pub(crate) fn flights_write(from: usize, to: usize) -> bool {
     if in_air_disjoint(from, to) {
         return false;
     }
-    touches(&IN_AIR.read().unwrap_or_else(|e| e.into_inner()).0, from, to)
+    with_in_air(|now| touches(&now.written, from, to))
 }
 
 /// Whether what flights in the air may write of title memory `[from, to)`
@@ -7430,11 +7521,12 @@ pub(crate) fn flights_write_only(copy: &crate::shadow::Shadow, from: usize, to: 
         return true;
     }
     let owner = copy as *const crate::shadow::Shadow as usize;
-    let now = IN_AIR.read().unwrap_or_else(|e| e.into_inner());
-    now.1
-        .iter()
-        .filter(|&&(_, a, b)| a < to && from < b)
-        .all(|&(o, _, _)| o == owner)
+    with_in_air(|now| {
+        now.by_copy
+            .iter()
+            .filter(|&&(_, a, b)| a < to && from < b)
+            .all(|&(o, _, _)| o == owner)
+    })
 }
 
 /// Whether a fill of upload memory (`Step::Fill`: a table's or a root
@@ -9783,7 +9875,7 @@ impl Host {
                     to: &send.copy.buffer,
                     from: &send.upload,
                     offset: send.offset,
-                    at: 0,
+                    at: send.at,
                     len: send.len,
                 })
                 .collect();
@@ -9825,7 +9917,7 @@ impl Host {
                 order_uav_inputs(&list, owned.iter().map(|send| &send.copy.buffer));
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
-                    list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
+                    list.CopyBufferRegion(&send.copy.buffer, send.at, &send.upload, send.offset, send.len);
                 }
                 if !ahead {
                     // Coalesced into the submission's `ExecuteCommandLists` batch:
@@ -12532,14 +12624,23 @@ impl Host {
 
     /// Orders non-`CopyClass::Heap` copy-queue batches behind earlier work on
     /// both host queues via dedicated fences (D3D12 error 1047 / RDNA 3/4 hang
-    /// fix). Opt out with `LARP_PIECES_COPY_UNORDERED=1`.
+    /// fix). Ordered by default, as committed: with unordered copies, object
+    /// copies can run while graphics work that still reads their destination
+    /// is in flight, which shows as flicker on rewritten objects. Revive
+    /// d64150f measured +8-12% FPS for unordered copies; that gain is opt-in
+    /// with `LARP_PIECES_COPY_UNORDERED=1` until it is measured without the
+    /// flicker.
     fn copies_behind_queues(&self) {
         static UNORDERED: OnceLock<bool> = OnceLock::new();
         if *UNORDERED.get_or_init(|| {
-            let on = std::env::var_os("LARP_PIECES_COPY_UNORDERED").is_some_and(|v| v == "1");
-            if on {
-                tracing::info!("host copy queue: unordered relative to graphics/compute queues (LARP_PIECES_COPY_UNORDERED=1)");
-            }
+            let on = match std::env::var("LARP_PIECES_COPY_UNORDERED").ok() {
+                Some(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"),
+                None => false,
+            };
+            tracing::info!(
+                ordered = !on,
+                "host copy queue: unordered relative to graphics/compute queues (LARP_PIECES_COPY_UNORDERED)"
+            );
             on
         }) {
             return;
@@ -12775,14 +12876,15 @@ impl Host {
                 sent_at: sent.sent_at,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
-            *flying >= LATE_MOST
+            *flying >= late_most()
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
         crate::submitzones::to(crate::submitzones::Place::Most);
         if most {
             // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
+            let limit = late_most();
+            relay_wait(WHY_MOST, |line| line.lists < limit);
         } else {
             LINE_MOVED.notify_one();
         }
