@@ -436,7 +436,9 @@ pub(crate) fn trim_idle() {
             dropped
         }
     };
-    drop(dropped_idle);
+    if !dropped_idle.is_empty() {
+        crate::renderopt::reap_any(dropped_idle);
+    }
     let dropped_states = {
         let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
         if spare.len() <= states_cap {
@@ -446,7 +448,9 @@ pub(crate) fn trim_idle() {
             spare.drain(..excess).collect()
         }
     };
-    drop(dropped_states);
+    if !dropped_states.is_empty() {
+        crate::renderopt::reap_any(dropped_states);
+    }
 }
 
 /// Draw states of lists that have run, cleared (`State::clear`), for the
@@ -1184,12 +1188,53 @@ extern "system" fn close(this: This) -> HRESULT {
     }
     S_OK
 }
+/// `LARP_RECORD_PRIORITY` (`crate::perf_flags::record_priority`): a thread
+/// that resets a command list records the title's frame; raise it to `HIGHEST`
+/// (matching the title's job threads) at most once per frame per thread so
+/// hot list resets avoid repeated kernel syscalls. Never lowers a priority.
+fn raise_recording_thread() {
+    #[cfg(windows)]
+    {
+        use std::cell::Cell;
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+        };
+        if !crate::perf_flags::record_priority() {
+            return;
+        }
+        thread_local! {
+            static LAST_FRAME: Cell<u64> = const { Cell::new(u64::MAX) };
+        }
+        let frame = crate::frame::current();
+        if LAST_FRAME.with(|c| {
+            if c.get() == frame {
+                true
+            } else {
+                c.set(frame);
+                false
+            }
+        }) {
+            return;
+        }
+        // SAFETY: the pseudo handle of the calling thread.
+        unsafe {
+            let me = GetCurrentThread();
+            let now = GetThreadPriority(me);
+            // `THREAD_PRIORITY_ERROR_RETURN` is `MAXLONG`.
+            if now != i32::MAX && now < THREAD_PRIORITY_HIGHEST {
+                SetThreadPriority(me, THREAD_PRIORITY_HIGHEST);
+            }
+        }
+    }
+}
+
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
     if allocator.is_null() {
         return E_INVALIDARG;
     }
     crate::dlssfg::discard_recording(this);
     larp_tracy::title_thread_name("title: records lists");
+    raise_recording_thread();
     let _zone = larp_tracy::zone!("list: reset");
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.
