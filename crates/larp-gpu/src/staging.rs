@@ -412,6 +412,14 @@ impl<B: Clone> RingCore<B> {
         Cut { buffer: a.buffer.clone(), offset: at, data, arena: Some(i), pin }
     }
 
+    fn shared(&mut self, arena: Option<usize>) {
+        if let Some(i) = arena
+            && let Some(Some(a)) = self.arenas.get_mut(i)
+        {
+            a.waiting += 1;
+        }
+    }
+
     fn taken(&mut self, arena: Option<usize>, number: u64) {
         if let Some(i) = arena
             && let Some(Some(a)) = self.arenas.get_mut(i)
@@ -636,6 +644,12 @@ impl Staging {
             }
             None => self.cut(len),
         }
+    }
+
+    /// Counts an additional queued send sharing a cut from `arena`
+    /// (e.g. multiple changed-page runs sliced out of one staging piece).
+    pub(crate) fn shared(&mut self, arena: Option<usize>) {
+        self.core.shared(arena);
     }
 
     /// Records that a cut from `arena` was queued in submission `number`.
