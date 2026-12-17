@@ -233,11 +233,13 @@ static EXECUTED: AtomicU64 = AtomicU64::new(0);
 /// advances `WRITE_TURN` on drop (even if a panic unwinds).
 static WRITE_TICKET: AtomicU64 = AtomicU64::new(0);
 static WRITE_TURN: AtomicU64 = AtomicU64::new(0);
+static WRITE_TURN_WAITERS: AtomicU64 = AtomicU64::new(0);
 
 /// Raised at each cut, under the feed's lock; writes in place decided under
 /// it are counted in [`WRITING`] by its parity until their bytes are written.
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 static WRITING: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static WRITING_WAITERS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Writes in place and bytes; announcements queued instead because of a
 /// mark (copy pending, submission in flight) and bytes; since the last line.
@@ -339,7 +341,12 @@ pub(super) fn written(epoch: u64, n: usize) {
     };
     #[cfg(not(target_arch = "x86_64"))]
     std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-    WRITING[(epoch & 1) as usize].fetch_sub(n as u64, Release);
+    let idx = (epoch & 1) as usize;
+    if WRITING[idx].fetch_sub(n as u64, std::sync::atomic::Ordering::SeqCst) == n as u64
+        && WRITING_WAITERS[idx].load(std::sync::atomic::Ordering::SeqCst) != 0
+    {
+        crate::fence::wake_address(WRITING[idx].as_ptr().cast());
+    }
 }
 
 /// Submission `number` is past its last take of the feed's copies, under the
@@ -375,24 +382,40 @@ pub(super) fn bump_epoch_locked() -> u64 {
     EPOCH.fetch_add(1, Relaxed)
 }
 
-/// Waits until `slot` equals `want`: a short spin, then yields, then 1 ms
-/// sleep backoff to avoid Windows priority-inversion starvation.
-fn wait_for(slot: &AtomicU64, want: u64) {
+/// Waits until `slot` equals `want`: a short spin, a brief yield burst, then
+/// `WaitOnAddress` (with a 1 ms fallback timeout) so contending writers wake
+/// in microseconds instead of sleeping an entire Windows timer tick (~15.6 ms)
+/// in a ticket-lock convoy.
+fn wait_for(slot: &AtomicU64, want: u64, waiters: &AtomicU64) {
     for _ in 0..2_000 {
         if slot.load(Acquire) == want {
             return;
         }
         std::hint::spin_loop();
     }
-    let mut yields = 0u32;
-    while slot.load(Acquire) != want {
-        if yields < 256 {
-            yields += 1;
-            std::thread::yield_now();
-        } else {
-            std::thread::sleep(std::time::Duration::from_millis(1));
+    for _ in 0..64 {
+        if slot.load(Acquire) == want {
+            return;
+        }
+        std::thread::yield_now();
+    }
+    waiters.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    loop {
+        let cur = slot.load(std::sync::atomic::Ordering::SeqCst);
+        if cur == want {
+            break;
+        }
+        // SAFETY: `slot` and `cur` are live, aligned 8-byte values.
+        unsafe {
+            crate::fence::wait_on_address(
+                slot.as_ptr().cast(),
+                std::ptr::from_ref(&cur).cast(),
+                size_of::<u64>(),
+                1,
+            );
         }
     }
+    waiters.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// RAII guard releasing a [`take_write_ticket`] turn once its card-buffer
@@ -402,7 +425,10 @@ pub(super) struct WriteTurn(u64);
 
 impl Drop for WriteTurn {
     fn drop(&mut self) {
-        WRITE_TURN.store(self.0.wrapping_add(1), Release);
+        WRITE_TURN.store(self.0.wrapping_add(1), std::sync::atomic::Ordering::SeqCst);
+        if WRITE_TURN_WAITERS.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+            crate::fence::wake_address(WRITE_TURN.as_ptr().cast());
+        }
     }
 }
 
@@ -417,16 +443,15 @@ pub(super) fn take_write_ticket() -> u64 {
 /// feed's lock. Holds no locks, never re-acquires `FEED`, and never waits on
 /// `cut_locked`/`wait_written`.
 pub(super) fn wait_write_ticket(ticket: u64) -> WriteTurn {
-    wait_for(&WRITE_TURN, ticket);
+    wait_for(&WRITE_TURN, ticket, &WRITE_TURN_WAITERS);
     WriteTurn(ticket)
 }
 
 /// Waits until the writes in place of `epoch` (decided before its cut) have
-/// their bytes in the card buffer: a short spin, then yields, then 1 ms sleep
-/// backoff to avoid Windows priority-inversion starvation. The feed's lock is
-/// not held.
+/// their bytes in the card buffer. The feed's lock is not held.
 pub(super) fn wait_written(epoch: u64) {
-    wait_for(&WRITING[(epoch & 1) as usize], 0);
+    let idx = (epoch & 1) as usize;
+    wait_for(&WRITING[idx], 0, &WRITING_WAITERS[idx]);
 }
 
 /// The meter's line (`heapfeed::line`), when in use.
@@ -667,5 +692,41 @@ mod tests {
         m.wrote(SPAN, SPAN + 64, 10);
         assert_eq!(m.check(SPAN, SPAN + 64, 10, 11), Verdict::InFlight);
         assert_eq!(m.check(2 * SPAN, 2 * SPAN + 64, 10, 11), Verdict::InPlace);
+    }
+
+    #[test]
+    fn wait_write_ticket_wakes_immediately_without_sleep_convoy() {
+        use std::sync::atomic::Ordering::SeqCst;
+        // Hold the head ticket briefly so 6 followers block past spin/yield in WaitOnAddress,
+        // then verify all 6 wake in a single cascade well under 100 ms (sleep(1ms) convoy would
+        // serialize across 6+ timer ticks).
+        let first = super::take_write_ticket();
+        let followers: Vec<u64> = (0..6).map(|_| super::take_write_ticket()).collect();
+        let turn = super::wait_write_ticket(first);
+        let started = std::time::Instant::now();
+        let done = &std::sync::atomic::AtomicU64::new(0);
+        std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for t in followers {
+                handles.push(s.spawn(move || {
+                    let _g = super::wait_write_ticket(t);
+                    done.fetch_add(1, SeqCst);
+                }));
+            }
+            // Wait briefly so followers park in WaitOnAddress.
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            let released = std::time::Instant::now();
+            drop(turn);
+            for h in handles {
+                h.join().unwrap();
+            }
+            let cascade_ms = released.elapsed().as_millis();
+            assert_eq!(done.load(SeqCst), 6);
+            assert!(
+                cascade_ms < 50,
+                "ticket cascade took {cascade_ms} ms (expected < 50 ms without sleep convoy)"
+            );
+        });
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 }
