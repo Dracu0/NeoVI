@@ -157,30 +157,44 @@ impl Host {
                 self.copies_behind_tiles();
                 {
                     let _zone = larp_tracy::zone!("copy_send");
-                    plan_prefixes(
-                        up.iter().map(|s| (s.copy.buffer.as_raw() as usize, s.len)),
-                        &mut scratch.covered,
-                        &mut scratch.spans,
-                    );
-                    if !scratch.spans.is_empty() {
+                    if up.iter().all(|s| s.at == 0) {
+                        plan_prefixes(
+                            up.iter().map(|s| (s.copy.buffer.as_raw() as usize, s.len)),
+                            &mut scratch.covered,
+                            &mut scratch.spans,
+                        );
+                        if !scratch.spans.is_empty() {
+                            self.copies_behind_queues();
+                            // Object and Taken share one CopyGroup target.
+                            self.record_copies(number, CopyClass::Object, |open| {
+                                for span in scratch.spans.iter().rev() {
+                                    let s = &up[span.copy];
+                                    let class = if s.copy.uploaded() {
+                                        CopyClass::Object
+                                    } else {
+                                        CopyClass::Taken
+                                    };
+                                    open.copy(
+                                        class,
+                                        &s.copy.buffer,
+                                        span.from,
+                                        &s.upload,
+                                        s.offset + span.from,
+                                        span.to - span.from,
+                                    );
+                                }
+                            });
+                        }
+                    } else {
                         self.copies_behind_queues();
-                        // Object and Taken share one CopyGroup target.
                         self.record_copies(number, CopyClass::Object, |open| {
-                            for span in scratch.spans.iter().rev() {
-                                let s = &up[span.copy];
+                            for s in &up {
                                 let class = if s.copy.uploaded() {
                                     CopyClass::Object
                                 } else {
                                     CopyClass::Taken
                                 };
-                                open.copy(
-                                    class,
-                                    &s.copy.buffer,
-                                    span.from,
-                                    &s.upload,
-                                    s.offset + span.from,
-                                    span.to - span.from,
-                                );
+                                open.copy(class, &s.copy.buffer, s.at, &s.upload, s.offset, s.len);
                             }
                         });
                     }
