@@ -2727,8 +2727,11 @@ fn claim_idle(e: &Entry, now: u64) -> Option<std::sync::MutexGuard<'_, Option<Ar
 pub(crate) fn sweep() {
     static SWEPT: AtomicU64 = AtomicU64::new(0);
     static STRIPED: OnceLock<bool> = OnceLock::new();
-    let striped = *STRIPED
-        .get_or_init(|| std::env::var_os("LARP_STRIPED_SWEEP").is_some_and(|v| v == "1"));
+    let striped = *STRIPED.get_or_init(|| {
+        !std::env::var_os("LARP_STRIPED_SWEEP")
+            .and_then(|v| v.to_str().map(|s| s.trim().to_ascii_lowercase()))
+            .is_some_and(|v| matches!(v.as_str(), "0" | "off" | "false" | "no"))
+    });
     let frame = crate::frame::current();
     let Some(sweep) = Sweep::claim(&SWEPT, frame, striped) else { return };
     let now = frame + 1;
