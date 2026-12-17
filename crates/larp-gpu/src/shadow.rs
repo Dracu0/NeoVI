@@ -6160,9 +6160,16 @@ fn owned_upload_held(
                 if crate::regions::in_committed_heap(object.start, len as usize) {
                     // SAFETY: committed WC/coherent heap stays mapped for the run.
                     let title = unsafe { std::slice::from_raw_parts(object.start as *const u8, len as usize) };
+                    // Fingerprint before copying: the title may still write
+                    // these pages. A print older than the bytes sent only
+                    // makes the next close send the page again; a print newer
+                    // than the bytes sent would skip a page the card lacks.
+                    // A page changed and then restored to the printed bytes
+                    // during the copy can still be skipped (rare).
+                    let prints = title.chunks(SENT_PAGE).map(fingerprint).collect();
                     into.copy_from_slice(title);
                     crate::bufobj::sent(object, why, title);
-                    *sent = Some(title.chunks(SENT_PAGE).map(fingerprint).collect());
+                    *sent = Some(prints);
                 } else {
                     let mut last = vec![0u8; len as usize];
                     if !crate::host::read_title(object.start as *const u8, &mut last) {
