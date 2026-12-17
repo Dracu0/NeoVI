@@ -136,6 +136,63 @@ impl Write<'_> {
             COUNTS[1].fetch_add(self.shadow.len, Relaxed);
         }
     }
+
+    /// Writes the whole object directly into mapped VRAM and records its
+    /// per-4 KiB page fingerprints so subsequent closes (direct or queued)
+    /// only transfer changed pages.
+    pub(super) fn finish_full_tracking(self, sent: &mut Option<Vec<[u64; 4]>>) {
+        #[cfg(feature = "diagnostics")]
+        check::written(self.shadow);
+        let len = self.shadow.len as usize;
+        // SAFETY: the copy is mapped whole and held alive by shadow.
+        // The per-copy lock excludes any overlapping writes.
+        let into = unsafe { std::slice::from_raw_parts_mut(self.direct.map as *mut u8, len) };
+        if crate::regions::in_committed_heap(self.object.start, len) {
+            // SAFETY: buffer objects in the committed WC/coherent heaps stay
+            // mapped and readable for the run (safecopy.rs); reading directly
+            // avoids both a heap allocation and non-temporal cache eviction.
+            let title = unsafe { std::slice::from_raw_parts(self.object.start as *const u8, len) };
+            into.copy_from_slice(title);
+            crate::bufobj::sent(self.object, self.why, title);
+            *sent = Some(title.chunks(super::SENT_PAGE).map(super::fingerprint).collect());
+        } else {
+            let mut last = vec![0u8; len];
+            if !crate::host::read_title(self.object.start as *const u8, &mut last) {
+                last.fill(0);
+            }
+            into.copy_from_slice(&last);
+            crate::bufobj::sent(self.object, self.why, &last);
+            *sent = Some(last.chunks(super::SENT_PAGE).map(super::fingerprint).collect());
+        }
+        if matches!(self.why, crate::bufobj::Sent::Close) {
+            COUNTS[0].fetch_add(1, Relaxed);
+            COUNTS[1].fetch_add(self.shadow.len, Relaxed);
+        }
+    }
+
+    /// Writes only changed `(offset, len)` page runs directly into mapped VRAM.
+    pub(super) fn finish_runs(self, runs: &[(u64, u64)], bytes: &[u8]) {
+        #[cfg(feature = "diagnostics")]
+        check::written(self.shadow);
+        let base = self.direct.map as *mut u8;
+        let mut from = 0usize;
+        for &(at, len) in runs {
+            let n = len as usize;
+            debug_assert!(at + len <= self.shadow.len);
+            debug_assert!(from + n <= bytes.len());
+            // SAFETY: each run lies inside the mapped copy; the per-copy lock
+            // excludes any overlapping writes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr().add(from), base.add(at as usize), n);
+            }
+            from += n;
+        }
+        crate::bufobj::sent(self.object, self.why, bytes);
+        if matches!(self.why, crate::bufobj::Sent::Close) {
+            COUNTS[0].fetch_add(1, Relaxed);
+            COUNTS[1].fetch_add(bytes.len() as u64, Relaxed);
+        }
+    }
 }
 
 impl Drop for Write<'_> {
