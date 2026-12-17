@@ -7432,9 +7432,15 @@ fn with_in_air<R>(f: impl FnOnce(&InAirSnap) -> R) -> R {
     LOCAL.with(|cell| {
         let mut local = cell.borrow_mut();
         if local.0 != epoch || local.1.is_none() {
-            let snap = std::sync::Arc::clone(&*in_air_lock().read().unwrap_or_else(|e| e.into_inner()));
+            // Read the epoch and the snapshot under one read guard: the writer
+            // swaps the snapshot and bumps the epoch under the write lock, so
+            // the pair is consistent. Reloading the epoch after the guard is
+            // dropped could tag an old snapshot with a newer epoch and keep
+            // answering from it until the next change.
+            let guard = in_air_lock().read().unwrap_or_else(|e| e.into_inner());
             local.0 = IN_AIR_EPOCH.load(Ordering::Acquire);
-            local.1 = Some(snap);
+            local.1 = Some(std::sync::Arc::clone(&*guard));
+            drop(guard);
         }
         f(local.1.as_deref().unwrap())
     })
@@ -12633,13 +12639,14 @@ impl Host {
     fn copies_behind_queues(&self) {
         static UNORDERED: OnceLock<bool> = OnceLock::new();
         if *UNORDERED.get_or_init(|| {
-            let on = match std::env::var("LARP_PIECES_COPY_UNORDERED").ok() {
-                Some(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"),
-                None => false,
-            };
+            // Explicit opt-in only: an empty value, `auto` or a typo keeps the
+            // copies ordered.
+            let on = std::env::var("LARP_PIECES_COPY_UNORDERED")
+                .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
             tracing::info!(
                 ordered = !on,
-                "host copy queue: unordered relative to graphics/compute queues (LARP_PIECES_COPY_UNORDERED)"
+                "host copy queue: {} relative to graphics/compute queues (LARP_PIECES_COPY_UNORDERED=1 unorders)",
+                if on { "unordered" } else { "ordered" }
             );
             on
         }) {
