@@ -56,13 +56,13 @@ const SET_SETTING: u32 = 0x577D_D202;
 const GET_SETTING: u32 = 0x73BF_8338;
 
 /// The setting (the shader heap's size in bytes, a DWORD) and the least
-/// value written: 1 GiB (`0x4000_0000`).
+/// value written: 2 GiB (`0x8000_0000`).
 const SETTING: u32 = 0x001A_BC0F;
-const LEAST: u32 = 0x4000_0000;
+const LEAST: u32 = 0x8000_0000;
 
 /// The value to have for the setting, of the value the profile has (0 for
-/// none): at least [`LEAST`]. A size is not OR-ed with 1 GiB's bit: 2 GiB
-/// (`0x8000_0000`) set by hand would become 3 GiB, and 512 MiB 1.5 GiB.
+/// none): at least [`LEAST`]. A size is not OR-ed with the floor bit so
+/// larger hand-tuned values are preserved verbatim.
 const fn heap_value(before: u32) -> u32 {
     if before < LEAST { LEAST } else { before }
 }
@@ -460,9 +460,10 @@ mod tests {
     fn the_heap_is_raised_to_one_gib_and_a_bigger_one_is_kept() {
         assert_eq!(heap_value(0), LEAST, "no setting");
         assert_eq!(heap_value(512 << 20), LEAST, "512 MiB, the driver's default");
-        assert_eq!(heap_value(LEAST), LEAST, "1 GiB: nothing written");
-        assert_eq!(heap_value(2048 << 20), 2048 << 20, "2 GiB set by hand: not made 3 GiB");
-        assert_eq!(heap_value(1536 << 20), 1536 << 20);
+        assert_eq!(heap_value(1024 << 20), LEAST, "1 GiB raised to 2 GiB floor");
+        assert_eq!(heap_value(1536 << 20), LEAST, "1.5 GiB raised to 2 GiB floor");
+        assert_eq!(heap_value(LEAST), LEAST, "2 GiB: nothing written");
+        assert_eq!(heap_value(3072 << 20), 3072 << 20, "3 GiB set by hand: preserved");
         assert_eq!(heap_value(u32::MAX), u32::MAX);
     }
 }
