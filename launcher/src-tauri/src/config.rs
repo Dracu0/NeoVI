@@ -114,6 +114,7 @@ pub struct LaunchOptions {
     pub dstorage_cache_gb: Option<u64>,
     pub dstorage_staging_mb: Option<u32>,
     pub hdr_max_nits: Option<u32>,
+    pub hdr_paper_white: Option<u32>,
     pub keep_display_on: bool,
     pub ui_plane: bool,
     pub wait_spin_us: Option<u16>,
@@ -159,6 +160,7 @@ impl Default for LaunchOptions {
             dstorage_cache_gb: None,
             dstorage_staging_mb: None,
             hdr_max_nits: None,
+            hdr_paper_white: None,
             keep_display_on: true,
             ui_plane: true,
             wait_spin_us: None,
@@ -463,6 +465,12 @@ impl Config {
                 .hdr_max_nits
                 .is_none_or(|nits| (200..=10_000).contains(&nits)),
             "HDR peak brightness must be between 200 and 10000 nits"
+        );
+        ensure!(
+            options
+                .hdr_paper_white
+                .is_none_or(|nits| (80..=500).contains(&nits)),
+            "HDR paper white must be between 80 and 500 nits"
         );
         ensure!(
             options.wait_spin_us.is_none_or(|us| us <= 200),
@@ -864,6 +872,7 @@ mod tests {
         config.launch.dstorage_cache_gb = Some(4);
         config.launch.dstorage_staging_mb = Some(128);
         config.launch.hdr_max_nits = Some(1000);
+        config.launch.hdr_paper_white = Some(200);
         config.launch.keep_display_on = false;
         config.launch.ui_plane = false;
         config.launch.wait_spin_us = Some(50);
@@ -877,6 +886,9 @@ mod tests {
         config.launch.hdr_max_nits = Some(100);
         assert!(config.validate().is_err());
         config.launch.hdr_max_nits = None;
+        config.launch.hdr_paper_white = Some(50);
+        assert!(config.validate().is_err());
+        config.launch.hdr_paper_white = None;
         config.launch.wait_spin_us = Some(250);
         assert!(config.validate().is_err());
         config.launch.wait_spin_us = None;

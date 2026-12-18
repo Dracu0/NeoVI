@@ -464,6 +464,12 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     }
     return { disabled: false }
   }
+  if (key === 'hdrPaperWhite') {
+    if (settingValue('hdr') !== 'on') {
+      return { disabled: true, offHint: t('Turn on HDR10 above to adjust UI paper white.') }
+    }
+    return { disabled: false }
+  }
   if (key === 'motion_blur_limit' || key === 'motion_blur_scale') {
     if (settingValue('motion_blur') === 'off') {
       return { disabled: true, offHint: t('Motion blur is turned off.') }

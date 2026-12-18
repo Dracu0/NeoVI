@@ -70,6 +70,7 @@ export interface LaunchOptions {
   dstorageCacheGb: number | null
   dstorageStagingMb: number | null
   hdrMaxNits: number | null
+  hdrPaperWhite: number | null
   keepDisplayOn: boolean
   uiPlane: boolean
   waitSpinUs: number | null

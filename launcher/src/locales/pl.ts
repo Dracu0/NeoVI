@@ -1155,4 +1155,7 @@ export default {
   "Open Windows Security": "Otwórz Zabezpieczenia systemu Windows",
   "Windows Security opened. Scroll to Exclusions and add the listed folders.": "Otwarto Zabezpieczenia systemu Windows. Przewiń do Wykluczeń i dodaj wymienione foldery.",
   "Windows Security opened. Scroll to Exclusions and add the listed folders (paths copied to clipboard).": "Otwarto Zabezpieczenia systemu Windows. Przewiń do Wykluczeń i dodaj wymienione foldery (ścieżki skopiowano do schowka).",
+  "HDR Paper White": "Biel papieru HDR",
+  "SDR UI brightness in nits when HDR10 is on (80–500). Leave blank for Auto.": "Jasność interfejsu SDR w nitach przy włączonym HDR10 (80–500). Pozostaw puste dla opcji Auto.",
+  "Turn on HDR10 above to adjust UI paper white.": "Włącz powyżej HDR10, aby dostosować biel papieru interfejsu.",
 } satisfies Record<string, string>

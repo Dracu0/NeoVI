@@ -1371,4 +1371,7 @@ export default {
   "Open Windows Security": "Windows 보안 열기",
   "Windows Security opened. Scroll to Exclusions and add the listed folders.": "Windows 보안이 열렸습니다. 제외 항목으로 스크롤해 표시된 폴더를 추가하세요.",
   "Windows Security opened. Scroll to Exclusions and add the listed folders (paths copied to clipboard).": "Windows 보안이 열렸습니다. 제외 항목으로 스크롤해 표시된 폴더를 추가하세요 (경로가 클립보드에 복사됨).",
+  "HDR Paper White": "HDR 페이퍼 화이트",
+  "SDR UI brightness in nits when HDR10 is on (80–500). Leave blank for Auto.": "HDR10이 켜졌을 때 SDR UI 밝기(니트, 80–500). 자동을 사용하려면 비워 두세요.",
+  "Turn on HDR10 above to adjust UI paper white.": "UI 페이퍼 화이트를 조정하려면 위에서 HDR10을 켜세요.",
 } satisfies Record<string, string>

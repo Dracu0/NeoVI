@@ -1400,4 +1400,7 @@ export default {
   "Open Windows Security": "開啟 Windows 安全性",
   "Windows Security opened. Scroll to Exclusions and add the listed folders.": "已開啟 Windows 安全性。請捲動至「排除項目」並新增列出的資料夾。",
   "Windows Security opened. Scroll to Exclusions and add the listed folders (paths copied to clipboard).": "已開啟 Windows 安全性。請捲動至「排除項目」並新增列出的資料夾（路徑已複製到剪貼簿）。",
+  "HDR Paper White": "HDR 紙白亮度",
+  "SDR UI brightness in nits when HDR10 is on (80–500). Leave blank for Auto.": "開啟 HDR10 時 SDR 介面的亮度（尼特，80–500）。留空表示自動。",
+  "Turn on HDR10 above to adjust UI paper white.": "請先在上方開啟 HDR10 以調整介面紙白亮度。",
 } satisfies Record<string, string>

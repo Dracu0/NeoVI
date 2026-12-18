@@ -396,6 +396,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_DSTORAGE_CACHE_GB",
     "LARP_DSTORAGE_STAGING_MB",
     "LARP_HDR_MAX_NITS",
+    "LARP_HDR_PAPER_WHITE",
     "LARP_KEEP_DISPLAY_ON",
     "LARP_UI_PLANE",
     "LARP_WAIT_SPIN_US",
@@ -702,6 +703,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     }
     if let Some(nits) = launch.hdr_max_nits {
         child.env("LARP_HDR_MAX_NITS", nits.to_string());
+    }
+    if let Some(nits) = launch.hdr_paper_white {
+        child.env("LARP_HDR_PAPER_WHITE", nits.to_string());
     }
     if !launch.keep_display_on {
         child.env("LARP_KEEP_DISPLAY_ON", "0");
@@ -2526,6 +2530,7 @@ mod tests {
         launch.dstorage_cache_gb = Some(4);
         launch.dstorage_staging_mb = Some(128);
         launch.hdr_max_nits = Some(1000);
+        launch.hdr_paper_white = Some(200);
         launch.keep_display_on = false;
         launch.ui_plane = false;
         launch.wait_spin_us = Some(50);
@@ -2545,6 +2550,7 @@ mod tests {
             "LARP_DSTORAGE_CACHE_GB",
             "LARP_DSTORAGE_STAGING_MB",
             "LARP_HDR_MAX_NITS",
+            "LARP_HDR_PAPER_WHITE",
             "LARP_KEEP_DISPLAY_ON",
             "LARP_UI_PLANE",
             "LARP_WAIT_SPIN_US",

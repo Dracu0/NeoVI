@@ -1155,4 +1155,7 @@ export default {
   "Open Windows Security": "Windows Güvenliğini Aç",
   "Windows Security opened. Scroll to Exclusions and add the listed folders.": "Windows Güvenliği açıldı. Dışlamalar bölümüne inip listelenen klasörleri ekleyin.",
   "Windows Security opened. Scroll to Exclusions and add the listed folders (paths copied to clipboard).": "Windows Güvenliği açıldı. Dışlamalar bölümüne inip listelenen klasörleri ekleyin (yollar panoya kopyalandı).",
+  "HDR Paper White": "HDR Kağıt Beyazı",
+  "SDR UI brightness in nits when HDR10 is on (80–500). Leave blank for Auto.": "HDR10 açıkken SDR arayüz parlaklığı (nit, 80–500). Otomatik için boş bırakın.",
+  "Turn on HDR10 above to adjust UI paper white.": "Arayüz kağıt beyazını ayarlamak için yukarıdan HDR10’u açın.",
 } satisfies Record<string, string>
