@@ -1670,6 +1670,21 @@ impl Presenting {
     /// Waits until every list of ours has run (bounded: a removed device
     /// never signals).
     fn wait(&self) {
+        // SAFETY: our fence; fast-path return when already completed or removed.
+        let done = unsafe { self.fence.GetCompletedValue() };
+        if done == u64::MAX || done >= self.sent {
+            return;
+        }
+        if let Some(ev) = WinEvent::new() {
+            // SAFETY: our fence and an owned auto-reset Win32 event handle.
+            if unsafe { self.fence.SetEventOnCompletion(self.sent, ev.handle()) }.is_ok() {
+                // SAFETY: bounded 2 s wait on `ev`, which outlives the call.
+                let _ = unsafe {
+                    windows::Win32::System::Threading::WaitForSingleObject(ev.handle(), 2_000)
+                };
+                return;
+            }
+        }
         let until = Instant::now() + Duration::from_secs(2);
         while Instant::now() < until {
             // SAFETY: our fence.
