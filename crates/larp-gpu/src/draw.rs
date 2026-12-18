@@ -1365,7 +1365,7 @@ impl PromotedTableSlot {
 
 /// Opt-in per-list cache for read-only promoted bindings (UP-070, adapted
 /// from skuza-oss/vodka 24c529afd3, GPL-3.0-or-later).
-const PROMOTED_STAGE_SETS: usize = 32;
+const PROMOTED_STAGE_SETS: usize = 64;
 const PROMOTED_STAGE_WAYS: usize = 2;
 const PROMOTED_STAGE_MAX_TABLES: usize = 4;
 const PROMOTED_STAGE_MAX_ARGS: usize = 24;
@@ -1456,7 +1456,7 @@ struct PromotedStageCache {
     generation: u32,
     /// One bit per set names its most recently used way. A hit can change
     /// the eviction order without moving either entry or its root arguments.
-    recent_ways: u32,
+    recent_ways: u64,
     sets: Option<Box<[[PromotedStageEntry; PROMOTED_STAGE_WAYS]; PROMOTED_STAGE_SETS]>>,
 }
 
@@ -1578,7 +1578,7 @@ impl PromotedStageCache {
     #[inline]
     fn recent_way(&self, set: usize) -> usize {
         const _: () =
-            assert!(PROMOTED_STAGE_WAYS == 2 && PROMOTED_STAGE_SETS <= u32::BITS as usize);
+            assert!(PROMOTED_STAGE_WAYS == 2 && PROMOTED_STAGE_SETS <= u64::BITS as usize);
         ((self.recent_ways >> set) & 1) as usize
     }
 
@@ -1605,7 +1605,7 @@ impl PromotedStageCache {
                 && entry.matches_tables(roots, table_slots)
             {
                 if way_idx != recent {
-                    self.recent_ways ^= 1 << set_idx;
+                    self.recent_ways ^= 1u64 << set_idx;
                 }
                 return Some((set_idx, way_idx));
             }
@@ -1637,7 +1637,7 @@ impl PromotedStageCache {
         {
             recent
         } else {
-            self.recent_ways ^= 1 << set_idx;
+            self.recent_ways ^= 1u64 << set_idx;
             recent ^ 1
         };
         ways[dest] = entry;
