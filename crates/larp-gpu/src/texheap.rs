@@ -493,14 +493,24 @@ pub(crate) fn trim_empty() -> u64 {
 /// Refreshes card-memory figures (which syncs D3D12MA's over-budget flag under
 /// `cardmem::LOOK`) and releases empty retained texture-pool blocks whenever
 /// card usage exceeds `target` (`f.used > f.target()`), or past `placement_cap`
-/// on `<= 6656 MiB` adapters (`cardmem::is_small_vram`).
+/// on `<= 6656 MiB` adapters (`cardmem::is_small_vram`), or when Windows commit
+/// headroom drops below 2 GiB (`LARP_COMMIT_PRESSURE`, default on).
 pub(crate) fn trim_empty_if_over_target() -> u64 {
+    const COMMIT_LOW_BYTES: u64 = 2 << 30;
+    static COMMIT_TRIM: OnceLock<bool> = OnceLock::new();
+    let commit_trim = *COMMIT_TRIM.get_or_init(|| {
+        !std::env::var("LARP_COMMIT_PRESSURE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    });
     let small_vram = crate::cardmem::is_small_vram();
     let over = crate::cardmem::figures().is_some_and(|f| {
         (f.budget != 0 && f.used > f.target())
             || (small_vram && crate::cardmem::over_placement_cap(f))
     });
-    if !over {
+    let commit_tight = commit_trim
+        && crate::host::available_commit_headroom().is_some_and(|avail| avail < COMMIT_LOW_BYTES);
+    if !over && !commit_tight {
         return 0;
     }
     trim_empty()

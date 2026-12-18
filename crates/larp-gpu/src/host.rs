@@ -8838,8 +8838,23 @@ fn relay_worker() {
                         wait_card(event, "the relay");
                     })
                 };
-                if waited.is_err() {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
+                if let Err(err) = waited {
+                    // SAFETY: plain device query.
+                    let removed = unsafe { host.device.GetDeviceRemovedReason() };
+                    if let Err(reason) = removed {
+                        static LOGGED: std::sync::atomic::AtomicBool =
+                            std::sync::atomic::AtomicBool::new(false);
+                        if !LOGGED.swap(true, Ordering::Relaxed) {
+                            tracing::error!(
+                                error = %err,
+                                reason = %reason,
+                                "relay: fence wait failed on removed device"
+                            );
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
                 }
                 RELAY_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
