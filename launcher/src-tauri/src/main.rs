@@ -161,8 +161,10 @@ async fn core_build_id(larp_exe: PathBuf) -> Option<String> {
 }
 
 #[tauri::command]
-fn check_path(key: String, path: PathBuf) -> Reply<()> {
-    reply(validate_path(&key, &path))
+async fn check_path(key: String, path: PathBuf) -> Reply<()> {
+    async_runtime::spawn_blocking(move || reply(validate_path(&key, &path)))
+        .await
+        .map_err(|e| format!("Path check task failed: {e}"))?
 }
 
 // The mutex serializes saves. A transition to frozen waits for the last
@@ -205,55 +207,85 @@ fn updater_drains_saves_rejects_late_writes_and_reopens_only_on_failure() {
 }
 
 #[tauri::command]
-fn save_config(state: State<'_, Launcher>, config: Config) -> Reply<()> {
-    let _lock = settings_write(&state.settings_io)?;
-    reply(config.save(&state.base))
+async fn save_config(state: State<'_, Launcher>, config: Config) -> Reply<()> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        let _lock = settings_write(&state.settings_io)?;
+        reply(config.save(&state.base))
+    })
+    .await
+    .map_err(|e| format!("Save config task failed: {e}"))?
 }
 
 #[tauri::command]
-fn load_settings(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<Values> {
-    let _lock = state.settings_io.lock().unwrap();
-    reply(config::data_dir(&data_dir).and_then(|dir| settings::load(&dir)))
+async fn load_settings(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<Values> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        let _lock = state.settings_io.lock().unwrap();
+        reply(config::data_dir(&data_dir).and_then(|dir| settings::load(&dir)))
+    })
+    .await
+    .map_err(|e| format!("Load settings task failed: {e}"))?
 }
 
 #[tauri::command]
-fn save_settings(state: State<'_, Launcher>, data_dir: PathBuf, changes: Values) -> Reply<Values> {
-    let _lock = settings_write(&state.settings_io)?;
-    reply(config::data_dir(&data_dir).and_then(|dir| settings::save(&dir, &changes)))
+async fn save_settings(state: State<'_, Launcher>, data_dir: PathBuf, changes: Values) -> Reply<Values> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        let _lock = settings_write(&state.settings_io)?;
+        reply(config::data_dir(&data_dir).and_then(|dir| settings::save(&dir, &changes)))
+    })
+    .await
+    .map_err(|e| format!("Save settings task failed: {e}"))?
 }
 
 #[tauri::command]
-fn load_bindings(
+async fn load_bindings(
     state: State<'_, Launcher>,
     bindings_path: PathBuf,
     game_dir: PathBuf,
 ) -> Reply<bindings::BindingsPayload> {
-    let _lock = state.settings_io.lock().unwrap();
-    let target = bindings::resolve_path(&bindings_path, &game_dir, &state.base);
-    reply(bindings::load(&target))
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        let _lock = state.settings_io.lock().unwrap();
+        let target = bindings::resolve_path(&bindings_path, &game_dir, &state.base);
+        reply(bindings::load(&target))
+    })
+    .await
+    .map_err(|e| format!("Load bindings task failed: {e}"))?
 }
 
 #[tauri::command]
-fn save_bindings(
+async fn save_bindings(
     state: State<'_, Launcher>,
     bindings_path: PathBuf,
     game_dir: PathBuf,
     bindings: bindings::Bindings,
 ) -> Reply<bindings::BindingsPayload> {
-    let _lock = settings_write(&state.settings_io)?;
-    let target = bindings::resolve_path(&bindings_path, &game_dir, &state.base);
-    reply(bindings::save(&target, bindings))
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        let _lock = settings_write(&state.settings_io)?;
+        let target = bindings::resolve_path(&bindings_path, &game_dir, &state.base);
+        reply(bindings::save(&target, bindings))
+    })
+    .await
+    .map_err(|e| format!("Save bindings task failed: {e}"))?
 }
 
 #[tauri::command]
-fn reset_bindings(
+async fn reset_bindings(
     state: State<'_, Launcher>,
     bindings_path: PathBuf,
     game_dir: PathBuf,
 ) -> Reply<bindings::BindingsPayload> {
-    let _lock = settings_write(&state.settings_io)?;
-    let target = bindings::resolve_path(&bindings_path, &game_dir, &state.base);
-    reply(bindings::reset(&target))
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        let _lock = settings_write(&state.settings_io)?;
+        let target = bindings::resolve_path(&bindings_path, &game_dir, &state.base);
+        reply(bindings::reset(&target))
+    })
+    .await
+    .map_err(|e| format!("Reset bindings task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -419,22 +451,29 @@ async fn pc_fix(state: State<'_, Launcher>, config: Config, id: String) -> Reply
 }
 
 #[tauri::command]
-fn find_saves(data_dir: PathBuf, extra: Option<PathBuf>) -> Vec<pcsetup::SaveSource> {
-    pcsetup::find_saves(&data_dir, extra.as_deref())
+async fn find_saves(data_dir: PathBuf, extra: Option<PathBuf>) -> Vec<pcsetup::SaveSource> {
+    async_runtime::spawn_blocking(move || pcsetup::find_saves(&data_dir, extra.as_deref()))
+        .await
+        .unwrap_or_default()
 }
 
 #[tauri::command]
-fn import_saves(state: State<'_, Launcher>, source: PathBuf, data_dir: PathBuf) -> Reply<String> {
-    // Match start_process's lock order and hold both locks through the swap.
-    let _operation = state
-        .operations
-        .try_lock()
-        .map_err(|_| "Another launcher operation is in progress".to_owned())?;
-    let _settings = state.settings_io.lock().unwrap();
-    if state.runner.busy() {
-        return Err("Stop the current operation before importing saves.".into());
-    }
-    reply(save_import::import_saves(&source, &data_dir))
+async fn import_saves(state: State<'_, Launcher>, source: PathBuf, data_dir: PathBuf) -> Reply<String> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        // Match start_process's lock order and hold both locks through the swap.
+        let _operation = state
+            .operations
+            .try_lock()
+            .map_err(|_| "Another launcher operation is in progress".to_owned())?;
+        let _settings = state.settings_io.lock().unwrap();
+        if state.runner.busy() {
+            return Err("Stop the current operation before importing saves.".into());
+        }
+        reply(save_import::import_saves(&source, &data_dir))
+    })
+    .await
+    .map_err(|e| format!("Import saves task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -458,8 +497,16 @@ fn open_link(name: String) -> Reply<()> {
 }
 
 #[tauri::command]
-fn list_mods(config: Config) -> mods::ModList {
-    mods::list(&config)
+async fn list_mods(config: Config) -> mods::ModList {
+    async_runtime::spawn_blocking(move || mods::list(&config))
+        .await
+        .unwrap_or_else(|_| mods::ModList {
+            folders: Vec::new(),
+            mods: Vec::new(),
+            vise: None,
+            no_mods: false,
+            warnings: Vec::new(),
+        })
 }
 
 // Serialize changes with Play, shader preparation, save imports and updates.
@@ -473,23 +520,34 @@ fn change_mod<T>(state: &Launcher, change: impl FnOnce() -> Result<T>) -> Reply<
 }
 
 #[tauri::command]
-fn check_mods_dir(config: Config, path: PathBuf) -> Reply<PathBuf> {
-    reply(mods::validate_extra_dir(&config, &path))
+async fn check_mods_dir(config: Config, path: PathBuf) -> Reply<PathBuf> {
+    async_runtime::spawn_blocking(move || reply(mods::validate_extra_dir(&config, &path)))
+        .await
+        .map_err(|e| format!("Check mods folder task failed: {e}"))?
 }
 
 #[tauri::command]
-fn toggle_mod(state: State<'_, Launcher>, config: Config, path: PathBuf, enabled: bool) -> Reply<PathBuf> {
-    change_mod(&state, || mods::set_enabled(&config, &path, enabled))
+async fn toggle_mod(state: State<'_, Launcher>, config: Config, path: PathBuf, enabled: bool) -> Reply<PathBuf> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || change_mod(&state, || mods::set_enabled(&config, &path, enabled)))
+        .await
+        .map_err(|e| format!("Toggle mod task failed: {e}"))?
 }
 
 #[tauri::command]
-fn toggle_vise(state: State<'_, Launcher>, config: Config, enabled: bool) -> Reply<()> {
-    change_mod(&state, || mods::set_vise_enabled(&config, enabled))
+async fn toggle_vise(state: State<'_, Launcher>, config: Config, enabled: bool) -> Reply<()> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || change_mod(&state, || mods::set_vise_enabled(&config, enabled)))
+        .await
+        .map_err(|e| format!("Toggle VISE task failed: {e}"))?
 }
 
 #[tauri::command]
-fn toggle_vise_item(state: State<'_, Launcher>, config: Config, kind: String, name: String, enabled: bool) -> Reply<()> {
-    change_mod(&state, || mods::set_vise_item_enabled(&config, &kind, &name, enabled))
+async fn toggle_vise_item(state: State<'_, Launcher>, config: Config, kind: String, name: String, enabled: bool) -> Reply<()> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || change_mod(&state, || mods::set_vise_item_enabled(&config, &kind, &name, enabled)))
+        .await
+        .map_err(|e| format!("Toggle VISE item task failed: {e}"))?
 }
 
 #[tauri::command]
