@@ -153,6 +153,19 @@
 .shader-counter { padding-inline-start: 15px; }
 .shader-counter:first-child { padding: 0; }
 .shader-counter dd { font-weight: 650; }
+.vram-fit { margin-top: 12px; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border); background: color-mix(in srgb, var(--bg) 45%, var(--bg-elevated)); display: grid; gap: 8px; }
+.vram-fit.is-warn { border-color: color-mix(in srgb, var(--warn) 42%, var(--border)); }
+.vram-fit.is-bad { border-color: color-mix(in srgb, var(--danger) 48%, var(--border)); }
+.vram-fit-head { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; justify-content: space-between; font-size: 12.5px; }
+.vram-fit-title { font-weight: 620; color: var(--fg); }
+.vram-fit-meta { display: inline-flex; align-items: center; gap: 8px; color: var(--fg-muted); margin-inline-end: auto; }
+.vram-fit-badge { font-size: 11px; font-weight: 640; padding: 2px 7px; border-radius: 999px; }
+.vram-fit-badge.is-ok { background: color-mix(in srgb, var(--ok, #34d399) 16%, transparent); color: var(--ok, #34d399); }
+.vram-fit-badge.is-warn { background: color-mix(in srgb, var(--warn) 18%, transparent); color: var(--warn); }
+.vram-fit-badge.is-bad { background: color-mix(in srgb, var(--danger) 18%, transparent); color: var(--danger); }
+.vram-fit-fill.is-ok { background: var(--ok, #34d399); }
+.vram-fit-fill.is-warn { background: var(--warn); }
+.vram-fit-fill.is-bad { background: var(--danger); }
 @media (max-width: 850px) {
   .quick-grid { gap: 13px; }
   .quick-item { grid-column: span 3; }

@@ -1,4 +1,6 @@
 import { rtxSeries, runtimePlan, vendor } from './runtimePlan'
+import { detectCacheImpact, renderReleaseNotesHtml } from './changelog'
+import { estimateVramFit, planVramTrim } from './vramFit'
 import {
   coreBuildMismatch,
   evaluateCompileWarnings,
@@ -169,6 +171,7 @@ let updateInstalling = false
 let updateRevision = 0
 let updateProgress: UpdateProgress | undefined
 let updateDismissed = false
+let updateNotesOpen = false
 let packages: Package[] = []
 let runtimesChecked = false
 let runtimeRequest = 0
@@ -1421,6 +1424,80 @@ function backendChoice(key: 'upscaler' | 'frame_generator', disabled = false): s
   </div>`
 }
 
+function currentVramInput() {
+  return {
+    vramBytes: hardware?.vramBytes,
+    consoleProfile: config.launch.console,
+    resolution: config.launch.resolution,
+    upscaler: settingValue('upscaler'),
+    upscalerMode: settingValue('upscaler_mode'),
+    rayReconstruction: settingValue('ray_reconstruction'),
+    frameGeneration: settingValue('frame_generation'),
+    keptMipsMb: config.launch.keptMipsMb,
+  }
+}
+
+function renderVramFitBarHtml(): string {
+  const fit = estimateVramFit(currentVramInput())
+  if (!fit) return ''
+  const badge =
+    fit.tone === 'ok'
+      ? t('Fits comfortably')
+      : fit.tone === 'warn'
+        ? t('Tight VRAM fit')
+        : t('Over VRAM budget')
+  return `
+    <div class="vram-fit is-${fit.tone}" role="region" aria-label="${tx('Estimated VRAM')}">
+      <div class="vram-fit-head">
+        <span class="vram-fit-title">${tx('Estimated VRAM')}</span>
+        <span class="vram-fit-meta">
+          <span class="vram-fit-badge is-${fit.tone}">${esc(badge)}</span>
+          <bdi dir="ltr">${tx('{0} / {1} GB est.', fit.estimatedGb.toFixed(1), fit.budgetGb.toFixed(1))}</bdi>
+        </span>
+        ${fit.canTrim ? `<button type="button" class="btn sm ghost" data-action="trim-vram">${tx('Trim to fit')}</button>` : ''}
+      </div>
+      <div class="progress-track vram-fit-track" role="progressbar" aria-valuenow="${fit.percent}" aria-valuemin="0" aria-valuemax="100">
+        <div class="progress-fill vram-fit-fill is-${fit.tone}" style="width:${fit.percent}%"></div>
+      </div>
+    </div>`
+}
+
+function applyVramTrim(): void {
+  const input = currentVramInput()
+  const plan = planVramTrim(input)
+  let configChanged = false
+  if (plan.console && config.launch.console !== plan.console) {
+    config.launch.console = plan.console
+    configChanged = true
+  }
+  if (plan.keptMipsMb !== undefined && config.launch.keptMipsMb !== plan.keptMipsMb) {
+    config.launch.keptMipsMb = plan.keptMipsMb
+    configChanged = true
+  }
+  let settingsChanged = false
+  if (plan.ray_reconstruction) {
+    values.ray_reconstruction = plan.ray_reconstruction
+    pendingSettingWrites.ray_reconstruction = plan.ray_reconstruction
+    settingsChanged = true
+  }
+  if (plan.upscaler_mode) {
+    values.upscaler_mode = plan.upscaler_mode
+    pendingSettingWrites.upscaler_mode = plan.upscaler_mode
+    settingsChanged = true
+  }
+  if (plan.frame_generation) {
+    values.frame_generation = plan.frame_generation
+    pendingSettingWrites.frame_generation = plan.frame_generation
+    settingsChanged = true
+  }
+  const vramText = hardware?.vramBytes ? formatBytes(hardware.vramBytes) : ''
+  const msg = t('Settings trimmed to fit {0} VRAM.', vramText)
+  if (configChanged) void saveConfig(msg).catch(() => undefined)
+  if (settingsChanged) void flushSettingWrites(msg)
+  if (!configChanged && !settingsChanged) setNotice(msg)
+  updateQuickGraphics()
+}
+
 function renderQuickGraphicsInner(): string {
   const up = settingValue('upscaler')
   const fg = settingValue('frame_generation')
@@ -1456,6 +1533,7 @@ function renderQuickGraphicsInner(): string {
         renderSegmentedHtml('setting', 'frame_generation', fg, frameGenerationOptions()) +
         backendChoice('frame_generator', fgOff), frameHint)}
     </div>
+    ${renderVramFitBarHtml()}
     ${renderXessBannerOnPlay()}
     ${renderMfgBannerOnPlay()}`
 }
@@ -4768,7 +4846,15 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     case 'dismiss-update':
       updateDismissed = true
+      updateNotesOpen = false
       drawUpdateUi()
+      break
+    case 'toggle-update-notes':
+      updateNotesOpen = !updateNotesOpen
+      drawUpdateUi()
+      break
+    case 'trim-vram':
+      applyVramTrim()
       break
   }
 }
@@ -4855,19 +4941,32 @@ function drawUpdateUi(): void {
   if (updateInfo?.updateAvailable) {
     const sizeText = updateInfo.assetSize ? ` · ${formatBytes(updateInfo.assetSize)}` : ''
     const busy = isBusyProcess() || runtimeBusy || modsBusy || !!setupBusy
+    const notesHtml = renderReleaseNotesHtml(updateInfo.notes)
+    const impact = detectCacheImpact(updateInfo.notes)
+    const impactPill =
+      impact === 'rebuild'
+        ? `<span class="cache-impact-pill is-warn">${tx('Shader cache rebuild')}</span>`
+        : impact === 'none'
+          ? `<span class="cache-impact-pill is-ok">${tx('No shader rebuild')}</span>`
+          : ''
     banner.innerHTML = `
       <div class="update-banner-head">
         <div class="update-banner-copy">
-          <strong>${tx('NeoVI v{0} is available', updateInfo.latestVersion)}</strong>
+          <div class="update-banner-title-row">
+            <strong>${tx('NeoVI v{0} is available', updateInfo.latestVersion)}</strong>
+            ${impactPill}
+          </div>
           <small>${tx('Installed v{0}{1} · Verified with SHA-256 from {2}', updateInfo.currentVersion, sizeText, updateInfo.source ?? 'GitHub')}</small>
         </div>
         <div class="update-banner-actions">
+          ${notesHtml ? `<button type="button" class="btn sm ghost" data-action="toggle-update-notes" aria-expanded="${updateNotesOpen}">${updateNotesOpen ? tx('Hide notes') : tx('Release notes')}</button>` : ''}
           <button type="button" class="btn sm ghost" data-action="dismiss-update">${tx('Later')}</button>
           <button type="button" class="btn sm primary" data-action="install-update"${busy ? ' disabled' : ''}>
             <span>${tx('Update & Restart')}</span>
           </button>
         </div>
-      </div>`
+      </div>
+      ${notesHtml && updateNotesOpen ? `<div class="update-notes">${notesHtml}</div>` : ''}`
   }
 }
 
@@ -4910,6 +5009,7 @@ async function showPreviousVersions(): Promise<void> {
       <select class="select-native" aria-label="${tx('Choose a version')}"></select>
       <span class="select-chevron">${icons.chevron}</span>
     </div>
+    <div class="version-notes" hidden></div>
     <div class="version-actions">
       <button class="btn" type="button" autofocus>${tx('Cancel')}</button>
       <button class="btn primary" type="button" hidden disabled>${tx('Roll back')}</button>
@@ -4940,8 +5040,19 @@ async function showPreviousVersions(): Promise<void> {
       option.dir = 'ltr'
       picker.add(option)
     }
+    const notesBox = dialog.querySelector<HTMLElement>('.version-notes')
     picker.parentElement!.hidden = next.hidden = false
-    picker.onchange = () => { next.disabled = !picker.value }
+    picker.onchange = () => {
+      next.disabled = !picker.value
+      if (notesBox) {
+        const chosen = versions.find(v => v.latestVersion === picker.value)
+        const html = chosen?.notes && typeof renderReleaseNotesHtml === 'function'
+          ? renderReleaseNotesHtml(chosen.notes, 24)
+          : ''
+        notesBox.innerHTML = html
+        notesBox.hidden = !html
+      }
+    }
     picker.focus()
     next.onclick = () => {
       const version = picker.value
@@ -4949,6 +5060,7 @@ async function showPreviousVersions(): Promise<void> {
       title.textContent = t('Install NeoVI v{0}?', version)
       status.textContent = t('This replaces NeoVI and its launcher. Your game and saves stay in place. Older versions may ignore newer settings.')
       picker.parentElement!.hidden = true
+      if (notesBox) notesBox.hidden = true
       next.textContent = t('Install and restart')
       cancel.focus()
       next.onclick = event => {
