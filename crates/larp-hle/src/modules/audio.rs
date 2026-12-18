@@ -453,6 +453,7 @@ const SAMPLE_RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
 
 struct Tuning {
     priority: bool,
+    mmcss: bool,
     lead_ms: u32,
     hold: Duration,
     refill: bool,
@@ -479,8 +480,14 @@ fn tuning() -> &'static Tuning {
                 },
             }
         };
+        let opt_in = |name| {
+            std::env::var(name).is_ok_and(|value| {
+                matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true")
+            })
+        };
         Tuning {
             priority: enabled("LARP_AUDIO_PRIORITY"),
+            mmcss: opt_in("LARP_AUDIO_MMCSS"),
             lead_ms: millis("LARP_AUDIO_BUFFER_MS", 60, 500),
             hold: Duration::from_millis(u64::from(millis("LARP_XMA_HOLD_MS", 50, 1000))),
             refill: enabled("LARP_XMA_REFILL"),
@@ -488,9 +495,8 @@ fn tuning() -> &'static Tuning {
     })
 }
 
-/// Requests time-critical priority and MMCSS Pro Audio for the calling thread
-/// on >12T CPUs, or HIGHEST (+2) without MMCSS on <=12T CPUs so XMA decoding
-/// stays above Render/Subrender (+1) without starving them at TIME_CRITICAL.
+/// Requests time-critical priority on >12T CPUs (or HIGHEST on <=12T CPUs)
+/// and opt-in MMCSS Pro Audio (`LARP_AUDIO_MMCSS=1`) for the calling thread.
 fn raise_for_audio() {
     use windows_sys::Win32::System::Threading::{
         GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
@@ -506,6 +512,7 @@ fn raise_for_audio() {
     // SAFETY: the pseudo-handle refers to the calling thread.
     let raised = unsafe { SetThreadPriority(GetCurrentThread(), target) != 0 };
     let mmcss = !small_cpu
+        && tuning().mmcss
         && crate::host::function("avrt.dll", "AvSetMmThreadCharacteristicsW").is_some_and(
             |address| {
                 type SetCharacteristics =
@@ -1451,6 +1458,7 @@ fn wake_decoder_slot(index: u32) {
                 .spawn(move || {
                     let workers = DECODERS.wait().len();
                     super::placement::console_float_mode();
+                    super::placement::disable_current_thread_ecoqos();
                     // Place XMA decoder off LP-E cores on hybrid CPUs via SetThreadSelectedCpuSets.
                     // SAFETY: GetCurrentThread returns the calling worker's pseudo-handle.
                     let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThread() };
@@ -1770,6 +1778,7 @@ mod tests {
         let ring = Mutex::new(Taken::default());
         let tuning = Tuning {
             priority: false,
+            mmcss: false,
             lead_ms: 60,
             hold: Duration::from_secs(1),
             refill: true,
@@ -1920,6 +1929,7 @@ mod tests {
         let context = Context(words.as_mut_ptr());
         let mut tuning = Tuning {
             priority: false,
+            mmcss: false,
             lead_ms: 60,
             hold: Duration::from_secs(60),
             refill: true,

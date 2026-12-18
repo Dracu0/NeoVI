@@ -552,6 +552,12 @@ fn current_thread() -> *mut c_void {
     host!("kernel32.dll", "GetCurrentThread": extern "system" fn() -> *mut c_void)()
 }
 
+/// Opts the calling thread out of Windows 11 EcoQoS execution-speed throttling
+/// (`LARP_DISABLE_ECOQOS`, default on).
+pub(crate) fn disable_current_thread_ecoqos() {
+    disable_thread_ecoqos(current_thread());
+}
+
 /// Binds the calling thread, one that runs title code, where the title's
 /// threads run and sets the console's floating-point mode. Called first by such a thread.
 pub fn title_thread() {

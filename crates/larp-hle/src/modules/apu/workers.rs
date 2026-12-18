@@ -154,8 +154,17 @@ where
                 .name(format!("larp-{name}-{i}"))
                 .spawn(move || {
                     crate::modules::placement::console_float_mode();
+                    crate::modules::placement::disable_current_thread_ecoqos();
                     // SAFETY: this thread's own pseudo handle.
-                    let raised = unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+                    let thread = unsafe { GetCurrentThread() };
+                    #[cfg(windows)]
+                    larp_core::thread_policy::place_audio_thread(
+                        thread,
+                        larp_core::thread_policy::AudioThread::OpusDsp,
+                        name,
+                    );
+                    // SAFETY: this thread's own pseudo handle.
+                    let raised = unsafe { SetThreadPriority(thread, priority) };
                     if raised == 0 && Config::get().timing {
                         tracing::warn!(
                             pool = name,
