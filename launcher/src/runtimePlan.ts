@@ -13,10 +13,46 @@ export function vendor(gpu?: Hardware): 'nvidia' | 'amd' | 'intel' | 'unknown' {
   return 'unknown'
 }
 
+// Kept in sync with `crates/larp-gpu/src/dlss/nr/runtime.rs::workstation_card`.
+// Workstation numbers overlap across architectures, so require full family branding
+// (never bare "RTX 5000").
+function workstationRtxSeries(words: string[]): 50 | 40 | 30 | null {
+  const joined = words.join(' ')
+  if (
+    joined === 'PRO 6000 BLACKWELL WORKSTATION EDITION' ||
+    joined === 'PRO 6000 BLACKWELL MAX-Q WORKSTATION EDITION' ||
+    joined === 'PRO 4000 BLACKWELL SFF EDITION'
+  ) {
+    return 50
+  }
+  const base = [...words]
+  if (base.length >= 2 && (base[base.length - 2] === 'LAPTOP' || base[base.length - 2] === 'MOBILE') && base[base.length - 1] === 'GPU') {
+    base.splice(-2, 2)
+  } else if (base.length >= 1 && (base[base.length - 1] === 'LAPTOP' || base[base.length - 1] === 'MOBILE')) {
+    base.pop()
+  }
+  const norm = base.join(' ')
+  if (/^(?:A400|A500|A1000|A2000|A3000|A4000|A4500|A5000|A5500|A6000|A1000 6GB|A2000 (?:8GB|12GB)|A3000 12GB)$/.test(norm)) {
+    return 30
+  }
+  if (/^(?:(?:2000|3000|3500|4000|5000|6000) ADA|4000 SFF ADA)(?: GENERATION)?$/.test(norm)) {
+    return 40
+  }
+  if (/^PRO (?:500|1000|2000|3000|4000|4500|5000|6000) BLACKWELL(?: GENERATION)?$/.test(norm)) {
+    return 50
+  }
+  return null
+}
+
 export function rtxSeries(gpu?: Hardware): 50 | 40 | 30 | 20 | null {
   if (vendor(gpu) !== 'nvidia') return null
-  const match = /(?:^|\s)GeForce\s+RTX\s+([2-5])0[1-9]\d(?:\s*(?:Ti|D|SUPER))?(?:\s|$)/i.exec(gpu?.gpu ?? '')
-  return match ? (Number(match[1]) * 10 as 50 | 40 | 30 | 20) : null
+  const name = (gpu?.gpu ?? '').trim()
+  const match = /(?:^|\s)GeForce\s+RTX\s+([2-5])0[1-9]\d(?:\s*(?:Ti|D|SUPER))?(?:\s|$)/i.exec(name)
+  if (match) return Number(match[1]) * 10 as 50 | 40 | 30 | 20
+  const words = name.toUpperCase().split(/\s+/).filter(Boolean)
+  if (words[0] === 'RTX') return workstationRtxSeries(words.slice(1))
+  if (words[0] === 'NVIDIA' && words[1] === 'RTX') return workstationRtxSeries(words.slice(2))
+  return null
 }
 
 interface Selection {

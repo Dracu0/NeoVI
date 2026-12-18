@@ -5357,7 +5357,7 @@ function wireEvents(): void {
   })
 
   window.setInterval(() => {
-    if (!document.hidden && !settingsInFlight && (tab === 'Settings' || tab === 'Play')) {
+    if (!document.hidden && process?.active && !settingsInFlight && (tab === 'Settings' || tab === 'Play')) {
       void refreshSettings()
     }
   }, 2500)
