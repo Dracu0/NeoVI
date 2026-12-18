@@ -4,7 +4,7 @@ function Get-NeoHistory($Workspace) {
         $base = $Workspace.$kind
         if (-not (Test-Path -LiteralPath $base)) { continue }
         foreach ($versionDir in Get-ChildItem -LiteralPath $base -Directory) {
-            if ($versionDir.Name -notmatch '^v\d+\.\d+\.\d+$') { continue }
+            if ($versionDir.Name -notmatch '^v\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?$') { continue }
             foreach ($dir in Get-ChildItem -LiteralPath $versionDir.FullName -Directory) {
                 if ($dir.Name.StartsWith('.')) { continue }
                 $file = Join-Path $dir.FullName 'release-manifest.json'
@@ -34,7 +34,7 @@ function Resolve-NeoPackage($Workspace, [string]$From) {
         $match = Get-NeoHistory $Workspace | Where-Object {
             $_.Kind -eq 'Builds' -and $_.Local -and $_.Version -eq $version
         } | Sort-Object Id -Descending | Select-Object -First 1
-    } elseif ($From -match '^v\d+\.\d+\.\d+$') {
+    } elseif ($From -match '^v\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?$') {
         $match = Get-NeoHistory $Workspace | Where-Object {
             $_.Kind -eq 'Releases' -and $_.Version -eq $From
         } | Sort-Object Built, Id -Descending | Select-Object -First 1
@@ -51,7 +51,7 @@ function Resolve-NeoPackage($Workspace, [string]$From) {
 
 function Read-NeoPackage([string]$Directory) {
     $meta = [IO.File]::ReadAllText((Join-Path $Directory 'release-manifest.json')) | ConvertFrom-Json
-    if ($meta.project -cne 'NeoVI' -or $meta.version -notmatch '^\d+\.\d+\.\d+$' -or
+    if ($meta.project -cne 'NeoVI' -or $meta.version -notmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?$' -or
         $meta.tag -cne "v$($meta.version)" -or $meta.commit -cnotmatch '^[a-f0-9]{40}$' -or
         $meta.buildId -cnotmatch '^[a-f0-9]{12}-\d{14}$' -or -not $meta.buildId.StartsWith($meta.commit.Substring(0,12))) {
         throw "Invalid NeoVI package identity in '$Directory'."

@@ -27,7 +27,7 @@ param(
     [switch]$Check,
 
     [Parameter(ParameterSetName = 'Set', Mandatory = $true)]
-    [ValidatePattern('^\d+\.\d+\.\d+$')]
+    [ValidatePattern('^\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?$')]
     [string]$Version,
 
     [Parameter(ParameterSetName = 'Bump', Mandatory = $true)]
@@ -111,7 +111,7 @@ function Get-NamedCargoVersion([string]$Path, [string]$PackageName, [switch]$Loc
 
 function Get-ChangelogTopVersion([string]$Path) {
     $text = Read-Utf8 $Path
-    $m = [regex]::Match($text, '(?m)^##\s+(\d+\.\d+\.\d+)(?:\s|$|-|—)')
+    $m = [regex]::Match($text, '(?m)^##\s+(\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?)(?:\s|$|—)')
     if (-not $m.Success) { return '' }
     return $m.Groups[1].Value
 }
@@ -215,7 +215,7 @@ if ($Version) {
 $all = Get-AllVersions $repo
 $expected = $all['VERSION']
 $bad = @($all.GetEnumerator() | Where-Object { $_.Value -isnot [string] -or $_.Value -cne $expected })
-if ($expected -notmatch '^\d+\.\d+\.\d+$' -or $bad.Count -gt 0) {
+if ($expected -notmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?$' -or $bad.Count -gt 0) {
     $summary = ($all.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ', '
     throw "NeoVI versions disagree: $summary."
 }

@@ -36,7 +36,7 @@ function Get-NeoWorkspace([string]$RepoRoot, [string]$TargetDir = $env:CARGO_TAR
 }
 
 function New-NeoBuildPath($Workspace, [string]$Version, [string]$Commit, [bool]$Dirty) {
-    if ($Version -notmatch '^\d+\.\d+\.\d+$' -or $Commit -notmatch '^[a-f0-9]{40}$') {
+    if ($Version -notmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?$' -or $Commit -notmatch '^[a-f0-9]{40}$') {
         throw 'Invalid version or commit for build path.'
     }
     $stamp = [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmssfffZ')

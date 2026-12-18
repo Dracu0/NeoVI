@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.5.10-rc.1 — Performance, stability, HDR Paper White, changelog viewer & VRAM fit bar (RC1)
+
+> Pre-release candidate based on `v0.5.9` (`bc351a12`) for testing and benchmarking.
+> No shader rebuild required beyond normal first-run updates; verify `neovi-win64.zip` against `SHA256SUMS.txt`.
+
+### Runtime & GPU
+- Exempt `LARP_HDR_PAPER_WHITE`, `LARP_HDR_REFRESH`, `LARP_UPSCALER_PAUSE_RESET`, and `LARP_COMMIT_PRESSURE` from warm pipeline manifest keys (`manifest.rs`).
+- Raise NVIDIA per-executable driver shader-heap floor (`LEAST`) from 1 GiB to 2 GiB (`0x8000_0000`) (`nvprofile.rs`).
+- Expand `PromotedStageCache` from 32 to 64 two-way MRU sets (`draw.rs`).
+- Replace repeated `Vec` allocations, `busy.clone()`, and duplicate sorting in `Shadow::update` with a shared stack `SmallVec` (`shadow.rs`).
+- Switch `dlssfg::Presenting::wait` from a 200 µs sleep loop to event-driven `SetEventOnCompletion` + bounded `WaitForSingleObject(..., 2_000)` with poll fallback (`dlssfg.rs`).
+- Default `> 6656 MiB` GPUs to DLSS Preset K (keeping Preset E on `<= 6656 MiB`), gate `PRESET_M` under `#[cfg(test)]`, and add `> 1 s` idle temporal history reset (`LARP_UPSCALER_PAUSE_RESET`) (`dlss.rs`).
+- Trim empty retained D3D12MA texture blocks when Windows commit headroom drops below 2 GiB (`LARP_COMMIT_PRESSURE`) and check `GetDeviceRemovedReason()` on failed relay fence waits (`texheap.rs`, `host.rs`).
+- Keep primary DirectStorage reads at `NORMAL` across all classes on `<= 12T` non-hybrid CPUs (`dstorage.rs`).
+- Opt APU/DSP/XMA worker threads out of Windows 11 EcoQoS, bind APU/DSP hybrid CPU sets, and gate MMCSS `"Pro Audio"` behind opt-in `LARP_AUDIO_MMCSS=1` (`placement.rs`, `apu/workers.rs`, `audio.rs`).
+- Defer live `shadow_alpha_tinted_shadows`, `shadow_long_shadows`, and `shadow_particle_shadows` toggles to next start (`larp-game/src/settings.rs`).
+- Convert 8 strictly-local lookup maps/sets in `larp-shader/src/emit/lower.rs` to `crate::det::HashMap`/`HashSet` and internal maps in `poolheap.rs`, `bufobj/rings.rs`, and `bufobj/seen.rs` to `crate::host::FastMap`.
+
+### Launcher
+- Gate the 2.5 s `settings.ini` IPC poll to `process?.active` and align workstation RTX detection in `runtimePlan.ts` with `dlss/nr/runtime.rs::workstation_card`.
+- Add 3-attempt `send_with_retry()` helper to updater metadata/archive requests and retain bounded (4 KiB) release notes for rollback listings.
+- Move 14 synchronous filesystem Tauri commands onto `async_runtime::spawn_blocking`.
+- Expose **HDR Paper White** (`LARP_HDR_PAPER_WHITE`, 80–500 nits) across Rust config/process, TS UI, and all 12 locale catalogs.
+- Add XSS-safe **Changelog Viewer** (update banner notes, cache-impact badge, and rollback notes preview) and **VRAM Fit Bar** with 1-click **Trim to fit**, localized across all 12 locale catalogs.
+
+### Maintenance
+- Silence 7 pre-existing `dead_code` warnings in `larp-gpu` and `larp-hle` `--lib` builds (`5344b639`).
+
+### Verification Status
+- Runtime: `2773/2773` passed (`64` skipped) on the 16-commit series; `cargo check --locked --lib -p larp-gpu -p larp-hle` passed with 0 warnings after `5344b639`.
+- Launcher: `61/61` JS tests passed, `tsc --noEmit && vite build` green, `160/160` Tauri tests passed (`3` skipped) with 0 warnings.
+
 ## 0.5.9 — Flicker-safe GPU defaults, changed-page buffer uploads, reaper offload, translator scaling, world LOD hold, and opt-in SM 6.2 native f16
 
 > **First launch rebuilds the shader cache and warm pipeline manifest (full shader-cache impact):** the translation cache key hashes the shader-compiler sources and now records the `native_f16` switch (`646aa11`). Expect a longer first start and some first-run hitching.

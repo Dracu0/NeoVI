@@ -2034,7 +2034,7 @@ dependencies = [
 
 [[package]]
 name = "neovi-launcher"
-version = "0.5.9"
+version = "0.5.10-rc.1"
 dependencies = [
  "anyhow",
  "reqwest 0.12.28",
