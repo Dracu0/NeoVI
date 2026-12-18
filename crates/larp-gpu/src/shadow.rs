@@ -4564,7 +4564,7 @@ impl Shadow {
         if from >= to {
             return 0;
         }
-        let mut busy: Vec<(usize, usize)> = if self.has_pending.load(Ordering::Acquire) {
+        let mut busy: smallvec::SmallVec<[(usize, usize); 8]> = if self.has_pending.load(Ordering::Acquire) {
             self.pending
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -4573,34 +4573,12 @@ impl Shadow {
                 .filter(|&(a, e)| a < to && e > from)
                 .collect()
         } else {
-            Vec::new()
+            smallvec::SmallVec::new()
         };
-        // Diagnostics: the bytes left alone under shader writes
-        // (`crate::askwhy`).
-        #[cfg(feature = "diagnostics")]
-        if !busy.is_empty() && crate::askwhy::on() {
-            let left: usize = outside(from, to, busy.clone()).iter().map(|r| r.1 - r.0).sum();
-            crate::askwhy::busy(to - from - left);
-        }
-        // Diagnostics: the write-combined heap's bytes asked about, by
-        // class (`crate::wcheap`).
-        #[cfg(feature = "diagnostics")]
-        if crate::regions::meets_wc_heap(from, to - from) {
-            crate::wcheap::refresh(&self.held, &outside(from, to, busy.clone()));
-        }
-        // Final ranges there (`crate::finals`): taken once per generation,
-        // never asked about; the rest as below.
-        if crate::finals::touches(from, to) {
-            if let Some(bytes) = self.update_final(&outside(from, to, busy.clone())) {
-                return bytes;
-            }
-        }
-        if !busy.is_empty() {
-            // Around ranges shaders are writing: the gaps, each as below
-            // (in the world most submissions have such ranges; copying the
-            // gaps whole cost ~1 s per frame).
+        let had_busy = !busy.is_empty();
+        let gaps: smallvec::SmallVec<[(usize, usize); 8]> = if had_busy {
             busy.sort_unstable();
-            let mut gaps = Vec::new();
+            let mut gaps = smallvec::SmallVec::with_capacity(busy.len() + 1);
             let mut at = from;
             for (a, e) in busy {
                 if a > at {
@@ -4611,6 +4589,34 @@ impl Shadow {
             if at < to {
                 gaps.push((at, to));
             }
+            gaps
+        } else {
+            smallvec::smallvec![(from, to)]
+        };
+        // Diagnostics: the bytes left alone under shader writes
+        // (`crate::askwhy`).
+        #[cfg(feature = "diagnostics")]
+        if had_busy && crate::askwhy::on() {
+            let left: usize = gaps.iter().map(|r| r.1 - r.0).sum();
+            crate::askwhy::busy(to - from - left);
+        }
+        // Diagnostics: the write-combined heap's bytes asked about, by
+        // class (`crate::wcheap`).
+        #[cfg(feature = "diagnostics")]
+        if crate::regions::meets_wc_heap(from, to - from) {
+            crate::wcheap::refresh(&self.held, &gaps);
+        }
+        // Final ranges there (`crate::finals`): taken once per generation,
+        // never asked about; the rest as below.
+        if crate::finals::touches(from, to) {
+            if let Some(bytes) = self.update_final(&gaps) {
+                return bytes;
+            }
+        }
+        if had_busy {
+            // Around ranges shaders are writing: the gaps, each as below
+            // (in the world most submissions have such ranges; copying the
+            // gaps whole cost ~1 s per frame).
             #[cfg(feature = "diagnostics")]
             {
                 GAPS[0].fetch_add(1, Ordering::Relaxed);
