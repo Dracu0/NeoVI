@@ -495,7 +495,8 @@ const PRESET_E: u32 = 5;
 /// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: the transformer model's default
 /// for DLAA, Quality and Balanced (and default on Turing).
 const PRESET_K: u32 = 11;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: transformer preset for Ada/Blackwell.
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: transformer preset (tested via `LARP_DLSS_PRESET=M`).
+#[cfg(test)]
 const PRESET_M: u32 = 13;
 /// Dedicated VRAM threshold (6656 MiB = 6.5 GiB) at or below which DLSS defaults
 /// to Preset E (CNN) to save ~80-150 MB VRAM and ~1.5-3.0 ms/frame.
@@ -853,47 +854,17 @@ fn push_unique_dir(dirs: &mut Vec<String>, candidate: &str) {
 }
 
 /// Default DLSS preset for an adapter description and dedicated VRAM size:
-/// selects Preset E (CNN) on Ampere (RTX 30xx / RTX Axxxx) or any adapter with
-/// `<= 6656 MiB` VRAM, Preset M on Ada/Blackwell (`> 6656 MiB`), and Preset K
-/// on Turing (`> 6656 MiB`) and unrecognized GPUs.
-fn default_preset_for_adapter(name: &str, vram_bytes: u64) -> u32 {
+/// selects Preset E (CNN) on adapters with `<= 6656 MiB` VRAM and Transformer
+/// Preset K on all `> 6656 MiB` GPUs (Turing, Ampere, Ada, Blackwell).
+fn default_preset_for_adapter(_name: &str, vram_bytes: u64) -> u32 {
     if vram_bytes > 0 && vram_bytes <= LOW_VRAM_BYTES {
         return PRESET_E;
-    }
-    default_preset_for_gpu(name)
-}
-
-/// Default DLSS preset for an adapter description (when VRAM exceeds 6656 MiB):
-/// selects Preset E (CNN) on Ampere (RTX 30xx / RTX Axxxx), Preset M on
-/// Ada/Blackwell, and Preset K on Turing and unrecognized GPUs.
-fn default_preset_for_gpu(name: &str) -> u32 {
-    let upper = name.to_ascii_uppercase();
-    let words: Vec<&str> = upper.trim_end_matches('\0').split_ascii_whitespace().collect();
-    let Some(rtx_idx) = words.iter().position(|&w| w == "RTX") else {
-        return PRESET_K;
-    };
-    let rest = &words[rtx_idx + 1..];
-    if rest.contains(&"BLACKWELL") || rest.contains(&"ADA") {
-        return PRESET_M;
-    }
-    if let Some(model) = rest.first() {
-        let digits = model
-            .strip_suffix("TI")
-            .or_else(|| model.strip_suffix('D'))
-            .unwrap_or(model);
-        return match digits.as_bytes() {
-            [b'4' | b'5', b'0', b'1'..=b'9', b'0'..=b'9'] => PRESET_M,
-            [b'3', b'0', b'1'..=b'9', b'0'..=b'9']
-            | [b'A', b'1'..=b'9', b'0'..=b'9', b'0'..=b'9', b'0'..=b'9'] => PRESET_E,
-            _ => PRESET_K,
-        };
     }
     PRESET_K
 }
 
 /// The preset asked (`LARP_DLSS_PRESET`: a letter, number, or `"default"`/`"auto"`),
-/// else the GPU architecture/VRAM default (E on Ampere or <= 6656 MiB, K on Turing,
-/// M on Ada/Blackwell).
+/// else the VRAM-aware default (E on <= 6656 MiB, K on > 6656 MiB).
 /// Read once, at NGX's start: a value it does not know is said once.
 fn preset() -> u32 {
     let default = crate::host::host()
@@ -1138,6 +1109,7 @@ struct Feature {
     /// Conservative VRAM guard if DXGI did not yet report growth from a newly created RR feature.
     untracked_bytes: u64,
     last_evaluated: AtomicU64,
+    last_evaluated_ms: AtomicU64,
 }
 
 impl Drop for Feature {
@@ -1624,6 +1596,7 @@ fn make_feature(
         packed,
         untracked_bytes,
         last_evaluated: AtomicU64::new(0),
+        last_evaluated_ms: AtomicU64::new(0),
     })
 }
 
@@ -1944,19 +1917,39 @@ impl<T> FeatureSlot<T> {
 
 // Adapted from vaststudios #672 (e52c97c1). Return the reset NGX actually
 // used only on success. A failed RR attempt leaves SR's history independent.
+// Also resets temporal history after >1 s wall-clock idle (e.g. pause menu
+// or map), matching Clancy `CLANCY_UPSCALER_PAUSE_RESET`.
+const PAUSE_RESET_MS: u64 = 1_000;
+
+fn pause_reset_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        env_override("LARP_UPSCALER_PAUSE_RESET")
+            .or_else(|| env_override("CLANCY_UPSCALER_PAUSE_RESET"))
+            .unwrap_or(true)
+    })
+}
+
 fn evaluate_with_history(
     last_evaluated: &AtomicU64,
+    last_evaluated_ms: &AtomicU64,
     dispatch: u64,
+    now_ms: u64,
     reset: bool,
     evaluate: impl FnOnce(bool) -> u32,
 ) -> Result<bool, u32> {
-    let reset = reset || last_evaluated.load(Relaxed).checked_add(1) != Some(dispatch);
+    let prev_ms = last_evaluated_ms.load(Relaxed);
+    let idle_paused =
+        pause_reset_enabled() && prev_ms != 0 && now_ms.saturating_sub(prev_ms) > PAUSE_RESET_MS;
+    let reset = reset || idle_paused || last_evaluated.load(Relaxed).checked_add(1) != Some(dispatch);
     let result = evaluate(reset);
     if succeeded(result) {
         last_evaluated.store(dispatch, Relaxed);
+        last_evaluated_ms.store(now_ms, Relaxed);
         Ok(reset)
     } else {
         last_evaluated.store(0, Relaxed);
+        last_evaluated_ms.store(0, Relaxed);
         Err(result)
     }
 }
@@ -2867,7 +2860,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 let rr_reactive = bias_mask::for_dispatch(true, reactive, guides.reactive.as_ref().map(Interface::as_raw));
                 let result = {
                     let _held = lock();
-                    evaluate_with_history(&feature.last_evaluated, dispatch, rr_reset, |reset| {
+                    evaluate_with_history(&feature.last_evaluated, &feature.last_evaluated_ms, dispatch, crate::host::now_ms(), rr_reset, |reset| {
                         set_eval_common(&map, color, dlss_out, depth, vectors, exposure, dlss_jitter, scale, render, frame_ms, pre_exposure, reset);
                         map.set_resource(c"DLSS.Input.DiffuseAlbedo", guides.albedo.as_raw());
                         map.set_resource(c"DLSS.Input.SpecularAlbedo", guides.specular.as_raw());
@@ -2993,7 +2986,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             let sr_reactive = bias_mask::for_dispatch(false, reactive, None);
             let result = {
                 let _held = lock();
-                evaluate_with_history(&feature.last_evaluated, dispatch, sr_reset, |reset| {
+                evaluate_with_history(&feature.last_evaluated, &feature.last_evaluated_ms, dispatch, crate::host::now_ms(), sr_reset, |reset| {
                     set_eval_common(&map, color, dlss_out, depth, vectors, exposure, dlss_jitter, scale, render, frame_ms, pre_exposure, reset);
                     map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", sr_reactive.unwrap_or(std::ptr::null_mut()));
                     // SAFETY: an open host list, a live feature and its map.
@@ -3131,21 +3124,26 @@ mod tests {
     fn frame_history_forwards_the_evaluated_reset_across_gaps_and_switches() {
         use super::{AtomicU64, evaluate_with_history};
         let sr = AtomicU64::new(0);
+        let sr_ms = AtomicU64::new(0);
         let rr = AtomicU64::new(0);
+        let rr_ms = AtomicU64::new(0);
         // The caller supplies the title reset or a change of mode. A gap
         // in this feature's dispatch numbers can also force a reset.
-        for (feature, dispatch, requested, expected) in [
-            (&sr, 1, false, false),
-            (&sr, 2, false, false),
-            (&sr, 4, false, true),
-            (&sr, 5, false, false),
-            (&sr, 6, true, true),
-            (&rr, 7, true, true),
-            (&rr, 8, false, false),
-            (&sr, 9, true, true),
-            (&sr, 10, false, false),
+        for (feature, feature_ms, dispatch, now_ms, requested, expected) in [
+            (&sr, &sr_ms, 1, 100, false, false),
+            (&sr, &sr_ms, 2, 116, false, false),
+            (&sr, &sr_ms, 4, 132, false, true),
+            (&sr, &sr_ms, 5, 148, false, false),
+            (&sr, &sr_ms, 6, 164, true, true),
+            (&rr, &rr_ms, 7, 180, true, true),
+            (&rr, &rr_ms, 8, 196, false, false),
+            (&sr, &sr_ms, 9, 212, true, true),
+            (&sr, &sr_ms, 10, 228, false, false),
+            // Continuous dispatch after >1 s pause forces a temporal history reset.
+            (&sr, &sr_ms, 11, 1300, false, true),
+            (&sr, &sr_ms, 12, 1316, false, false),
         ] {
-            let published = evaluate_with_history(feature, dispatch, requested, |reset| {
+            let published = evaluate_with_history(feature, feature_ms, dispatch, now_ms, requested, |reset| {
                 assert_eq!(reset, expected, "NGX dispatch {dispatch}");
                 1
             });
@@ -3161,18 +3159,21 @@ mod tests {
         // Conversely, falling back from continuous RR must reset SR.
         for was_rr in [false, true] {
             let rr = AtomicU64::new(if was_rr { 5 } else { 4 });
+            let rr_ms = AtomicU64::new(100);
             let sr = AtomicU64::new(if was_rr { 4 } else { 5 });
-            let attempt = evaluate_with_history(&rr, 6, !was_rr, |reset| {
+            let sr_ms = AtomicU64::new(100);
+            let attempt = evaluate_with_history(&rr, &rr_ms, 6, 116, !was_rr, |reset| {
                 assert_eq!(reset, !was_rr);
                 FAILED
             });
             assert_eq!(attempt, Err(FAILED));
-            assert_eq!(evaluate_with_history(&sr, 6, was_rr, |_| 1), Ok(was_rr));
-            assert_eq!(evaluate_with_history(&sr, 7, false, |_| 1), Ok(false));
+            assert_eq!(evaluate_with_history(&sr, &sr_ms, 6, 116, was_rr, |_| 1), Ok(was_rr));
+            assert_eq!(evaluate_with_history(&sr, &sr_ms, 7, 132, false, |_| 1), Ok(false));
         }
         let sr = AtomicU64::new(5);
-        assert_eq!(evaluate_with_history(&sr, 6, false, |_| FAILED), Err(FAILED));
-        assert_eq!(evaluate_with_history(&sr, 7, false, |_| 1), Ok(true));
+        let sr_ms = AtomicU64::new(100);
+        assert_eq!(evaluate_with_history(&sr, &sr_ms, 6, 116, false, |_| FAILED), Err(FAILED));
+        assert_eq!(evaluate_with_history(&sr, &sr_ms, 7, 132, false, |_| 1), Ok(true));
     }
 
     #[test]
@@ -3632,21 +3633,21 @@ mod tests {
     }
 
     #[test]
-    fn default_preset_selects_e_on_ampere_or_low_vram_k_on_turing_and_m_on_ada_blackwell() {
+    fn default_preset_selects_e_on_low_vram_and_k_above_6656_mib() {
         let gib8 = 8u64 << 30;
         let gib6 = 6u64 << 30;
         for name in [
             "NVIDIA GeForce RTX 2070 SUPER",
-            "Unknown GPU",
-        ] {
-            assert_eq!(super::default_preset_for_adapter(name, gib8), super::PRESET_K, "{name}");
-        }
-        for name in [
             "NVIDIA GeForce RTX 3060 Laptop GPU",
             "GeForce RTX 3080 Ti",
             "NVIDIA RTX A4500",
+            "NVIDIA GeForce RTX 4090",
+            "GeForce RTX 5080",
+            "NVIDIA RTX 4000 Ada Generation",
+            "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+            "Unknown GPU",
         ] {
-            assert_eq!(super::default_preset_for_adapter(name, gib8), super::PRESET_E, "{name}");
+            assert_eq!(super::default_preset_for_adapter(name, gib8), super::PRESET_K, "{name}");
         }
         // Any GPU at or below 6656 MiB VRAM defaults to Preset E (CNN).
         for name in [
@@ -3655,14 +3656,6 @@ mod tests {
             "NVIDIA GeForce RTX 4050 Laptop GPU",
         ] {
             assert_eq!(super::default_preset_for_adapter(name, gib6), super::PRESET_E, "{name}");
-        }
-        for name in [
-            "NVIDIA GeForce RTX 4090",
-            "GeForce RTX 5080",
-            "NVIDIA RTX 4000 Ada Generation",
-            "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
-        ] {
-            assert_eq!(super::default_preset_for_adapter(name, gib8), super::PRESET_M, "{name}");
         }
         assert_eq!(super::parse_preset_with_default(None, super::PRESET_E), Ok(super::PRESET_E));
         assert_eq!(super::parse_preset_with_default(Some("default"), super::PRESET_E), Ok(super::PRESET_E));
