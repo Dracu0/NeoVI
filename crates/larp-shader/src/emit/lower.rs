@@ -2148,7 +2148,7 @@ pub(super) fn scalar_escapes(p: &Program, st: &Structured) -> Option<Vec<(usize,
         Reg::Scc => !st.scc_some.contains_key(&v),
         _ => false,
     };
-    let mut def: HashMap<Value, usize> = HashMap::new();
+    let mut def: crate::det::HashMap<Value, usize> = crate::det::HashMap::default();
     for (b, block) in p.blocks.iter().enumerate() {
         for phi in &block.phis {
             if scalar(phi.reg, phi.value) {
@@ -2389,7 +2389,7 @@ fn scalar_made(p: &Program, st: &Structured, all: &[bool], per_lane: &[Value]) -
     // VGPR or a lane mask gives back to a scalar is a first lane, a lane or a ballot)
     let scalar = |r: Reg| matches!(r, Reg::Scc) || matches!(r, Reg::S(c) if c != EXEC && c != EXEC + 1);
     let mut tainted: HashSet<Value> = per_lane.iter().copied().collect();
-    let mut def: HashMap<Value, usize> = HashMap::new();
+    let mut def: crate::det::HashMap<Value, usize> = crate::det::HashMap::default();
     for (b, block) in p.blocks.iter().enumerate() {
         def.extend(block.phis.iter().map(|phi| (phi.value, b)));
         def.extend(block.insts.iter().flat_map(|i| i.writes.iter().map(move |w| (w.1, b))));
@@ -2775,7 +2775,7 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
         let mut changed = false;
         // Values a guarded write made plain in its own lanes only, with the block and the
         // guard: the lanes outside the guard keep a wave-dependent old value.
-        let mut own: HashMap<Value, (usize, Bool)> = HashMap::new();
+        let mut own: crate::det::HashMap<Value, (usize, Bool)> = crate::det::HashMap::default();
         for &b in &order {
             let block = &p.blocks[b];
             for phi in &block.phis {
@@ -4847,7 +4847,7 @@ impl<'a> Lower<'a> {
     /// Finds the whole-wave sections and the values they leave.
     fn find_sections(&mut self) {
         let p = self.x.p;
-        let mut inside: HashMap<Value, (usize, usize, usize)> = HashMap::new();
+        let mut inside: crate::det::HashMap<Value, (usize, usize, usize)> = crate::det::HashMap::default();
         for b in 0..p.blocks.len() {
             let found = super::wave::sections(p, b);
             for (&start, sec) in &found {
@@ -7927,7 +7927,7 @@ impl<'a> Lower<'a> {
     fn rcp_quantized(&self, inst: &Inst) -> bool {
         let p = self.x.p;
         let r = &self.readers;
-        let mut best: HashMap<Value, u32> = HashMap::new();
+        let mut best: crate::det::HashMap<Value, u32> = crate::det::HashMap::default();
         let mut work: Vec<(Value, u32)> = inst
             .writes
             .iter()
@@ -11616,7 +11616,7 @@ impl<'a> Lower<'a> {
             self.s.root_cbv_handle(b_reg)
         } else if let Some((h, at)) = self.table_constants(src)? {
             self.note_constants(src, constant.map(|base| base.saturating_add(4 * count)));
-            let mut rows: HashMap<u32, V> = HashMap::new();
+            let mut rows: crate::det::HashMap<u32, V> = crate::det::HashMap::default();
             for k in 0..count {
                 let x = match constant {
                     Some(base) => {
@@ -11644,7 +11644,7 @@ impl<'a> Lower<'a> {
         } else {
             self.handle(site, src, false, (13, 0x1_0000))?
         };
-        let mut rows: HashMap<u32, V> = HashMap::new();
+        let mut rows: crate::det::HashMap<u32, V> = crate::det::HashMap::default();
         for k in 0..count {
             let x = match constant {
                 Some(base) => {
@@ -18641,7 +18641,7 @@ impl<'a> Lower<'a> {
         }
         let p = self.x.p;
         let r = &self.readers;
-        let mut seen = HashSet::new();
+        let mut seen = crate::det::HashSet::default();
         let mut work = Vec::new();
         for k in 0..count {
             if let Some(v) = inst.write(Reg::V(reg + k))

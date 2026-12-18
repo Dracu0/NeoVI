@@ -74,7 +74,7 @@
 //! is reserved by asking: a copy made and let go unused (another thread's
 //! was stored first) leaves nothing behind.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{
     AtomicBool, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
@@ -133,7 +133,7 @@ struct Layout {
     /// (`crate::regions::pool_placements`).
     placement: u64,
     heaps: Vec<ID3D12Heap>,
-    places: HashMap<usize, Place>,
+    places: crate::host::FastMap<usize, Place>,
     /// Object-view keys (index AND generation), never host pointers or COM
     /// references. The layout and its heaps can still drop immediately.
     released: Vec<u64>,
@@ -711,7 +711,7 @@ impl AliasPolicy {
         &self,
         formats: &[i32],
         pages: &mut [Vec<[usize; 2]>],
-        by_page: &HashMap<[usize; 2], Vec<usize>>,
+        by_page: &crate::host::FastMap<[usize; 2], Vec<usize>>,
         tiled: bool,
     ) -> Vec<Vec<bool>> {
         let n = pages.len();
@@ -861,7 +861,7 @@ fn try_layout(
         && larp_shader::emit::host_nvidia()
         && !crate::host::on_wine();
     let mut ones: Vec<One> = Vec::new();
-    let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
+    let mut by_page: crate::host::FastMap<[usize; 2], Vec<usize>> = crate::host::FastMap::default();
     // Each member's pages, in address order, each once.
     let mut pages_of: Vec<Vec<[usize; 2]>> = Vec::new();
     for (&address, m) in members.range(range.0..range.1) {
@@ -977,7 +977,7 @@ fn try_layout(
         tracing::info!(isolated, "alias pool: separated partially overlapping HDR textures in the tiled heap");
     }
     let common: Vec<Vec<u64>> = if limit_overlap {
-        let mut on_page: HashMap<[usize; 2], Vec<(usize, usize, usize)>> = HashMap::new();
+        let mut on_page: crate::host::FastMap<[usize; 2], Vec<(usize, usize, usize)>> = crate::host::FastMap::default();
         for (i, one) in ones.iter().enumerate() {
             for &(page, lo, hi) in &one.spans {
                 on_page.entry(page).or_default().push((i, lo, hi));
@@ -1191,13 +1191,13 @@ fn tile_layout(
     let tiles_of = |i: usize| sizes[i].0.div_ceil(tile) as usize;
     // The members in tiles over each page (a member's pages past its tiles
     // are not its).
-    let mut over: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
+    let mut over: crate::host::FastMap<[usize; 2], Vec<usize>> = crate::host::FastMap::default();
     for i in (0..n).filter(|&i| !whole[i]) {
         for &page in pages_of[i].iter().take(tiles_of(i)) {
             over.entry(page).or_default().push(i);
         }
     }
-    let mut index: HashMap<[usize; 2], u32> = HashMap::new();
+    let mut index: crate::host::FastMap<[usize; 2], u32> = crate::host::FastMap::default();
     let mut on: Vec<Vec<usize>> = Vec::new();
     let fits = |there: &[usize], i: usize| there.iter().all(|&j| j == i || shares[i][j]);
     // The whole members first, largest first, each at the lowest offset on
@@ -1819,7 +1819,7 @@ mod alias_policy_tests {
             vec![[0, 2], [0, 3]],
             vec![[1, 2]],
         ];
-        let mut by_page = HashMap::new();
+        let mut by_page = crate::host::FastMap::default();
         for (i, here) in pages.iter().enumerate() {
             for &page in here {
                 by_page.entry(page).or_insert_with(Vec::new).push(i);
@@ -1913,7 +1913,7 @@ mod reset_tests {
             range: (0, PAGE),
             placement,
             heaps: Vec::new(),
-            places: HashMap::new(),
+            places: crate::host::FastMap::default(),
             released: vec![key],
         }
     }
@@ -1949,14 +1949,14 @@ mod reset_tests {
             range: (PAGE, 2 * PAGE),
             placement: 2,
             heaps: Vec::new(),
-            places: HashMap::new(),
+            places: crate::host::FastMap::default(),
             released: vec![22, 22],
         });
         s.layouts.push(Layout {
             range: (2 * PAGE, 3 * PAGE),
             placement: 2,
             heaps: Vec::new(),
-            places: HashMap::new(),
+            places: crate::host::FastMap::default(),
             released: vec![33],
         });
         s.refused.push(Refused { range: (0, PAGE), placement: 1, retry_at_ms: None, attempts: 1 });

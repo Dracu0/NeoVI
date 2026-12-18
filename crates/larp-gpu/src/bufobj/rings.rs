@@ -11,7 +11,7 @@
 //! advanced at). Counted by (ring, thread flags at the open, at the use),
 //! the first few of each said with the title's chain and the ask.
 
-use std::collections::HashMap;
+use crate::host::FastMap;
 use std::sync::{Mutex, OnceLock};
 
 use super::Object;
@@ -141,12 +141,12 @@ struct Ring {
 
 static RINGS: Mutex<Vec<Ring>> = Mutex::new(Vec::new());
 /// Opens by (ring, thread flags, live == snapshot).
-static OPENS: Mutex<Option<HashMap<(usize, Option<u8>, bool), u64>>> = Mutex::new(None);
+static OPENS: Mutex<Option<FastMap<(usize, Option<u8>, bool), u64>>> = Mutex::new(None);
 /// Uses by (ring, thread flags at the member's last open (`None`: no open
 /// seen), at the use, whether the nearest frame outside the layer at the
 /// use is the title's).
 type UseKey = (usize, Option<Option<u8>>, Option<u8>, bool);
-static USES: Mutex<Option<HashMap<UseKey, u64>>> = Mutex::new(None);
+static USES: Mutex<Option<FastMap<UseKey, u64>>> = Mutex::new(None);
 
 /// The first of each key said.
 const SAY: u64 = 4;
@@ -182,7 +182,7 @@ pub(crate) fn opened(name: usize, ring: usize, member: Option<u8>, members: [usi
     }
     let times = {
         let mut opens = OPENS.lock().unwrap_or_else(|e| e.into_inner());
-        let n = opens.get_or_insert_with(HashMap::new).entry((name, state.flags, same)).or_default();
+        let n = opens.get_or_insert_with(FastMap::default).entry((name, state.flags, same)).or_default();
         *n += 1;
         *n
     };
@@ -223,7 +223,7 @@ pub(crate) fn used(object: &Object, address: u64, asked: u64, kept: u64, who: &s
     let times = {
         let mut uses = USES.lock().unwrap_or_else(|e| e.into_inner());
         let key = (name, open.map(|o| o.state.flags), state.flags, title);
-        let n = uses.get_or_insert_with(HashMap::new).entry(key).or_default();
+        let n = uses.get_or_insert_with(FastMap::default).entry(key).or_default();
         *n += 1;
         *n
     };

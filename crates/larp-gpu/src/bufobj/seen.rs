@@ -11,7 +11,9 @@
 //! creation chain), or, inside none, by its 64 KiB page and the ask's title
 //! return chain.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+
+use crate::host::FastMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -244,8 +246,8 @@ struct PageRow {
 /// At most this many page rows; asks beyond them are counted only.
 const PAGE_ROWS: usize = 4096;
 
-static INSIDE: Mutex<Option<HashMap<InKey, InRow>>> = Mutex::new(None);
-static OUTSIDE: Mutex<Option<HashMap<PageKey, PageRow>>> = Mutex::new(None);
+static INSIDE: Mutex<Option<FastMap<InKey, InRow>>> = Mutex::new(None);
+static OUTSIDE: Mutex<Option<FastMap<PageKey, PageRow>>> = Mutex::new(None);
 /// Misses inside a creation, inside none, inside none past the page rows.
 static NAMED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
@@ -265,7 +267,7 @@ pub(crate) fn missed(address: usize, end: usize) {
         Some((start, len, verdict, borrowed, chain)) => {
             NAMED[0].fetch_add(1, Relaxed);
             let mut rows = INSIDE.lock().unwrap_or_else(|e| e.into_inner());
-            let row = rows.get_or_insert_with(HashMap::new).entry((verdict, borrowed, chain)).or_default();
+            let row = rows.get_or_insert_with(FastMap::default).entry((verdict, borrowed, chain)).or_default();
             row.asks += 1;
             if end > start + len {
                 row.crossing += 1;
@@ -278,7 +280,7 @@ pub(crate) fn missed(address: usize, end: usize) {
             let chain = title_chain_within::<48>();
             let size = end - address;
             let mut rows = OUTSIDE.lock().unwrap_or_else(|e| e.into_inner());
-            let rows = rows.get_or_insert_with(HashMap::new);
+            let rows = rows.get_or_insert_with(FastMap::default);
             let key = (address >> 16, chain);
             if let Some(row) = rows.get_mut(&key) {
                 row.asks += 1;
@@ -302,7 +304,7 @@ const ROWS: usize = 12;
 pub(crate) fn report() {
     let (now, by_verdict) = {
         let map = creations();
-        let mut by: HashMap<(Verdict, bool), (u64, u64)> = HashMap::new();
+        let mut by: FastMap<(Verdict, bool), (u64, u64)> = FastMap::default();
         for c in map.values() {
             let e = by.entry((c.verdict, c.borrowed)).or_default();
             e.0 += 1;
