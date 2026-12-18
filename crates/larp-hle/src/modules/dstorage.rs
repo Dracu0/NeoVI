@@ -852,13 +852,12 @@ fn depth_now() -> (usize, usize) {
 }
 
 // Overflow workers have already passed burst_needed(). Let them compete
-// at normal priority on >12T or hybrid CPUs, but on <=12T non-hybrid CPUs
-// keep burst workers and non-high-priority (class < 2) primary work at
-// BELOW_NORMAL (-1) so streaming decompression yields to SysDependency (0)
-// and Render/Subrender (+1). Limit matching frame-thread priority to two
-// primaries on >16T hosts so <=8C/16T CPUs do not let I/O decompression
-// preempt Host::submit, thin translators, or audio. An explicit priority
-// keeps the existing fixed policy, including translator matching.
+// at normal priority on >12T or hybrid CPUs, and on <=12T non-hybrid CPUs
+// keep burst workers at BELOW_NORMAL (-1) while keeping primary reads at
+// base (NORMAL) so streaming I/O does not stall behind game threads. Limit
+// matching frame-thread priority to two primaries on >16T hosts so <=8C/16T
+// CPUs do not let I/O decompression preempt Host::submit, thin translators,
+// or audio. An explicit priority keeps the existing fixed policy.
 fn active_priority(
     base: i32,
     burst: bool,
@@ -866,10 +865,10 @@ fn active_priority(
     boost: bool,
     allow_above_normal: bool,
     small_non_hybrid: bool,
-    class: usize,
+    _class: usize,
 ) -> i32 {
     if small_non_hybrid && adaptive {
-        if burst || class < 2 {
+        if burst {
             return THREAD_PRIORITY_BELOW_NORMAL;
         }
         return base;
@@ -2556,11 +2555,11 @@ mod queue_tests {
         assert_eq!(active_priority(-1, true, true, helper.boost, true, false, helper.class), 0);
         assert_eq!(active_priority(-1, true, true, helper.boost, false, false, helper.class), 0);
         assert_eq!(active_priority(-1, true, false, helper.boost, true, false, helper.class), -1);
-        // <=12T non-hybrid CPUs: burst never boosts above -1, primary runs class < 2 at -1
-        // and class >= 2 at base (0), while explicit (!adaptive) still keeps base.
+        // <=12T non-hybrid CPUs: burst stays at -1, primary reads stay at base (0)
+        // across all classes to avoid traversal read stalls, while explicit keeps base.
         assert_eq!(active_priority(-1, true, true, helper.boost, false, true, 3), -1);
-        assert_eq!(active_priority(0, false, true, first.boost, false, true, 0), -1);
-        assert_eq!(active_priority(0, false, true, first.boost, false, true, 1), -1);
+        assert_eq!(active_priority(0, false, true, first.boost, false, true, 0), 0);
+        assert_eq!(active_priority(0, false, true, first.boost, false, true, 1), 0);
         assert_eq!(active_priority(0, false, true, first.boost, false, true, 2), 0);
         assert_eq!(active_priority(0, false, true, first.boost, false, true, 3), 0);
         assert_eq!(active_priority(2, false, false, first.boost, false, true, 1), 2);
