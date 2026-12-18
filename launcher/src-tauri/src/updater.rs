@@ -99,6 +99,8 @@ struct GitHubReleaseSummary {
     prerelease: bool,
     name: Option<String>,
     #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
     html_url: String,
     #[serde(default)]
     assets: Vec<GitHubAsset>,
@@ -111,7 +113,7 @@ impl From<GitHubReleaseSummary> for GitHubRelease {
             draft: summary.draft,
             prerelease: summary.prerelease,
             name: summary.name,
-            body: None,
+            body: summary.body,
             html_url: summary.html_url,
             assets: summary.assets,
         }
@@ -304,6 +306,24 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// Retries transient transport/reset failures up to 3 attempts with progressive backoff.
+fn send_with_retry(
+    base_delay_ms: u64,
+    mut build: impl FnMut() -> reqwest::blocking::RequestBuilder,
+) -> std::result::Result<reqwest::blocking::Response, reqwest::Error> {
+    let mut attempt = 0u64;
+    loop {
+        match build().send() {
+            Ok(resp) => return Ok(resp),
+            Err(_) if attempt < 2 => {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(base_delay_ms * attempt));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// The latest release from GitHub.
 pub fn check() -> Result<UpdateInfo> {
     check_source(Source::GitHub)
@@ -357,9 +377,7 @@ fn download_verified_zip(
         0,
         info.asset_size,
     );
-    let sums_resp = client
-        .get(checksums_url)
-        .send()
+    let sums_resp = send_with_retry(400, || client.get(checksums_url))
         .context("Downloading SHA256SUMS.txt")?;
     ensure!(
         sums_resp.status().is_success(),
@@ -377,9 +395,7 @@ fn download_verified_zip(
         0,
         info.asset_size,
     );
-    let mut response = client
-        .get(asset_url)
-        .send()
+    let mut response = send_with_retry(500, || client.get(asset_url))
         .context("Downloading neovi-win64.zip")?;
     ensure!(
         response.status().is_success(),

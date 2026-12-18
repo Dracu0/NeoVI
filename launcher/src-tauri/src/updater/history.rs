@@ -41,14 +41,15 @@ pub(super) fn response_text(response: reqwest::blocking::Response, limit: u64) -
 fn fetch<T: DeserializeOwned>(source: Source, suffix: &str) -> Result<T> {
     const MAX_METADATA_BYTES: u64 = 8 * 1024 * 1024;
     let client = http_client(Duration::from_secs(20))?;
-    let request = client
-        .get(format!("{}{suffix}", source.api()))
-        .header("Accept", "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28");
     let name = source.name();
-    let response = request
-        .send()
-        .with_context(|| format!("Checking {name} for releases"))?;
+    let url = format!("{}{suffix}", source.api());
+    let response = send_with_retry(400, || {
+        client
+            .get(&url)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+    })
+    .with_context(|| format!("Checking {name} for releases"))?;
     ensure!(
         response.status().is_success(),
         "{name} returned HTTP {}",
@@ -156,12 +157,19 @@ pub(super) fn rollback(tag: &str) -> Result<UpdateInfo> {
 }
 
 fn eligible_for(source: Source, releases: Vec<GitHubRelease>, current: &str) -> Vec<UpdateInfo> {
+    const MAX_HISTORY_NOTES: usize = 4096;
     let mut versions = std::collections::BTreeMap::new();
     for release in releases {
         if let Ok(version) = rollback_version_below(&release.tag_name, current)
             && let Ok(mut info) = info(source, release, None)
         {
-            info.notes.clear();
+            if info.notes.len() > MAX_HISTORY_NOTES {
+                let mut end = MAX_HISTORY_NOTES;
+                while end > 0 && !info.notes.is_char_boundary(end) {
+                    end -= 1;
+                }
+                info.notes.truncate(end);
+            }
             versions.entry(version).or_insert(info);
         }
     }
@@ -448,7 +456,8 @@ mod tests {
         input[6].assets.pop();
         input[7].assets.remove(0);
         let listed = eligible_for(source, input, "0.6.0");
-        assert!(listed.iter().all(|i| i.notes.is_empty()));
+        assert_eq!(listed[0].notes, "");
+        assert_eq!(listed[1].notes, "Full release notes");
         assert_eq!(
             listed
                 .into_iter()
