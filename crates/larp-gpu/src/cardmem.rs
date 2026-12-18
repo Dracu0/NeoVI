@@ -483,6 +483,7 @@ pub(crate) struct Sample {
     /// Refusals remaining after accounting for an increase in the pool budget.
     pub(crate) refused: u64,
     /// The pool's use in thousandths of its budget.
+    #[allow(dead_code)] // Retained after UP-043 removed the pool_milli >= 900 hold.
     pub(crate) pool_milli: u64,
     /// The level the card alone asks for, or zero without a usable budget.
     pub(crate) card_floor: u32,
@@ -1121,6 +1122,7 @@ pub(crate) fn compaction_threshold(f: Figures) -> u64 {
     compaction_threshold_for_vram(f, upscaler_on(), is_small_vram())
 }
 
+#[cfg(test)]
 pub(crate) fn compaction_threshold_for(f: Figures, upscaler: bool) -> u64 {
     compaction_threshold_for_vram(f, upscaler, false)
 }

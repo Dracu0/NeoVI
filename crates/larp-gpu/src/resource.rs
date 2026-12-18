@@ -2506,6 +2506,7 @@ impl HostTexture {
         self.layout_snapshot().collect()
     }
 
+    #[allow(dead_code)]
     pub(crate) fn first_layout(&self) -> u32 {
         let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
         layouts.each.first().copied().unwrap_or(layouts.all)

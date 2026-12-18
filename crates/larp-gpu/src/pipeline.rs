@@ -909,6 +909,7 @@ impl Shader {
     /// used only as a fallback if D3D12 refuses a pipeline built with a
     /// replaced shader (e.g. an incompatible third-party shader pack).
     #[inline(always)]
+    #[allow(dead_code)]
     pub(crate) fn unreplaced_translated(&self) -> Option<&Translated> {
         self.translate_unreplaced(false)
     }

@@ -580,6 +580,7 @@ struct Voice {
 }
 
 impl Voice {
+    #[cfg(test)]
     fn new(buffers: VoiceBuffers, skip: usize) -> Self {
         Self::with_decoder(buffers, skip, None)
     }

@@ -1510,6 +1510,7 @@ impl DynamicSlots {
         indices
     }
 
+    #[allow(dead_code)]
     fn take_kept_clearing<T>(
         &self,
         start: usize,
@@ -2297,6 +2298,7 @@ impl HostHeap {
     /// of `buffer` from byte `offset` (a multiple of 16): a root SRV with a
     /// size, whose reads past it return zeros instead of reaching whatever
     /// the host placed after the buffer.
+    #[allow(dead_code)]
     pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
         let _ = self.try_raw_at(index, buffer, offset, len);
     }
